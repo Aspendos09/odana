@@ -1,0 +1,5 @@
+pytest>=8
+playwright==1.63.0      # browser tests in Chromium without GPU; pinned to the cached chromium-1243
+numpy>=1.26             # scalar references for kernel tests
+ruff==0.14.14           # Python formatter
+clang-format==18.1.8    # C++ and JavaScript formatter (Google style; .clang-format)

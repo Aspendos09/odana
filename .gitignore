@@ -1,0 +1,10 @@
+# Build output (WASM, probe page, native binaries)
+dist/
+build/
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# Model files never live in this repo (they belong to their publishers)
+*.gguf

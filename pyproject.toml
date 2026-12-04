@@ -1,0 +1,10 @@
+# Tool settings only (Od Ana is not a Python package): pytest and ruff.
+# Extending: new tool settings go into their own [tool.<name>] table.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]  # lets tests import tools.build and tests.* from the repo root
+
+[tool.ruff]
+line-length = 88  # Black default (ruff, Black style)
+target-version = "py312"
