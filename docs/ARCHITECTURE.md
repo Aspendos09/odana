@@ -1,8 +1,8 @@
 # Od Ana: mimari
 
 Durum: **tasarım aşaması (2026-12-04).** Bu dokümanda anlatılanlardan şimdilik yalnızca `kernels/q4.cpp` (ölçüm
-çekirdeği, `tests/test_kernels_q4.py` ile test edildi) ve `tools/build.py` (iki WASM derlemesi) yazıldı. Ölçüm sayfası
-(`probe/`) ve motorun kendisi önce testleri yazılarak geliştirilecek. Tasarım değiştiğinde önce bu doküman güncellenir. Kod İngilizce, doküman Türkçe.
+çekirdeği), `tools/build.py` (derleme) ve `probe/` (ölçüm sayfası, bölüm 10) yazıldı; hepsi testli. Motorun kendisi
+önce testleri yazılarak geliştirilecek. Tasarım değiştiğinde önce bu doküman güncellenir. Kod İngilizce, doküman Türkçe.
 
 Motor tek başına bir projedir: web sayfalarına ve yerel uygulamalara derlenmiş çıktısıyla gömülür (bölüm 15).
 Kendisini kullanan uygulamaların kodunu bilmez.
@@ -64,6 +64,58 @@ H1 ve H4, motor yazmadan llama-server bayraklarıyla da test edilebilir; önce �
 "llama.cpp'den hızlı" iddialarının çoğu toplu iş 1 çözümleme rakamı ve bağımsız doğrulanmamış. Bizim iş yükümüzde en
 büyük kayıp, hibrit modellerde her turda promptun baştan işlenmesi (llama.cpp #22384: 12k token ≈ 11 s; denetim
 noktasıyla 115 ms). DeltaNet anlık görüntü desteği llama.cpp `b12676`'da geldi; evdeki sürüm `b12628`.
+
+### 1.3 İkinci iş yükü: yerel kodlama ajanları
+
+Hedef (sahibinin notu, 2026-12-04): yerel motor, ev ve iş makinelerinde **kodlama ajanlarına** (Claude Code; VS Code'da
+Cline) model sunarken de llama-server'dan hızlı olmalı. Bu iş yükü panelden farklı:
+
+| Özellik | Panel (bölüm 1.2) | Kodlama ajanı |
+|---|---|---|
+| Prompt | 4-16k token | Sistem metni ve araç tanımları tek başına on binlerce token olabilir; her turda dosya içerikleri ve komut çıktıları eklenir; bağlam 32-128k'ya büyür [U, ölçülecek] |
+| Cevap | Kısa | Uzun olabilir (kod, diff); **çözümleme hızı** da önemli |
+| Tur sayısı | Az | Çok (araç çağrısı döngüsü); önek neredeyse her turda aynı |
+| Arayüz | wllama / OpenAI | Cline: OpenAI uyumlu `/v1/chat/completions` + araçlar; Claude Code: Anthropic Messages API (`ANTHROPIC_BASE_URL` ile yerel uca yönlendirilir) [U, doğrulanacak] |
+| Çıktının bağlamla örtüşmesi | Az | Yüksek: düzenlemeler, okunan dosyadan satırları büyük ölçüde tekrarlar |
+
+Hipotezler (bölüm 1.2'deki gibi, önce ölçülür):
+
+| # | Hipotez | Nasıl ölçülür |
+|---|---|---|
+| H5 | Önek yeniden kullanımı (H1, H4) burada daha da belirleyici: 30k+ tokenlik sabit önek, her turda küçük ek | Gerçek bir ajan oturumunun kaydı (istek dizisi) llama-server'a ve motora yeniden oynatılır; tur başına ilk token süresi |
+| H6 | Prompt'tan arama (prompt lookup / n-gram taslak) ile spekülatif çözümleme, kod düzenlemelerinde çözümlemeyi birkaç kat hızlandırabilir; taslak modele gerek yok | Aynı kayıtta tok/s; **çıktının taslaksız çözümlemeyle birebir aynı olduğu** ayrıca doğrulanır (T2 kuralı: llama.cpp'de spekülatif çözümleme sıcaklık 0'da bile metni değiştirmişti) |
+| H7 | Uzun bağlamda (64-128k) KV önbelleği bellek ve bant genişliği sınırı olur. Hibrit modellerde (Qwen3.5: 32 katmanın yalnız 8'i KV tutar) bu avantaj; KV nicemleme ek kazanç | Bağlam uzunluğuna göre tok/s ve bellek eğrisi |
+| H8 | Araç şeması ve JSON çıktısı için kısıtlı çözümleme (dilbilgisi) maliyeti | Araçlı ve araçsız tok/s |
+
+Sonuçlar:
+- `native/` sunucusu iki API'yi de sunar: OpenAI chat completions (araçlarla) ve Anthropic Messages. API katmanı
+  bölüm 4.1'deki çalışma ayarı tablosunu kullanır: desteklenmeyen alan hata verir.
+- Ölçüm için gerçek ajan oturumlarından **istek kayıtları** tutulur. Panel ölçümleri gibi, karar llama-server'ın aynı
+  kayıtla ölçülmüş sayısına karşı verilir; "daha hızlı" iddiası yalnız bu karşılaştırmayla yapılır.
+- Kodlama için güçlü aileler (ör. Qwen3.5 9B ya da kod odaklı modeller) bölüm 4.1'deki yoldan, büyük değişiklik
+  olmadan eklenebilmeli.
+
+### 1.4 Üçüncü hedef: Raspberry Pi 5 (bütün donanımıyla)
+
+Hedef (sahibinin notu, 2026-12-04): motor sahibinin Raspberry Pi 5'inde, kartın sunduğu her donanımı kullanarak
+çalışmalı: CPU, GPU, varsa NPU ve bellek. Aşağıdaki bilgiler henüz doğrulanmadı ([U]). Önce `RESEARCH.md`'ye kaynaklı
+yazılacak, sonra Pi'de ölçülecek.
+
+| Birim | Beklenen | Motordaki karşılığı |
+|---|---|---|
+| CPU | 4 × Cortex-A76, ARMv8.2-A: NEON ve int8 nokta çarpımı (`SDOT`/`UDOT`) var, SVE yok [U] | Yerel `aarch64-linux` derlemesi (Zig çapraz derler). Q4/Q8 çekirdeklerinin NEON + dotprod sürümü, bugünkü SIMD128 çekirdekleriyle aynı imza ve aynı testlerle |
+| GPU | VideoCore VII; Mesa `v3dv` ile Vulkan 1.2 (hesap gölgelendiricisi var; f16, int8 dot ve alt grup desteği [U]) | Vulkan arka ucu (bölüm 5.3). Pi'de koşulsuz değil: CPU ile **birlikte** iş bölümü ölçülerek seçilir (zayıf GPU tek başına CPU'dan yavaş olabilir) |
+| NPU | Pi 5'te yerleşik NPU yok. İsteğe bağlı AI Kit / AI HAT+ (Hailo-8L / Hailo-8) görüntü modelleri için; LLM çalıştırabilen Hailo-10H'li kart [U] | Ayrı bir arka uç ancak sahibinde kart varsa ve üreticinin çalışma zamanı (HailoRT) bizim işlemlerimizi (matmul, dikkat) dışarıdan verilebilir biçimde sunuyorsa. Kapalı, derlenmiş model biçimi isteyen bir yol GGUF hedefimize uymaz; bu durumda yazılmaz |
+| Bellek | 4/8/16 GB LPDDR4X, ~17 GB/s kuramsal bant genişliği [U]; CPU ve GPU aynı belleği paylaşır | Çözümleme bant genişliği sınırlı (bölüm 3): 4B Q4 ≈ 2,7 GB → kuramsal üst sınır birkaç tok/s. Ağırlıklar `mmap` ile, kopyasız; GPU ile CPU aynı tamponu paylaşır (birleşik bellek, kopya yok) |
+
+Sonuçlar:
+- Arka uç arayüzü (bölüm 4) **aynı modelin katmanlarını birden çok arka uca bölmeyi** desteklemeli: Pi'de CPU ve GPU
+  birlikte çalışır (ör. GPU prompt matmul'ü, CPU çözümleme). Bu bölme, tarayıcıdaki çok çalışanlı CPU bölmesiyle
+  (bölüm 5.1) aynı kavramdır: senkron noktaları ve kısmi toplamlar. Model kodu yine arka ucu bilmez.
+- Testler Pi olmadan koşar: `aarch64` çekirdekleri geliştirme makinesinde QEMU kullanıcı kipiyle (`qemu-aarch64`)
+  skaler referansa karşı denenir [U: QEMU'nun dotprod desteği doğrulanacak]. Hız yalnız Pi'de, sahibi tarafından ölçülür.
+- Ölçüm: `probe/`'un yerel eşi, Pi'de CPU GB/s, GFLOP/s ve Vulkan matvec/matmul sayıları (bölüm 11'deki karar
+  kapısına Pi satırı eklenir).
 
 ## 2. Hedef model aileleri
 
@@ -225,6 +277,7 @@ flowchart TB
 | Modül | Sorumluluğu | Bilmediği |
 |---|---|---|
 | `gguf` | GGUF v3 başlığı, meta veri, tensör tablosu; tensör baytlarını parça parça verir (tarayıcıda `File.slice`) | Modelin ne olduğu |
+| `config` | Meta veri + `override-kv` → `ModelConfig` (mimari tanımlayıcısıyla); sunucu bayrakları + istek alanları → `RuntimeOptions`; yükleme raporu (bölüm 4.1) | Grafiğin işlem sırası |
 | `tokenizer` | GGUF'taki sözlükle BPE (Qwen, Inkling) ya da SentencePiece (Gemma); llama.cpp'nin ön bölme ifadeleri birebir | Sohbet biçimi |
 | `chat` | Mesajları modelin şablonuyla metne çevirir, cevaptan araç çağrılarını ayıklar (aile başına bir uygulama) | Tensörler |
 | `models/<ad>` | Bir tokenin ya da token grubunun katman katman işlem sırası; boyutlar GGUF'tan | İşlemlerin nasıl hesaplandığı |
@@ -234,6 +287,165 @@ flowchart TB
 
 **Kural:** model kodu arka uç bilmez, arka uç model bilmez. Yeni mimari `models/` altına, yeni donanım yolu `backend/`
 altına eklenir; ikisi birbirine dokunmaz.
+
+### 4.1 Yapılandırma: llama.cpp ayarlarından bizim ayarlarımıza
+
+Amaç (sahibinin notu, 2026-12-04): yeni yayınlanan bir modeli ya da mevcut bir modeli başka parametrelerle çalıştırmak
+büyük bir yeniden düzenleme gerektirmemeli. llama.cpp'de çalışan bir ayar, motora **tanımlı ve sınanmış bir yoldan**
+geçmeli. Bunun için her ayar dört katmandan birine aittir. Her katmanın tek bir eşleme tablosu vardır ve anahtar adları
+llama.cpp'deki adların **aynısıdır**; kendi adımızı uydurmayız.
+
+| Katman | Kaynak (llama.cpp adıyla) | Bizdeki karşılığı | Yeni model gelince |
+|---|---|---|---|
+| Model hiperparametreleri | GGUF meta verisi: `{arch}.block_count`, `{arch}.embedding_length`, `{arch}.attention.head_count`, `{arch}.rope.freq_base` gibi. Adlar llama.cpp `src/llama-arch.cpp` `LLM_KV_*` tablosundan | `ModelConfig` (tipli yapı, mimari başına bir tanımlayıcı tablo) | Bilinen mimaride yeni boyut ya da ince ayar: **kod değişmez**, değerler dosyadan gelir |
+| Tensör adları | GGUF tensör tablosu: `blk.{i}.attn_q.weight` gibi (llama.cpp `LLM_TENSOR_NAMES`) | Mimari tanımlayıcısındaki tensör tablosu | Aynı |
+| Çalışma ayarları | llama-server bayrakları (`--ctx-size`, `--reasoning-budget`, ...) ve istek alanları (`temperature`, `top_k`, `min_p`, `presence_penalty`, ...) | `RuntimeOptions` | Kod değişmez; profil dosyası değişir |
+| Sohbet şablonu | GGUF `tokenizer.chat_template` (Jinja) ya da `--chat-template-file` | `chat` | Yeni şablon biçimi gerekirse `chat` içinde bir uygulama |
+
+```mermaid
+flowchart LR
+    GGUF["GGUF meta verisi"] --> KV["Anahtar-değer deposu"]
+    OVR["Profil: override-kv<br/>(llama.cpp biçimi)"] --> KV
+    KV --> DESC["Mimari tanımlayıcısı<br/>core/models/&lt;arch&gt;/config<br/>(anahtar → alan tablosu)"]
+    DESC --> MC["ModelConfig"] --> GRAPH["models/&lt;arch&gt; (grafik)"]
+    FLAGS["Sunucu bayrakları<br/>(llama-server adlarıyla)"] --> RO["RuntimeOptions"]
+    REQ["İstek alanları<br/>(llama-server / OpenAI adlarıyla)"] --> RO
+    RO --> SES["session, sampler, chat"]
+    MC --> REP["Yükleme raporu:<br/>okunan, varsayılan, bilinmeyen anahtarlar"]
+    RO --> REP
+```
+
+Kurallar:
+1. **Grafik kodu GGUF anahtarı okumaz.** `models/<arch>` yalnız `ModelConfig`'i görür. Anahtar → alan eşlemesi mimari
+   başına **bildirimsel bir tablodur**: GGUF anahtarı, alan adı, tür, zorunlu mu ya da varsayılanı ne, kaynak satırı
+   (llama.cpp'de hangi dosya). Türetilen alanlar (ör. `head_dim = key_length`, yoksa `n_embd / n_head`) adı konmuş
+   küçük fonksiyonlardır, llama.cpp'deki türetmeyle aynı.
+2. **Katman deseni de yapılandırmadır.** Hangi katmanın tam dikkat, hangisinin DeltaNet olduğu; kayan pencere ya da
+   global olduğu; KV paylaşımı, PLE ve döngü aralığı meta veriden gelir (dizi ya da aralık anahtarları). Grafik kodunda
+   katman numarası yazılmaz.
+3. **Mimari farkları adla değil bayrakla dallanır.** Bonsai gibi aynı grafiği az farkla kullanan bir model
+   (`qwen35` + FWHT) `ModelConfig`'te bir bayrak ve tanımlayıcıda bir satırdır. Grafik `if model == "bonsai"` değil
+   `if config.fwht_block > 0` diye dallanır.
+4. **Geçersiz kılma llama.cpp biçimindedir.** Profil, llama.cpp'nin `--override-kv KEY=TYPE:VALUE` biçimiyle herhangi
+   bir meta veri anahtarını değiştirebilir (ör. düzeltilmiş RoPE ölçeği, farklı bağlam uzunluğu). Değer `ModelConfig`
+   kurulmadan önce uygulanır, yani grafik farkı görmez.
+5. **Hiçbir şey sessizce varsayılana düşmez.** Eksik zorunlu anahtar hata verir; hata mimariyi ve anahtarı söyler.
+   Dosyada olup okumadığımız anahtarlar ile varsayılanı kullanılan alanlar yükleme raporunda listelenir. Çalışma
+   ayarlarında her alan üç sınıftan birindedir: **destekleniyor**; **yalnız etkisiz değeri kabul ediliyor** (ör.
+   `xtc_probability: 0`); **desteklenmiyor** (hata). Bilinmeyen alan da hatadır; asla yok sayılmaz. Bu kural
+   2026-11-25'teki bir ölçüm dersinden gelir (sunucunun eksik alanları kendi
+   varsayılanıyla doldurması koşuları bozmuştu).
+6. **Öncelik llama.cpp'deki gibidir:** GGUF < profilin `override-kv` satırları < sunucu bayrakları < istek alanları.
+   Motor uygulanan değerleri llama-server'ın `/props` uç noktasına benzer bir raporla geri verir. Böylece ev sahibinin
+   `preflight` denetimi motoru da doğrulayabilir.
+7. **Profil ev sahibindedir.** Hangi modelin hangi ayarla koşacağı (ev sahibinin model profili) motorda değil,
+   ev sahibinde durur. Motor, o profilin ürettiği sunucu argümanlarını ve istek gövdesini **değiştirmeden** kabul eder.
+   Hedef, aynı profilin hem llama-server'ı hem bu motoru sürmesi.
+
+Yeni bir model geldiğinde ne değişir:
+
+| Durum | Değişen | Değişmeyen |
+|---|---|---|
+| Bilinen mimaride yeni boyut, ince ayar ya da yeni nicemleme karışımı | Hiçbir kod (yeni nicemleme türüyse bölüm 7) | Her şey |
+| Bilinen model, farklı ayar (bağlam, RoPE ölçeği, örnekleme) | Ev sahibindeki profil | Motor |
+| Bilinen grafiğe yakın yeni mimari (Bonsai gibi) | Tanımlayıcıya satırlar, `ModelConfig`'e bayrak, grafikte bayrakla dallanan küçük bir dal | Diğer mimariler, arka uçlar |
+| Yeni işlemli yeni mimari (Gemma 4 PLE, Inkling döngüsü) | Yeni `models/<arch>`, gerekirse arka uca yeni işlem (bölüm 13) | Mevcut mimariler |
+
+### 4.2 GGUF okuyucu (`core/gguf/`)
+
+**Biçim:** GGUF v3, `docs/external/gguf_spec.md` (ggml deposundan, commit `cd6d2b7`, MIT). Biçimin uygulamadaki
+tanımı llama.cpp'nin okuyucusudur (`ggml/src/gguf.cpp`, commit `8b8de44`). Belge ile okuyucu ayrıştığında okuyucuya
+uyarız: **llama.cpp'nin yüklediği her dosyayı yükleriz, reddettiğini aynı nedenle reddederiz.** Farklar:
+
+| Konu | Belge | llama.cpp (bizim davranışımız) |
+|---|---|---|
+| İç içe dizi | İzinli | Reddedilir (`kNestedArray`) |
+| `bool` değeri 0/1 dışında | Geçersiz | 0 dışı her bayt `true` |
+| `general.alignment` | 8'in katı | `UINT32` türünde, sıfır olmayan 2'nin kuvveti |
+| Tensör ofsetleri | Hizalı | Hizalı **ve** dosya sırasıyla bitişik: `offset_i = Σ pad(nbytes_<i)` |
+| Tensör yoksa veri bölümü | Hizalanır | Tensör bilgilerinin hemen sonrası (dolgu yok) |
+| Sürüm | 3 | 2 ve 3 okunur; 0 bozuk; düşük 16 biti 0 olan sürüm = ters bayt sırası; 1 ve > 3 desteklenmez |
+| Sınırlar | — | Dize ≤ 1 GiB, dizi ≤ 2³⁰ eleman, tensör adı < 64 bayt ve NUL'suz, anahtar boş değil ve NUL'suz, en çok 4 boyut, eleman sayısı int64'e sığar, ilk boyut blok boyunun katı, yinelenen anahtar ve tensör adı yok |
+
+**Arayüz.** Ayrıştırma iki adımdır, ikisi de `constexpr`'dir (derleme zamanında sınanabilir):
+1. `ReadCounts(bytes)`: ilk 24 bayttan sürüm ve sayaçlar; arayanın ne kadar yer ayıracağını söyler.
+2. `ParseInto(bytes, file_size, kvs, tensors, hash_slots, &file)`: arayanın verdiği dizilere anahtar-değer ve tensör
+   kayıtlarını yazar. Kayıtlar arabelleğe **ofset** tutar, kopya yapmaz. Değerler `GetUint`/`GetInt`/`GetFloat`/
+   `GetBool`/`GetString` ve dizi görünümüyle okunur; tamsayı genişletme (u32 → u64) okuyucunun işidir, çünkü belge
+   "sayaçlar çoğunlukla uint64 ama uint32 de olabilir" diyor.
+
+Çalışma zamanı sarmalayıcısı `Parse(bytes, size, file_size, allocator, &file)` dizileri ayırıcıdan alıp `ParseInto`'yu
+çağırır. **Artımlı okuma:** arabellek başlığın tamamını içermiyorsa sonuç `kNeedMore` olur ve `file.need` kaç bayt
+gerektiğini söyler. Tarayıcıda JS `File.slice` ile o kadarını okuyup yeniden çağırır. Başlık birkaç MB, ayrıştırma
+milisaniyeler sürer; yeniden başlamak artımlı durum tutmaktan basittir. `need > file_size` ise sonuç `kTruncated` olur.
+Hata durumunda `file.error_offset` ve `file.error_index` hatanın yerini gösterir.
+
+**Hazır ayrıştırıcı mı, kendimiz mi? Karar: kendimiz yazıyoruz; gguf-py yalnız test referansı.**
+
+| Seçenek | Uygun mu | Neden |
+|---|---|---|
+| llama.cpp `gguf.cpp` | Hayır | `std::string`/`vector`/`unordered_set`, `FILE*`, istisnalar ve ggml bağlamı ister. WASM'da libc ve standart kütüphane yok (`wasm32-wasi` + libc++ ile 915 KB ve WASI içe aktarmaları geliyor, denendi). Her değeri kopyalar |
+| gguf-py (resmi Python paketi) | Yalnız test | Python; 12 yerel dosyada başlık başına **5-16 s** (sözlükteki her dize için ayrı nesne); 0.19.0 tür 42'yi (`Q2_0`) tanımıyor, Bonsai ve Inkling'de hata veriyor |
+| JS ayrıştırıcıları (ör. `@huggingface/gguf`) | Hayır | Yerel motor da aynı okuyucuyu kullanacak; çekirdek C++ |
+| **Kendi `constexpr` okuyucumuz** | **Evet** | Libc'siz ve kopyasız; artımlı (`File.slice`); hem WASM'da hem yerelde aynı kod; derleme zamanı testleri; ~400 satır |
+
+Hız gerekçesi: okuyucu tensör verisine dokunmaz. Başlık tek geçişte okunur. İş, başlık boyutuyla doğrusaldır (en büyük
+yerel başlık 15,8 MB, Gemma 4). Yinelenen anahtar ve tensör adı denetimi, arayanın verdiği yuvalarda FNV-1a karma
+tablosuyla O(n) yapılır. Ölçülen süreler bölüm 4.2.1'e işlenir; hedef, en büyük başlıkta tek basamaklı milisaniye.
+
+**Tür tablosu** (`core/gguf/ggml_types.h`): her `ggml_type` için blok boyu ve blok baytı, `constexpr` dizi. Sıra ve
+değerler `static_assert` ile derleme anında denetlenir. Kaynak: gguf-py `GGML_QUANT_SIZES`; onda olmayan 42 (`Q2_0`:
+64 değer, 18 bayt) ve 43 (`F8_E4M3`: 1, 1) için llama.cpp `ggml-common.h`/`ggml.c`. Kaldırılmış türler (4, 5, 31-33,
+36-38) blok boyu 0'dır ve reddedilir. Tablonun bilmediği yeni bir tür `kBadTensorType` verir; yeni tür eklemek tabloya
+bir satırdır (bölüm 7).
+
+Testler (`tests/test_gguf.py`):
+- **Referans 1, gguf-py yazıcısı:** bütün skaler türler uç değerleriyle, bütün dizi türleri, boş dizi, tensörler
+  (1-4 boyut, birkaç tür), özel hizalama, tensörsüz dosya. Okuduğumuz her değer bayt bayt aynı olmalı.
+- **Referans 2, gguf-py okuyucusu:** `~/models/` altındaki gerçek dosyalarda (yalnız başlık okunur;
+  yoksa test atlanır) bütün anahtar-değerler ve tensör tablosu aynı. gguf-py'nin tanımadığı türler için okuyucunun
+  bayt düzeyindeki ayrıştırması kullanılır (son türe çevirme adımı atlanır). Bu testler yavaştır (gguf-py yüzünden
+  dosya başına ~10 s); `real_models` işaretiyle seçilebilir.
+- **Referans 3, llama.cpp kuralları:** testte bayt bayt kurulan bozuk dosyalar. Yukarıdaki tablodaki her kural için bir
+  dosya, beklenen hata koduyla.
+- **Artımlı okuma:** küçük bir dosyanın her öneki için `kNeedMore` ve `need > önek`; gerçek dosyalar 1 MB'tan başlayıp
+  `need` ile büyütülerek okunur.
+- **WASM = yerel:** aynı testler yerel paylaşılan kitaplıkta (ctypes) ve Chromium'daki WASM'da koşar; gerçek dosyada iki
+  derlemenin çıktısı aynı.
+- **Derleme zamanı:** küçük el yapımı GGUF dizileri üzerinde `static_assert` testleri (`core/gguf/gguf_static_tests.cpp`).
+  Her derlemede koşar.
+
+#### 4.2.1 Ölçülen başlık okuma süreleri
+
+(Testler yazıldıktan sonra doldurulur.)
+
+Testler (motor aşamasında, önce yazılır):
+- **Tanımlayıcı testi:** testte üretilen sahte GGUF başlığı → beklenen `ModelConfig`; eksik zorunlu anahtar → anahtarı
+  adlandıran hata; `override-kv` uygulanıyor; bilinmeyen anahtar raporda.
+- **llama.cpp eşdeğerliği:** gerçek model dosyalarında (`~/models/`, yalnız başlık okunur; dosya yoksa
+  test atlanır) `ModelConfig`, llama.cpp'nin yüklerken yazdığı hiperparametre satırlarıyla karşılaştırılır. Satır adları
+  (`print_info:` çıktısı) tanımlayıcıda her alanın yanında tutulur. Kayıtlar sahibinin bir kez koştuğu llama.cpp
+  çıktısından alınır.
+- **Çalışma ayarı kapsamı:** ev sahibinin ayar dosyasındaki her sunucu bayrağı ve istek alanı üç sınıftan birinde
+  (ev sahibinin ayar sınıflandırma denetiminin motordaki karşılığı). Sınıflanmamış alan testi kırmızıya çevirir.
+
+### 4.3 En küçük çalışan sürüm (2026-12-05): `native/engine/`
+
+Amaç: gerçek bir modelle uçtan uca metin üretmek, hız ikinci planda. Kapsam bilerek dar:
+- **Model:** `qwen3` mimarisi (`~/models/qwen3-1.7b`, Q4_K_M). Tensör türleri Q4_K, Q6_K, F32. Qwen3.5
+  (DeltaNet), Gemma 4 ve diğerleri sonraki adımlardır.
+- **Yalnız yerel (x86_64-linux), tek iş parçacığı, skaler.** Dosya `mmap` ile açılır; matvec satır satır açılıp
+  (dequantize) float32 nokta çarpımıyla yapılır. KV önbelleği float32. Libc ve libm kullanılır; bu yüzden kod
+  `core/`'da değil `native/engine/`'de durur (`core/` WASM'da da derlenir).
+- **Parçalar:** `quants` (Q4_K, Q6_K, Q8_0, F16, F32 satır açma; tanımlar `ggml-quants.c` ile aynı), `tokenizer`
+  (GPT-2 bayt düzeyi BPE; Qwen2 ön bölme ifadesinin ASCII + "UTF-8 = harf" yaklaşımı; özel tokenler bütün olarak
+  eşlenir), `qwen3` (RMSNorm, q/k başına RMSNorm, NEOX RoPE, GQA dikkat, SwiGLU, ortak çıkış katmanı), açgözlü seçim.
+  Hiperparametreler GGUF anahtarlarından okunur (bölüm 4.1'in ilk, küçük hali).
+- **C arayüzü:** `odana_model_load`, `odana_tokenize`, `odana_token_text`, `odana_model_step` (bir token işler,
+  açgözlü sonraki tokeni verir); `native/cli.cpp` bunlarla `odana MODEL "prompt" N` komutunu sunar.
+- **Doğrulama:** satır açma gguf-py `gguf.quants.dequantize` ile gerçek tensörlerde karşılaştırılır; tokenizer gidiş
+  dönüşü ve özel tokenler; uçtan uca "The capital of France is" → "Paris" (açgözlü). llama.cpp ile token token
+  karşılaştırma ve tam ön bölme ifadesi sonraki adımdır (bölüm 8).
 
 ## 5. Arka uçlar
 
@@ -375,6 +587,67 @@ dikkate alınır.
 - **WebGPU (varsa):** f32 matris-vektör (GB/s).
 - Her çekirdek ölçümden önce skaler JS referansıyla doğrulanır; sonuç JSON olarak kopyalanır.
 
+### 10.1 Sayfanın yapısı
+
+Kaynak `probe/` altında ayrı dosyalardır; `tools/build.py probe` bunları tek bir `dist/probe.html`'e gömer (CSS, JS ve
+iki WASM base64 olarak). `file://`'da `fetch` ve ES modülleri çalışmadığı için hepsi klasik betik. Çalışanlar Blob
+URL'sinden açılır (`file://`'da çalışır, 2026-12-04'te denendi); kaynakları sayfadaki `text/plain` betik etiketlerinden
+okunur, WASM baytları ilk mesajla gönderilir.
+
+| Dosya | Görevi |
+|---|---|
+| `index.html` | İskelet: durum listesi, özet tablo, "JSON kopyala" düğmesi, `<pre id="result-json">` |
+| `style.css` | Görünüm (açık/koyu tema) |
+| `q4_reference.js` | Skaler JS referansı (`quantizeQ8` float32 adımlarıyla birebir, `matvecQ4`, `matmulQ4`), sabit tohumlu xorshift |
+| `wasm_kernel.js` | `Q4Kernel`: bir WASM örneğini sarar (alloc, put, quantize, matvec, matmul). Ana iş parçacığı ve çalışanlar ortak kullanır |
+| `worker.js` | Çalışanın mesaj işleyicisi (`init`, `bench_matvec`, `bench_matmul`, `matvec`, `sync_setup`, `sync_phase`, `sync_local`, `echo`) |
+| `env.js` | Ortam bölümü |
+| `cpu.js` | Çalışan havuzu, CPU öz testi, CPU ölçümleri, bölme denetimi, senkron benzetimi |
+| `webgl2.js` | WebGL2 Q4 gölgelendiricileri (matvec ve 4 tokenli matmul), öz test, ölçümler |
+| `webgpu.js` | WGSL Q4 matvec (f32), öz test, ölçüm |
+| `main.js` | Bölümleri sırayla koşar (biri çökerse diğerleri sürer), tahminleri hesaplar, sonucu gösterir |
+| `result.schema.json` | Sonuç JSON'unun şeması (JSON Schema 2020-12); testler sonucu buna göre doğrular |
+
+Mod adres çubuğundaki `#` ile seçilir: boş = tam ölçüm (gerçek Qwen3.5-4B boyutları), `#quick` = testler için küçük
+boyutlar. `sections=webgl2,webgpu` yalnız o bölümleri koşar (ortam her zaman koşar). Bitince `document.body.dataset.state`
+`done` olur ve sonuç `window.OdanaProbe.result`'ta durur.
+
+### 10.2 Ölçümler
+
+| Bölüm | Nasıl |
+|---|---|
+| CPU öz testi | Her derleme (simd, relaxed) ana iş parçacığında küçük tek sayılı boyutlarda (37 satır, 5 blok) JS referansıyla: `quantize_q8` birebir, matvec/matmul `hata ≤ 1e-5 · Σ\|terim\|`. Öz testi geçmeyen derleme ölçülmez |
+| CPU matvec / matmul | Her çalışan kendi WASM belleğinde kendi matris dilimini tutar ve en az `seconds` süre çalışır. GB/s = Σ (çalışan başına okunan ağırlık + ölçek baytı / süre). matmul 64 tokenle, GFLOP/s = 2 · satır · sütun · token / süre. Koşular: her geçerli derleme için 1 çalışan, ardından en iyi derlemeyle çekirdek sayısının yarısı ve tamamı. Tam modda toplam matris ≈ 168 MB (L3'ten büyük) |
+| Bölme denetimi | Aynı matris N çalışana (a) çıktı satırlarına göre bölünür: birleştirilen sonuç tek çalışanınkiyle **birebir** aynı; (b) bloklara göre (indirgeme) bölünür: kısmi toplamların toplamı `≤ 1e-5 · Σ\|terim\|` |
+| Senkron benzetimi | Qwen3.5-4B katman boyutları (bölüm 2.1) çalışanlara bölünür (bölüm 5.1). Bir token = 32 katman × 2 senkron; her senkronda ana iş parçacığı x'i (2560 float) gönderir, kısmi toplamları toplar. Bellekte 4 farklı katman tutulur ve sırayla kullanılır (önbellekten okuma iyimserliğini azaltmak için). DeltaNet/dikkat hesabı yok (matvec'lere göre küçük). Raporlanan: `token_ms` (senkronlu), `compute_ms` (aynı iş, mesajsız), `sync_roundtrip_us` (boş 10 KB gidiş-dönüş) |
+| WebGL2 | Bölüm 5.2'deki düzen: `RGBA32UI` ağırlık (texel = blok), `R32F` ölçek, `RGBA32F` x (satır = token), `RGBA32F` çıktı. x, CPU'nun Q8 değerlerinden açılmış float olarak verilir; öz test CPU çekirdeğiyle `≤ 1e-4 · Σ\|terim\|`. Süre: K çizim + 1 piksel `readPixels` (bekletir) / K. `draw_us`: 1×1 boş çizimin maliyeti |
+| WebGPU | Aynı blok düzeni depolama tamponlarında, satır başına bir iş parçacığı (64'lük gruplar), f32 hesap. Öz test `≤ 1e-4`. Süre: K dispatch + `onSubmittedWorkDone` |
+| Tahminler | `decode_tok_s_cpu = 1000 / token_ms` (çıkış katmanı hariç); `prompt_6k_s_* = 6000 · 8 GFLOP / matmul hızı`; `decode_tok_s_webgl2 = matvec GB/s / 2,7 GB` (bölüm 3) |
+
+GPU çekirdekleri ilk sürümdür (satır başına bir parça/iş parçacığı, döşeme yok); sayılar bir **alt sınırdır**.
+
+`file://` sayfası yalıtımlı olmadığı için `performance.now()` kaba çözünürlüklü (gözlenen 0,1 ms adımlar). Bu yüzden tam
+modda her ölçüm en az 0,5 s süren gruplar halinde yapılır; hızlı moddaki sayılar yalnız sayfanın çalıştığını gösterir.
+
+### 10.3 Sonuç JSON'u (`schema_version` 1)
+
+Tam tanım `probe/result.schema.json`'da. Üst düzey alanlar:
+
+| Alan | İçerik |
+|---|---|
+| `schema_version`, `mode` (`quick`/`full`), `started_at`, `duration_s` | Koşu bilgisi |
+| `env` | `user_agent`, `platform`, `cores`, `device_memory_gb`, `cross_origin_isolated`, `shared_array_buffer`, `relaxed_simd`, `webgl2 {available, renderer, vendor, max_texture_size, color_buffer_float}`, `webgpu {available, vendor, architecture, description, is_fallback, shader_f16}` |
+| `cpu` | `self_test {simd, relaxed}` (her biri `{ok, max_rel_error, error}`), `runs [{build, workers, matvec_gbps, matmul_gflops}]`, `split_check {workers, column_split_equal, row_split_max_rel_error, ok}`, `sync_sim {build, workers, shape, layers, syncs_per_token, token_ms, compute_ms, sync_roundtrip_us}`, `error` |
+| `webgl2` | `available`, `self_test {ok, max_rel_error, error}`, `matvec_gbps`, `matmul4_gflops`, `draw_us`, `error` |
+| `webgpu` | `available`, `self_test`, `matvec_f32_gbps`, `error` |
+| `estimates` | `decode_tok_s_cpu`, `prompt_6k_s_cpu`, `decode_tok_s_webgl2`, `prompt_6k_s_webgl2` (ölçülemeyen `null`) |
+
+### 10.4 Testler (`tests/test_probe.py`)
+
+Sayfa `tools/build.py` ile geçici klasöre derlenir ve `file://`'dan `#quick` ile açılır. Chromium GPU'suz: WebGL2
+SwiftShader'da, WebGPU `--use-webgpu-adapter=swiftshader` ile yazılım adaptöründe (testler adaptörün `swiftshader`
+olduğunu doğrular; değilse başarısız olur). `shader-f16`'lı ve WebGPU'suz durumlar sahte `navigator.gpu` ile denenir.
+
 ## 11. Karar kapısı ve aşamalar
 
 | Aşama | İçerik | Çıkış ölçütü |
@@ -411,12 +684,13 @@ odana/
     SERVER_TUNING.md   llama-server ölçüm planı (H1, H4)
   kernels/             C++ çekirdekler (wasm32 + SIMD128 ve yerel), Zig ile derlenir
     q4.cpp             ölçüm çekirdeği: Q4 matvec/matmul, Q8 etkinleştirme
+  probe/               ölçüm sayfasının kaynakları (bölüm 10.1), result.schema.json
   tools/
-    build.py           derleme (bugün: `kernels` hedefi → dist/q4_simd.wasm, dist/q4_relaxed.wasm)
+    build.py           derleme: `kernels` → dist/q4_*.wasm; `probe` → dist/probe.html (tek dosya)
   tests/               pytest; tarayıcı testleri GPU'suz Chromium'da (bölüm 8.1)
   pyproject.toml       yalnız pytest ve ruff ayarları
 ```
-Sırayla eklenecek: `probe/` (ölçüm sayfası), `core/`
+Sırayla eklenecek: `core/`
 (`gguf`, `tokenizer`, `chat`, `models/`, `session`, `sampler`, `api`), `backend/cpu`, `backend/webgl2`, `web/` (JS
 yapıştırıcı), `native/` (yerel sunucu), `dist/` (derleme çıktısı, git dışında).
 
@@ -435,7 +709,7 @@ WASM baytları sayfaya gömülü gelir.
 
 ```bash
 .venv/bin/python tools/build.py kernels   # dist/q4_simd.wasm, dist/q4_relaxed.wasm
-python tools/build.py probe               # dist/probe.html (henüz yazılmadı)
+.venv/bin/python tools/build.py probe     # yukarıdakiler + dist/probe.html (tek dosya, bölüm 10.1)
 ```
 
 `kernels` hedefinin çalıştırdığı komutlar (ölçüm çekirdeği, iki sürüm; `build.py` ayrıca `-Werror` ekler):

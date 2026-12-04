@@ -4,6 +4,9 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]  # lets tests import tools.build and tests.* from the repo root
+markers = [
+    "real_models: reads local model headers from ~/models (slow: gguf-py takes ~10 s per file)",
+]
 
 [tool.ruff]
 line-length = 88  # Black default (ruff, Black style)

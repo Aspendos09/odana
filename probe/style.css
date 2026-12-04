@@ -1,0 +1,118 @@
+/*
+ * Od Ana measurement page styles: one readable column, light and dark themes.
+ * Inputs: the markup of probe/index.html. Extending: new colors go into the
+ * custom properties on :root and are redefined for dark mode below.
+ */
+:root {
+  --bg: #fbfaf7;
+  --fg: #1d1c1a;
+  --muted: #6b6760;
+  --line: #dedad2;
+  --panel: #f1eee8;
+  --accent: #b4441f; /* ember */
+  --ok: #2f7a3d;
+  --bad: #b3261e;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161514;
+    --fg: #ece9e3;
+    --muted: #a19c93;
+    --line: #34312d;
+    --panel: #201f1d;
+    --accent: #ef7a4b;
+    --ok: #7cc68a;
+    --bad: #f2867d;
+    color-scheme: dark;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.5 system-ui, sans-serif;
+}
+
+main {
+  max-width: 52rem;
+  margin: 0 auto;
+  padding: 1.5rem 1rem 3rem;
+}
+
+h1 {
+  font-size: 1.6rem;
+  margin: 0 0 0.5rem;
+  color: var(--accent);
+}
+
+.lede,
+.note {
+  color: var(--muted);
+}
+
+#status {
+  padding-left: 1.25rem;
+}
+
+#status li[data-state="running"]::after {
+  content: " … çalışıyor";
+  color: var(--muted);
+}
+
+#status li[data-state="done"]::after {
+  content: " ✓";
+  color: var(--ok);
+}
+
+#status li[data-state="absent"]::after {
+  content: " — bu tarayıcıda yok";
+  color: var(--muted);
+}
+
+#status li[data-state="error"]::after {
+  content: " ✗ hata";
+  color: var(--bad);
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1rem 0;
+}
+
+td,
+th {
+  border-bottom: 1px solid var(--line);
+  padding: 0.35rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+td.value {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+button {
+  font: inherit;
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--bg);
+  cursor: pointer;
+}
+
+pre {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.75rem;
+  max-height: 24rem;
+  overflow: auto;
+  font-size: 0.8rem;
+}

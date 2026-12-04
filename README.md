@@ -13,12 +13,12 @@ Tek bir C++20 çekirdekten iki ürün çıkaran LLM çıkarım motoru:
 
 Hedef modeller: Qwen3.5, Ternary Bonsai 2.5, Gemma 4, Inkling 2 Mini.
 
-**Durum (2026-12-04):** tasarım aşaması. Ölçüm çekirdeği (`kernels/q4.cpp`), testleri (`tests/`) ve derleme aracı
-(`tools/build.py`) var.
+**Durum (2026-12-04):** tasarım aşaması. Ölçüm çekirdeği (`kernels/q4.cpp`), ölçüm sayfası (`probe/`), testleri
+(`tests/`) ve derleme aracı (`tools/build.py`) var.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python tools/build.py kernels   # dist/q4_simd.wasm, dist/q4_relaxed.wasm (Zig gerekir)
+.venv/bin/python tools/build.py probe     # dist/probe.html: tek dosya, file://'dan açılır (Zig gerekir)
 .venv/bin/pytest                          # GPU'suz Chromium'da
 ```
 

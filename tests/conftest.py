@@ -1,12 +1,14 @@
-"""Shared pytest fixtures: built WASM kernels and a GPU-free Chromium page.
+"""Shared pytest fixtures: built WASM kernels and a GPU-free Chromium.
 
 What it provides:
   - kernel_wasm: {"simd": bytes, "relaxed": bytes}, built once per session by
     tools/build.py into a temporary folder. Skips with "Zig not found" when the
     compiler is missing.
-  - page: one Chromium page on about:blank for the session. Chromium runs with
-    the GPU disabled (WebGL through SwiftShader), so tests never touch the real
-    GPU.
+  - browser: one Chromium for the session. It runs with the GPU disabled: WebGL2
+    goes through SwiftShader and WebGPU through SwiftShader's software adapter,
+    so tests never touch the real GPU. tests/test_probe.py checks
+    that the WebGPU adapter really is the software one.
+  - page: one page of that browser on about:blank.
 
 What it leaves to others: per-module fixtures live next to their tests.
 
@@ -21,6 +23,8 @@ CHROMIUM_ARGS = [
     "--disable-gpu",  # never use the owner's GPU
     "--use-angle=swiftshader",  # software WebGL2 for shader tests
     "--enable-unsafe-swiftshader",  # allow SwiftShader WebGL without a GPU
+    "--enable-unsafe-webgpu",  # expose WebGPU although the GPU is disabled ...
+    "--use-webgpu-adapter=swiftshader",  # ... through the software adapter only
 ]
 
 
@@ -37,11 +41,18 @@ def kernel_wasm(tmp_path_factory) -> dict[str, bytes]:
 
 
 @pytest.fixture(scope="session")
-def page():
-    """A Chromium page on about:blank with the GPU disabled."""
+def browser():
+    """A GPU-free Chromium shared by the whole session."""
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(args=CHROMIUM_ARGS)
-        browser_page = browser.new_page()
-        browser_page.goto("about:blank")
-        yield browser_page
-        browser.close()
+        chromium = playwright.chromium.launch(args=CHROMIUM_ARGS)
+        yield chromium
+        chromium.close()
+
+
+@pytest.fixture(scope="session")
+def page(browser):
+    """A page on about:blank, shared by tests that load WASM into it."""
+    browser_page = browser.new_page()
+    browser_page.goto("about:blank")
+    yield browser_page
+    browser_page.close()

@@ -1,0 +1,45 @@
+<!doctype html>
+<!--
+  Od Ana measurement page (source). tools/build.py probe inlines every
+  <script src> and <link href> below into one dist/probe.html that opens from
+  file:// with nothing installed. Layout and fields: docs/ARCHITECTURE.md
+  section 10. Extending: a new script gets a <script src> line here, before
+  main.js; keep one tag per line with double quotes (the build matches them).
+-->
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Od Ana ölçüm</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-state="loading">
+<main>
+  <h1>Od Ana: tarayıcı ölçümü</h1>
+  <p class="lede">
+    Bu sayfa bu bilgisayarda CPU çalışanlarının, WebGL2'nin ve (varsa) WebGPU'nun dil modeli
+    çekirdeklerini ne hızda çalıştırdığını ölçer. Hiçbir şey kurulmaz, hiçbir veri bir yere
+    gönderilmez. Ölçüm birkaç dakika sürebilir; bu sırada başka ağır iş yapmayın. Bitince
+    <b>JSON kopyala</b>'ya basıp sonucu iletin.
+  </p>
+  <p id="mode-note" class="note"></p>
+  <ol id="status"></ol>
+  <table id="summary"></table>
+  <p class="actions">
+    <button id="copy-json" type="button">JSON kopyala</button>
+    <span id="copy-state" role="status"></span>
+  </p>
+  <pre id="result-json"></pre>
+</main>
+<script type="application/wasm" id="wasm-simd" src="q4_simd.wasm"></script>
+<script type="application/wasm" id="wasm-relaxed" src="q4_relaxed.wasm"></script>
+<script type="text/plain" id="src-worker" src="worker.js"></script>
+<script src="q4_reference.js"></script>
+<script id="src-wasm-kernel" src="wasm_kernel.js"></script>
+<script src="env.js"></script>
+<script src="cpu.js"></script>
+<script src="webgl2.js"></script>
+<script src="webgpu.js"></script>
+<script src="main.js"></script>
+</body>
+</html>

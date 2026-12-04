@@ -1,0 +1,74 @@
+// C API of the minimal native engine (tests via ctypes, native/cli.cpp).
+//
+// One model at a time. Sizes as doubles, text through (out, capacity) ->
+// bytes needed, as in core/gguf/gguf_c_api.cpp.
+//   odana_model_load(path) -> 0 ok, 1 error (odana_model_error explains)
+//   odana_dequantize(type, src, n, dst)      rows to float32 (tests)
+//   odana_tokenize(text, len, out_ids, cap)  -> number of ids
+//   odana_token_text(id, out, cap)           -> bytes of the token
+//   odana_model_step(token, position)        -> greedy next token
+//   odana_model_eos()                        -> end-of-sequence id
+//
+// Extending: sampling options and chat templates come with the API module
+// (ARCHITECTURE 4.1); this file stays a thin wrapper.
+
+#include <cstring>
+#include <string>
+
+#include "base/export.h"
+#include "engine/quants.h"
+#include "engine/qwen3.h"
+
+namespace {
+odana::engine::Qwen3* g_model = nullptr;
+std::string g_error;
+
+double Copy(const std::string& text, uint8_t* out, double capacity) {
+  if (double(text.size()) <= capacity)
+    std::memcpy(out, text.data(), text.size());
+  return double(text.size());
+}
+}  // namespace
+
+ODANA_EXPORT(odana_model_load) int32_t odana_model_load(const char* path) {
+  delete g_model;
+  g_model = new odana::engine::Qwen3();
+  g_error = g_model->Load(path);
+  return g_error.empty() ? 0 : 1;
+}
+
+ODANA_EXPORT(odana_model_error)
+double odana_model_error(uint8_t* out, double capacity) {
+  return Copy(g_error, out, capacity);
+}
+
+ODANA_EXPORT(odana_dequantize)
+void odana_dequantize(uint32_t type, const uint8_t* src, double n, float* dst) {
+  odana::engine::Dequantize(type, src, int64_t(n), dst);
+}
+
+ODANA_EXPORT(odana_tokenize)
+double odana_tokenize(const char* text, double length, int32_t* out,
+                      double capacity) {
+  if (g_model == nullptr) return 0;
+  const auto ids = g_model->tokenizer().Encode({text, size_t(length)});
+  for (size_t i = 0; i < ids.size() && double(i) < capacity; ++i)
+    out[i] = ids[i];
+  return double(ids.size());
+}
+
+ODANA_EXPORT(odana_token_text)
+double odana_token_text(int32_t id, uint8_t* out, double capacity) {
+  return g_model == nullptr
+             ? 0
+             : Copy(g_model->tokenizer().Decode(id), out, capacity);
+}
+
+ODANA_EXPORT(odana_model_step)
+int32_t odana_model_step(int32_t token, int32_t position) {
+  return g_model == nullptr ? -1 : g_model->Step(token, position);
+}
+
+ODANA_EXPORT(odana_model_eos) int32_t odana_model_eos() {
+  return g_model == nullptr ? -1 : g_model->tokenizer().eos();
+}

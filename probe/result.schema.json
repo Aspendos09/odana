@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "odana/probe/result.schema.json",
+  "title": "Od Ana probe result",
+  "description": "What dist/probe.html measures (docs/ARCHITECTURE.md section 10.3). A section not selected with #sections= is null. Units are in the field names (gbps = GB/s with GB = 1e9 bytes, gflops = 1e9 FLOP/s, ms, us). Extending: add a field here, in section 10.3 and in tests/test_probe.py; bump schema_version when a field changes meaning.",
+  "type": "object",
+  "required": ["schema_version", "mode", "started_at", "duration_s", "env", "cpu", "webgl2", "webgpu", "estimates"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "mode": {"enum": ["quick", "full"]},
+    "started_at": {"type": "string", "description": "ISO 8601 time the run started"},
+    "duration_s": {"type": "number", "minimum": 0},
+    "env": {"$ref": "#/$defs/env"},
+    "cpu": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/cpu"}]},
+    "webgl2": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/webgl2"}]},
+    "webgpu": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/webgpu"}]},
+    "estimates": {"$ref": "#/$defs/estimates"}
+  },
+  "$defs": {
+    "number_or_null": {"type": ["number", "null"]},
+    "error": {"type": ["string", "null"], "description": "Why the section or step failed; null when it did not"},
+    "self_test": {
+      "type": "object",
+      "required": ["ok", "max_rel_error", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {"type": "boolean"},
+        "max_rel_error": {"$ref": "#/$defs/number_or_null", "description": "max |kernel - reference| / sum |terms| over outputs"},
+        "error": {"$ref": "#/$defs/error"}
+      }
+    },
+    "env": {
+      "type": "object",
+      "required": ["user_agent", "platform", "cores", "device_memory_gb", "cross_origin_isolated", "shared_array_buffer", "relaxed_simd", "webgl2", "webgpu"],
+      "additionalProperties": false,
+      "properties": {
+        "user_agent": {"type": "string"},
+        "platform": {"type": "string"},
+        "cores": {"type": "integer", "minimum": 1},
+        "device_memory_gb": {"$ref": "#/$defs/number_or_null"},
+        "cross_origin_isolated": {"type": "boolean"},
+        "shared_array_buffer": {"type": "boolean"},
+        "relaxed_simd": {"type": "boolean"},
+        "webgl2": {
+          "type": "object",
+          "required": ["available", "renderer", "vendor", "max_texture_size", "color_buffer_float"],
+          "additionalProperties": false,
+          "properties": {
+            "available": {"type": "boolean"},
+            "renderer": {"type": ["string", "null"]},
+            "vendor": {"type": ["string", "null"]},
+            "max_texture_size": {"type": ["integer", "null"]},
+            "color_buffer_float": {"type": "boolean"}
+          }
+        },
+        "webgpu": {
+          "type": "object",
+          "required": ["available", "vendor", "architecture", "description", "is_fallback", "shader_f16"],
+          "additionalProperties": false,
+          "properties": {
+            "available": {"type": "boolean", "description": "an adapter was returned"},
+            "vendor": {"type": ["string", "null"]},
+            "architecture": {"type": ["string", "null"]},
+            "description": {"type": ["string", "null"]},
+            "is_fallback": {"type": ["boolean", "null"]},
+            "shader_f16": {"type": "boolean"}
+          }
+        }
+      }
+    },
+    "cpu": {
+      "type": "object",
+      "required": ["self_test", "runs", "split_check", "sync_sim", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "self_test": {
+          "type": "object",
+          "required": ["simd", "relaxed"],
+          "additionalProperties": false,
+          "properties": {
+            "simd": {"$ref": "#/$defs/self_test"},
+            "relaxed": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/self_test"}], "description": "null when the browser lacks relaxed SIMD"}
+          }
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["build", "workers", "matvec_gbps", "matmul_gflops"],
+            "additionalProperties": false,
+            "properties": {
+              "build": {"enum": ["simd", "relaxed"]},
+              "workers": {"type": "integer", "minimum": 1},
+              "matvec_gbps": {"type": "number"},
+              "matmul_gflops": {"type": "number"}
+            }
+          }
+        },
+        "split_check": {
+          "anyOf": [{"type": "null"}, {
+            "type": "object",
+            "required": ["workers", "column_split_equal", "row_split_max_rel_error", "ok"],
+            "additionalProperties": false,
+            "properties": {
+              "workers": {"type": "integer", "minimum": 1},
+              "column_split_equal": {"type": "boolean"},
+              "row_split_max_rel_error": {"type": "number"},
+              "ok": {"type": "boolean"}
+            }
+          }]
+        },
+        "sync_sim": {
+          "anyOf": [{"type": "null"}, {
+            "type": "object",
+            "required": ["build", "workers", "shape", "layers", "syncs_per_token", "token_ms", "compute_ms", "sync_roundtrip_us"],
+            "additionalProperties": false,
+            "properties": {
+              "build": {"enum": ["simd", "relaxed"]},
+              "workers": {"type": "integer", "minimum": 1},
+              "shape": {"type": "string", "description": "qwen35-4b in full mode, quick in quick mode"},
+              "layers": {"type": "integer"},
+              "syncs_per_token": {"type": "integer"},
+              "token_ms": {"type": "number"},
+              "compute_ms": {"type": "number"},
+              "sync_roundtrip_us": {"type": "number"}
+            }
+          }]
+        },
+        "error": {"$ref": "#/$defs/error"}
+      }
+    },
+    "webgl2": {
+      "type": "object",
+      "required": ["available", "self_test", "matvec_gbps", "matmul4_gflops", "draw_us", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "available": {"type": "boolean"},
+        "self_test": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/self_test"}]},
+        "matvec_gbps": {"$ref": "#/$defs/number_or_null"},
+        "matmul4_gflops": {"$ref": "#/$defs/number_or_null"},
+        "draw_us": {"$ref": "#/$defs/number_or_null"},
+        "error": {"$ref": "#/$defs/error"}
+      }
+    },
+    "webgpu": {
+      "type": "object",
+      "required": ["available", "self_test", "matvec_f32_gbps", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "available": {"type": "boolean"},
+        "self_test": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/self_test"}]},
+        "matvec_f32_gbps": {"$ref": "#/$defs/number_or_null"},
+        "error": {"$ref": "#/$defs/error"}
+      }
+    },
+    "estimates": {
+      "type": "object",
+      "required": ["decode_tok_s_cpu", "prompt_6k_s_cpu", "decode_tok_s_webgl2", "prompt_6k_s_webgl2"],
+      "additionalProperties": false,
+      "properties": {
+        "decode_tok_s_cpu": {"$ref": "#/$defs/number_or_null"},
+        "prompt_6k_s_cpu": {"$ref": "#/$defs/number_or_null"},
+        "decode_tok_s_webgl2": {"$ref": "#/$defs/number_or_null"},
+        "prompt_6k_s_webgl2": {"$ref": "#/$defs/number_or_null"}
+      }
+    }
+  }
+}
