@@ -749,6 +749,40 @@ flowchart LR
     3509, `pp512 @ d1024` 2715 ± 888 t/s). En iyi ayarına göre prompt işlemede `--fast` %64-74, `exact` %53-58;
     decode'da `--fast` %91-96. "2,31× hızlı" sonucu geçersiz.
 
+### 5.3.1 Ölçüm altyapısı ve iyileştirme planı (2026-12-05)
+
+Durum (RESEARCH 11.3): llama.cpp'nin en iyi ayarına göre decode'da `--fast` %91-96, prompt işlemede %64-74. Kaba
+hesap: `pp512` ≈ 1,76 TFLOP; llama.cpp ~12 TFLOPS (`-fa 0`), biz `exact` ~7, `--fast` ~9 TFLOPS → prompt **hesap**
+sınırlı, açık GEMM verimliliğinde. Decode ~230 GB/s (384'ün %60'ı; `lm_head` 347, `gate_up` ~290 GB/s) → açık matvec
+verimliliğinde. Uzun bağlamda prompt −%29 (dikkatin ek işi ana işin ~%10'u) → dikkatin prompt yolu verimsiz.
+
+**Kural: önce ölçüm, sonra optimizasyon.** Sıra:
+
+```mermaid
+flowchart TD
+    P["1. Çekirdek profili<br/>(ad, şekil, FLOP, bayt → TFLOPS, GB/s)"] --> R["2. Tavanlar<br/>(okuma GB/s, FP32/FP16/int8 tepe)"]
+    R --> L["3. llama.cpp aynı şekillerde<br/>(test-backend-ops perf, llama-bench taraması)"]
+    L --> G["4. Prompt GEMM"] --> A["5. Dikkat prompt yolu"] --> D["6. Decode matvec"]
+```
+
+1. **Çekirdek profili:** her dispatch bir kayıt: çekirdek adı, şekil (satır × sütun × n), kuramsal FLOP ve okunan
+   bayt. GPU zaman damgalarıyla süre; rapor (ad, şekil) başına toplanır, TFLOPS ve GB/s hesaplanır. C API'den CSV
+   (`odana_profile_report`) → Lavapipe'ta test edilir: bir `Forward(n)` için raporlanan matris FLOP toplamı,
+   kullanılan ağırlıkların `2·n·Σ(satır·sütun)` değerine (lm_head yalnız son token) **tam** eşit olmalı. `odana --bench
+   --profile` her bench testinin profilini basar.
+2. **Tavanlar (roofline):** Vulkan mikro testleri: salt okuma bant genişliği; FP32/FP16 FMA ve int8 dot tepe değeri.
+   Hedefler kuramsal değil ölçülen tavana göre konur.
+3. **Rakip, aynı şekillerde:** llama.cpp `test-backend-ops perf -o MUL_MAT` bizim şekillerimizde (n = 1 ve 512);
+   `llama-bench` taraması (`-fa 0/1`, `-ub 128..1024`, gürültülü testlerde `-r 10`). Kodlama ajanı boyutları
+   (`pp2048/4096`, `d4096+`) için önce `kMaxContext` büyütülür.
+4. **İyileştirme sırası** (ölçümle değişebilir): prompt GEMM (şekil başına TFLOPS'u llama.cpp'ye çıkarmak) → dikkatin
+   prompt yolu → decode matvec (`gate_up`/`linear_q4k` → `lm_head` düzeyi).
+5. **`--fast` doğruluk ölçütü:** gerçek metinde `exact`'e (ve BF16'ya) karşı KL < 0,01 ölçen araç
+   (hassasiyet kuralı, bölüm 8); `--fast` varsayılan olmadan önce.
+
+Kıyas çerçevesi: llama.cpp içeride FP16 ve nicemlenmiş etkinleştirme kullanır; elmayla elma kıyas `--fast` ↔
+llama.cpp'dir. Hedef: `--fast` her testte llama.cpp'nin en iyi ayarını geçer; `exact` daha katı moddur.
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.
