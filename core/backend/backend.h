@@ -110,6 +110,23 @@ class Backend {
   virtual void Attention(Tensor q, int64_t n, Tensor keys, Tensor values,
                          const AttentionShape& shape, int32_t first_position,
                          Tensor out) = 0;
+  /// Fused Q, K, V projections + per-head Q/K RMSNorm + NEOX RoPE, writing Q
+  /// to `q`, K to `keys` at `first_position`, and V to `values` at
+  /// `first_position`. Backends may fuse the three products and reductions;
+  /// the default calls Linear and NormRope.
+  virtual void QkvNormRope(const Weight& wq, const Weight& wk, const Weight& wv,
+                           Tensor x, int64_t n, Norm input_norm, Norm q_norm,
+                           Norm k_norm, int64_t head_dim, Tensor table,
+                           int32_t first_position, Tensor q, Tensor k_scratch,
+                           Tensor keys, Tensor values) {
+    Linear(wq, {x}, n, input_norm, Output::kOverwrite, {q});
+    Linear(wk, {x}, n, input_norm, Output::kOverwrite, {k_scratch});
+    Linear(wv, {x}, n, input_norm, Output::kOverwrite,
+           {values, first_position});
+    NormRope(q, n, q_norm, head_dim, table, first_position, {q});
+    NormRope(k_scratch, n, k_norm, head_dim, table, first_position,
+             {keys, first_position});
+  }
 
  protected:
   ~Backend() = default;

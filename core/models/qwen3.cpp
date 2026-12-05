@@ -187,14 +187,9 @@ InitStatus Qwen3::AllocateTensors(Allocator& allocator, double rope_base) {
 
 void Qwen3::Attention(const Layer& l, int64_t n, int32_t first_position) {
   backend::Backend& b = *backend_;
-  const Norm input = NormOf(l.attn_norm);
-  b.Linear(l.q, {x_}, n, input, Output::kOverwrite, {q_});
-  b.Linear(l.k, {x_}, n, input, Output::kOverwrite, {k_});
-  // V goes straight into the cache; K after its norm and RoPE.
-  b.Linear(l.v, {x_}, n, input, Output::kOverwrite, {l.values, first_position});
-  b.NormRope(q_, n, NormOf(l.q_norm), head_dim_, rope_, first_position, {q_});
-  b.NormRope(k_, n, NormOf(l.k_norm), head_dim_, rope_, first_position,
-             {l.keys, first_position});
+  b.QkvNormRope(l.q, l.k, l.v, x_, n, NormOf(l.attn_norm), NormOf(l.q_norm),
+                NormOf(l.k_norm), head_dim_, rope_, first_position, q_, k_,
+                l.keys, l.values);
   const backend::AttentionShape shape{
       heads_, kv_heads_, head_dim_, float(1.0 / Sqrt(double(head_dim_)))};
   b.Attention(q_, n, l.keys, l.values, shape, first_position, attention_);

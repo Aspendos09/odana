@@ -63,6 +63,14 @@ ODANA_IMPORT(odana_gpu_attention)
 void odana_gpu_attention(uint32_t q, double n, uint32_t keys, uint32_t values,
                          double heads, double kv_heads, double head_dim,
                          float scale, int32_t first_position, uint32_t out);
+ODANA_IMPORT(odana_gpu_qkv_norm_rope)
+void odana_gpu_qkv_norm_rope(uint32_t wq, uint32_t wk, uint32_t wv, uint32_t x,
+                             double n, int32_t input_norm, float input_eps,
+                             int32_t q_norm, float q_eps, int32_t k_norm,
+                             float k_eps, double head_dim, uint32_t table,
+                             int32_t first_position, uint32_t q,
+                             uint32_t k_scratch, uint32_t keys,
+                             uint32_t values);
 
 namespace {
 
@@ -123,6 +131,18 @@ class JsBackend final : public odana::backend::Backend {
                         double(shape.heads), double(shape.kv_heads),
                         double(shape.head_dim), shape.scale, first_position,
                         out.id);
+  }
+  void QkvNormRope(const Weight& wq, const Weight& wk, const Weight& wv,
+                   Tensor x, int64_t n, Norm input_norm, Norm q_norm,
+                   Norm k_norm, int64_t head_dim, Tensor table,
+                   int32_t first_position, Tensor q, Tensor k_scratch,
+                   Tensor keys, Tensor values) override {
+    odana_gpu_qkv_norm_rope(wq.index, wk.index, wv.index, x.id, double(n),
+                            NormIndex(input_norm), input_norm.eps,
+                            NormIndex(q_norm), q_norm.eps, NormIndex(k_norm),
+                            k_norm.eps, double(head_dim), table.id,
+                            first_position, q.id, k_scratch.id, keys.id,
+                            values.id);
   }
 };
 
