@@ -248,6 +248,8 @@ def test_sync_simulation_reports_token_time(probe_result):
     assert sync["workers"] > 1
     assert sync["token_ms"] > 0 and sync["compute_ms"] > 0
     assert sync["sync_roundtrip_us"] > 0
+    # Main-thread reduction is timed on its own, inside the token time.
+    assert 0 <= sync["reduce_ms"] <= sync["token_ms"]
 
 
 # 5. WebGL2 -----------------------------------------------------------------

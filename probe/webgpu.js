@@ -22,7 +22,8 @@ const P = root.OdanaProbe;
 const ref = P.reference;
 const {BLOCK, BLOCK_BYTES, SCALE_BYTES} = P.kernelLayout;
 
-const WORKGROUP_SIZE = 64;  // invocations per workgroup (one row each)
+const WORKGROUP_SIZE = 64;  // invocations per workgroup (one row per group)
+const MAX_GROUPS_PER_DIM = 65535;  // WebGPU maxComputeWorkgroupsPerDimension
 const SELF_TEST = {
   seed: 20261206,
   rows: 37,
@@ -57,14 +58,18 @@ fn high_nibbles(w: u32) -> vec4<f32> {
          vec4<f32>(8.0);
 }
 
+var<workgroup> partial: array<f32, ${WORKGROUP_SIZE}>;
+
+// One workgroup per output row: invocation i reads blocks i, i + 64, ...,
+// so neighbouring invocations read neighbouring 16-byte blocks (coalesced),
+// then the 64 partial sums are added in a tree in workgroup memory.
 @compute @workgroup_size(${WORKGROUP_SIZE})
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let row = id.x;
-  if (row >= params.rows) {
-    return;
-  }
+fn main(@builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lane: u32) {
+  let row = group.x + group.y * ${MAX_GROUPS_PER_DIM}u;
   var acc = 0.0;
-  for (var b = 0u; b < params.blocks; b++) {
+  for (var b = lane; row < params.rows && b < params.blocks; b += ${
+    WORKGROUP_SIZE}u) {
     let index = row * params.blocks + b;
     let w = weights[index];
     let x0 = b * 8u;
@@ -74,7 +79,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             dot(high_nibbles(w.z), x[x0 + 6u]) + dot(high_nibbles(w.w), x[x0 + 7u]);
     acc += scales[index] * d;
   }
-  out_rows[row] = acc;
+  partial[lane] = acc;
+  workgroupBarrier();
+  for (var stride = ${WORKGROUP_SIZE / 2}u; stride > 0u; stride = stride / 2u) {
+    if (lane < stride) {
+      partial[lane] += partial[lane + stride];
+    }
+    workgroupBarrier();
+  }
+  if (lane == 0u && row < params.rows) {
+    out_rows[row] = partial[0];
+  }
 }`;
 
 /** A WebGPU device with the Q4 matvec pipeline. */
@@ -127,8 +142,10 @@ class GpuQ4 {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, job.bindGroup);
-    const groups = Math.ceil(job.rows / WORKGROUP_SIZE);
-    for (let i = 0; i < count; ++i) pass.dispatchWorkgroups(groups);
+    // One workgroup per row, folded into 2D past the per-dimension limit.
+    const x = Math.min(job.rows, MAX_GROUPS_PER_DIM);
+    const y = Math.ceil(job.rows / MAX_GROUPS_PER_DIM);
+    for (let i = 0; i < count; ++i) pass.dispatchWorkgroups(x, y);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
   }

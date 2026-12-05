@@ -43,60 +43,110 @@ inline float HorizontalSum(v128_t v) {
          wasm_f32x4_extract_lane(v, 2) + wasm_f32x4_extract_lane(v, 3);
 }
 
-#ifndef ODANA_RELAXED_SIMD
-/// Unpacked block: the 32 weights as signed int8 (low = values 0..15,
-/// high = values 16..31), each in -8..7.
-struct Unpacked {
+/// One unpacked weight block: low = values 0..15, high = values 16..31.
+/// SIMD128 build: signed -8..7. Relaxed build: stored nibbles 0..15 (w + 8),
+/// because relaxed_dot needs its second operand in 0..127; the caller then
+/// removes 8 * sum(x) (see BlockXsum8).
+struct Weights {
   v128_t low;
   v128_t high;
 };
 
-/// Splits one packed block into signed nibbles.
-inline Unpacked Unpack(const uint8_t* packed) {
+/// Unpacks one packed block (see Weights).
+inline Weights Unpack(const uint8_t* packed) {
   const v128_t q = wasm_v128_load(packed);
   const v128_t mask = wasm_i8x16_splat(0x0F);
+  v128_t low = wasm_v128_and(q, mask);
+  v128_t high = wasm_u8x16_shr(q, 4);
+#ifndef ODANA_RELAXED_SIMD
   const v128_t offset = wasm_i8x16_splat(8);
-  return {wasm_i8x16_sub(wasm_v128_and(q, mask), offset),
-          wasm_i8x16_sub(wasm_u8x16_shr(q, 4), offset)};
-}
-#endif  // !ODANA_RELAXED_SIMD
-
-/// Integer dot product of 16 int8 pairs, as four int32 partial sums.
-inline v128_t Dot16(v128_t a, v128_t b) {
-#ifdef ODANA_RELAXED_SIMD
-  // a must be the activations (any int8); b the weights. relaxed_dot needs
-  // its second operand in 0..127, so the caller passes weights + 8 and
-  // removes 8 * sum(x) afterwards (see BlockDot).
-  return wasm_i32x4_relaxed_dot_i8x16_i7x16_add(a, b, wasm_i32x4_splat(0));
-#else
-  const v128_t lo = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_low_i8x16(a),
-                                         wasm_i16x8_extend_low_i8x16(b));
-  const v128_t hi = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(a),
-                                         wasm_i16x8_extend_high_i8x16(b));
-  return wasm_i32x4_add(lo, hi);
+  low = wasm_i8x16_sub(low, offset);
+  high = wasm_i8x16_sub(high, offset);
 #endif
+  return {low, high};
 }
 
-/// Integer dot product of one weight block with one activation block.
-/// Returns four int32 partial sums.
-inline v128_t BlockDot(const uint8_t* packed, const int8_t* x) {
+#ifdef ODANA_RELAXED_SIMD
+/// 8 * sum(x) of one activation block as four int32 lane partials, laid out
+/// like BlockDot's lanes so the subtraction is exact per lane.
+inline v128_t BlockXsum8(const int8_t* x) {
+  const v128_t ones = wasm_i8x16_splat(1);
+  v128_t sum = wasm_i32x4_relaxed_dot_i8x16_i7x16_add(wasm_v128_load(x), ones,
+                                                      wasm_i32x4_splat(0));
+  sum =
+      wasm_i32x4_relaxed_dot_i8x16_i7x16_add(wasm_v128_load(x + 16), ones, sum);
+  return wasm_i32x4_shl(sum, 3);
+}
+#endif
+
+/// Integer dot product sum(w * x) of one unpacked weight block with one
+/// activation block, as four int32 partial sums. xsum8 is BlockXsum8(x) in
+/// the relaxed build (ignored otherwise); accumulators are chained.
+inline v128_t BlockDot(Weights w, const int8_t* x, v128_t xsum8) {
   const v128_t x0 = wasm_v128_load(x);
   const v128_t x1 = wasm_v128_load(x + 16);
 #ifdef ODANA_RELAXED_SIMD
-  const v128_t q = wasm_v128_load(packed);
-  const v128_t mask = wasm_i8x16_splat(0x0F);
-  const v128_t low = wasm_v128_and(q, mask);  // 0..15, i.e. w + 8
-  const v128_t high = wasm_u8x16_shr(q, 4);   // 0..15
-  v128_t acc = wasm_i32x4_add(Dot16(x0, low), Dot16(x1, high));
   // sum(x * (w + 8)) - 8 * sum(x) = sum(x * w)
-  const v128_t ones = wasm_i8x16_splat(1);
-  const v128_t xsum = wasm_i32x4_add(Dot16(x0, ones), Dot16(x1, ones));
-  return wasm_i32x4_sub(acc, wasm_i32x4_shl(xsum, 3));
+  v128_t acc = wasm_i32x4_relaxed_dot_i8x16_i7x16_add(
+      x0, w.low, wasm_i32x4_sub(wasm_i32x4_splat(0), xsum8));
+  return wasm_i32x4_relaxed_dot_i8x16_i7x16_add(x1, w.high, acc);
 #else
-  const Unpacked w = Unpack(packed);
-  return wasm_i32x4_add(Dot16(w.low, x0), Dot16(w.high, x1));
+  (void)xsum8;
+  v128_t acc = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_low_i8x16(w.low),
+                                    wasm_i16x8_extend_low_i8x16(x0));
+  acc = wasm_i32x4_add(acc,
+                       wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(w.low),
+                                            wasm_i16x8_extend_high_i8x16(x0)));
+  acc = wasm_i32x4_add(acc,
+                       wasm_i32x4_dot_i16x8(wasm_i16x8_extend_low_i8x16(w.high),
+                                            wasm_i16x8_extend_low_i8x16(x1)));
+  return wasm_i32x4_add(
+      acc, wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(w.high),
+                                wasm_i16x8_extend_high_i8x16(x1)));
 #endif
 }
+
+}  // namespace
+
+extern "C" uintptr_t Alloc(uint32_t bytes);
+
+namespace {
+
+/// 8 * sum(x) for `count` activation blocks, computed once per call instead
+/// of once per weight row. Uses scratch from the bump heap that is handed
+/// back when the object dies; null (callers compute on the fly) when the
+/// heap cannot grow or in the SIMD128 build, which needs no sums.
+class XsumScratch {
+ public:
+  XsumScratch(const int8_t* x, int count) : saved_top_(heap_top) {
+#ifdef ODANA_RELAXED_SIMD
+    sums_ = reinterpret_cast<v128_t*>(Alloc(uint32_t(count) * 16));
+    if (sums_ == nullptr) return;
+    for (int b = 0; b < count; ++b) sums_[b] = BlockXsum8(x + b * kBlock);
+#else
+    (void)x;
+    (void)count;
+#endif
+  }
+  ~XsumScratch() { heap_top = saved_top_; }
+
+  /// 8 * sum(x) of block b (x as given to the constructor).
+  v128_t Get(const int8_t* x, int b) const {
+#ifdef ODANA_RELAXED_SIMD
+    return sums_ != nullptr ? sums_[b] : BlockXsum8(x + b * kBlock);
+#else
+    (void)x;
+    (void)b;
+    return wasm_i32x4_splat(0);
+#endif
+  }
+
+ private:
+  uintptr_t saved_top_;
+#ifdef ODANA_RELAXED_SIMD
+  v128_t* sums_ = nullptr;
+#endif
+};
 
 }  // namespace
 
@@ -157,12 +207,14 @@ void QuantizeQ8(const float* x, int8_t* xq, float* xd, int n) {
 EXPORT("matvec_q4")
 void MatvecQ4(const uint8_t* wq, const float* wd, const int8_t* xq,
               const float* xd, float* out, int rows, int blocks) {
+  const XsumScratch xsum(xq, blocks);
   for (int r = 0; r < rows; ++r) {
     const uint8_t* row_q = wq + size_t(r) * blocks * kBlockBytes;
     const float* row_d = wd + size_t(r) * blocks;
     v128_t acc = wasm_f32x4_splat(0.0f);
     for (int b = 0; b < blocks; ++b) {
-      const v128_t dot = BlockDot(row_q + b * kBlockBytes, xq + b * kBlock);
+      const v128_t dot = BlockDot(Unpack(row_q + b * kBlockBytes),
+                                  xq + b * kBlock, xsum.Get(xq, b));
       const v128_t scale = wasm_f32x4_splat(row_d[b] * xd[b]);
       acc = wasm_f32x4_add(
           acc, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(dot), scale));
@@ -177,6 +229,8 @@ EXPORT("matmul_q4")
 void MatmulQ4(const uint8_t* wq, const float* wd, const int8_t* xq,
               const float* xd, float* out, int rows, int blocks, int tokens) {
   const size_t token_q = size_t(blocks) * kBlock;
+  // All tokens' blocks are contiguous, so one scratch covers every token.
+  const XsumScratch xsum(xq, tokens * blocks);
   for (int r = 0; r < rows; ++r) {
     const uint8_t* row_q = wq + size_t(r) * blocks * kBlockBytes;
     const float* row_d = wd + size_t(r) * blocks;
@@ -184,10 +238,11 @@ void MatmulQ4(const uint8_t* wq, const float* wd, const int8_t* xq,
       v128_t acc[kTokensPerPass];
       for (int k = 0; k < kTokensPerPass; ++k) acc[k] = wasm_f32x4_splat(0.0f);
       for (int b = 0; b < blocks; ++b) {
-        const uint8_t* packed = row_q + b * kBlockBytes;
+        const Weights w = Unpack(row_q + b * kBlockBytes);  // once per 4 tokens
         for (int k = 0; k < kTokensPerPass; ++k) {
           const int t = t0 + k;
-          const v128_t dot = BlockDot(packed, xq + t * token_q + b * kBlock);
+          const v128_t dot = BlockDot(w, xq + t * token_q + b * kBlock,
+                                      xsum.Get(xq, t * blocks + b));
           const v128_t scale = wasm_f32x4_splat(row_d[b] * xd[t * blocks + b]);
           acc[k] = wasm_f32x4_add(
               acc[k], wasm_f32x4_mul(wasm_f32x4_convert_i32x4(dot), scale));

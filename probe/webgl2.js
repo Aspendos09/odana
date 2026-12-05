@@ -68,7 +68,7 @@ uniform sampler2D u_scales;
 uniform sampler2D u_x;
 uniform int u_rows;
 uniform int u_blocks;
-uniform int u_tex_width;
+uniform int u_tex_shift;  // log2(weight texture width): addresses by shift and mask
 uniform int u_out_width;
 out vec4 out_value;
 
@@ -103,7 +103,7 @@ void main() {
   if (row < u_rows) {
     for (int b = 0; b < u_blocks; ++b) {
       int index = row * u_blocks + b;
-      ivec2 texel = ivec2(index % u_tex_width, index / u_tex_width);
+      ivec2 texel = ivec2(index & ((1 << u_tex_shift) - 1), index >> u_tex_shift);
       uvec4 w = texelFetch(u_weights, texel, 0);
       float scale = texelFetch(u_scales, texel, 0).r;
       vec4 l0 = low_nibbles(w.x), l1 = low_nibbles(w.y);
@@ -175,7 +175,7 @@ class GlQ4 {
     const uniforms = {};
     for (const name
              of ['u_weights', 'u_scales', 'u_x', 'u_rows', 'u_blocks',
-                 'u_tex_width', 'u_out_width']) {
+                 'u_tex_shift', 'u_out_width']) {
       uniforms[name] = gl.getUniformLocation(program, name);
     }
     return {program, uniforms};
@@ -203,7 +203,7 @@ class GlQ4 {
   uploadMatrix(wq, wd, rows, blocks) {
     const gl = this.gl;
     const texels = rows * blocks;
-    const width = Math.min(texels, this.textureWidth);
+    const width = this.textureWidth;  // a power of two (shift addressing)
     const height = Math.ceil(texels / width);
     const words = new Uint32Array(width * height * RGBA);
     words.set(new Uint32Array(wq.buffer, wq.byteOffset, wq.byteLength / 4));
@@ -265,7 +265,7 @@ class GlQ4 {
     this.bindTexture(2, x, uniforms.u_x);
     gl.uniform1i(uniforms.u_rows, matrix.rows);
     gl.uniform1i(uniforms.u_blocks, matrix.blocks);
-    gl.uniform1i(uniforms.u_tex_width, matrix.width);
+    gl.uniform1i(uniforms.u_tex_shift, Math.log2(matrix.width));
     gl.uniform1i(uniforms.u_out_width, target.width);
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);

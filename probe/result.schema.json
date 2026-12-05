@@ -113,7 +113,7 @@
         "sync_sim": {
           "anyOf": [{"type": "null"}, {
             "type": "object",
-            "required": ["build", "workers", "shape", "layers", "syncs_per_token", "token_ms", "compute_ms", "sync_roundtrip_us"],
+            "required": ["build", "workers", "shape", "layers", "syncs_per_token", "token_ms", "compute_ms", "sync_roundtrip_us", "reduce_ms"],
             "additionalProperties": false,
             "properties": {
               "build": {"enum": ["simd", "relaxed"]},
@@ -123,7 +123,8 @@
               "syncs_per_token": {"type": "integer"},
               "token_ms": {"type": "number"},
               "compute_ms": {"type": "number"},
-              "sync_roundtrip_us": {"type": "number"}
+              "sync_roundtrip_us": {"type": "number"},
+              "reduce_ms": {"type": "number", "description": "part of token_ms spent adding partial sums on the main thread"}
             }
           }]
         },

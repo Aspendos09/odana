@@ -313,15 +313,24 @@ async function splitCheck(pool, {rows, blocks}) {
 }
 
 /**
- * Adds the workers' partial sums to the residual x and rescales it to unit
- * RMS (stands in for RMSNorm, keeps values bounded over 64 syncs).
+ * Adds the workers' partial sums to the residual x in place and rescales it
+ * to unit RMS (stands in for RMSNorm, keeps values bounded over 64 syncs).
+ * Plain indexed loops on one preallocated buffer: no per-element closures,
+ * no new arrays, so the measured sync time is not inflated by JS overhead.
  */
 function addPartials(x, partials) {
-  const next = x.slice();
-  for (const part of partials) part.forEach((v, i) => (next[i] += v));
-  const rms = Math.sqrt(next.reduce((s, v) => s + v * v, 0) / next.length);
-  if (rms > 0) next.forEach((v, i) => (next[i] = v / rms));
-  return next;
+  const n = x.length;
+  for (let k = 0; k < partials.length; ++k) {
+    const part = partials[k];
+    for (let i = 0; i < n; ++i) x[i] += part[i];
+  }
+  let squares = 0;
+  for (let i = 0; i < n; ++i) squares += x[i] * x[i];
+  const rms = Math.sqrt(squares / n);
+  if (rms > 0) {
+    const inverse = 1 / rms;
+    for (let i = 0; i < n; ++i) x[i] *= inverse;
+  }
 }
 
 /**
@@ -354,16 +363,23 @@ async function syncSim(pool, build, {shape, residentLayers, tokens}) {
   for (let i = 0; i < syncs; ++i) await pool.all(() => ['echo', {x: x0}]);
   const roundtripMs = (performance.now() - start) / syncs;
 
+  // postMessage copies x, so updating it in place after sending is safe.
+  const x = new Float32Array(shape.hidden);
+  let reduceMs = 0;
   const token = async () => {
-    let x = x0;
+    x.set(x0);
     for (let layer = 0; layer < shape.layers; ++layer) {
       for (let phase = 0; phase < SYNC_PHASES; ++phase) {
-        x = addPartials(
-            x, await pool.all(() => ['sync_phase', {layer, phase, x}]));
+        const partials =
+            await pool.all(() => ['sync_phase', {layer, phase, x}]);
+        const reduceStart = performance.now();
+        addPartials(x, partials);
+        reduceMs += performance.now() - reduceStart;
       }
     }
   };
   await token();  // warm-up
+  reduceMs = 0;
   start = performance.now();
   for (let t = 0; t < tokens; ++t) await token();
   const tokenMs = (performance.now() - start) / tokens;
@@ -378,6 +394,7 @@ async function syncSim(pool, build, {shape, residentLayers, tokens}) {
     token_ms: tokenMs,
     compute_ms: Math.max(...local.map((r) => r.elapsed_s)) * MS_PER_S,
     sync_roundtrip_us: roundtripMs * US_PER_MS,
+    reduce_ms: reduceMs / tokens,
   };
 }
 
