@@ -13,7 +13,8 @@
 //   - Single-submit batched command buffer: 1 vkQueueSubmit per token.
 //
 // Extending: a new quant format is a .comp shader in native/vulkan/shaders/,
-// an entry in build.zig's vk_shaders table, and a PipelineSpec in vk_backend.cpp.
+// an entry in build.zig's vk_shaders table, and a PipelineSpec in
+// vk_backend.cpp.
 
 #pragma once
 
@@ -300,10 +301,9 @@ class VkBackend final : public backend::Backend {
                                const backend::Weight& wv, bool with_v,
                                int64_t n) const;
   /// Causal attention of n query rows starting at first_position.
-  [[nodiscard]] static Stamp AttentionStamp(const char* kernel,
-                                            const backend::AttentionShape& shape,
-                                            int64_t n, int32_t first_position,
-                                            int64_t kv_cols, bool half_kv);
+  [[nodiscard]] static Stamp AttentionStamp(
+      const char* kernel, const backend::AttentionShape& shape, int64_t n,
+      int32_t first_position, int64_t kv_cols, bool half_kv);
 
   void BeginCmd();
   void Barrier();
