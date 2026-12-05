@@ -240,3 +240,46 @@ Claude, mevcut kaynaktan ayrı bir klasöre yeniden derlenen `odana_vk.exe` ile 
   `pp512 @ d1024 -fa 0` sapması çok yüksek (± 888), kesin değer için tekrar ölçülmeli; yön açık.
 - **Doğru tablo:** decode'da yakınız (`--fast` %91-96), prompt işlemede gerideyiz (`--fast` %64-74, `exact` %53-58).
 - Kural: rakip her test için **en iyi ayarıyla** ölçülür (en az `-fa 0` ve `-fa 1`; ileride `-ub` ve `-b` taraması).
+
+### 11.4 İlk çekirdek profili (`odana_vk --bench --profile`, RX 6700 XT, `exact`) (2026-12-05)
+
+Araç: ARCHITECTURE 5.3.1'deki çekirdek profili (dispatch başına zaman damgası; çekirdek ve şekil başına TFLOPS, GB/s).
+**Uyarı:** damgalar dispatch'lerin üst üste binmesini engelliyor; profilli `pp512` GPU süresi 352 ms, zamanlı koşu
+250 ms. Mutlak sayılar ~%40 şişkin, oranlar geçerli. [D] (bizim ölçümümüz)
+
+**Prompt (`pp512 @ d0`)**, çekirdek ve şekil başına:
+
+| Çekirdek, şekil (satır × sütun, n = 512) | Pay | TFLOPS | Not |
+|---|---:|---:|---|
+| `mul_mm_q4k` 6144 × 2048 (gate, up; 56 çağrı) | %44,9 | 4,56 | En büyük kalem |
+| `mul_mm_q4k` 1024 × 2048 (k, v; 42 çağrı) | %13,0 | 1,97 | Küçük matris, GPU dolmuyor |
+| `mul_mm_q4k` 2048 × 2048 (q, o) | %11,6 | 5,90 | |
+| `mul_mm_q6k` / `q4k` 2048 × 6144 (down) | %17,4 | 5,6-6,2 | |
+| `attention` (16 kafa, 512 sorgu) | %6,8 | 1,26 | |
+| `mul_mm_q6k` 1024 × 2048 (v, Q6_K katmanlar) | %5,1 | 1,66 | |
+
+llama.cpp `pp512` (`-fa 0`, 3509 t/s) toplamda ~12 TFLOPS eder (FP32 tepe ~13, FP16 ~26). **Sonuç:** (1) GEMM çekirdeği
+büyük şekillerde 4,5-6,2 TFLOPS, ~2× iyileşme gerekli; (2) q/k/v ve gate/up ayrı ayrı dispatch ediliyor. 1024 satırlık
+k/v 1,6-2 TFLOPS'ta kalıyor; q+k+v'yi tek 4096 satırlık, gate+up'ı tek 12288 satırlık GEMM'de birleştirmek GPU'yu doldurur.
+
+**Prompt, uzun bağlam (`pp512 @ d1024`):** `attention` %27,6 (126 ms, 1,19 TFLOPS); d0'da 24 ms. Sorgu bloğu başına
+K/V döşemesini paylaşan (FlashAttention tarzı) prompt dikkati gerekli. −%29'luk düşüşün nedeni bu.
+
+**Decode (`tg128`)**, çekirdek başına bant genişliği:
+
+| Çekirdek, şekil | µs/adım | GB/s |
+|---|---:|---:|
+| `linear_q6k` lm_head 151936 × 2048 | 733 | **349** (bu GPU'da pratik tavan referansı) |
+| `gate_up_q4k` 12288 × 2048 | 1344 | 296 |
+| `linear_q6k` / `q4k` 2048 × 6144 (down) | 586 / 404 | 248 / 247 |
+| `qkv_q4k` 4096 / 3072 × 2048 | 268 / 243 | 248 / 205 |
+| `linear_q4k` 2048 × 2048 (o) | 308 | 216 |
+| `linear_q6k` 1024 × 2048 (v, Q6_K katmanlar) | 279 | **87** |
+| `attention_reduce` (d1024, 28 çağrı) | 309 | 47 |
+| `rms_norm` (57 çağrı) | 128 | dispatch başına ~2,2 µs |
+
+Bütün matvec'ler lm_head'in 349 GB/s'ine çıksa decode ~4,7'den ~3,2 ms'ye iner (+%45). En zayıf halkalar: Q6_K v
+projeksiyonu (87 GB/s), `attention_reduce` (d1024'te 309 µs), o projeksiyonu (216 GB/s).
+
+**llama.cpp çekirdek karşılaştırması:** kurulu llama.cpp'de (`E:\local-llm\bin`, `b12628`) `test-backend-ops` yok;
+aynı şekillerde çekirdek çekirdek kıyas için edinilmesi (indirme veya derleme) gerekiyor.

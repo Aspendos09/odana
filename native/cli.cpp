@@ -30,7 +30,41 @@ double Seconds(std::chrono::steady_clock::time_point since) {
       .count();
 }
 
-void RunStandardBench(odana::engine::Engine& model) {
+/// After the timed runs: one profiled run of each bench test, printed per
+/// kernel and shape (ARCHITECTURE 5.3.1). Separate so the two timestamps per
+/// dispatch do not touch the timed numbers. Context fill runs unprofiled.
+void PrintBenchProfiles(odana::engine::Engine& model,
+                        const std::vector<int32_t>& prompt_ids,
+                        const std::vector<int32_t>& depth_ids, int gen_n) {
+  const int32_t depth = int32_t(depth_ids.size());
+  const auto decode = [&](int32_t first) {
+    int32_t cur = 100;
+    for (int i = 0; i < gen_n; ++i) cur = model.Step(cur, first + i);
+  };
+  std::fprintf(stderr, "\n== profile: pp512 @ d0 ==");
+  model.EnableProfiling(true);
+  (void)model.Forward(prompt_ids, 0);
+  model.PrintProfile(1);
+  std::fprintf(stderr, "\n== profile: tg128 @ d0 ==");
+  model.EnableProfiling(true);
+  decode(0);
+  model.PrintProfile(gen_n);
+  model.EnableProfiling(false);
+  (void)model.Forward(depth_ids, 0);
+  std::fprintf(stderr, "\n== profile: pp512 @ d1024 ==");
+  model.EnableProfiling(true);
+  (void)model.Forward(prompt_ids, depth);
+  model.PrintProfile(1);
+  model.EnableProfiling(false);
+  (void)model.Forward(depth_ids, 0);
+  std::fprintf(stderr, "\n== profile: tg128 @ d1024 ==");
+  model.EnableProfiling(true);
+  decode(depth);
+  model.PrintProfile(gen_n);
+  model.EnableProfiling(false);
+}
+
+void RunStandardBench(odana::engine::Engine& model, bool profile) {
   constexpr int kReps = 5;
   constexpr int kPromptN = 512;
   constexpr int kGenN = 128;
@@ -111,6 +145,7 @@ void RunStandardBench(odana::engine::Engine& model) {
   std::printf("| pp512 @ d1024 | %7.2f +/- %5.2f | - |\n", ppd_mean, ppd_sd);
   std::printf("| tg128 @ d1024 | %7.2f +/- %5.2f | - |\n", tgd_mean, tgd_sd);
   std::fflush(stdout);
+  if (profile) PrintBenchProfiles(model, prompt_ids, depth_ids, kGenN);
 }
 }  // namespace
 
@@ -149,7 +184,7 @@ int main(int argc, char** argv) {
                model.backend_info().c_str(), Seconds(load_start));
   std::fflush(stderr);
   if (bench) {
-    RunStandardBench(model);
+    RunStandardBench(model, profile);
     return 0;
   }
   const auto ids = model.tokenizer().Encode(prompt);

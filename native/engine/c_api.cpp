@@ -11,6 +11,8 @@
 //                                               tokens (prompt in one call)
 //   odana_model_eos()                        -> end-of-sequence id
 //   odana_model_logits(out, cap)             -> vocab size; logits of last step
+//   odana_profile_enable(on)                 Vulkan per-kernel GPU profile on/off
+//   odana_profile_report(out, cap)           -> bytes of the profile CSV
 //
 // Extending: sampling options and chat templates come with the API module
 // (ARCHITECTURE 4.1); this file stays a thin wrapper.
@@ -84,6 +86,17 @@ int32_t odana_model_forward(const int32_t* ids, int32_t n,
                             int32_t first_position) {
   if (!g_model || n <= 0) return -1;
   return g_model->Forward({ids, size_t(n)}, first_position);
+}
+
+ODANA_EXPORT(odana_profile_enable) void odana_profile_enable(int32_t on) {
+  if (g_model) g_model->EnableProfiling(on != 0);
+}
+
+/// The profile since odana_profile_enable as CSV (Engine::ProfileCsv); copies
+/// it into out when capacity allows and returns its size in bytes.
+ODANA_EXPORT(odana_profile_report)
+double odana_profile_report(uint8_t* out, double capacity) {
+  return !g_model ? 0 : Copy(g_model->ProfileCsv(), out, capacity);
 }
 
 ODANA_EXPORT(odana_model_eos) int32_t odana_model_eos() {

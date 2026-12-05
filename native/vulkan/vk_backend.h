@@ -20,9 +20,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -167,9 +169,17 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] const std::string& device_name() const { return device_name_; }
   [[nodiscard]] bool rebar_active() const { return rebar_active_; }
   [[nodiscard]] bool fast_math() const { return fast_math_; }
+  /// Per-dispatch GPU timing (vkCmdWriteTimestamp), aggregated by kernel
+  /// and shape (ARCHITECTURE 5.3.1). Off by default: it adds two timestamps
+  /// per dispatch.
   void EnableProfiling(bool enable);
   void ResetProfile();
+  /// Human-readable table per kernel and shape, times divided by `steps`.
   void PrintProfile(int steps) const;
+  /// The aggregated profile as CSV with a header line:
+  /// kernel,kind,rows,cols,n,calls,us,flops,bytes (us, flops, bytes summed
+  /// over calls; kind is matmul, attention, norm or other).
+  [[nodiscard]] std::string ProfileCsv() const;
 
   [[nodiscard]] backend::Tensor Allocate(int64_t rows, int64_t cols) override;
   void Upload(backend::Tensor t, Span<const float> values) override;
@@ -249,23 +259,57 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] VkBuffer QuantizeInputQ8(InputBinding in, int64_t cols,
                                          int64_t n);
 
-  enum class OpKind : uint8_t {
-    kRmsNorm,
-    kLinearQ4k,
-    kLinearQ6k,
-    kLmHead,
-    kGateUp,
-    kNormRope,
-    kAttention,
-    kArgmax,
-    kCount,
+  /// What a profiled dispatch is, for grouping and for TFLOPS / GB/s.
+  enum class ProfileKind : uint8_t { kMatmul, kAttention, kNorm, kOther };
+
+  /// One dispatch as the profiler sees it. flops: arithmetic of the
+  /// operation as defined by its shapes (2 per multiply-add; padding and
+  /// recomputation not counted); bytes: weights and activations it must read
+  /// and write at least once.
+  struct Stamp {
+    const char* kernel = "";
+    ProfileKind kind = ProfileKind::kOther;
+    int64_t rows = 0;
+    int64_t cols = 0;
+    int64_t n = 0;
+    double flops = 0;
+    double bytes = 0;
   };
+
+  /// Totals of one (kernel, kind, rows, cols, n) group.
+  struct ProfileTotals {
+    uint64_t calls = 0;
+    double us = 0;
+    double flops = 0;
+    double bytes = 0;
+  };
+  using ProfileKey =
+      std::tuple<std::string, ProfileKind, int64_t, int64_t, int64_t>;
+
+  /// Stamp for a matrix product of `n` tokens with one weight.
+  [[nodiscard]] Stamp MatmulStamp(const char* kernel, const backend::Weight& w,
+                                  int64_t n) const;
+  /// Stamp for normalization-like work over n rows of `cols` floats.
+  [[nodiscard]] static Stamp RowsStamp(const char* kernel, ProfileKind kind,
+                                       int64_t n, int64_t cols);
+  /// Two products sharing one input (fused kernels): rows and work added.
+  [[nodiscard]] static Stamp SumStamps(Stamp a, const Stamp& b);
+  /// The fused Q, K (and V when with_v) product.
+  [[nodiscard]] Stamp QkvStamp(const char* kernel, const backend::Weight& wq,
+                               const backend::Weight& wk,
+                               const backend::Weight& wv, bool with_v,
+                               int64_t n) const;
+  /// Causal attention of n query rows starting at first_position.
+  [[nodiscard]] static Stamp AttentionStamp(const char* kernel,
+                                            const backend::AttentionShape& shape,
+                                            int64_t n, int32_t first_position,
+                                            int64_t kv_cols, bool half_kv);
 
   void BeginCmd();
   void Barrier();
   void Flush();
   void ClearDescCache();
-  void StampBegin(OpKind kind);
+  void StampBegin(const Stamp& stamp);
   void StampEnd();
   [[nodiscard]] VkDescriptorSet BindBuffers(const VkPipelineObj& p,
                                             std::span<const VkBuffer> bufs);
@@ -320,9 +364,8 @@ class VkBackend final : public backend::Backend {
 
   uint32_t desc_used_ = 0;
   uint32_t stamp_ops_ = 0;
-  std::array<OpKind, 1024> stamp_kinds_{};
-  std::array<double, size_t(OpKind::kCount)> prof_us_{};
-  std::array<uint64_t, size_t(OpKind::kCount)> prof_calls_{};
+  std::array<Stamp, 1024> stamp_kinds_{};  // this submit's dispatches
+  std::map<ProfileKey, ProfileTotals> profile_;
 
   VkPipelineObj p_rms_norm_{};
   VkPipelineObj p_rms_norm_q8_1_{};

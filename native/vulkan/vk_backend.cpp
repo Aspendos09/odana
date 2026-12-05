@@ -699,7 +699,7 @@ VkBuffer VkBackend::QuantizeInputQ8(InputBinding in, int64_t cols, int64_t n) {
   g_vk.vkCmdPushConstants(cmd_, p_quantize_q8_1_.layout(),
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
   const uint32_t blocks = uint32_t(cols / 32);
-  StampBegin(OpKind::kRmsNorm);
+  StampBegin(RowsStamp("quantize_q8_1", ProfileKind::kNorm, n, cols));
   g_vk.vkCmdDispatch(cmd_, (blocks + 63u) / 64u, uint32_t(n), 1);
   StampEnd();
   Barrier();
@@ -726,7 +726,7 @@ VkBuffer VkBackend::PrepareInputQ8(uint32_t x_id, int64_t x_first, int64_t n,
     const RmsNormPC pc{uint32_t(x_first), uint32_t(x.cols), norm.eps};
     g_vk.vkCmdPushConstants(cmd_, p_rms_norm_q8_1_.layout(),
                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    StampBegin(OpKind::kRmsNorm);
+    StampBegin(RowsStamp("rms_norm_q8_1", ProfileKind::kNorm, n, x.cols));
     g_vk.vkCmdDispatch(cmd_, uint32_t(n), 1, 1);
     StampEnd();
     Barrier();
@@ -947,35 +947,119 @@ void VkBackend::EnableProfiling(bool enable) {
   ResetProfile();
 }
 
-void VkBackend::ResetProfile() {
-  prof_us_.fill(0.0);
-  prof_calls_.fill(0);
+void VkBackend::ResetProfile() { profile_.clear(); }
+
+namespace {
+
+constexpr double kBytesPerFloat = 4;
+constexpr double kBytesPerHalf = 2;
+
+/// Name of a ProfileKind for reports.
+const char* KindName(int kind) {
+  static constexpr std::array<const char*, 4> kNames = {"matmul", "attention",
+                                                        "norm", "other"};
+  return kNames[size_t(kind)];
+}
+
+}  // namespace
+
+VkBackend::Stamp VkBackend::MatmulStamp(const char* kernel,
+                                        const backend::Weight& w,
+                                        int64_t n) const {
+  const double weight_bytes =
+      double(quants::RowBytes(w.type, w.cols)) * double(w.rows);
+  const double activations = double(n) * double(w.cols + w.rows) * kBytesPerFloat;
+  return {kernel,
+          ProfileKind::kMatmul,
+          w.rows,
+          w.cols,
+          n,
+          2.0 * double(n) * double(w.rows) * double(w.cols),
+          weight_bytes + activations};
+}
+
+VkBackend::Stamp VkBackend::RowsStamp(const char* kernel, ProfileKind kind,
+                                      int64_t n, int64_t cols) {
+  // Read once and written once; arithmetic is negligible next to matmuls.
+  return {kernel, kind, n, cols, n, 0.0, 2.0 * double(n * cols) * kBytesPerFloat};
+}
+
+VkBackend::Stamp VkBackend::SumStamps(Stamp a, const Stamp& b) {
+  a.rows += b.rows;
+  a.flops += b.flops;
+  a.bytes += b.bytes - double(a.n * a.cols) * kBytesPerFloat;  // shared input
+  return a;
+}
+
+VkBackend::Stamp VkBackend::QkvStamp(const char* kernel,
+                                     const backend::Weight& wq,
+                                     const backend::Weight& wk,
+                                     const backend::Weight& wv, bool with_v,
+                                     int64_t n) const {
+  Stamp s = SumStamps(MatmulStamp(kernel, wq, n), MatmulStamp("", wk, n));
+  return with_v ? SumStamps(s, MatmulStamp("", wv, n)) : s;
+}
+
+VkBackend::Stamp VkBackend::AttentionStamp(const char* kernel,
+                                           const backend::AttentionShape& shape,
+                                           int64_t n, int32_t first_position,
+                                           int64_t kv_cols, bool half_kv) {
+  // Query row r attends to first_position + r + 1 positions: QK and PV are
+  // 2 FLOPs per multiply-add each. K and V are read at least once.
+  const double pairs = double(n) * double(first_position) +
+                       double(n) * double(n + 1) / 2.0;
+  const double flops = 4.0 * double(shape.heads) * double(shape.head_dim) * pairs;
+  const double kv_bytes = 2.0 * double(first_position + n) * double(kv_cols) *
+                          (half_kv ? kBytesPerHalf : kBytesPerFloat);
+  const double qo_bytes = 2.0 * double(n) * double(shape.heads * shape.head_dim) *
+                          kBytesPerFloat;
+  return {kernel, ProfileKind::kAttention, shape.heads, shape.head_dim, n, flops,
+          kv_bytes + qo_bytes};
 }
 
 void VkBackend::PrintProfile(int steps) const {
-  if (!profiling_ || steps <= 0) return;
-  static constexpr std::array<const char*, size_t(OpKind::kCount)> kNames = {
-      "rms_norm", "linear_q4k", "linear_q6k", "lm_head",
-      "gate_up",  "norm_rope",  "attention",  "argmax",
-  };
-  double total_us = 0.0;
-  for (double v : prof_us_) total_us += v;
-  std::fprintf(stderr, "\n[Vulkan GPU hardware timestamps per step (avg of %d steps, GPU active = %.2f ms)]:\n",
-               steps, total_us / (1000.0 * steps));
-  std::fprintf(stderr, "%-14s %6s %10s %8s\n", "Op", "Calls", "us/step", "Share");
-  for (size_t i = 0; i < size_t(OpKind::kCount); ++i) {
-    if (prof_calls_[i] == 0) continue;
-    const double us = prof_us_[i] / double(steps);
-    const double pct = total_us > 0.0 ? 100.0 * prof_us_[i] / total_us : 0.0;
-    std::fprintf(stderr, "%-14s %6.1f %10.1f %7.1f%%\n", kNames[i],
-                 double(prof_calls_[i]) / double(steps), us, pct);
+  if (!profiling_ || steps <= 0 || profile_.empty()) return;
+  std::vector<std::pair<ProfileKey, ProfileTotals>> rows(profile_.begin(),
+                                                         profile_.end());
+  std::sort(rows.begin(), rows.end(),
+            [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+  double total_us = 0;
+  for (const auto& [key, t] : rows) total_us += t.us;
+  std::fprintf(stderr,
+               "\n[Vulkan GPU time per step (avg of %d), GPU active = %.2f ms]\n"
+               "%-20s %-9s %7s %6s %5s %6s %9s %6s %8s %8s\n",
+               steps, total_us / (1000.0 * steps), "kernel", "kind", "rows",
+               "cols", "n", "calls", "us/step", "share", "TFLOPS", "GB/s");
+  for (const auto& [key, t] : rows) {
+    const auto& [kernel, kind, r, c, n] = key;
+    const double seconds = t.us * 1e-6;
+    std::fprintf(stderr, "%-20s %-9s %7lld %6lld %5lld %6.1f %9.1f %5.1f%% %8.2f %8.1f\n",
+                 kernel.c_str(), KindName(int(kind)), (long long)r, (long long)c,
+                 (long long)n, double(t.calls) / steps, t.us / steps,
+                 total_us > 0 ? 100.0 * t.us / total_us : 0.0,
+                 seconds > 0 ? t.flops / seconds * 1e-12 : 0.0,
+                 seconds > 0 ? t.bytes / seconds * 1e-9 : 0.0);
   }
   std::fflush(stderr);
 }
 
-void VkBackend::StampBegin(OpKind kind) {
+std::string VkBackend::ProfileCsv() const {
+  std::string csv = "kernel,kind,rows,cols,n,calls,us,flops,bytes\n";
+  char line[256];
+  for (const auto& [key, t] : profile_) {
+    const auto& [kernel, kind, r, c, n] = key;
+    std::snprintf(line, sizeof(line), "%s,%s,%lld,%lld,%lld,%llu,%.3f,%.0f,%.0f\n",
+                  kernel.c_str(), KindName(int(kind)), (long long)r, (long long)c,
+                  (long long)n, (unsigned long long)t.calls, t.us, t.flops,
+                  t.bytes);
+    csv += line;
+  }
+  return csv;
+}
+
+void VkBackend::StampBegin(const Stamp& stamp) {
   if (!profiling_ || stamp_ops_ >= stamp_kinds_.size()) return;
-  stamp_kinds_[stamp_ops_] = kind;
+  stamp_kinds_[stamp_ops_] = stamp;
   g_vk.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool_,
                            stamp_ops_ * 2);
 }
@@ -1035,12 +1119,16 @@ void VkBackend::Flush() {
         VK_SUCCESS) {
       const double ns_to_us = double(timestamp_period_ns_) * 1e-3;
       for (uint32_t i = 0; i < stamp_ops_; ++i) {
-        const size_t k = size_t(stamp_kinds_[i]);
+        const Stamp& st = stamp_kinds_[i];
         const uint64_t dt = ts[i * 2 + 1] >= ts[i * 2]
                                 ? (ts[i * 2 + 1] - ts[i * 2])
                                 : 0;
-        prof_us_[k] += double(dt) * ns_to_us;
-        ++prof_calls_[k];
+        ProfileTotals& t =
+            profile_[ProfileKey{st.kernel, st.kind, st.rows, st.cols, st.n}];
+        t.us += double(dt) * ns_to_us;
+        t.flops += st.flops;
+        t.bytes += st.bytes;
+        ++t.calls;
       }
     }
     stamp_ops_ = 0;
@@ -1174,7 +1262,7 @@ int32_t VkBackend::Argmax(backend::Tensor t, int64_t row) {
                           0, sizeof(pc), &pc);
   const uint32_t groups =
       std::min<uint32_t>(256u, uint32_t((t.cols + 255) / 256));
-  StampBegin(OpKind::kArgmax);
+  StampBegin(RowsStamp("argmax", ProfileKind::kOther, 1, t.cols));
   g_vk.vkCmdDispatch(cmd_, groups, 1, 1);
   StampEnd();
   Flush();
@@ -1245,7 +1333,7 @@ VkBackend::InputBinding VkBackend::PrepareInput(uint32_t x_id, int64_t x_first,
   const RmsNormPC pc{uint32_t(x_first), uint32_t(x.cols), norm.eps};
   g_vk.vkCmdPushConstants(cmd_, p_rms_norm_.layout(),
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-  StampBegin(OpKind::kRmsNorm);
+  StampBegin(RowsStamp("rms_norm", ProfileKind::kNorm, n, x.cols));
   g_vk.vkCmdDispatch(cmd_, uint32_t(n), 1, 1);
   StampEnd();
   Barrier();
@@ -1275,11 +1363,10 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
                           sizeof(pc), &pc);
   const uint32_t gx = uint32_t((w.rows + 63) / 64);
   const uint32_t gy = uint32_t((n + 63) / 64);
-  const OpKind kind = (w.rows > 100000)
-                          ? OpKind::kLmHead
-                          : ((w.type == kGgmlQ6K) ? OpKind::kLinearQ6k
-                                                  : OpKind::kLinearQ4k);
-  StampBegin(kind);
+  const char* name = (w.type == kGgmlQ6K)
+                         ? (has_fp16_ ? "mul_mm_q6k_f16" : "mul_mm_q6k")
+                         : (has_fp16_ ? "mul_mm_q4k_f16" : "mul_mm_q4k");
+  StampBegin(MatmulStamp(name, w, n));
   g_vk.vkCmdDispatch(cmd_, gx, gy, 1);
   StampEnd();
   if (with_barrier) Barrier();
@@ -1324,11 +1411,10 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
   const uint32_t gy =
       uint32_t((row_groups + kMaxWorkgroupsX - 1) / kMaxWorkgroupsX);
-  const OpKind kind = (w.rows > 100000)
-                          ? OpKind::kLmHead
-                          : ((w.type == kGgmlQ6K) ? OpKind::kLinearQ6k
-                                                  : OpKind::kLinearQ4k);
-  StampBegin(kind);
+  const char* name = (w.type == kGgmlQ6K)
+                         ? (use_dp4a ? "linear_q6k_dp4a" : "linear_q6k")
+                         : (use_dp4a ? "linear_q4k_dp4a" : "linear_q4k");
+  StampBegin(MatmulStamp(name, w, n));
   g_vk.vkCmdDispatch(cmd_, gx, gy, uint32_t(n));
   StampEnd();
   if (with_barrier) Barrier();
@@ -1370,7 +1456,7 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
     const SiluMulPC pc{count4};
     g_vk.vkCmdPushConstants(cmd_, p_silu_mul_.layout(),
                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    StampBegin(OpKind::kGateUp);
+    StampBegin(RowsStamp("silu_mul", ProfileKind::kOther, n, gate.rows));
     g_vk.vkCmdDispatch(cmd_, (count4 + 255u) / 256u, 1, 1);
     StampEnd();
     Barrier();
@@ -1392,7 +1478,9 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
   const GateUpPC pc{uint32_t(gate.rows), uint32_t(gate.cols)};
   g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  StampBegin(OpKind::kGateUp);
+  StampBegin(SumStamps(
+      MatmulStamp(use_dp4a ? "gate_up_q4k_dp4a" : "gate_up_q4k", gate, n),
+      MatmulStamp("", up, n)));
   g_vk.vkCmdDispatch(cmd_, uint32_t((gate.rows + 3) / 4), uint32_t(n), 1);
   StampEnd();
   Barrier();
@@ -1417,7 +1505,7 @@ void VkBackend::DispatchNormRope(backend::Tensor x, int64_t n,
                       uint32_t(first_position), uint32_t(out.first), norm.eps};
   g_vk.vkCmdPushConstants(cmd_, p_norm_rope_.layout(),
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-  StampBegin(OpKind::kNormRope);
+  StampBegin(RowsStamp("norm_rope", ProfileKind::kNorm, n, x.cols));
   g_vk.vkCmdDispatch(cmd_, uint32_t(x.cols / head_dim), uint32_t(n), 1);
   StampEnd();
   if (with_barrier) Barrier();
@@ -1459,7 +1547,7 @@ void VkBackend::QkvNormRope(const backend::Weight& wq, const backend::Weight& wk
                      uint32_t(wq.cols), uint32_t(first_position)};
       g_vk.vkCmdPushConstants(cmd_, p_qkv_q4k_.layout(),
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-      StampBegin(OpKind::kLinearQ4k);
+      StampBegin(QkvStamp("qkv_q4k", wq, wk, wv, fuse_v, n));
       g_vk.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
                          uint32_t(n), 1);
       StampEnd();
@@ -1511,7 +1599,8 @@ void VkBackend::QkvNormRope(const backend::Weight& wq, const backend::Weight& wk
                    uint32_t(wq.cols), 0u};
     g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                             sizeof(pc), &pc);
-    StampBegin(OpKind::kLinearQ4k);
+    StampBegin(QkvStamp(use_dp4a ? "qkv_q4k_dp4a" : "qkv_q4k", wq, wk, wv,
+                        fuse_v, n));
     g_vk.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
                        uint32_t(n), 1);
     StampEnd();
@@ -1554,7 +1643,8 @@ void VkBackend::QkvNormRope(const backend::Weight& wq, const backend::Weight& wk
   g_vk.vkCmdPushConstants(cmd_, p_qk_norm_rope_kv16_.layout(),
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(nr_pc),
                           &nr_pc);
-  StampBegin(OpKind::kNormRope);
+  StampBegin(RowsStamp("qk_norm_rope_kv16", ProfileKind::kNorm, n,
+                       q.cols + 2 * keys.cols));
   g_vk.vkCmdDispatch(cmd_, q_heads + 2u * kv_heads, uint32_t(n), 1);
   StampEnd();
   Barrier();
@@ -1596,7 +1686,8 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                                uint32_t(first_position), splits, shape.scale};
     g_vk.vkCmdPushConstants(cmd_, p_split.layout(), VK_SHADER_STAGE_COMPUTE_BIT,
                             0, sizeof(spc), &spc);
-    StampBegin(OpKind::kAttention);
+    StampBegin(AttentionStamp(fast_math_ ? "attention_split_f16" : "attention_split",
+                              shape, n, first_position, keys.cols, fast_math_));
     g_vk.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), splits);
     StampEnd();
     Barrier();
@@ -1613,7 +1704,8 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                                 uint32_t(shape.head_dim), splits};
     g_vk.vkCmdPushConstants(cmd_, p_attention_reduce_.layout(),
                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
-    StampBegin(OpKind::kAttention);
+    StampBegin(RowsStamp("attention_reduce", ProfileKind::kAttention, n,
+                         int64_t(splits) * shape.heads * shape.head_dim));
     g_vk.vkCmdDispatch(cmd_, uint32_t(shape.heads), uint32_t(n), 1);
     StampEnd();
     Barrier();
@@ -1636,7 +1728,8 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                        uint32_t(first_position), shape.scale};
   g_vk.vkCmdPushConstants(cmd_, p_attn.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  StampBegin(OpKind::kAttention);
+  StampBegin(AttentionStamp(fast_math_ ? "attention_f16" : "attention", shape, n,
+                            first_position, keys.cols, fast_math_));
   g_vk.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), 1);
   StampEnd();
   Barrier();

@@ -780,6 +780,16 @@ flowchart TD
 5. **`--fast` doğruluk ölçütü:** gerçek metinde `exact`'e (ve BF16'ya) karşı KL < 0,01 ölçen araç
    (hassasiyet kuralı, bölüm 8); `--fast` varsayılan olmadan önce.
 
+**Durum (2026-12-05):** Adım 1 yapıldı: `VkBackend` her dispatch'i (çekirdek, tür, satır, sütun, n, FLOP, bayt)
+olarak damgalar; `odana_profile_enable/report` (CSV), `odana --bench --profile`. Test:
+`test_vulkan_profile_reports_every_kernel_with_its_work` (matris FLOP toplamı şekillerden tam hesaplanır). İlk profil
+(RESEARCH 11.4) iyileştirme sırasını şöyle netleştirdi:
+1. **Prompt GEMM:** (a) q+k+v'yi tek, gate+up'ı tek GEMM'de birleştirmek (1024 satırlık k/v 1,6-2 TFLOPS'ta, GPU
+   dolmuyor); (b) GEMM çekirdeği 4,5-6,2 → ~10+ TFLOPS (llama.cpp toplamda ~12).
+2. **Prompt dikkati:** d1024'te sürenin %28'i; sorgu bloğu başına K/V döşemesi paylaşan çekirdek.
+3. **Decode:** Q6_K v projeksiyonu (87 GB/s), `attention_reduce` (d1024'te 309 µs), o projeksiyonu (216 GB/s); hedef
+   lm_head'in 349 GB/s'i.
+
 Kıyas çerçevesi: llama.cpp içeride FP16 ve nicemlenmiş etkinleştirme kullanır; elmayla elma kıyas `--fast` ↔
 llama.cpp'dir. Hedef: `--fast` her testte llama.cpp'nin en iyi ayarını geçer; `exact` daha katı moddur.
 

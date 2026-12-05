@@ -187,3 +187,55 @@ def test_vulkan_fast_mode_dp4a_fp16kv_stays_close_to_cpu(
     assert np.all(np.isfinite(got_steps[0]))
     step_corr = float(np.corrcoef(got_steps[0], want_steps[0])[0, 1])
     assert step_corr > 0.95, f"fast mode step 0 correlation too low: {step_corr}"
+
+
+PROFILE_PROMPT = list(range(1, 68))  # 67 tokens: one chunk, not a tile multiple
+PROFILE_COLUMNS = ["kernel", "kind", "rows", "cols", "n", "calls", "us", "flops", "bytes"]
+
+
+def _expected_matmul_flops(n: int) -> int:
+    """2 * n * sum(rows * cols) of every layer matrix, plus the output layer
+    (tied token_embd) for the last token only (ARCHITECTURE 5.3.1)."""
+    h, f = tiny_qwen3.HIDDEN, tiny_qwen3.FFN
+    q = tiny_qwen3.HEADS * tiny_qwen3.HEAD_DIM
+    kv = tiny_qwen3.KV_HEADS * tiny_qwen3.HEAD_DIM
+    per_layer = q * h + 2 * kv * h + h * q + 2 * f * h + h * f
+    return 2 * n * per_layer * tiny_qwen3.LAYERS + 2 * tiny_qwen3.VOCAB * h
+
+
+def _profile_rows(lib) -> list[dict]:
+    """The profile report as dicts (odana_profile_report: CSV with a header)."""
+    need = int(lib.odana_profile_report(None, 0))
+    buf = ctypes.create_string_buffer(need)
+    assert int(lib.odana_profile_report(buf, need)) == need
+    lines = buf.raw[:need].decode().strip().splitlines()
+    assert lines[0].split(",") == PROFILE_COLUMNS
+    rows = [dict(zip(PROFILE_COLUMNS, line.split(","))) for line in lines[1:]]
+    for row in rows:
+        for key in PROFILE_COLUMNS[2:]:
+            row[key] = float(row[key])
+    return rows
+
+
+def test_vulkan_profile_reports_every_kernel_with_its_work(vk_build, model_path, monkeypatch):
+    """With profiling on, one Forward(67 tokens) is reported per kernel and
+    shape: calls, GPU microseconds, FLOPs and bytes. The matrix-product FLOPs
+    add up exactly to the model's shapes, so TFLOPS and GB/s computed from the
+    report are trustworthy."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    lib = _load_lib(vk_build["lib"])
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_profile_report.restype = ctypes.c_double
+    assert lib.odana_model_load_vulkan(str(model_path).encode()) == 0, _error_text(lib)
+    lib.odana_profile_enable(1)
+    ids = (ctypes.c_int32 * len(PROFILE_PROMPT))(*PROFILE_PROMPT)
+    assert lib.odana_model_forward(ids, len(PROFILE_PROMPT), 0) >= 0
+    rows = _profile_rows(lib)
+
+    kinds = {row["kind"] for row in rows}
+    assert {"matmul", "attention", "norm"} <= kinds
+    assert all(row["calls"] >= 1 and row["us"] >= 0 for row in rows)
+    matmul = [row for row in rows if row["kind"] == "matmul"]
+    assert sum(row["flops"] for row in matmul) == _expected_matmul_flops(len(PROFILE_PROMPT))
+    assert all(row["bytes"] > 0 for row in matmul)

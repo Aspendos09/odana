@@ -74,6 +74,14 @@ class Engine {
     (void)steps;
 #endif
   }
+  /// The backend's per-kernel profile as CSV (VkBackend::ProfileCsv); empty
+  /// on the CPU backend, which has no profiler.
+  [[nodiscard]] std::string ProfileCsv() const {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) return vk_backend_->ProfileCsv();
+#endif
+    return "";
+  }
   [[nodiscard]] int32_t Forward(std::span<const int32_t> tokens,
                                 int32_t first_position) {
     return model_.Forward({tokens.data(), tokens.size()}, first_position);
