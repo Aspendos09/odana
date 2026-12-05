@@ -443,3 +443,18 @@ Her şey %80 çıtasının çok altında. Sıradaki: prompt dikkati (`v_dot2_f32
   bir iş grubu (dört dalga); d0'da yalnız 128 iş grubu (8 KV kafası × 16 sorgu karosu). %80 çıtasından çok uzak.
 - Doğruluk: seri çekirdeğe karşı fark ≤ 2e-3 (DP4A kapalıyken); DP4A açıkken akış sonrası Q8_1 yuvarlaması küçük
   farkları 3,5e-2'ye kadar büyütüyor (aynı etki MMQ'da da görüldü, 11.8).
+
+**11.10 devam: FlashAttention ayarı** (aynı ölçüm düzeni; `attention_fa_f16` satırı profilden) [D]
+
+| Deneme | VGPR / LDS | d0 TFLOPS | d1024 TFLOPS | `pp512` / `pp512 @ d1024` |
+|---|---:|---:|---:|---:|
+| 64 satır, kelime kelime K/V yükleme | 218 / 41,5 KB | 3,09 | 2,82 | 4345 / 3165 |
+| + `uvec4` K/V yükleme (dalsız, kenetli) | 218 / 41,5 KB | 3,09 | 2,82 | 4340 / 3172 |
+| **32 satır** | **96 / 30,2 KB** | **6,38** | **7,02** | **4510 / 3933** |
+| 16 satır | 106 / 24,6 KB | 4,35 | 4,53 | 4430 / 3621 |
+
+- Yükleme yolu darboğaz değildi; doluluk öyleydi. 32 satırda döngü komutlarının ~%60'ı `v_dot2` (1024 / ~1700),
+  147 `s_waitcnt`: kalan kayıp LDS gecikmesi. Hâlâ tavanın (25,6) %25-27'si; llama.cpp'ye karşı `pp512 @ d1024`
+  +%27 (3933 / 3107).
+- Not: yineleme betiğinde PowerShell 5.1 `wsl` argümanındaki çift tırnakları bozup Windows derlemesini sessizce
+  atlatmıştı; ölçümler exe zaman damgası kontrolüyle tekrarlandı.

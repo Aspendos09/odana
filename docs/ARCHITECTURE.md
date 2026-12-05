@@ -891,19 +891,20 @@ flowchart LR
     P --> O["O = α·O + P·V<br/>v_dot2_f32_f16<br/>iş parçacığı 4 satır × 16 boyut, FP32"]
 ```
 
-- **İş grubu:** 128 iş parçacığı (wave32 istenir), bir KV kafası ve `Bq = 64 / group` sorgu token'ı: GQA'da aynı KV
-  kafasını paylaşan `group` sorgu kafası aynı K/V karosunu kullanır (`R = 64` satır; satır `r` → token `r / group`,
+- **İş grubu:** 128 iş parçacığı (wave32 istenir), bir KV kafası ve `Bq = 32 / group` sorgu token'ı: GQA'da aynı KV
+  kafasını paylaşan `group` sorgu kafası aynı K/V karosunu kullanır (`R = 32` satır, ölçümle seçildi: 64 satır 218
+  VGPR + 41 KB LDS ile CU başına tek iş grubuna düştü; satır `r` → token `r / group`,
   kafa `kvh·group + r % group`). Anahtar karosu `Bk = 32`. Nedensel maske: anahtar konumu > sorgu konumu → p = 0;
   karonun son sorgusundan sonraki anahtar karoları hiç işlenmez.
-- **Paylaşılan bellek:** Q 64 × 64 kelime (16 KB, çekirdek boyunca), K 32 × 64 (8 KB), Vᵀ 128 × 16 (8 KB, anahtar
-  çiftleri yan yana: P·V'de `v_dot2` iki anahtarı birden toplar), P 64 × 16 (4 KB). Toplam 36 KB.
-- **S:** iş parçacığı `tid / 8` → 4 satır, `tid % 8` → 4 anahtar; 64 boyut çifti üzerinde 16 skor ×
+- **Paylaşılan bellek:** Q 32 × 64 kelime (çekirdek boyunca), K 32 × 64, Vᵀ 128 × 16 (anahtar çiftleri yan yana:
+  P·V'de `v_dot2` iki anahtarı birden toplar), P 32 × 16; satırlar bank çakışmasın diye 4 kelime dolgulu: 30 KB.
+- **S:** iş parçacığı `tid / 8` → 2 satır, `tid % 8` → 4 anahtar; 64 boyut çifti üzerinde 16 skor ×
   `v_dot2_f32_f16` (FP32 toplam). Q önceden `scale · log2(e)` ile çarpılır, softmax `exp2` kullanır.
 - **Softmax:** satır max ve toplamı satırı paylaşan 8 ardışık şerit arasında `subgroupClustered{Max,Add}(·, 8)`;
   `m`, `l` ve `α = exp2(m_eski − m_yeni)` her iş parçacığında kendi 4 satırı için tutulur.
-- **O:** aynı 4 satır × 16 boyut (`tid % 8` → boyut grubu) = 64 FP32 biriktirici; her anahtar karosunda `O *= α`, sonra
+- **O:** aynı 2 satır × 16 boyut (`tid % 8` → boyut grubu) = 32 FP32 biriktirici; her anahtar karosunda `O *= α`, sonra
   16 anahtar çifti üzerinde `v_dot2_f32_f16`. Sonunda `O / l` FP32 olarak yazılır.
-- **Sayılar:** anahtar karosu başına iş parçacığı başına 1024 (S) + 1024 (O) dot2, ~16 `exp2`; paylaşılan bellek
+- **Sayılar:** anahtar karosu başına iş parçacığı başına 512 (S) + 512 (O) dot2, ~8 `exp2`; paylaşılan bellek
   okuması dot2 başına ≤ 0,5 kelime. İlk sürüm doğruluk içindir; sonra profil + ISA ile çift tamponlama, karo
   boyutları ve doluluk ayarlanır (%80 çıtası).
 - **Testler (önce):**
@@ -914,9 +915,10 @@ flowchart LR
     koşusuna `FA_TOLERANCE = 5e-3` içinde eşit. Dikkati yalıtmak için DP4A kapalı (`ODANA_VK_NO_INT_DOT=1`, akış
     sonrası Q8_1 yuvarlaması küçük farkları int8 adımlarına büyütüyordu: 3,5e-2) ve FP16-güvenli küçük model;
     ölçülen fark ≤ 2e-3 (Q ve P'nin FP16 yuvarlaması). Lavapipe'ta FP16 matematiği `ODANA_VK_FORCE_FP16=1` ister.
-- **Durum (ilk sürüm, RESEARCH 11.10):** doğru; `pp512` 4345, `pp512 @ d1024` 3165 t/s. Çekirdek 2,8-3,1 TFLOPS
-  (tavanın %11-12): 218 VGPR + 41 KB LDS → CU başına bir iş grubu; d0'da 128 iş grubu. Sıradaki: doluluk ve karo
-  ayarı (%80 çıtası).
+- **Durum (RESEARCH 11.10):** 32 satır + vektör K/V yüklemesiyle çekirdek d0'da 6,4, d1024'te 7,0 TFLOPS (tavanın
+  %25-27'si); `pp512` 4510, `pp512 @ d1024` 3933 t/s. Döngüde komutların ~%60'ı dot2, kalan kayıp LDS gecikme
+  beklemeleri (WGP başına 4 iş grubu). Sıradaki: K/V'yi yazmaçta önyükleme (çift tampon), LDS'yi küçültme, d0 için
+  sorgu karolarını KV boyunca bölme (%80 çıtası).
 
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 

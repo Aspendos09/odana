@@ -204,7 +204,7 @@ struct AttentionFaPC {
 };
 // attention_fa_f16: query rows per workgroup (tokens x heads of one KV head)
 // and the only head_dim it handles.
-constexpr uint32_t kFaRows = 64;
+constexpr uint32_t kFaRows = 32;
 constexpr int64_t kFaHeadDim = 128;
 
 struct AttentionSplitPC {
