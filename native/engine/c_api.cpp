@@ -8,6 +8,7 @@
 //   odana_token_text(id, out, cap)           -> bytes of the token
 //   odana_model_step(token, position)        -> greedy next token
 //   odana_model_eos()                        -> end-of-sequence id
+//   odana_model_logits(out, cap)             -> vocab size; logits of last step
 //
 // Extending: sampling options and chat templates come with the API module
 // (ARCHITECTURE 4.1); this file stays a thin wrapper.
@@ -16,11 +17,11 @@
 #include <string>
 
 #include "base/export.h"
-#include "engine/quants.h"
-#include "engine/qwen3.h"
+#include "engine/engine.h"
+#include "quants/dequant.h"
 
 namespace {
-odana::engine::Qwen3* g_model = nullptr;
+odana::engine::Engine* g_model = nullptr;
 std::string g_error;
 
 double Copy(const std::string& text, uint8_t* out, double capacity) {
@@ -32,7 +33,7 @@ double Copy(const std::string& text, uint8_t* out, double capacity) {
 
 ODANA_EXPORT(odana_model_load) int32_t odana_model_load(const char* path) {
   delete g_model;
-  g_model = new odana::engine::Qwen3();
+  g_model = new odana::engine::Engine();
   g_error = g_model->Load(path);
   return g_error.empty() ? 0 : 1;
 }
@@ -44,7 +45,7 @@ double odana_model_error(uint8_t* out, double capacity) {
 
 ODANA_EXPORT(odana_dequantize)
 void odana_dequantize(uint32_t type, const uint8_t* src, double n, float* dst) {
-  odana::engine::Dequantize(type, src, int64_t(n), dst);
+  odana::quants::Dequantize(type, src, int64_t(n), dst);
 }
 
 ODANA_EXPORT(odana_tokenize)
@@ -71,4 +72,14 @@ int32_t odana_model_step(int32_t token, int32_t position) {
 
 ODANA_EXPORT(odana_model_eos) int32_t odana_model_eos() {
   return g_model == nullptr ? -1 : g_model->tokenizer().eos();
+}
+
+/// Copies the last step's logits (vocab floats) into out when capacity allows;
+/// returns the vocabulary size.
+ODANA_EXPORT(odana_model_logits)
+double odana_model_logits(float* out, double capacity) {
+  if (g_model == nullptr) return 0;
+  const int64_t n = g_model->vocab();
+  if (double(n) <= capacity) std::memcpy(out, g_model->Logits(), size_t(n) * 4);
+  return double(n);
 }

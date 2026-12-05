@@ -20,6 +20,8 @@
 // Extending: new accessors follow the same shapes (index in, number out; text
 // through out/capacity).
 
+#include "gguf/gguf_c_api.h"
+
 #include "base/export.h"
 #include "base/heap.h"
 #include "gguf/gguf.h"
@@ -150,6 +152,9 @@ void DumpName(Writer& w, uint64_t offset, uint64_t size) {
 }
 
 }  // namespace
+
+bool IsParsed() { return Parsed(); }
+const File& ParsedFile() { return g_file; }
 }  // namespace odana::gguf
 
 using odana::gguf::g_file;

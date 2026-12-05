@@ -182,6 +182,29 @@ def build_native(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     return outputs
 
 
+WEB_DIR = REPO / "web"
+
+
+def build_web(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
+    """Builds the browser engine (ARCHITECTURE 4.4).
+
+    Returns {"wasm": odana_engine.wasm (core + web/wasm), "demo":
+    engine_demo.html (web/demo.html with engine.js and the WASM inlined)}.
+    """
+    zig = find_zig()
+    sources = sorted(CORE_DIR.rglob("*.cpp")) + sorted((WEB_DIR / "wasm").glob("*.cpp"))
+    outputs = {
+        "wasm": Path(out_dir) / "odana_engine.wasm",
+        "demo": Path(out_dir) / "engine_demo.html",
+    }
+    compile_cpp(zig, sources, outputs["wasm"], [*WASM_FLAGS, "-I", str(CORE_DIR)])
+    html = (WEB_DIR / "demo.html").read_text(encoding="utf-8")
+    outputs["demo"].write_text(
+        inline_page(html, WEB_DIR, Path(out_dir)), encoding="utf-8"
+    )
+    return outputs
+
+
 def inline_text(path: Path) -> str:
     """Returns a file's text for an inline tag, or base64 for a .wasm file.
 
@@ -230,14 +253,14 @@ def build_probe(out_dir: Path = DEFAULT_OUT) -> Path:
 def main(argv: list[str]) -> int:
     """Command line entry point; returns the process exit code."""
     parser = argparse.ArgumentParser(description="Build Od Ana outputs.")
-    parser.add_argument("target", choices=["kernels", "probe", "core", "native"])
+    parser.add_argument("target", choices=["kernels", "probe", "core", "native", "web"])
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args(argv)
     try:
         if args.target == "probe":
             print(build_probe(args.out))
             return 0
-        builders = {"core": build_core, "native": build_native}
+        builders = {"core": build_core, "native": build_native, "web": build_web}
         build = builders.get(args.target, build_kernels)
         for path in build(args.out).values():
             print(path)

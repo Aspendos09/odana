@@ -456,6 +456,55 @@ Amaç: gerçek bir modelle uçtan uca metin üretmek, hız ikinci planda. Kapsam
   dönüşü ve özel tokenler; uçtan uca "The capital of France is" → "Paris" (açgözlü). llama.cpp ile token token
   karşılaştırma ve tam ön bölme ifadesi sonraki adımdır (bölüm 8).
 
+### 4.4 İlk GPU çıkarımı: WebGL2 arka ucu (2026-12-05)
+
+Amaç: aynı `qwen3` grafiğini tarayıcıda GPU ile koşmak (bölüm 11 aşama 2'nin ilk adımı). Bölüm 4'teki kural burada
+somutlaşır: **model kodu arka ucu bilmez.**
+
+```mermaid
+flowchart LR
+    G["core/models/qwen3<br/>(grafik, libc'siz C++)"] --> B{{"Backend arayüzü<br/>Matvec · Row · F32"}}
+    B --> CPU["native/engine: CpuBackend<br/>(mmap + core/quants satır açma)"]
+    B --> JSB["web/wasm: JsBackend<br/>(WASM içe aktarmaları)"]
+    JSB --> GL["web/engine.js: WebGL2<br/>Q4_K / Q6_K dokuları"]
+```
+
+- **`core/backend/backend.h`:** `Matvec(ağırlık, x, y)` (y = W·x, float32), `Row(ağırlık, satır, out)` (gömme satırı),
+  `F32(ağırlık)` (norm ağırlıkları, CPU'da). Ağırlık = GGUF tensör sırası + tür + boyutlar.
+- **`core/models/qwen3`:** bölüm 4.3'teki grafik, `std` ve libm olmadan (`core/base/math.h`: kendi `Exp`, `Sin`,
+  `Cos`, `Log`; `constexpr`, `static_assert` testli). Yerel ve WASM derlemesi aynı matematiği kullanır.
+- **`core/quants`:** satır açma (F32, F16, Q8_0, Q4_K, Q6_K) çekirdeğe taşınır; yerelde CpuBackend, tarayıcıda gömme
+  satırı için kullanılır.
+- **Tarayıcı (`web/`):** JS, GGUF başlığını `File.slice` ile artımlı okuyup WASM'a verir (`core/gguf`). Her Q4_K/Q6_K
+  tensörü okunur, bölüm 5.2'deki düzene yeniden paketlenir ve dokuya yüklenir. Ağırlıklar WASM belleğine girmez;
+  yalnız F32 normlar ve istenen gömme satırı girer. Matvec: x `RGBA32F` dokuya, satır başına bir parça, sonuç
+  `readPixels` ile geri. İlk sürüm her matvec'te geri okur (doğruluk önce; katmanı GPU'da tutmak sonraki hız adımı).
+  Bayt adresleri kaydırma ve maskeyle (doku genişliği 4096).
+- **Test (GPU'suz):** gguf-py ile yazılan küçük bir rastgele `qwen3` dosyası (gizli boyut 256, 2 katman, Q4_K/Q6_K)
+  yerel CpuBackend'de ve Chromium'da WebGL2 (SwiftShader) ile koşulur. Logitler `≤ 1e-3 · max|logit|` içinde ve
+  açgözlü tokenler aynı olmalı. Gerçek GPU'da Qwen3-1.7B koşusunu sahibi `dist/engine_demo.html` ile başlatır.
+- Sınırlar: tokenizer tarayıcıda yok (sayfa yerel `odana` ile aynı token kimliklerini alır ya da metin yerine kimlik
+  girilir); Qwen3.5/DeltaNet yok; WebGPU yolu yok.
+- **Durum (2026-12-05):** `tests/test_gpu_inference.py` yeşil. Küçük modelde WebGL2 (SwiftShader) logitleri yerel CPU ile
+  tolerans içinde, açgözlü tokenler aynı. Gölgelendiriciye sokulan bir hatayı yakaladı.
+- **Gerçek GPU'da (2026-12-05):** Qwen3-1.7B Q4_K_M, AMD RX 6700 XT (WSLg, Mesa d3d12, ANGLE GL), "The capital of
+  France is" → " Paris"; yerel CPU motoruyla aynı token. Yükleme 1 GB için ~7 s, token başına ~310 ms (~3 tok/s;
+  her matvec'te `readPixels` geri okuması yüzünden yavaş, beklenen). Bu koşu iki hatayı ortaya çıkardı: başlık
+  okuması her öğe için yeniden okuyordu (artık ikiye katlanan okuma; `test_large_header_is_read_in_few_requests`)
+  ve yükleme ilerlemesi yoktu (`onProgress`; `test_load_reports_weight_progress`).
+
+**Mimari modele özgü mü? (sahibinin sorusu, 2026-12-05)** Hayır, ama iki zayıf nokta var:
+- Modele özgü olan yalnız `core/models/qwen3` (bölüm 4: her mimari kendi grafik dosyası). `gguf`, `quants`, `backend`,
+  WebGL2 arka ucu ve `engine.js` model bilmez. Arka uç yalnız `Matvec`/`Row`/`F32` görür.
+- **Zayıf nokta 1: ortak katman parçaları grafiğin içinde.** RMSNorm, NEOX RoPE, GQA dikkati ve SwiGLU şimdilik
+  `qwen3.cpp`'de. İkinci mimari (Qwen3.5'in gated attention katmanı aynı parçaları kullanır) gelmeden önce bunlar
+  `core/layers/` altına ayrı, testli fonksiyonlar olarak çıkarılır; grafik dosyaları yalnız sırayı tarif eder.
+- **Zayıf nokta 2: hiperparametreler doğrudan `qwen3.*` anahtarlarından okunuyor.** Bölüm 4.1'deki bildirimsel
+  `config` tanımlayıcısı (anahtar → alan tablosu, `override-kv`) henüz yazılmadı. Qwen3.5'ten önce yazılır ve
+  `Qwen3::Init` onu kullanır.
+- Demo sayfasındaki `<|im_end|>` kimliği ve yerel araçtaki ChatML sarmalayıcısı modele özgü; bunlar `chat` modülüne
+  (bölüm 4) taşınacak.
+
 ## 5. Arka uçlar
 
 ### 5.1 CPU (tarayıcıda çok çalışanlı)
@@ -662,8 +711,9 @@ boyutlar. `sections=webgl2,webgpu` yalnız o bölümleri koşar (ortam her zaman
 
 GPU çekirdekleri ilk sürümdür (satır başına bir parça/iş parçacığı, döşeme yok); sayılar bir **alt sınırdır**.
 
-**Sahibi ölçmeden önce düzeltilecekler (P0, 2026-12-05 incelemesi).** Bunlar düzeltilmeden çıkan sayılarla karar
-verilmez; her biri önce testle (aynı sonuç), sonra ölçümle yapılır:
+**Sahibi ölçmeden önce düzeltilecekler (P0, 2026-12-05 incelemesi) — dördü de yapıldı (2026-12-05):** mevcut testler
+(çekirdek 34, ölçüm sayfası 18) yeşil kaldı; senkron benzetimi ayrıca `reduce_ms` (ana iş parçacığında toplama süresi)
+raporlar. Yeni hız sayıları sahibinin ölçümüyle gelir.
 1. `webgpu.js`: bir iş grubu bir satırın bloklarını paylaşır ve paylaşılan bellekte indirger (bitişik iş parçacıkları
    bitişik bloklar okur); satır başına tek iş parçacığı birleşmemiş okuma yapıyor ve GB/s'yi birkaç kat düşük
    gösterebilir.

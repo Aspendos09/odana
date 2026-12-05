@@ -1,14 +1,12 @@
-// Row dequantization (see quants.h). Formulas follow llama.cpp
+// Row dequantization (see dequant.h). Formulas follow llama.cpp
 // ggml-quants.c dequantize_row_q8_0 / _q4_K / _q6_K line by line.
 
-#include "engine/quants.h"
+#include "quants/dequant.h"
 
-#include <bit>
-#include <cstring>
-
+#include "base/bytes.h"
 #include "gguf/ggml_types.h"
 
-namespace odana::engine {
+namespace odana::quants {
 namespace {
 
 using gguf::GgmlType;
@@ -94,13 +92,14 @@ float HalfToFloat(uint16_t half) {
   } else {
     bits = sign;
   }
-  return std::bit_cast<float>(bits);
+  return BitCast<float>(bits);
 }
 
 bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
   switch (GgmlType(type)) {
     case GgmlType::kF32:
-      std::memcpy(dst, src, size_t(n) * 4);
+      for (int64_t i = 0; i < n; ++i)
+        dst[i] = BitCast<float>(LoadLe<uint32_t>(src + 4 * i));
       return true;
     case GgmlType::kF16:
       for (int64_t i = 0; i < n; ++i)
@@ -129,4 +128,4 @@ int64_t RowBytes(uint32_t type, int64_t n) {
   return n / traits->block_size * traits->type_size;
 }
 
-}  // namespace odana::engine
+}  // namespace odana::quants

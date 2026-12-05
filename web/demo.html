@@ -1,0 +1,90 @@
+<!doctype html>
+<!--
+  Od Ana GPU demo (source). tools/build.py web inlines engine.js and the WASM
+  into dist/engine_demo.html, which opens from file:// with nothing installed.
+  Pick a qwen3 GGUF file, give prompt token ids (from `odana MODEL "text" --ids`),
+  and the page generates greedily on WebGL2, printing text and tokens/s.
+  Extending: a tokenizer in the browser replaces the token id box.
+-->
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Od Ana GPU demo</title>
+<style>
+  :root { --bg: #fbfaf7; --fg: #1d1c1a; --muted: #6b6760; --accent: #b4441f; color-scheme: light; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161514; --fg: #ece9e3; --muted: #a19c93; --accent: #ef7a4b; color-scheme: dark; }
+  }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 48rem; margin: 0 auto; padding: 1.5rem 1rem; }
+  h1 { color: var(--accent); font-size: 1.5rem; }
+  textarea, input { width: 100%; box-sizing: border-box; font: inherit; }
+  pre { white-space: pre-wrap; border: 1px solid var(--muted); padding: 0.75rem; min-height: 4rem; }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Od Ana: WebGL2 ile çıkarım</h1>
+  <p class="muted">Model dosyası tarayıcıda okunur, hiçbir yere gönderilmez. Şimdilik yalnız <code>qwen3</code>
+    mimarisi (ör. Qwen3-1.7B Q4_K_M) ve token kimlikleriyle giriş.</p>
+  <p><label>GGUF dosyası <input id="file" type="file" accept=".gguf"></label></p>
+  <p><label>Prompt token kimlikleri (virgülle) <textarea id="ids" rows="3"></textarea></label></p>
+  <p><label>Üretilecek token sayısı <input id="count" type="number" value="32" min="1"></label></p>
+  <p><button id="run" type="button">Yükle ve üret</button></p>
+  <p id="status" class="muted"></p>
+  <pre id="output"></pre>
+</main>
+<script type="application/wasm" id="wasm-engine" src="odana_engine.wasm"></script>
+<script src="engine.js"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const status = (text) => ($('status').textContent = text);
+  const wasm = Uint8Array.from(atob($('wasm-engine').textContent.trim()), (c) => c.charCodeAt(0));
+  const IM_END = 151645;  // <|im_end|> in Qwen vocabularies
+  $('run').addEventListener('click', async () => {
+    try {
+      const file = $('file').files[0];
+      if (!file) return status('Önce bir GGUF dosyası seçin.');
+      const ids = $('ids').value.split(/[\s,]+/).filter(Boolean).map(Number);
+      if (!ids.length) return status('Prompt token kimliklerini girin.');
+      status('Model GPU belleğine yükleniyor…');
+      const source = {size: file.size,
+                      read: async (a, b) => new Uint8Array(await file.slice(a, b).arrayBuffer())};
+      let started = performance.now();
+      const MIB = 1024 * 1024;
+      const onProgress = ({done, total, tensor}) => status(
+          `Yükleniyor: ${(done / MIB).toFixed(0)} / ${(total / MIB).toFixed(0)} MiB ` +
+          `(%${(100 * done / total).toFixed(0)}) · ${tensor}`);
+      const engine = await OdanaEngine.load({wasm, source, maxContext: 1024, onProgress});
+      status(`Yüklendi (${((performance.now() - started) / 1000).toFixed(1)} s). GPU: ${engine.renderer}. Prompt işleniyor…`);
+      let next = 0, position = 0;
+      started = performance.now();
+      for (const id of ids) {
+        next = engine.step(id, position++);
+        status(`Prompt işleniyor: ${position} / ${ids.length} token`);
+        await new Promise((r) => setTimeout(r));  // let the page repaint
+      }
+      const promptSpeed = ids.length / ((performance.now() - started) / 1000);
+      $('output').textContent = '';
+      started = performance.now();
+      const count = Number($('count').value);
+      let made = 0;
+      while (made < count && next !== IM_END && next >= 0) {
+        $('output').textContent += engine.tokenText(next);
+        next = engine.step(next, position++);
+        ++made;
+        await new Promise((r) => setTimeout(r));  // let the page repaint
+      }
+      const genSpeed = made / ((performance.now() - started) / 1000);
+      status(`GPU: ${engine.renderer} · prompt ${promptSpeed.toFixed(2)} tok/s · üretim ${genSpeed.toFixed(2)} tok/s`);
+    } catch (error) {
+      status(`Hata: ${error.message}`);
+    }
+  });
+})();
+</script>
+</body>
+</html>
