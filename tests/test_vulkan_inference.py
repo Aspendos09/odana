@@ -489,3 +489,65 @@ def test_vulkan_flash_attention_matches_serial_kernel(
     assert "attention_fa_f16" in kernels, kernels
     scale = float(np.max(np.abs(want)))
     assert float(np.max(np.abs(got - want))) <= FA_TOLERANCE * scale
+
+
+# Long-context decode (ARCHITECTURE 5.3.5): a 300-token prompt spans several
+# key slices whose edges are not multiples of 32, then decode steps.
+DEC_PROMPT_LENGTH = 300
+DEC_STEPS = 5
+
+
+def _run_decode_steps(lib) -> list[np.ndarray]:
+    """Forwards DEC_PROMPT_LENGTH tokens, then steps DEC_STEPS fixed tokens;
+    returns each step's logits."""
+    prompt = [(i * 37 + 11) % tiny_qwen3.VOCAB for i in range(DEC_PROMPT_LENGTH)]
+    ids = (ctypes.c_int32 * len(prompt))(*prompt)
+    assert lib.odana_model_forward(ids, len(prompt), 0) >= 0
+    steps = []
+    for step in range(DEC_STEPS):
+        assert (
+            lib.odana_model_step(
+                (step * 53 + 7) % tiny_qwen3.VOCAB, DEC_PROMPT_LENGTH + step
+            )
+            >= 0
+        )
+        logits = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+        assert lib.odana_model_logits(logits.ctypes.data, logits.size) == logits.size
+        steps.append(logits)
+    return steps
+
+
+def test_vulkan_long_decode_matches_serial_kernel(
+    vk_build, fp16_model_path, monkeypatch
+):
+    """--fast on Lavapipe: decode attention runs as attention_dec_f16 and each
+    step's logits equal the serial split kernel's (ODANA_VK_ATTN=serial) within
+    FA_TOLERANCE; DP4A off and the FP16-safe model isolate the attention."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
+    monkeypatch.setenv("ODANA_VK_NO_INT_DOT", "1")
+    lib = _load_lib(vk_build["lib"])
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_profile_report.restype = ctypes.c_double
+
+    monkeypatch.setenv("ODANA_VK_ATTN", "serial")
+    assert lib.odana_model_load_vulkan(str(fp16_model_path).encode()) == 0, _error_text(
+        lib
+    )
+    want = _run_decode_steps(lib)
+
+    monkeypatch.delenv("ODANA_VK_ATTN")
+    assert lib.odana_model_load_vulkan(str(fp16_model_path).encode()) == 0, _error_text(
+        lib
+    )
+    lib.odana_profile_enable(1)
+    got = _run_decode_steps(lib)
+
+    kernels = {row["kernel"] for row in _profile_rows(lib)}
+    assert "attention_dec_f16" in kernels, kernels
+    for step, (g, w) in enumerate(zip(got, want)):
+        scale = float(np.max(np.abs(w)))
+        error = float(np.max(np.abs(g - w)))
+        assert error <= FA_TOLERANCE * scale, f"step {step}: {error} vs {scale}"

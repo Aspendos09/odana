@@ -361,6 +361,11 @@ class VkBackend final : public backend::Backend {
   /// (ARCHITECTURE 5.3.4): FP16 math, n > 1, head_dim 128, 64 % group == 0,
   /// and ODANA_VK_ATTN is not "serial".
   bool UseFlashAttention(const backend::AttentionShape& shape, int64_t n) const;
+  /// True when one-token --fast decode attention runs as attention_dec_f16
+  /// (ARCHITECTURE 5.3.5): FP16 math, n == 1, head_dim 128, group <= 4,
+  /// and ODANA_VK_ATTN is not "serial".
+  bool UseDecodeAttention(const backend::AttentionShape& shape,
+                          int64_t n) const;
   /// Records attention_fa_f16 over bufs = {Q, K, V, out} (one workgroup per
   /// KV head and 64 / group query tokens) and a barrier.
   void DispatchFlashAttention(std::span<const VkBuffer> bufs,
@@ -441,7 +446,8 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_attention_{};
   VkPipelineObj p_attention_split_{};
   VkPipelineObj p_attention_f16_{};
-  VkPipelineObj p_attention_fa_f16_{};  // FlashAttention prompt (5.3.4)
+  VkPipelineObj p_attention_fa_f16_{};   // FlashAttention prompt (5.3.4)
+  VkPipelineObj p_attention_dec_f16_{};  // split-KV decode (5.3.5)
   VkPipelineObj p_attention_split_f16_{};
   VkPipelineObj p_attention_reduce_{};
   VkPipelineObj p_argmax_{};

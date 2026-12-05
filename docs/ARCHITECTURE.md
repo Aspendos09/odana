@@ -920,6 +920,34 @@ flowchart LR
   beklemeleri (WGP başına 4 iş grubu). Sıradaki: K/V'yi yazmaçta önyükleme (çift tampon), LDS'yi küçültme, d0 için
   sorgu karolarını KV boyunca bölme (%80 çıtası).
 
+### 5.3.5 Uzun bağlamda decode dikkati: `attention_dec_f16` (2026-12-05)
+
+**Ölçüm (RESEARCH 11.11):** `tg128 @ d16384` 74 t/s, llama.cpp 107 (−%31); dikkat adım süresinin %69'u, 205 GB/s
+(okuma tavanının %54'ü). Token başına okunan: KV `28 × 2 × konum × 2 KB` + ağırlıklar 1,03 GB → d16384'te ~2,9 GB,
+tavan ~131 t/s, %80 çıtası ~105 t/s. Eski çekirdek (`attention_split_f16`) her **sorgu** kafası için bir dalga açıyor
+(GQA'da aynı K/V'yi `group` kez okuyor), anahtarları tek tek dolaşıyor ve her anahtarda alt grup indirgemesi yapıyor.
+
+**Yeni çekirdek (yalnız `--fast`, FP16, `n = 1`, `head_dim = 128`, `group ≤ 4`):**
+- **İş grubu:** 128 iş parçacığı, bir KV kafası × bir anahtar dilimi (bölme `s`). KV kafasının `group` sorgu kafası
+  birlikte işlenir: K ve V her konum için **bir kez** okunur.
+- **Geçiş 1 (skorlar):** dört şerit bir anahtar (şerit başına 32 boyut = 4 × `uvec4`), yinelemede 32 anahtar. Q
+  (`scale · log2 e` katlı, FP16) yazmaçta: `group × 16` kelime. Kısmi `v_dot2_f32_f16` toplamları 4 şeritlik küme
+  indirgemesiyle tamamlanır; skorlar LDS'ye (`group × dilim` float).
+- **Softmax:** dilim üzerinde kafa başına max ve toplam (iş grubu indirgemesi); `p = exp2(s − m)` LDS'ye.
+- **Geçiş 2 (P·V):** 16 şerit bir V satırını okur (şerit başına `uvec4` = 8 boyut, satır başına birleşik 256 B), turda 8
+  satır, iki tur önden yüklenir; 8 satır yuvasının toplamı LDS'de (artık boş olan skor tamponunda) birleşir. Geçiş 1
+  de iki anahtar turunu önden yükler. İlk sürüm (şerit başına 4 bayt, önden yüklemesiz) eski çekirdekten yavaştı
+  (192 GB/s): bant genişliği sınırlı çekirdekte uçuştaki bellek isteği sayısı belirleyici.
+- **Çıktı:** eski biçimde kısmi sonuç `(Σp·v, m, l)` bölme başına; `attention_reduce` değişmeden birleştirir.
+- **Bölme sayısı:** GPU'yu doldurmak için `kv_heads × bölme ≈ 320` iş grubu, dilim ≥ 64 anahtar, dilim ≤ 1024 (LDS):
+  `bölme = max(⌈konum / 1024⌉, min(⌈konum / 64⌉, ⌈320 / kv_heads⌉))`.
+- **Durum (RESEARCH 11.11):** d16384'te 347 GB/s (okuma tavanının **%91**'i), d8192'de 335 (%88), d1024'te 216 (%57:
+  kısa dilimler). `tg128 @ d16384` 74 → 100, `@ d8192` 111 → 137 t/s (llama.cpp 107 / 140). Kalan açık dikkat dışında:
+  matvec'ler ve küçük çekirdekler (decode adımının ~%44'ü).
+- **Test (önce):** `test_vulkan_long_decode_matches_serial_kernel` — Lavapipe `--fast` (FP16 zorlanmış, DP4A kapalı,
+  FP16-güvenli model): 300 token prompt + 5 decode adımı (birden çok dilim, 32'nin katı olmayan dilim sınırları);
+  profil `attention_dec_f16` içerir; her adımın logitleri `ODANA_VK_ATTN=serial` koşusuna `FA_TOLERANCE` içinde eşit.
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.

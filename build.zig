@@ -130,6 +130,7 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/mul_mm_q6k.comp", .header = "spv_mul_mm_q6k.h", .symbol = "kSpvMulMmQ6k" },
     .{ .file = "native/vulkan/shaders/mul_mm_q6k_f16.comp", .header = "spv_mul_mm_q6k_f16.h", .symbol = "kSpvMulMmQ6kF16" },
     .{ .file = "native/vulkan/shaders/attention_fa_f16.comp", .header = "spv_attention_fa_f16.h", .symbol = "kSpvAttentionFaF16" },
+    .{ .file = "native/vulkan/shaders/attention_dec_f16.comp", .header = "spv_attention_dec_f16.h", .symbol = "kSpvAttentionDecF16" },
     .{ .file = "native/vulkan/shaders/silu_mul.comp", .header = "spv_silu_mul.h", .symbol = "kSpvSiluMul" },
     .{ .file = "native/vulkan/shaders/gate_up_q4k.comp", .header = "spv_gate_up_q4k.h", .symbol = "kSpvGateUpQ4k" },
     .{ .file = "native/vulkan/shaders/gate_up_q4k_dp4a.comp", .header = "spv_gate_up_q4k_dp4a.h", .symbol = "kSpvGateUpQ4kDp4a" },

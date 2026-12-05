@@ -206,6 +206,34 @@ struct AttentionFaPC {
 // and the only head_dim it handles.
 constexpr uint32_t kFaRows = 32;
 constexpr int64_t kFaHeadDim = 128;
+// attention_dec_f16 (ARCHITECTURE 5.3.5): enough workgroups to fill the GPU
+// (RX 6700 XT: 40 CUs x 8), slices of at least kDecMinSlice keys and at most
+// kDecMaxSlice (its LDS score buffer); at most kDecMaxGroup query heads per KV
+// head (its Q registers).
+constexpr uint32_t kDecTargetWorkgroups = 320;
+constexpr int64_t kDecMinSlice = 64;
+constexpr int64_t kDecMaxSlice = 1024;
+constexpr int64_t kDecMaxGroup = 4;
+
+// attention_dec_f16.comp push constants.
+struct AttentionDecPC {
+  uint32_t heads;
+  uint32_t group;
+  uint32_t kv_cols;
+  uint32_t first_pos;
+  uint32_t num_splits;
+  float scale;
+};
+
+// Key slices for attention_dec_f16 over total_kv positions:
+// max(ceil(total / max slice), min(ceil(total / min slice), target /
+// kv_heads)).
+uint32_t DecodeSplits(int64_t total_kv, int64_t kv_heads) {
+  const int64_t by_lds = (total_kv + kDecMaxSlice - 1) / kDecMaxSlice;
+  const int64_t by_min = (total_kv + kDecMinSlice - 1) / kDecMinSlice;
+  const int64_t by_gpu = (kDecTargetWorkgroups + kv_heads - 1) / kv_heads;
+  return uint32_t(std::max(by_lds, std::min(by_min, by_gpu)));
+}
 
 struct AttentionSplitPC {
   uint32_t heads;
@@ -342,6 +370,7 @@ VkBackend::~VkBackend() {
     p_attention_split_.Reset();
     p_attention_f16_.Reset();
     p_attention_fa_f16_.Reset();
+    p_attention_dec_f16_.Reset();
     p_attention_split_f16_.Reset();
     p_attention_reduce_.Reset();
     p_argmax_.Reset();
@@ -1089,13 +1118,15 @@ bool VkBackend::CreatePipelines() {
     }
   }
   if (has_fp16_) {
-    const std::array<Spec, 3> f16_specs = {{
+    const std::array<Spec, 4> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
          sizeof(MulMmPC)},
         {"attention_fa_f16", &p_attention_fa_f16_, kSpvAttentionFaF16, 4,
          sizeof(AttentionFaPC), kMmqSubgroupSize},
+        {"attention_dec_f16", &p_attention_dec_f16_, kSpvAttentionDecF16, 4,
+         sizeof(AttentionDecPC), kMmqSubgroupSize},
     }};
     for (const Spec& s : f16_specs) {
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
@@ -1930,11 +1961,13 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
   const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
   const uint32_t head_wgs = uint32_t(shape.heads);
   const int64_t total_kv = int64_t(first_position) + n;
+  const bool dec = UseDecodeAttention(shape, n);
   const uint32_t splits =
-      (n == 1 && total_kv >= 24)
+      dec ? DecodeSplits(total_kv, shape.kv_heads)
+      : (n == 1 && total_kv >= 24)
           ? std::min<uint32_t>(32u, uint32_t((total_kv + 11) / 12))
           : 1u;
-  if (splits > 1u) {
+  if (splits > 1u || dec) {
     const uint32_t head4 = uint32_t(shape.head_dim / 4);
     const VkDeviceSize scratch_bytes =
         VkDeviceSize(n * shape.heads) * splits * (head4 + 1u) * 16u;
@@ -1944,7 +1977,8 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
         tensors_[q.id].buf.handle(), tensors_[keys.id].buf.handle(),
         tensors_[values.id].buf.handle(), attn_scratch_.handle()};
     const VkPipelineObj& p_split =
-        fast_math_ ? p_attention_split_f16_ : p_attention_split_;
+        dec ? p_attention_dec_f16_
+            : (fast_math_ ? p_attention_split_f16_ : p_attention_split_);
     const VkDescriptorSet split_set = BindBuffers(p_split, split_bufs);
     g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                            p_split.handle());
@@ -1958,12 +1992,28 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                                uint32_t(first_position),
                                splits,
                                shape.scale};
-    g_vk.vkCmdPushConstants(cmd_, p_split.layout(), VK_SHADER_STAGE_COMPUTE_BIT,
-                            0, sizeof(spc), &spc);
-    StampBegin(
-        AttentionStamp(fast_math_ ? "attention_split_f16" : "attention_split",
-                       shape, n, first_position, keys.cols, fast_math_));
-    g_vk.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), splits);
+    const AttentionDecPC dpc{
+        uint32_t(shape.heads),    group,  uint32_t(keys.cols),
+        uint32_t(first_position), splits, shape.scale};
+    if (dec) {
+      g_vk.vkCmdPushConstants(cmd_, p_split.layout(),
+                              VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc),
+                              &dpc);
+    } else {
+      g_vk.vkCmdPushConstants(cmd_, p_split.layout(),
+                              VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc),
+                              &spc);
+    }
+    StampBegin(AttentionStamp(
+        dec ? "attention_dec_f16"
+            : (fast_math_ ? "attention_split_f16" : "attention_split"),
+        shape, n, first_position, keys.cols, fast_math_));
+    if (dec) {
+      // One workgroup per KV head and key slice.
+      g_vk.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads), splits, 1);
+    } else {
+      g_vk.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), splits);
+    }
     StampEnd();
     Barrier();
 
@@ -2023,6 +2073,15 @@ bool VkBackend::UseFlashAttention(const backend::AttentionShape& shape,
   const int64_t group = shape.heads / shape.kv_heads;
   return fast_math_ && has_fp16_ && n > 1 && shape.head_dim == kFaHeadDim &&
          group > 0 && kFaRows % uint32_t(group) == 0;
+}
+
+bool VkBackend::UseDecodeAttention(const backend::AttentionShape& shape,
+                                   int64_t n) const {
+  const char* env = std::getenv("ODANA_VK_ATTN");
+  if (env && std::strcmp(env, "serial") == 0) return false;
+  const int64_t group = shape.heads / shape.kv_heads;
+  return fast_math_ && has_fp16_ && n == 1 && shape.head_dim == kFaHeadDim &&
+         group > 0 && group <= kDecMaxGroup;
 }
 
 void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,

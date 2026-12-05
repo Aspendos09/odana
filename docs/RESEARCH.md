@@ -458,3 +458,26 @@ Her şey %80 çıtasının çok altında. Sıradaki: prompt dikkati (`v_dot2_f32
   +%27 (3933 / 3107).
 - Not: yineleme betiğinde PowerShell 5.1 `wsl` argümanındaki çift tırnakları bozup Windows derlemesini sessizce
   atlatmıştı; ölçümler exe zaman damgası kontrolüyle tekrarlandı.
+
+### 11.11 Uzun bağlam ölçümü ve decode dikkati (2026-12-05)
+
+Aynı oturumda RX 6700 XT, Qwen3-1.7B Q4_K_M; biz `--fast`, llama.cpp `-fa 0/1` (her testte en iyisi), r = 3-5. [D]
+
+| Test | Biz (önce) | Biz (`attention_dec_f16`) | llama.cpp en iyi |
+|---|---:|---:|---:|
+| `pp512 @ d8192` | 2075 | 2077 | 1630 (`-fa 0`) |
+| `pp512 @ d16384` | 1344 | 1346 | 818 (`-fa 0`) |
+| `tg128 @ d1024` | 200 | 205 | 218 (`-fa 1`, 11.3) |
+| `tg128 @ d8192` | 111 | **137** | 140 (`-fa 1`) |
+| `tg128 @ d16384` | 74 | **100** | 107 (`-fa 1`) |
+
+- Uzun bağlamda prompt'ta öndeyiz (+%27 / +%64; llama.cpp `-fa 1` uzun bağlamda prompt'ta çöküyor: 131 / 67 t/s),
+  decode'da geride kalıyorduk. Eski decode dikkati 205 GB/s'deydi (tavanın %54'ü): sorgu kafası başına dalga (GQA'da
+  K/V iki kez), anahtar başına seri indirgeme.
+- `attention_dec_f16` (ARCHITECTURE 5.3.5): KV kafası başına iş grubu, dört şerit/anahtar, iki tur önden yükleme,
+  P·V'de `uvec4` satır okuma. İlk sürümü (şerit başına 4 bayt, önden yüklemesiz) 192 GB/s ile eskisinden yavaştı;
+  önden yüklemeyle **347 GB/s (%91)**. Prompt dikkati gibi FP16 `v_dot2` kullanır.
+- `attention_reduce`'u bağımsız yüklemeli iki geçişe çevirmek ölçülebilir kazanç vermedi (390 µs/adım, değişmedi; küçük
+  çekirdeğin profil süresi bir önceki çekirdeğin kuyruğunu içeriyor olabilir); geri alındı.
+- d16384 decode adımı 9,7 ms: dikkat %56, kalan ~4,2 ms ağırlık matvec'leri (271-366 GB/s) ve küçük çekirdekler;
+  ağırlıklar tavanda 2,7 ms sürerdi. Kalan açık oradadır (d0'da da `tg128` 230 vs 236).
