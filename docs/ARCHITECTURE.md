@@ -865,6 +865,59 @@ kaynağı doyurur; süre profil altyapısının zaman damgalarıyla ölçülür 
 - **Kullanım:** her çekirdek profili bu tavanların yüzdesiyle okunur (GEMM → `roof_int8`, decode → `roof_read`,
   FP16 dikkat → `roof_mix`).
 
+### 5.3.4 Uzun bağlam ve `--fast` prompt dikkati: FlashAttention (`attention_fa_f16`) (2026-12-05)
+
+**Durum:** `kMaxContext = 2048` (kodlama ajanı için yetersiz). Prompt dikkati (`attention_f16`) her (kafa, token) için
+bir dalga açıp anahtarları tek tek dolaşıyor, her anahtarda bir alt grup indirgemesi yapıyor: `v_dot2_f32_f16`
+tavanının (25,6 TFLOPS, RESEARCH 11.9) %6'sı. Hedef: tavanın en az %80'i (~20 TFLOPS).
+
+**Uzun bağlam:**
+- Bağlam üst sınırı arka uca göre: CPU 4096 (FP32 KV, gerçek modelde ~0,9 GB), Vulkan `--fast` 32768 (FP16 KV:
+  28 katman × 2 × 32768 × 1024 × 2 B ≈ 3,8 GB), Vulkan `exact` 16384 (FP32 KV, aynı bellek). Hepsi modelin
+  `context_length`'i ile sınırlanır; `ODANA_MAX_CONTEXT` daha küçük (veya cihaz kaldırıyorsa büyük) değer verir.
+- `odana_vk --bench` için `--depth N` (varsayılan 1024): `pp512 @ dN`, `tg128 @ dN`.
+- Decode dikkati (`attention_split*`) uzun bağlamda bant genişliği sınırlıdır (32k'da adım başına ~3,8 GB KV
+  okuması); bölme sayısı şimdilik 32'de sınırlı, ayrı adımda ele alınır (%80 okuma tavanı hedefi).
+
+**FlashAttention-2 (yalnız `--fast`, FP16 KV, `head_dim = 128`; diğer durumlar eski çekirdeğe gider):**
+
+```mermaid
+flowchart LR
+    Q["Q karosu: R = 64 satır<br/>(Bq token × grup kafası)<br/>FP16, ölçek·log2e katlı, LDS"] --> S
+    K["K karosu: 32 anahtar<br/>LDS"] --> S["S = Q·Kᵀ<br/>v_dot2_f32_f16<br/>iş parçacığı 4×4"]
+    S --> M["çevrimiçi softmax<br/>satır max/toplam: 8 şeritlik küme"]
+    M --> P["P (FP16, anahtar çiftleri)<br/>LDS"]
+    V["Vᵀ karosu: boyut × anahtar çifti<br/>LDS"] --> O
+    P --> O["O = α·O + P·V<br/>v_dot2_f32_f16<br/>iş parçacığı 4 satır × 16 boyut, FP32"]
+```
+
+- **İş grubu:** 128 iş parçacığı (wave32 istenir), bir KV kafası ve `Bq = 64 / group` sorgu token'ı: GQA'da aynı KV
+  kafasını paylaşan `group` sorgu kafası aynı K/V karosunu kullanır (`R = 64` satır; satır `r` → token `r / group`,
+  kafa `kvh·group + r % group`). Anahtar karosu `Bk = 32`. Nedensel maske: anahtar konumu > sorgu konumu → p = 0;
+  karonun son sorgusundan sonraki anahtar karoları hiç işlenmez.
+- **Paylaşılan bellek:** Q 64 × 64 kelime (16 KB, çekirdek boyunca), K 32 × 64 (8 KB), Vᵀ 128 × 16 (8 KB, anahtar
+  çiftleri yan yana: P·V'de `v_dot2` iki anahtarı birden toplar), P 64 × 16 (4 KB). Toplam 36 KB.
+- **S:** iş parçacığı `tid / 8` → 4 satır, `tid % 8` → 4 anahtar; 64 boyut çifti üzerinde 16 skor ×
+  `v_dot2_f32_f16` (FP32 toplam). Q önceden `scale · log2(e)` ile çarpılır, softmax `exp2` kullanır.
+- **Softmax:** satır max ve toplamı satırı paylaşan 8 ardışık şerit arasında `subgroupClustered{Max,Add}(·, 8)`;
+  `m`, `l` ve `α = exp2(m_eski − m_yeni)` her iş parçacığında kendi 4 satırı için tutulur.
+- **O:** aynı 4 satır × 16 boyut (`tid % 8` → boyut grubu) = 64 FP32 biriktirici; her anahtar karosunda `O *= α`, sonra
+  16 anahtar çifti üzerinde `v_dot2_f32_f16`. Sonunda `O / l` FP32 olarak yazılır.
+- **Sayılar:** anahtar karosu başına iş parçacığı başına 1024 (S) + 1024 (O) dot2, ~16 `exp2`; paylaşılan bellek
+  okuması dot2 başına ≤ 0,5 kelime. İlk sürüm doğruluk içindir; sonra profil + ISA ile çift tamponlama, karo
+  boyutları ve doluluk ayarlanır (%80 çıtası).
+- **Testler (önce):**
+  - `test_vulkan_long_context_matches_cpu` — `exact`, küçük model, 3000 konum (eski 2048 sınırının üstü): prompt
+    parçalar hâlinde + 8 decode adımı; logitler CPU'ya `1e-3` içinde (hassasiyet kuralı), açgözlü tokenlar aynı.
+  - `test_vulkan_flash_attention_matches_serial_kernel` — Lavapipe `--fast`, 70 token sonra 150 token (karo kenarları,
+    `first_position > 0`, GQA grup 2): profil `attention_fa_f16` içerir; logitler `ODANA_VK_ATTN=serial` (eski çekirdek)
+    koşusuna `FA_TOLERANCE = 5e-3` içinde eşit. Dikkati yalıtmak için DP4A kapalı (`ODANA_VK_NO_INT_DOT=1`, akış
+    sonrası Q8_1 yuvarlaması küçük farkları int8 adımlarına büyütüyordu: 3,5e-2) ve FP16-güvenli küçük model;
+    ölçülen fark ≤ 2e-3 (Q ve P'nin FP16 yuvarlaması). Lavapipe'ta FP16 matematiği `ODANA_VK_FORCE_FP16=1` ister.
+- **Durum (ilk sürüm, RESEARCH 11.10):** doğru; `pp512` 4345, `pp512 @ d1024` 3165 t/s. Çekirdek 2,8-3,1 TFLOPS
+  (tavanın %11-12): 218 VGPR + 41 KB LDS → CU başına bir iş grubu; d0'da 128 iş grubu. Sıradaki: doluluk ve karo
+  ayarı (%80 çıtası).
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.

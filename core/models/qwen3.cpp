@@ -108,7 +108,11 @@ InitStatus Qwen3::Init(const gguf::File& file, backend::Backend& backend,
                        Allocator& allocator, int32_t max_context,
                        int32_t max_batch) {
   backend_ = &backend;
-  max_context_ = max_context;
+  // The KV cache never needs more positions than the model was trained for.
+  const int64_t trained_context = int64_t(Number(file, "context_length"_str));
+  max_context_ = trained_context > 0 && trained_context < int64_t(max_context)
+                     ? int32_t(trained_context)
+                     : max_context;
   max_batch_ = max_batch;
   dim_ = int64_t(Number(file, "embedding_length"_str));
   ffn_ = int64_t(Number(file, "feed_forward_length"_str));
@@ -143,12 +147,18 @@ InitStatus Qwen3::FindWeights(const gguf::File& file) {
       name.Add("blk."_str).Add(int64_t(i)).Add("."_str).Add(suffix);
       return FindWeight(file, name.view(), found);
     };
-    layers_[i] = {weight("attn_norm.weight"_str),   weight("attn_q.weight"_str),
-                  weight("attn_k.weight"_str),      weight("attn_v.weight"_str),
-                  weight("attn_q_norm.weight"_str), weight("attn_k_norm.weight"_str),
-                  weight("attn_output.weight"_str), weight("ffn_norm.weight"_str),
-                  weight("ffn_gate.weight"_str),    weight("ffn_up.weight"_str),
-                  weight("ffn_down.weight"_str),    {},
+    layers_[i] = {weight("attn_norm.weight"_str),
+                  weight("attn_q.weight"_str),
+                  weight("attn_k.weight"_str),
+                  weight("attn_v.weight"_str),
+                  weight("attn_q_norm.weight"_str),
+                  weight("attn_k_norm.weight"_str),
+                  weight("attn_output.weight"_str),
+                  weight("ffn_norm.weight"_str),
+                  weight("ffn_gate.weight"_str),
+                  weight("ffn_up.weight"_str),
+                  weight("ffn_down.weight"_str),
+                  {},
                   {}};
   }
   return found ? InitStatus::kOk : InitStatus::kMissingTensor;
@@ -190,8 +200,8 @@ void Qwen3::Attention(const Layer& l, int64_t n, int32_t first_position) {
   b.QkvNormRope(l.q, l.k, l.v, x_, n, NormOf(l.attn_norm), NormOf(l.q_norm),
                 NormOf(l.k_norm), head_dim_, rope_, first_position, q_, k_,
                 l.keys, l.values);
-  const backend::AttentionShape shape{
-      heads_, kv_heads_, head_dim_, float(1.0 / Sqrt(double(head_dim_)))};
+  const backend::AttentionShape shape{heads_, kv_heads_, head_dim_,
+                                      float(1.0 / Sqrt(double(head_dim_)))};
   b.Attention(q_, n, l.keys, l.values, shape, first_position, attention_);
   b.Linear(l.out, {attention_}, n, Norm::None(), Output::kAdd, {x_});
 }
@@ -222,7 +232,8 @@ int32_t Qwen3::Forward(Span<const int32_t> tokens, int32_t first_position) {
   }
   for (uint64_t done = 0; done < tokens.size;) {
     const uint64_t left = tokens.size - done;
-    const uint64_t count = left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
+    const uint64_t count =
+        left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
     Chunk(tokens.Sub(done, count), first_position + int32_t(done));
     done += count;
   }

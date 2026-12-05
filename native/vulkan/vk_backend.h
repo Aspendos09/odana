@@ -357,6 +357,15 @@ class VkBackend final : public backend::Backend {
   // (ARCHITECTURE 5.3.2): DP4A on, n >= kGemmMinTokens, whole Q4_K/Q6_K
   // super-blocks. DispatchMulMm uses it when given a Q8_1 input.
   bool UseMmq(const backend::Weight& w, int64_t n) const;
+  /// True when the --fast prompt attention runs as attention_fa_f16
+  /// (ARCHITECTURE 5.3.4): FP16 math, n > 1, head_dim 128, 64 % group == 0,
+  /// and ODANA_VK_ATTN is not "serial".
+  bool UseFlashAttention(const backend::AttentionShape& shape, int64_t n) const;
+  /// Records attention_fa_f16 over bufs = {Q, K, V, out} (one workgroup per
+  /// KV head and 64 / group query tokens) and a barrier.
+  void DispatchFlashAttention(std::span<const VkBuffer> bufs,
+                              const backend::AttentionShape& shape, int64_t n,
+                              int32_t first_position, int64_t kv_cols);
   void DispatchNormRope(backend::Tensor x, int64_t n, backend::Norm norm,
                         int64_t head_dim, backend::Tensor table,
                         int32_t first_position, backend::Rows out,
@@ -432,6 +441,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_attention_{};
   VkPipelineObj p_attention_split_{};
   VkPipelineObj p_attention_f16_{};
+  VkPipelineObj p_attention_fa_f16_{};  // FlashAttention prompt (5.3.4)
   VkPipelineObj p_attention_split_f16_{};
   VkPipelineObj p_attention_reduce_{};
   VkPipelineObj p_argmax_{};

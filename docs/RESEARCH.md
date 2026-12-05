@@ -427,3 +427,19 @@ değerleri https://www.amd.com/en/products/graphics/amd-radeon-rx-6700-xt [U])
 | Decode (matvec, okuma) | ~230 GB/s | 380 | ~%60 | - |
 
 Her şey %80 çıtasının çok altında. Sıradaki: prompt dikkati (`v_dot2_f32_f16` ile FlashAttention) ve uzun bağlam.
+
+### 11.10 Uzun bağlam ve FlashAttention (ilk sürüm) (2026-12-05)
+
+- Bağlam üst sınırı arka uca göre (ARCHITECTURE 5.3.4): CPU 4096, Vulkan `--fast` 32768, `exact` 16384; modelin
+  `context_length`'i ile sınırlı, `ODANA_MAX_CONTEXT` ile değişir. `odana_vk --bench --depth N`.
+- `attention_fa_f16` (FlashAttention-2, `v_dot2_f32_f16`), RX 6700 XT, Qwen3-1.7B, `--fast`: [D] (bizim ölçümümüz)
+
+| Test | Önce (seri dikkat) | FlashAttention | llama.cpp (en iyi) |
+|---|---:|---:|---:|
+| `pp512 @ d0` | 3997 | **4345** | 3512 |
+| `pp512 @ d1024` | 2258 | **3165** | 3107 |
+
+- Çekirdek: d0'da 3,09, d1024'te 2,82 TFLOPS = dot2 tavanının (25,6) %11-12'si. 218 VGPR, 41,5 KB LDS → CU başına
+  bir iş grubu (dört dalga); d0'da yalnız 128 iş grubu (8 KV kafası × 16 sorgu karosu). %80 çıtasından çok uzak.
+- Doğruluk: seri çekirdeğe karşı fark ≤ 2e-3 (DP4A kapalıyken); DP4A açıkken akış sonrası Q8_1 yuvarlaması küçük
+  farkları 3,5e-2'ye kadar büyütüyor (aynı etki MMQ'da da görüldü, 11.8).

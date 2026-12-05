@@ -392,3 +392,100 @@ def test_vulkan_roofline_reports_checked_ceilings(vk_build, model_path, monkeypa
         assert row["ok"] == "1", row
         assert work > 0 and us > 0, row
         assert rate == pytest.approx(work / us / 1e3, rel=1e-3), row
+
+
+# Positions past the old kMaxContext = 2048 (ARCHITECTURE 5.3.4): a long prompt
+# in chunks, then decode steps.
+LONG_PROMPT_LENGTH = 2092
+LONG_DECODE_STEPS = 8
+
+
+def _run_long(
+    lib_path: Path, model: Path, vulkan: bool
+) -> tuple[list[int], np.ndarray]:
+    """Forwards LONG_PROMPT_LENGTH tokens, then decodes LONG_DECODE_STEPS
+    greedily; returns the tokens and the last logits."""
+    lib = _load_lib(lib_path)
+    load_fn = lib.odana_model_load_vulkan if vulkan else lib.odana_model_load
+    assert load_fn(str(model).encode()) == 0, _error_text(lib)
+    prompt = [(i * 37 + 11) % tiny_qwen3.VOCAB for i in range(LONG_PROMPT_LENGTH)]
+    ids = (ctypes.c_int32 * len(prompt))(*prompt)
+    tokens = [lib.odana_model_forward(ids, len(prompt), 0)]
+    assert tokens[0] >= 0, _error_text(lib)
+    for step in range(LONG_DECODE_STEPS):
+        tokens.append(lib.odana_model_step(tokens[-1], LONG_PROMPT_LENGTH + step))
+    logits = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+    assert lib.odana_model_logits(logits.ctypes.data, logits.size) == logits.size
+    return tokens, logits
+
+
+def test_vulkan_long_context_matches_cpu(vk_build, model_path, monkeypatch):
+    """Exact mode past 2048 positions (2100 here) matches the CPU reference
+    within GPU_TOLERANCE, with the same greedy tokens (ARCHITECTURE 5.3.4)."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+    want_tokens, want = _run_long(vk_build["lib"], model_path, vulkan=False)
+    got_tokens, got = _run_long(vk_build["lib"], model_path, vulkan=True)
+    scale = float(np.max(np.abs(want)))
+    assert float(np.max(np.abs(got - want))) <= GPU_TOLERANCE * scale
+    assert got_tokens == want_tokens
+
+
+# FlashAttention vs the serial kernel with DP4A off (ODANA_VK_NO_INT_DOT=1:
+# FP16 GEMMs, no Q8_1 rounding downstream that would amplify tiny attention
+# differences) on the FP16-safe tiny model: the logits differ only by Q and P
+# rounded to FP16 and the summation order. Measured <= 2e-3 for 2..220 tokens
+# (with Q8_1 downstream: up to 3.5e-2, from flipped int8 roundings).
+FA_TOLERANCE = 5e-3
+FA_FIRST_CHUNK = 70  # tokens before the measured prompt (first_position > 0)
+FA_SECOND_CHUNK = 150  # several 32-token query tiles, the last partial
+
+
+def _run_two_chunks(lib) -> np.ndarray:
+    """Forwards FA_FIRST_CHUNK then FA_SECOND_CHUNK tokens; last logits."""
+    prompt = [
+        (i * 37 + 11) % tiny_qwen3.VOCAB
+        for i in range(FA_FIRST_CHUNK + FA_SECOND_CHUNK)
+    ]
+    first = (ctypes.c_int32 * FA_FIRST_CHUNK)(*prompt[:FA_FIRST_CHUNK])
+    second = (ctypes.c_int32 * FA_SECOND_CHUNK)(*prompt[FA_FIRST_CHUNK:])
+    assert lib.odana_model_forward(first, FA_FIRST_CHUNK, 0) >= 0
+    assert lib.odana_model_forward(second, FA_SECOND_CHUNK, FA_FIRST_CHUNK) >= 0
+    logits = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+    assert lib.odana_model_logits(logits.ctypes.data, logits.size) == logits.size
+    return logits
+
+
+def test_vulkan_flash_attention_matches_serial_kernel(
+    vk_build, fp16_model_path, monkeypatch
+):
+    """--fast on Lavapipe: the prompt attention runs as attention_fa_f16 and its
+    logits equal the serial kernel's (ODANA_VK_ATTN=serial) within
+    FA_TOLERANCE of their largest magnitude (ARCHITECTURE 5.3.4); DP4A off and
+    the FP16-safe model isolate the attention (see FA_TOLERANCE)."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")  # FP16 math on Lavapipe
+    monkeypatch.setenv("ODANA_VK_NO_INT_DOT", "1")
+    lib = _load_lib(vk_build["lib"])
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_profile_report.restype = ctypes.c_double
+
+    monkeypatch.setenv("ODANA_VK_ATTN", "serial")
+    assert lib.odana_model_load_vulkan(str(fp16_model_path).encode()) == 0, _error_text(
+        lib
+    )
+    want = _run_two_chunks(lib)
+
+    monkeypatch.delenv("ODANA_VK_ATTN")
+    assert lib.odana_model_load_vulkan(str(fp16_model_path).encode()) == 0, _error_text(
+        lib
+    )
+    lib.odana_profile_enable(1)
+    got = _run_two_chunks(lib)
+
+    kernels = {row["kernel"] for row in _profile_rows(lib)}
+    assert "attention_fa_f16" in kernels, kernels
+    scale = float(np.max(np.abs(want)))
+    assert float(np.max(np.abs(got - want))) <= FA_TOLERANCE * scale

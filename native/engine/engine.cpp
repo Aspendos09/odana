@@ -2,6 +2,9 @@
 
 #include "engine/engine.h"
 
+#include <algorithm>
+#include <cstdlib>
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -56,9 +59,9 @@ bool MappedFile::Open(const char* path) {
   if (fd < 0) return false;
   struct stat st {};
   const bool sized = fstat(fd, &st) == 0 && st.st_size > 0;
-  void* map = sized ? mmap(nullptr, size_t(st.st_size), PROT_READ,
-                           MAP_PRIVATE, fd, 0)
-                    : MAP_FAILED;
+  void* map =
+      sized ? mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0)
+            : MAP_FAILED;
   close(fd);
   if (map == MAP_FAILED) return false;
   bytes_ = {static_cast<const uint8_t*>(map), uint64_t(st.st_size)};
@@ -77,6 +80,7 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math) {
                           bytes.size - file_.data_offset};
   backend::Backend* chosen = &cpu_backend_;
   int32_t max_batch = kMaxBatchCpu;
+  int32_t max_context = kMaxContextCpu;
   if (use_vulkan) {
 #ifdef ODANA_WITH_VULKAN
     vk_backend_.emplace();
@@ -87,9 +91,12 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math) {
     }
     chosen = &*vk_backend_;
     max_batch = kMaxBatchVulkan;
-    backend_info_ = "vulkan (" + vk_backend_->device_name() +
-                    (vk_backend_->rebar_active() ? ", ReBAR/SAM" : ", staging") +
-                    (vk_backend_->fast_math() ? ", fast)" : ", exact)");
+    max_context = vk_backend_->fast_math() ? kMaxContextVulkanFast
+                                           : kMaxContextVulkanExact;
+    backend_info_ =
+        "vulkan (" + vk_backend_->device_name() +
+        (vk_backend_->rebar_active() ? ", ReBAR/SAM" : ", staging") +
+        (vk_backend_->fast_math() ? ", fast)" : ", exact)");
 #else
     (void)fast_math;
     return "built without Vulkan support";
@@ -99,7 +106,10 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math) {
     cpu_backend_.Attach(file_, tensor_data, Heap());
     backend_info_ = "cpu";
   }
-  const auto init = model_.Init(file_, *chosen, Heap(), kMaxContext, max_batch);
+  if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
+    max_context = std::max(1, std::atoi(env));
+  }
+  const auto init = model_.Init(file_, *chosen, Heap(), max_context, max_batch);
   if (init != models::InitStatus::kOk) {
     return "model init failed (" + std::to_string(int(init)) + ")";
   }

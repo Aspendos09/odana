@@ -193,6 +193,20 @@ struct AttentionPC {
   float scale;
 };
 
+// attention_fa_f16.comp push constants (ARCHITECTURE 5.3.4).
+struct AttentionFaPC {
+  uint32_t heads;
+  uint32_t group;
+  uint32_t kv_cols;
+  uint32_t first_pos;
+  uint32_t n;
+  float scale;
+};
+// attention_fa_f16: query rows per workgroup (tokens x heads of one KV head)
+// and the only head_dim it handles.
+constexpr uint32_t kFaRows = 64;
+constexpr int64_t kFaHeadDim = 128;
+
 struct AttentionSplitPC {
   uint32_t heads;
   uint32_t group;
@@ -327,6 +341,7 @@ VkBackend::~VkBackend() {
     p_attention_.Reset();
     p_attention_split_.Reset();
     p_attention_f16_.Reset();
+    p_attention_fa_f16_.Reset();
     p_attention_split_f16_.Reset();
     p_attention_reduce_.Reset();
     p_argmax_.Reset();
@@ -1074,11 +1089,13 @@ bool VkBackend::CreatePipelines() {
     }
   }
   if (has_fp16_) {
-    const std::array<Spec, 2> f16_specs = {{
+    const std::array<Spec, 3> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
          sizeof(MulMmPC)},
+        {"attention_fa_f16", &p_attention_fa_f16_, kSpvAttentionFaF16, 4,
+         sizeof(AttentionFaPC), kMmqSubgroupSize},
     }};
     for (const Spec& s : f16_specs) {
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
@@ -1975,6 +1992,11 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
   const std::array<VkBuffer, 4> bufs = {
       tensors_[q.id].buf.handle(), tensors_[keys.id].buf.handle(),
       tensors_[values.id].buf.handle(), tensors_[out.id].buf.handle()};
+  if (UseFlashAttention(shape, n)) {
+    DispatchFlashAttention(bufs, shape, n, first_position, keys.cols);
+    ++tensors_[out.id].version;
+    return;
+  }
   const VkPipelineObj& p_attn = fast_math_ ? p_attention_f16_ : p_attention_;
   const VkDescriptorSet set = BindBuffers(p_attn, bufs);
   g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p_attn.handle());
@@ -1991,6 +2013,41 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
   StampEnd();
   Barrier();
   ++tensors_[out.id].version;
+}
+
+bool VkBackend::UseFlashAttention(const backend::AttentionShape& shape,
+                                  int64_t n) const {
+  // ODANA_VK_ATTN=serial keeps the old kernel (tests compare against it).
+  const char* env = std::getenv("ODANA_VK_ATTN");
+  if (env && std::strcmp(env, "serial") == 0) return false;
+  const int64_t group = shape.heads / shape.kv_heads;
+  return fast_math_ && has_fp16_ && n > 1 && shape.head_dim == kFaHeadDim &&
+         group > 0 && kFaRows % uint32_t(group) == 0;
+}
+
+void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,
+                                       const backend::AttentionShape& shape,
+                                       int64_t n, int32_t first_position,
+                                       int64_t kv_cols) {
+  const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
+  const uint32_t tokens_per_group = kFaRows / group;
+  const VkPipelineObj& p = p_attention_fa_f16_;
+  const VkDescriptorSet set = BindBuffers(p, bufs);
+  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+                               0, 1, &set, 0, nullptr);
+  const AttentionFaPC pc{uint32_t(shape.heads), group,
+                         uint32_t(kv_cols),     uint32_t(first_position),
+                         uint32_t(n),           shape.scale};
+  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                          sizeof(pc), &pc);
+  StampBegin(AttentionStamp("attention_fa_f16", shape, n, first_position,
+                            kv_cols, true));
+  g_vk.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads),
+                     uint32_t((n + tokens_per_group - 1) / tokens_per_group),
+                     1);
+  StampEnd();
+  Barrier();
 }
 
 // ---- Roofline micro-benchmarks (ARCHITECTURE 5.3.3) -------------------------

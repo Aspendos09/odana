@@ -7,7 +7,8 @@
 // at the end-of-sequence token. Prints the text as it is generated and the
 // prompt/generation speed (tokens/s) to stderr.
 // --vulkan [--fast] runs on the GPU; --bench [--profile] prints the standard
-// benchmark (and per-kernel profiles); --roofline prints the GPU's measured
+// benchmark (and per-kernel profiles; --depth N sets the context of the
+// @dN tests, default 1024); --roofline prints the GPU's measured
 // ceilings (ARCHITECTURE 5.3.3) and exits.
 //
 // Extending: options (temperature, context) move here once the engine has
@@ -27,7 +28,8 @@
 
 namespace {
 constexpr int kDefaultNewTokens = 64;
-constexpr int32_t kImEnd = 151645;  // <|im_end|> in Qwen vocabularies
+constexpr int32_t kDefaultBenchDepth = 1024;  // llama-bench style d1024
+constexpr int32_t kImEnd = 151645;            // <|im_end|> in Qwen vocabularies
 
 double Seconds(std::chrono::steady_clock::time_point since) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - since)
@@ -55,26 +57,26 @@ void PrintBenchProfiles(odana::engine::Engine& model,
   model.PrintProfile(gen_n);
   model.EnableProfiling(false);
   (void)model.Forward(depth_ids, 0);
-  std::fprintf(stderr, "\n== profile: pp512 @ d1024 ==");
+  std::fprintf(stderr, "\n== profile: pp512 @ d%d ==", int(depth));
   model.EnableProfiling(true);
   (void)model.Forward(prompt_ids, depth);
   model.PrintProfile(1);
   model.EnableProfiling(false);
   (void)model.Forward(depth_ids, 0);
-  std::fprintf(stderr, "\n== profile: tg128 @ d1024 ==");
+  std::fprintf(stderr, "\n== profile: tg128 @ d%d ==", int(depth));
   model.EnableProfiling(true);
   decode(depth);
   model.PrintProfile(gen_n);
   model.EnableProfiling(false);
 }
 
-void RunStandardBench(odana::engine::Engine& model, bool profile) {
+void RunStandardBench(odana::engine::Engine& model, bool profile,
+                      int32_t bench_depth) {
   constexpr int kReps = 5;
   constexpr int kPromptN = 512;
   constexpr int kGenN = 128;
-  constexpr int kDepth = 1024;
   std::vector<int32_t> prompt_ids(kPromptN, 100);
-  std::vector<int32_t> depth_ids(kDepth, 100);
+  std::vector<int32_t> depth_ids(bench_depth, 100);
 
   auto stats = [](const std::vector<double>& vals) {
     double mean = 0.0;
@@ -125,7 +127,7 @@ void RunStandardBench(odana::engine::Engine& model, bool profile) {
   for (int r = 0; r < kReps; ++r) {
     (void)model.Forward(depth_ids, 0);
     const auto t0 = std::chrono::steady_clock::now();
-    (void)model.Forward(prompt_ids, kDepth);
+    (void)model.Forward(prompt_ids, bench_depth);
     pp_d_ts.push_back(double(kPromptN) / Seconds(t0));
   }
   const auto [ppd_mean, ppd_sd] = stats(pp_d_ts);
@@ -136,7 +138,7 @@ void RunStandardBench(odana::engine::Engine& model, bool profile) {
     (void)model.Forward(depth_ids, 0);
     int32_t cur = 100;
     const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kGenN; ++i) cur = model.Step(cur, kDepth + i);
+    for (int i = 0; i < kGenN; ++i) cur = model.Step(cur, bench_depth + i);
     tg_d_ts.push_back(double(kGenN) / Seconds(t0));
   }
   const auto [tgd_mean, tgd_sd] = stats(tg_d_ts);
@@ -146,8 +148,10 @@ void RunStandardBench(odana::engine::Engine& model, bool profile) {
   std::printf("| pp512 @ d0 | %7.2f +/- %5.2f | - |\n", pp_mean, pp_sd);
   std::printf("| tg128 @ d0 | %7.2f +/- %5.2f | %.2f / %.2f / %.2f |\n",
               tg_mean, tg_sd, p50, p95, p99);
-  std::printf("| pp512 @ d1024 | %7.2f +/- %5.2f | - |\n", ppd_mean, ppd_sd);
-  std::printf("| tg128 @ d1024 | %7.2f +/- %5.2f | - |\n", tgd_mean, tgd_sd);
+  std::printf("| pp512 @ d%d | %7.2f +/- %5.2f | - |\n", int(bench_depth),
+              ppd_mean, ppd_sd);
+  std::printf("| tg128 @ d%d | %7.2f +/- %5.2f | - |\n", int(bench_depth),
+              tgd_mean, tgd_sd);
   std::fflush(stdout);
   if (profile) PrintBenchProfiles(model, prompt_ids, depth_ids, kGenN);
 }
@@ -196,6 +200,7 @@ int main(int argc, char** argv) {
       argc > 3 && argv[3][0] != '-' ? std::atoi(argv[3]) : kDefaultNewTokens;
   bool raw = false, ids_only = false, use_vulkan = false, fast_math = false,
        profile = false, bench = false, roofline = false;
+  int32_t depth = kDefaultBenchDepth;  // --depth N: context before d tests
   for (int i = 2; i < argc; ++i) {
     raw = raw || std::strcmp(argv[i], "--raw") == 0;
     ids_only = ids_only || std::strcmp(argv[i], "--ids") == 0;
@@ -204,6 +209,9 @@ int main(int argc, char** argv) {
     profile = profile || std::strcmp(argv[i], "--profile") == 0;
     bench = bench || std::strcmp(argv[i], "--bench") == 0;
     roofline = roofline || std::strcmp(argv[i], "--roofline") == 0;
+    if (std::strcmp(argv[i], "--depth") == 0 && i + 1 < argc) {
+      depth = std::max(1, std::atoi(argv[i + 1]));
+    }
   }
   std::string prompt = argv[2];
   if (!raw) {
@@ -225,7 +233,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (bench) {
-    RunStandardBench(model, profile);
+    RunStandardBench(model, profile, depth);
     return 0;
   }
   const auto ids = model.tokenizer().Encode(prompt);
