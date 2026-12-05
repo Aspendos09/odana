@@ -493,6 +493,71 @@ flowchart LR
   okuması her öğe için yeniden okuyordu (artık ikiye katlanan okuma; `test_large_header_is_read_in_few_requests`)
   ve yükleme ilerlemesi yoktu (`onProgress`; `test_load_reports_weight_progress`).
 
+### 4.5 Katmanlar GPU'da: aygıtta yaşayan tensörler (2026-12-05)
+
+Sorun: 4.4'te arka uç yalnız `Matvec` biliyordu. Etkinleştirmeler WASM belleğinde duruyor, her matvec'te x GPU'ya
+gidiyor, sonuç `readPixels` ile geri geliyordu (Qwen3-1.7B'de token başına 197 matvec = 197 geri okuma, ~310 ms).
+Çözüm: etkinleştirmeler ve KV önbelleği **arka ucun belleğinde** yaşar; grafik yalnız tutamak (`Tensor`) taşır.
+Token başına tek geri okuma kalır: logitler.
+
+```mermaid
+flowchart LR
+    G["core/models/qwen3<br/>(sıra: hangi işlem, hangi tensör)"] --> B{{"Backend: Tensor işlemleri"}}
+    B --> CPU["core/backend/cpu_backend<br/>(başvuru uygulaması, ana bellek)"]
+    B --> JSB["web/wasm: JsBackend"] --> GL["engine.js: WebGL2<br/>her işlem bir gölgelendirici,<br/>tensörler R32F doku"]
+    GL -. "token başına 1 readPixels (logitler)" .-> JSB
+```
+
+**Arayüz (`core/backend/backend.h`).** `Tensor = {id, size}`: arka ucun belleğinde `size` float. İşlemler:
+
+| İşlem | Anlamı | Not |
+|---|---|---|
+| `Allocate(n)` | sıfırlı n float | Init'te; adım sırasında ayırma yok |
+| `Upload(t, host)` / `Read(t, host)` | ana bellek ↔ aygıt | Upload: RoPE tablosu; Read: yalnız logitler |
+| `Embed(w, satır, out)` | gömme satırı | WebGL2: WASM satır açar, tek satır yüklenir |
+| `Matvec(w, x, y)` | y = W·x | |
+| `RmsNorm(x, w, eps, y)` | `w.cols`'luk gruplar halinde RMSNorm | Başa göre q/k normu da bu; y = x olabilir |
+| `Rope(x, baş_boyu, tablo, konum)` | NEOX RoPE, yerinde | cos/sin tablosu Init'te `core/base/math` ile (double) hesaplanır, yüklenir: iki arka uç aynı açıları kullanır |
+| `Copy(src, dst, ofset)` | KV önbelleğine yazma | |
+| `Attention(q, K, V, şekil, uzunluk, out)` | GQA nedensel dikkat | WebGL2: iki geçiş (puanlar, sonra softmax·V) |
+| `Add(x, y)` / `SwiGlu(g, u)` | x += y / g = silu(g)·u | yerinde |
+
+**Kurallar.** Yerinde işlemler arayüzde serbesttir. WebGL2 bir dokuyu aynı anda okuyup yazamadığı için arka uç
+sonucu yedek dokuya yazar ve tensörün dokusunu yedekle değiştirir; grafik bunu bilmez. CPU başvuru uygulaması
+`core/backend/cpu_backend`'e taşınır (libc'siz, `Allocator` ile). Yarın tarayıcıdaki CPU çalışanları da onu
+kullanabilir. Sayısal fark: GPU float toplar, CPU RMSNorm toplamını double tutar; bu yüzden test toleransı (4.4)
+aynı kalır.
+
+**WebGL2 düzeni.** Her tensör 4096 genişlikte `R32F` dokudur (i. öğe `(i & 4095, i >> 12)`); her işlem çıktı öğesi
+başına bir parça (fragment) çizer. RMSNorm her parçada grubunun karesel toplamını yeniden hesaplar: basit ama
+gereksiz iş (grup 2048 iken 2048 kat). Ölçüm gösterirse iki geçişli indirgemeye geçilir. Logitler `RGBA/FLOAT`
+ile okunur (`RED` okuması her sürücüde yok).
+
+**Test.** (1) 4.4'teki küçük model karşılaştırması (logitler ve tokenler CPU ile aynı) bütün işlemleri uçtan uca
+kapsar. (2) Yeni: bir `Step` en fazla **bir** `readPixels` yapar (`test_step_reads_back_once`). (3) Yerel Paris
+testi CPU başvuru uygulamasını doğrular.
+
+**Literatürden sonra eklenen kararlar (RESEARCH bölüm 7-8, 2026-12-05).**
+- **n token tek girişte:** `Forward(tokens, ilk_konum)` hem prompt'u (en çok `max_batch` tokenlik parçalar) hem
+  tek adımı işler; işlemler `n` satır üzerinde çalışır. Yarın prompt-lookup ve spekülatif doğrulama aynı yolu kullanır.
+  Logit yalnız son token için hesaplanır.
+- **Argmax GPU'da:** iki geçiş (256'lık parçaların kazananı, sonra genel kazanan), tek piksel geri okuma. Logitler
+  yalnız istenince (`Logits()`) okunur.
+- **Birleştirilmiş işlemler** (dispatch sayısı batch 1'de belirleyici): girdi RMSNorm'u `Linear`/`GateUp` içinde,
+  artık bağlantı `Linear(kAdd)` ile, V doğrudan önbelleğe, K norm+RoPE ile önbelleğe. Katman başına 9 geçiş
+  (önce ~20 işlem).
+- **Hibrit CPU+GPU:** bugünkü hedeflerde çözümlemede kazanç yok (RESEARCH 8). Gerekirse işlemi tensörün aygıtına
+  yönlendiren bir "bileşik arka uç" `Backend`'i uygular; grafik değişmez.
+- **Kod biçimi:** arayüzde ham işaretçi yok (`Span`, `Rows`, `Norm::With`, `enum class Output`); işaretçiler yalnız
+  WASM ABI sınırında (`engine_api.cpp`).
+
+**Durum (2026-12-05).** `test_gpu_inference.py` 6/6 yeşil (küçük modelde prefill ve adım adım WebGL2 = CPU; adım
+başına tek `readPixels`). Gerçek GPU (RX 6700 XT, Qwen3-1.7B Q4_K_M): çözümleme **310 → 136 ms/token** (~7,4 tok/s),
+5 tokenlik prompt tek geçişte 195 ms, sonraki token yine CPU ile aynı; 16 token " Paris. The capital of Germany is
+Berlin. The capital of Italy is Rome." Hâlâ bant genişliği sınırının çok altında (1 GB ağırlık, ~384 GB/s → ~3 ms
+kuram). Sıradaki hız adımı çekirdeklerin kendisi: her bayt için ayrı `texelFetch` yerine 16 baytlık texel'i bir kez
+okumak, x'i `vec4` okumak, birleştirilmiş norm'un her parçada yeniden toplanmasını ölçüp gerekirse ayrı geçişe almak.
+
 **Mimari modele özgü mü? (sahibinin sorusu, 2026-12-05)** Hayır, ama iki zayıf nokta var:
 - Modele özgü olan yalnız `core/models/qwen3` (bölüm 4: her mimari kendi grafik dosyası). `gguf`, `quants`, `backend`,
   WebGL2 arka ucu ve `engine.js` model bilmez. Arka uç yalnız `Matvec`/`Row`/`F32` görür.

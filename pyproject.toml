@@ -4,7 +4,7 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]  # lets tests import tools.build and tests.* from the repo root
-addopts = "-v --durations=5"  # one line per test as it runs, slowest tests at the end
+addopts = "-v --durations=5 -m \"not real_models\""  # one line per test, slowest at the end; real-model headers only with -m real_models
 markers = [
     "real_models: reads local model headers from ~/models (slow: gguf-py takes ~10 s per file)",
 ]

@@ -112,3 +112,41 @@ https://llmrequirements.com/news/2026-05-17-llama-cpp-mtp-merged.
    işlemleri. RDNA2'de int8 dot desteği [U].
 5. **MTP / spekülatif çözümleme:** cevaplar kısa olduğu için kazanç az, prompt'u yavaşlatıyor. T2
    kuralı gereği metni değiştirmediği kanıtlanmadan kullanılmaz.
+
+## 7. Aygıtta yaşayan arka uç için literatür taraması (2026-12-05)
+
+Ucuz bir ajanın (Haiku) taraması. [D]/[U] işaretleri ajanındır; ben kaynakları ayrıca açmadım. Karar vermeden önce
+kritik olanlar birincil kaynaktan doğrulanmalı.
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| WebGL2'de LLM matvec hızı ölçen birincil kaynak bulunamadı; TF.js ve ORT-Web WebGL LLM çözümlemesi yapmıyor | — | (bulunamadı) |
+| WebGL2'de eşzamansız geri okuma: `readPixels` → `PIXEL_PACK_BUFFER`, `fenceSync`, sonra `getBufferSubData`; tampon halkasıyla boru hattı | [U] | https://www.khronos.org/webgl/public-mailing-list/public_webgl/1701/msg00039.php |
+| Batch 1'de baskın maliyet dispatch sayısı: Chrome'da sıralı dispatch 23-67 µs, Firefox'ta ~1 ms. Birleştirme (RMSNorm 6→1, gate/up/SiLU 3→1) Qwen2.5-0.5B'de 876→564 dispatch, 13,5→20,6 tok/s (Dawn, RTX 5090); Chrome Vulkan'da RMSNorm birleştirme yalnız 1,06 kat | [D] | https://arxiv.org/html/2604.02344v1 |
+| LlamaWeb: f32 biriktirme (f16 biriktirme Apple'da Qwen2.5'i bozdu); q8_0 çözümlemede f16'dan %20-53 hızlı; WebLLM'den %54 hızlı çözümleme, ama prompt işleme WebLLM'in %49'u | [D] | https://arxiv.org/abs/2605.20706 |
+| WebGPU paketli int8 nokta çarpım (`dot4I8Packed`): 8 bit matvec f16'dan 1,6-2,8 kat hızlı (Chrome'un kendi ölçümü) | [D] | https://developer.chrome.com/blog/io24-webassembly-webgpu-2 |
+| Prompt-lookup decoding (prompttan n-gram taslak, taslak model yok): bağlamı kopyalayan çıktıda 1,5-2 kat; kodlama ajanları için uygun | [D] | https://github.com/apoorvumang/prompt-lookup-decoding |
+| Flash-Decoding (KV'yi parçalara bölüp log-sum-exp ile birleştirme): uzun bağlamda dikkatte 8 kata kadar | [D] | https://crfm.stanford.edu/2023/10/12/flashdecoding.html |
+| Megakernel: H100'de batch 1'de 1,5-2,5 kat; karşı çalışma farkın sıralama düzeltmesiyle %5,7'ye indiğini söylüyor. WebGPU/WebGL2'de ızgara bariyeri yok, uygulanamaz | [D] | https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles ; https://arxiv.org/pdf/2611.00495 |
+| Spekülatif doğrulama toplu ileri geçişle yapılır; toplu yol batch-1 ile bit düzeyinde aynı değil (T2 riski, bölüm 4) | [U] | ajanın çıkarımı |
+
+## 8. CPU+GPU hibrit çıkarım taraması (2026-12-05)
+
+Ucuz bir ajanın (Haiku) taraması; ajan çoğunlukla özetleri okudu, sayılar yazarların beyanı. [D]/[U] işaretleri ajanındır.
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| Katman/uzman bölme (llama.cpp `-ot`, Fiddler, KTransformers) VRAM'e sığmayan MoE için; 1,7-4B yoğun modelde kazanç beklenmez | [D] | https://arxiv.org/abs/2402.07033 |
+| PowerInfer sıcak/soğuk nöron ayrımı ReLU seyrekliğine dayanır; SwiGLU'da seyreklik zayıf: bizim için tuzak | [D] | https://arxiv.org/abs/2406.06282 |
+| Birleşik bellekte (Snapdragon 8 Gen 3) tensör düzeyinde CPU+GPU bölme katman düzeyinden ~%40 iyi; tek işlemci SoC bant genişliğini doyurmuyor (ikisi birlikte 68 GB/s'nin ~60'ı); bölme prompt ve çözümleme için farklı | [D] | https://arxiv.org/pdf/2501.14794v2 |
+| Apple M4'te CPU-GPU birlikte koşmak çözümlemeyi veri yolu çekişmesiyle yavaşlatıyor | [U] | https://arxiv.org/pdf/2610.03394 |
+| Tokenler arası boru hattı (N+1. adımı N'nin geri okumasından önce kuyruğa koymak): WebLLM'de 19,1 → 11,0 ms/token (Qwen2.5-0.5B) | [U] | https://arxiv.org/pdf/2610.39761 |
+| CPU'da taslak + GPU'da doğrulama (DuoDecoding); batch 1 analizi yok. Toplu doğrulama batch-1 ile bit düzeyinde aynı değil (T2) | [D] | https://arxiv.org/html/2503.00784v1 |
+| Dikkat/KV'yi CPU'ya taşımak (NEO, InfiniGen) büyük toplu sunucu ya da VRAM'e sığmayan KV için; batch 1'de değil | [D] | https://arxiv.org/abs/2411.01142 |
+| Pi 5 V3D için llama.cpp tok/s ölçümü bulunamadı; Pi 4'te GPU'nun CPU'dan yavaş olduğu bildirilmiş | [U] | (birincil kaynak yok) |
+
+**Bizim için sonuç (2026-12-05):** Bugünkü hedeflerde (yoğun 1,7-4B model, ayrık GPU'ya sığıyor) hibrit çözümleme
+kazandırmaz. Kazanç olası yerler: önek KV anlık görüntülerinin ana bellekte tutulması (bölüm 6), prompt-lookup
+taslağı CPU'da (GPU ile çakışır), Pi 5'te ölçülmüş prompt bölmesi. Arayüz etkisi: `Backend` arayüzü bir "bileşik
+arka uç" ile (işlemi tensörün bulunduğu aygıta yönlendiren) genişletilebilir, grafik değişmez; bu yüzden aygıt
+etiketi, eşzamansız gönderim ve KV anlık görüntüsü işlemi gerektiğinde eklenir (ARCHITECTURE 4.5).

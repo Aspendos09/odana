@@ -64,7 +64,25 @@ struct Span {
   constexpr T& operator[](uint64_t i) const { return data[i]; }
   constexpr T* begin() const { return data; }
   constexpr T* end() const { return data + size; }
+  [[nodiscard]] constexpr bool empty() const { return size == 0; }
+  /// count elements starting at offset (the caller keeps them in range).
+  [[nodiscard]] constexpr Span Sub(uint64_t offset, uint64_t count) const {
+    return {data + offset, count};
+  }
+  /// A read-only view of the same elements (Span<T> -> Span<const T>).
+  constexpr operator Span<const T>() const
+    requires(!__is_const(T))
+  {
+    return {data, size};
+  }
 };
+
+namespace span_tests {
+constexpr int kValues[] = {1, 2, 3, 4, 5};
+constexpr Span<const int> kAll{kValues, 5};
+static_assert(kAll.Sub(1, 3)[0] == 2 && kAll.Sub(1, 3).size == 3);
+static_assert(kAll.Sub(5, 0).empty() && !kAll.empty());
+}  // namespace span_tests
 
 /// Little-endian unsigned integer of sizeof(T) bytes at p.
 template <UnsignedInteger T>

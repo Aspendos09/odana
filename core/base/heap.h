@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "base/bytes.h"
+
 namespace odana {
 
 /// Where modules get memory from.
@@ -47,6 +49,14 @@ T* AllocateArray(Allocator& allocator, uint64_t count) {
   if (array == nullptr) return nullptr;
   for (uint64_t i = 0; i < count; ++i) array[i] = T{};
   return array;
+}
+
+/// AllocateArray as a Span; empty when out of memory (count > 0).
+template <class T>
+  requires(__is_trivially_copyable(T) && __is_trivially_constructible(T))
+[[nodiscard]] Span<T> AllocateSpan(Allocator& allocator, uint64_t count) {
+  T* array = AllocateArray<T>(allocator, count);
+  return {array, array == nullptr ? 0 : count};
 }
 
 }  // namespace odana

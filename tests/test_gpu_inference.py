@@ -186,3 +186,111 @@ def test_large_header_is_read_in_few_requests(builds, tmp_path, browser):
     page.close()
     assert got["size"] > 4 << 20  # the header really is larger than one read
     assert 2 <= got["headerReads"] <= MAX_HEADER_READS
+
+
+READBACKS_JS = """
+async ({wasm, model, maxContext, prompt}) => {
+  const decode = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const bytes = decode(model);
+  const source = {size: bytes.length, read: async (a, b) => bytes.slice(a, b)};
+  let reads = 0;
+  const original = WebGL2RenderingContext.prototype.readPixels;
+  WebGL2RenderingContext.prototype.readPixels = function(...args) {
+    ++reads;
+    return original.apply(this, args);
+  };
+  const engine = await OdanaEngine.load({wasm: decode(wasm), source, maxContext});
+  const perStep = [];
+  prompt.forEach((token, position) => {
+    const before = reads;
+    engine.step(token, position);
+    perStep.push(reads - before);
+  });
+  return perStep;
+}
+"""
+
+
+def test_step_reads_back_once(builds, model_path, browser):
+    """Activations and the KV cache stay on the GPU (ARCHITECTURE 4.5): one
+    Step reads back only the logits, with a single readPixels."""
+    page = browser.new_page()
+    page.goto("about:blank")
+    page.add_script_tag(content=(REPO / "web" / "engine.js").read_text())
+    per_step = page.evaluate(
+        READBACKS_JS,
+        {
+            "wasm": base64.b64encode(builds["wasm"].read_bytes()).decode(),
+            "model": base64.b64encode(model_path.read_bytes()).decode(),
+            "maxContext": MAX_CONTEXT,
+            "prompt": PROMPT,
+        },
+    )
+    page.close()
+    assert per_step == [1] * len(PROMPT)
+
+
+PREFILL_TOLERANCE = 1e-5  # same CPU math, only the grouping of tokens differs
+
+
+def native_forward(lib_path: Path, model: Path, tokens: list[int]):
+    """Next token and last-token logits of one native Forward over tokens."""
+    lib = ctypes.CDLL(str(lib_path))
+    lib.odana_model_load.argtypes = [ctypes.c_char_p]
+    lib.odana_model_forward.restype = ctypes.c_int32
+    lib.odana_model_forward.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]
+    lib.odana_model_logits.restype = ctypes.c_double
+    lib.odana_model_logits.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    assert lib.odana_model_load(str(model).encode()) == 0
+    ids = (ctypes.c_int32 * len(tokens))(*tokens)
+    next_token = lib.odana_model_forward(ids, len(tokens), 0)
+    out = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+    assert lib.odana_model_logits(out.ctypes.data, out.size) == out.size
+    return next_token, out
+
+
+def test_native_forward_of_n_tokens_equals_n_steps(builds, model_path):
+    """Forward(prompt) (prefill, all tokens in one call) gives the same last
+    logits and next token as stepping token by token (ARCHITECTURE 4.5)."""
+    want_tokens, want_logits = native_run(builds["lib"], model_path)
+    token, logits = native_forward(builds["lib"], model_path, PROMPT)
+    want = want_logits[len(PROMPT) - 1]
+    scale = float(np.max(np.abs(want)))
+    assert float(np.max(np.abs(logits - want))) <= PREFILL_TOLERANCE * scale
+    assert token == want_tokens[len(PROMPT) - 1]
+
+
+GPU_FORWARD_JS = """
+async ({wasm, model, prompt, maxContext}) => {
+  const decode = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const bytes = decode(model);
+  const source = {size: bytes.length, read: async (a, b) => bytes.slice(a, b)};
+  const engine = await OdanaEngine.load({wasm: decode(wasm), source, maxContext});
+  const token = engine.forward(prompt, 0);
+  return {token, logits: Array.from(engine.logits())};
+}
+"""
+
+
+def test_webgl2_forward_of_n_tokens_matches_native_steps(builds, model_path, browser):
+    """The browser engine's prefill (all prompt tokens in one forward) agrees
+    with the native engine stepping token by token."""
+    want_tokens, want_logits = native_run(builds["lib"], model_path)
+    page = browser.new_page()
+    page.goto("about:blank")
+    page.add_script_tag(content=(REPO / "web" / "engine.js").read_text())
+    got = page.evaluate(
+        GPU_FORWARD_JS,
+        {
+            "wasm": base64.b64encode(builds["wasm"].read_bytes()).decode(),
+            "model": base64.b64encode(model_path.read_bytes()).decode(),
+            "prompt": PROMPT,
+            "maxContext": MAX_CONTEXT,
+        },
+    )
+    page.close()
+    want = want_logits[len(PROMPT) - 1]
+    scale = float(np.max(np.abs(want)))
+    error = float(np.max(np.abs(np.array(got["logits"], dtype=np.float32) - want)))
+    assert error <= GPU_TOLERANCE * scale
+    assert got["token"] == want_tokens[len(PROMPT) - 1]

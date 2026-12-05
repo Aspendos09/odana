@@ -7,13 +7,18 @@
 //   odana_tokenize(text, len, out_ids, cap)  -> number of ids
 //   odana_token_text(id, out, cap)           -> bytes of the token
 //   odana_model_step(token, position)        -> greedy next token
+//   odana_model_forward(ids, n, first_pos)   -> greedy next token after n
+//                                               tokens (prompt in one call)
 //   odana_model_eos()                        -> end-of-sequence id
 //   odana_model_logits(out, cap)             -> vocab size; logits of last step
 //
 // Extending: sampling options and chat templates come with the API module
 // (ARCHITECTURE 4.1); this file stays a thin wrapper.
 
+#include <algorithm>
 #include <cstring>
+#include <memory>
+#include <span>
 #include <string>
 
 #include "base/export.h"
@@ -21,7 +26,7 @@
 #include "quants/dequant.h"
 
 namespace {
-odana::engine::Engine* g_model = nullptr;
+std::unique_ptr<odana::engine::Engine> g_model;
 std::string g_error;
 
 double Copy(const std::string& text, uint8_t* out, double capacity) {
@@ -32,8 +37,7 @@ double Copy(const std::string& text, uint8_t* out, double capacity) {
 }  // namespace
 
 ODANA_EXPORT(odana_model_load) int32_t odana_model_load(const char* path) {
-  delete g_model;
-  g_model = new odana::engine::Engine();
+  g_model = std::make_unique<odana::engine::Engine>();
   g_error = g_model->Load(path);
   return g_error.empty() ? 0 : 1;
 }
@@ -70,6 +74,13 @@ int32_t odana_model_step(int32_t token, int32_t position) {
   return g_model == nullptr ? -1 : g_model->Step(token, position);
 }
 
+ODANA_EXPORT(odana_model_forward)
+int32_t odana_model_forward(const int32_t* ids, int32_t n,
+                            int32_t first_position) {
+  if (g_model == nullptr || n <= 0) return -1;
+  return g_model->Forward({ids, size_t(n)}, first_position);
+}
+
 ODANA_EXPORT(odana_model_eos) int32_t odana_model_eos() {
   return g_model == nullptr ? -1 : g_model->tokenizer().eos();
 }
@@ -80,6 +91,6 @@ ODANA_EXPORT(odana_model_logits)
 double odana_model_logits(float* out, double capacity) {
   if (g_model == nullptr) return 0;
   const int64_t n = g_model->vocab();
-  if (double(n) <= capacity) std::memcpy(out, g_model->Logits(), size_t(n) * 4);
+  if (double(n) <= capacity) std::ranges::copy(g_model->Logits(), out);
   return double(n);
 }

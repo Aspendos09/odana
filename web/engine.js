@@ -1,31 +1,34 @@
 /*
  * Od Ana browser engine: runs the qwen3 graph (WASM, core/models) with every
- * matrix-vector product on the GPU through WebGL2 (docs/ARCHITECTURE.md 4.4).
+ * tensor and operation on the GPU through WebGL2 (docs/ARCHITECTURE.md 4.4,
+ * 4.5). One forward pass reads back a single value: the next token id.
  *
- * OdanaEngine.load({wasm, source, maxContext, onProgress}) -> engine
+ * OdanaEngine.load({wasm, source, maxContext, maxBatch, onProgress}) -> engine
  *   wasm    Uint8Array of dist/odana_engine.wasm
  *   source  {size, read(start, end) -> Promise<Uint8Array>} over a GGUF file
  *           (a File through file.slice, or bytes in tests)
+ *   maxBatch    prompt tokens per GPU pass (default 64)
  *   onProgress  optional; called with {stage: 'weights', done, total, tensor}
  *           after each tensor is read and uploaded (done/total in bytes of
  *           tensor data, tensor = its GGUF name), so a page can show progress
- * engine.step(token, position) -> greedy next token id
- * engine.logits() -> Float32Array (vocab) of the last step
+ * engine.forward(tokens, firstPosition) -> greedy next token after them
+ * engine.step(token, position) -> greedy next token
+ * engine.logits() -> Float32Array (vocab) of the last token (reads the GPU)
  * engine.tokenText(id) -> the token's text (GPT-2 byte-level vocabulary)
  * engine.backendName, engine.renderer
  *
- * GPU layout (section 5.2): per weight, Q4_K -> quants texture (RGBA32UI,
- * 16 bytes per texel, 128 bytes per super-block) + scales texture (RG32F,
- * (d*sc, dmin*m) per 32 values); Q6_K -> ql and qh textures + scales (R32F,
- * d*sc per 16 values). Scales are the same float32 products the CPU code forms.
- * Textures are 4096 wide; addresses use shift and mask. x goes up as an RGBA32F
- * row, results come back with readPixels (one per matvec in this first
- * version). Weights never enter WASM memory; F32 norms and embedding rows do.
+ * GPU layout: every tensor (activations, KV cache, RoPE table, norm weights)
+ * is an R32F texture 4096 texels wide, element i at (i & 4095, i >> 12).
+ * Quantized weights (section 5.2): Q4_K -> quants texture (RGBA32UI, 16 bytes
+ * per texel) + scales (RG32F, (d*sc, dmin*m) per 32 values); Q6_K -> ql and qh
+ * textures + scales (R32F, d*sc per 16 values). Each operation draws one
+ * fragment per output element. An operation that reads its own output
+ * (residual add, in-place RoPE) renders into a spare texture and swaps it in.
  *
  * Leaves to others: the graph (WASM), tokenization (not in the browser yet).
  *
- * Extending: a new weight type is a repack function + a shader; keeping whole
- * layers on the GPU replaces the per-matvec read-back.
+ * Extending: a new weight type is a repack function plus a dot-product
+ * generator in DOT_GENERATORS; a new operation is a shader plus a method.
  */
 (function(root) {
 'use strict';
@@ -36,12 +39,16 @@ const GGML_Q6_K = 14;
 const SUPER = 256;         // values per K-quant super-block
 const Q4K_BYTES = 144;     // half d, half dmin, 12 scale bytes, 128 quants
 const Q6K_BYTES = 210;     // 128 ql, 64 qh, 16 int8 scales, half d
-const TEXTURE_SHIFT = 12;  // weight textures are 2^12 = 4096 texels wide
+const TEXTURE_SHIFT = 12;  // every texture is 2^12 = 4096 texels wide
 const TEXTURE_WIDTH = 1 << TEXTURE_SHIFT;
 const HEADER_FIRST_READ = 1 << 20;  // bytes; grown to what the parser needs
 const STATUS_OK = 0;
 const STATUS_NEED_MORE = 1;
 const NAME_BUFFER = 64;
+const NO_NORM = -1;           // norm weight index meaning "no input norm"
+const ARGMAX_CHUNK = 256;     // values per first-pass argmax fragment
+const DEFAULT_MAX_BATCH = 64; // prompt tokens per pass
+const NEGATIVE_HUGE = -3.4e38;  // masked attention score (below any real one)
 
 /** IEEE fp16 bits to a number. */
 function halfToFloat(h) {
@@ -70,88 +77,288 @@ void main() {
   gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
+// Shared by every operation. u_begin/u_count: the output elements this pass
+// writes; others are copied from u_old (swap mode) or left alone (discard).
 const SHADER_COMMON = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp usampler2D;
 precision highp sampler2D;
-uniform sampler2D u_x;     // RGBA32F, x[4i .. 4i+3] in texel i
-uniform sampler2D u_s;     // scales
-uniform int u_rows;
-uniform int u_superblocks;  // per row
-uniform int u_out_width;
+uniform int u_begin;
+uniform int u_count;
+uniform int u_swap;
+uniform sampler2D u_old;
 out vec4 out_value;
 const int kShift = ${TEXTURE_SHIFT};
 const int kMask = ${TEXTURE_WIDTH - 1};
 ivec2 Texel(int i) { return ivec2(i & kMask, i >> kShift); }
+float At(sampler2D t, int i) { return texelFetch(t, Texel(i), 0).r; }
 uint ByteAt(highp usampler2D tex, int i) {
   uvec4 v = texelFetch(tex, Texel(i >> 4), 0);
   return (v[(i >> 2) & 3] >> uint((i & 3) * 8)) & 255u;
 }
-float X(int i) { return texelFetch(u_x, ivec2(i >> 2, 0), 0)[i & 3]; }
-int Row() { return int(gl_FragCoord.y) * u_out_width + int(gl_FragCoord.x); }
+int Element() { return int(gl_FragCoord.y) * ${TEXTURE_WIDTH} + int(gl_FragCoord.x); }
+// The output element's index relative to u_begin, or -1 when this fragment
+// only keeps the old value (it has then already written or discarded).
+int Relative() {
+  int e = Element();
+  int r = e - u_begin;
+  if (r >= 0 && r < u_count) return r;
+  if (u_swap == 1) out_value = vec4(At(u_old, e), 0.0, 0.0, 0.0);
+  return -1;
+}
+float Silu(float g) { return g / (1.0 + exp(-g)); }
 `;
 
-// Q4_K: values 64c + l use low nibbles of quant bytes 32c + l with scale pair
-// 2c; values 64c + 32 + l use the high nibbles with pair 2c + 1.
-const Q4K_SHADER = SHADER_COMMON + `
-uniform usampler2D u_q;
-void main() {
-  int row = Row();
+// Input of a matrix product: row g_xbase of u_x, optionally RMS-normalized
+// with weights u_g (the CPU reference's x * scale * weight).
+const INPUT_ROW = `
+uniform sampler2D u_x;
+uniform int u_x_first;
+uniform int u_x_cols;
+uniform int u_norm;
+uniform sampler2D u_g;
+uniform float u_eps;
+int g_xbase;
+float g_inv;
+void BeginRow(int t) {
+  g_xbase = (u_x_first + t) * u_x_cols;
+  g_inv = 1.0;
+  if (u_norm == 1) {
+    float sum = 0.0;
+    for (int i = 0; i < u_x_cols; ++i) { float v = At(u_x, g_xbase + i); sum += v * v; }
+    g_inv = 1.0 / sqrt(sum / float(u_x_cols) + u_eps);
+  }
+}
+float X(int i) {
+  float v = At(u_x, g_xbase + i);
+  return u_norm == 1 ? v * g_inv * At(u_g, i) : v;
+}
+`;
+
+// Dot product of weight row `row` with X(), per ggml type; p prefixes the
+// weight's samplers and its super-blocks-per-row uniform.
+const DOT_GENERATORS = {
+  // Q4_K: values 64c + l use low nibbles of quant bytes 32c + l with scale
+  // pair 2c; values 64c + 32 + l use the high nibbles with pair 2c + 1.
+  [GGML_Q4_K]: (p) => `
+uniform usampler2D ${p}q;
+uniform sampler2D ${p}s;
+uniform int ${p}sb;
+float Dot${p}(int row) {
   float acc = 0.0;
-  if (row < u_rows) {
-    for (int s = 0; s < u_superblocks; ++s) {
-      int block = row * u_superblocks + s;
-      for (int c = 0; c < 4; ++c) {
-        vec2 lo = texelFetch(u_s, Texel(block * 8 + 2 * c), 0).rg;
-        vec2 hi = texelFetch(u_s, Texel(block * 8 + 2 * c + 1), 0).rg;
-        int x0 = s * 256 + 64 * c;
-        for (int l = 0; l < 32; ++l) {
-          uint q = ByteAt(u_q, block * 128 + 32 * c + l);
-          acc += (lo.x * float(q & 15u) - lo.y) * X(x0 + l);
-          acc += (hi.x * float(q >> 4) - hi.y) * X(x0 + 32 + l);
-        }
+  for (int s = 0; s < ${p}sb; ++s) {
+    int block = row * ${p}sb + s;
+    for (int c = 0; c < 4; ++c) {
+      vec2 lo = texelFetch(${p}s, Texel(block * 8 + 2 * c), 0).rg;
+      vec2 hi = texelFetch(${p}s, Texel(block * 8 + 2 * c + 1), 0).rg;
+      int x0 = s * 256 + 64 * c;
+      for (int l = 0; l < 32; ++l) {
+        uint q = ByteAt(${p}q, block * 128 + 32 * c + l);
+        acc += (lo.x * float(q & 15u) - lo.y) * X(x0 + l);
+        acc += (hi.x * float(q >> 4) - hi.y) * X(x0 + 32 + l);
       }
     }
+  }
+  return acc;
+}`,
+  // Q6_K: dequantize_row_q6_K's four quarter-blocks per 128 values.
+  [GGML_Q6_K]: (p) => `
+uniform usampler2D ${p}ql;
+uniform usampler2D ${p}qh;
+uniform sampler2D ${p}s;
+uniform int ${p}sb;
+float Dot${p}(int row) {
+  float acc = 0.0;
+  for (int s = 0; s < ${p}sb; ++s) {
+    int block = row * ${p}sb + s;
+    for (int n = 0; n < 2; ++n) {
+      int x0 = s * 256 + 128 * n;
+      int sc = block * 16 + 8 * n;
+      for (int l = 0; l < 32; ++l) {
+        uint a = ByteAt(${p}ql, block * 128 + 64 * n + l);
+        uint b = ByteAt(${p}ql, block * 128 + 64 * n + l + 32);
+        uint h = ByteAt(${p}qh, block * 64 + 32 * n + l);
+        int is = l / 16;
+        float q1 = float(int((a & 15u) | ((h & 3u) << 4)) - 32);
+        float q2 = float(int((b & 15u) | (((h >> 2) & 3u) << 4)) - 32);
+        float q3 = float(int((a >> 4) | (((h >> 4) & 3u) << 4)) - 32);
+        float q4 = float(int((b >> 4) | (((h >> 6) & 3u) << 4)) - 32);
+        acc += At(${p}s, sc + is) * q1 * X(x0 + l);
+        acc += At(${p}s, sc + is + 2) * q2 * X(x0 + l + 32);
+        acc += At(${p}s, sc + is + 4) * q3 * X(x0 + l + 64);
+        acc += At(${p}s, sc + is + 6) * q4 * X(x0 + l + 96);
+      }
+    }
+  }
+  return acc;
+}`,
+};
+
+/** Sampler names of one weight type for prefix p, in texture order. */
+const WEIGHT_SAMPLERS = {
+  [GGML_Q4_K]: (p) => [`${p}q`, `${p}s`],
+  [GGML_Q6_K]: (p) => [`${p}ql`, `${p}qh`, `${p}s`],
+};
+
+/** y rows (+)= W norm(x rows): one fragment per (token, output row). */
+function linearShader(type) {
+  return SHADER_COMMON + INPUT_ROW + DOT_GENERATORS[type]('w_') + `
+uniform int u_rows;
+uniform int u_add;
+void main() {
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  int t = r / u_rows;
+  BeginRow(t);
+  float acc = Dotw_(r - t * u_rows);
+  if (u_add == 1) acc += At(u_old, Element());
+  out_value = vec4(acc, 0.0, 0.0, 0.0);
+}`;
+}
+
+/** out = silu(Wg h) * (Wu h), h = norm(x row). */
+function gateUpShader(gateType, upType) {
+  return SHADER_COMMON + INPUT_ROW + DOT_GENERATORS[gateType]('g_') +
+      DOT_GENERATORS[upType]('u_') + `
+uniform int u_rows;
+void main() {
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  int t = r / u_rows;
+  BeginRow(t);
+  int o = r - t * u_rows;
+  out_value = vec4(Silu(Dotg_(o)) * Dotu_(o), 0.0, 0.0, 0.0);
+}`;
+}
+
+// Per-head RMSNorm then NEOX RoPE; table row p holds half cosines, then sines.
+const NORM_ROPE_SHADER = SHADER_COMMON + `
+uniform sampler2D u_x;
+uniform sampler2D u_g;
+uniform sampler2D u_table;
+uniform int u_cols;
+uniform int u_head_dim;
+uniform int u_first_position;
+uniform float u_eps;
+void main() {
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  int t = r / u_cols;
+  int c = r - t * u_cols;
+  int head = c / u_head_dim;
+  int i = c - head * u_head_dim;
+  int half_dim = u_head_dim / 2;
+  int base = t * u_cols + head * u_head_dim;
+  float sum = 0.0;
+  for (int k = 0; k < u_head_dim; ++k) { float v = At(u_x, base + k); sum += v * v; }
+  float inv = 1.0 / sqrt(sum / float(u_head_dim) + u_eps);
+  int j = i < half_dim ? i : i - half_dim;
+  float a = At(u_x, base + j) * inv * At(u_g, j);
+  float b = At(u_x, base + j + half_dim) * inv * At(u_g, j + half_dim);
+  int angle = (u_first_position + t) * u_head_dim + j;
+  float co = At(u_table, angle);
+  float si = At(u_table, angle + half_dim);
+  out_value = vec4(i < half_dim ? a * co - b * si : a * si + b * co, 0.0, 0.0, 0.0);
+}`;
+
+// Attention pass 1: scores[t][h][j] = q_t,h . k_j,kv * scale, masked after
+// the token's own position. L = u_length (positions in the cache window).
+const SCORES_SHADER = SHADER_COMMON + `
+uniform sampler2D u_q;
+uniform sampler2D u_k;
+uniform int u_heads;
+uniform int u_group;
+uniform int u_head_dim;
+uniform int u_kv_cols;
+uniform int u_length;
+uniform int u_first_position;
+uniform float u_scale;
+void main() {
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  int j = r % u_length;
+  int h = (r / u_length) % u_heads;
+  int t = r / (u_length * u_heads);
+  if (j > u_first_position + t) { out_value = vec4(${NEGATIVE_HUGE}, 0.0, 0.0, 0.0); return; }
+  int qbase = t * u_heads * u_head_dim + h * u_head_dim;
+  int kbase = j * u_kv_cols + (h / u_group) * u_head_dim;
+  float sum = 0.0;
+  for (int i = 0; i < u_head_dim; ++i) sum += At(u_q, qbase + i) * At(u_k, kbase + i);
+  out_value = vec4(sum * u_scale, 0.0, 0.0, 0.0);
+}`;
+
+// Attention pass 2: softmax over the token's scores, then the weighted sum
+// of values (p = e / total first, as the CPU reference does).
+const ATTEND_SHADER = SHADER_COMMON + `
+uniform sampler2D u_scores;
+uniform sampler2D u_v;
+uniform int u_heads;
+uniform int u_group;
+uniform int u_head_dim;
+uniform int u_kv_cols;
+uniform int u_length;
+uniform int u_first_position;
+void main() {
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  int i = r % u_head_dim;
+  int h = (r / u_head_dim) % u_heads;
+  int t = r / (u_head_dim * u_heads);
+  int last = u_first_position + t;
+  int sbase = (t * u_heads + h) * u_length;
+  float m = ${NEGATIVE_HUGE};
+  for (int j = 0; j <= last; ++j) m = max(m, At(u_scores, sbase + j));
+  float total = 0.0;
+  for (int j = 0; j <= last; ++j) total += exp(At(u_scores, sbase + j) - m);
+  int vbase = (h / u_group) * u_head_dim + i;
+  float acc = 0.0;
+  for (int j = 0; j <= last; ++j) {
+    float p = exp(At(u_scores, sbase + j) - m) / total;
+    acc += p * At(u_v, j * u_kv_cols + vbase);
   }
   out_value = vec4(acc, 0.0, 0.0, 0.0);
 }`;
 
-// Q6_K: dequantize_row_q6_K's four quarter-blocks per 128 values.
-const Q6K_SHADER = SHADER_COMMON + `
-uniform usampler2D u_ql;
-uniform usampler2D u_qh;
-float S(int i) { return texelFetch(u_s, Texel(i), 0).r; }
+// Argmax pass 1: index of the first largest value in each chunk of the row.
+const ARGMAX_CHUNKS_SHADER = SHADER_COMMON + `
+uniform sampler2D u_x;
+uniform int u_base;
+uniform int u_size;
 void main() {
-  int row = Row();
-  float acc = 0.0;
-  if (row < u_rows) {
-    for (int s = 0; s < u_superblocks; ++s) {
-      int block = row * u_superblocks + s;
-      for (int n = 0; n < 2; ++n) {
-        int x0 = s * 256 + 128 * n;
-        int sc = block * 16 + 8 * n;
-        for (int l = 0; l < 32; ++l) {
-          uint a = ByteAt(u_ql, block * 128 + 64 * n + l);
-          uint b = ByteAt(u_ql, block * 128 + 64 * n + l + 32);
-          uint h = ByteAt(u_qh, block * 64 + 32 * n + l);
-          int is = l / 16;
-          float q1 = float(int((a & 15u) | ((h & 3u) << 4)) - 32);
-          float q2 = float(int((b & 15u) | (((h >> 2) & 3u) << 4)) - 32);
-          float q3 = float(int((a >> 4) | (((h >> 4) & 3u) << 4)) - 32);
-          float q4 = float(int((b >> 4) | (((h >> 6) & 3u) << 4)) - 32);
-          acc += S(sc + is) * q1 * X(x0 + l);
-          acc += S(sc + is + 2) * q2 * X(x0 + l + 32);
-          acc += S(sc + is + 4) * q3 * X(x0 + l + 64);
-          acc += S(sc + is + 6) * q4 * X(x0 + l + 96);
-        }
-      }
-    }
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  int begin = r * ${ARGMAX_CHUNK};
+  int end = min(begin + ${ARGMAX_CHUNK}, u_size);
+  int best = begin;
+  float value = At(u_x, u_base + begin);
+  for (int i = begin + 1; i < end; ++i) {
+    float v = At(u_x, u_base + i);
+    if (v > value) { value = v; best = i; }
   }
-  out_value = vec4(acc, 0.0, 0.0, 0.0);
+  out_value = vec4(float(best), 0.0, 0.0, 0.0);
 }`;
 
-/** Matrix-vector products on WebGL2 for Q4_K and Q6_K weights. */
+// Argmax pass 2: the first largest among the chunk winners (in order).
+const ARGMAX_FINAL_SHADER = SHADER_COMMON + `
+uniform sampler2D u_x;
+uniform sampler2D u_chunks;
+uniform int u_base;
+uniform int u_chunk_count;
+void main() {
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  int best = int(At(u_chunks, 0));
+  float value = At(u_x, u_base + best);
+  for (int c = 1; c < u_chunk_count; ++c) {
+    int i = int(At(u_chunks, c));
+    float v = At(u_x, u_base + i);
+    if (v > value) { value = v; best = i; }
+  }
+  out_value = vec4(float(best), 0.0, 0.0, 0.0);
+}`;
+
+/** Every tensor operation of backend.h on WebGL2 (see the file comment). */
 class WebGl2Backend {
   constructor() {
     const canvas = document.createElement('canvas');
@@ -170,59 +377,45 @@ class WebGl2Backend {
     this.renderer = String(
         gl.getParameter(debug ? debug.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
     this.vao = gl.createVertexArray();
-    this.programs = {
-      [GGML_Q4_K]: this.program(Q4K_SHADER, ['u_q', 'u_s', 'u_x']),
-      [GGML_Q6_K]: this.program(Q6K_SHADER, ['u_ql', 'u_qh', 'u_s', 'u_x']),
-    };
-    this.weights = new Map();  // index -> {type, cols, rows, textures}
-    this.targets = new Map();  // rows -> {framebuffer, width, height, pixels}
-    this.inputs = new Map();   // cols -> RGBA32F texture
+    this.programs = new Map();  // key -> {program, samplers, uniforms}
+    this.weights = new Map();   // GGUF index -> {type, cols, rows, textures}
+    this.tensors = [null];      // id -> tensor record; id 0 is "none"
+    this.spares = new Map();    // height -> spare record for swaps
+    this.scratch = new Map();   // name -> internal tensor (scores, argmax)
+    this.dummyFloat = this.floatTexture(new Float32Array(1));
+    this.dummyUint = this.byteTexture(new Uint8Array(16));
+    this.pixel = new Float32Array(4);
   }
 
-  /** Compiles and links a program; samplers get units in the given order. */
-  program(fragment, samplers) {
-    const gl = this.gl;
-    const compile = (type, source) => {
-      const shader = gl.createShader(type);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        throw new Error(`shader: ${gl.getShaderInfoLog(shader)}`);
-      }
-      return shader;
-    };
-    const program = gl.createProgram();
-    gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX_SHADER));
-    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fragment));
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      throw new Error(`link: ${gl.getProgramInfoLog(program)}`);
-    }
-    const location = (name) => gl.getUniformLocation(program, name);
-    return {
-      program,
-      samplers: samplers.map(location),
-      rows: location('u_rows'),
-      superblocks: location('u_superblocks'),
-      outWidth: location('u_out_width'),
-    };
-  }
+  // ---- textures ------------------------------------------------------------
 
-  /** A 4096-wide NEAREST texture holding `data` (padded to whole rows). */
-  texture(internalFormat, format, type, channels, data) {
+  /** A 4096-wide NEAREST texture with `height` rows, optionally filled. */
+  texture(internalFormat, format, type, channels, height, data) {
     const gl = this.gl;
-    const texels = Math.max(1, Math.ceil(data.length / channels));
-    const height = Math.ceil(texels / TEXTURE_WIDTH);
-    const padded = new data.constructor(TEXTURE_WIDTH * height * channels);
-    padded.set(data);
     const texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, TEXTURE_WIDTH, height);
-    gl.texSubImage2D(
-        gl.TEXTURE_2D, 0, 0, 0, TEXTURE_WIDTH, height, format, type, padded);
+    if (data) {
+      const padded = new data.constructor(TEXTURE_WIDTH * height * channels);
+      padded.set(data);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TEXTURE_WIDTH, height, format,
+                       type, padded);
+    }
     return texture;
+  }
+
+  /** Rows of 4096 texels needed for `texels`. */
+  static height(texels) {
+    return Math.max(1, Math.ceil(texels / TEXTURE_WIDTH));
+  }
+
+  /** Float32 values as an R32F texture. */
+  floatTexture(values) {
+    const gl = this.gl;
+    return this.texture(gl.R32F, gl.RED, gl.FLOAT, 1,
+                        WebGl2Backend.height(values.length), values);
   }
 
   /** Uint8 bytes as a texture of 16-byte RGBA32UI texels. */
@@ -230,9 +423,23 @@ class WebGl2Backend {
     const gl = this.gl;
     const words = new Uint32Array(Math.ceil(bytes.length / 16) * 4);
     new Uint8Array(words.buffer).set(bytes);
-    return this.texture(
-        gl.RGBA32UI, gl.RGBA_INTEGER, gl.UNSIGNED_INT, 4, words);
+    return this.texture(gl.RGBA32UI, gl.RGBA_INTEGER, gl.UNSIGNED_INT, 4,
+                        WebGl2Backend.height(words.length / 4), words);
   }
+
+  /** A zero-filled R32F render target of `height` rows. */
+  renderTarget(height) {
+    const gl = this.gl;
+    const texture = this.texture(gl.R32F, gl.RED, gl.FLOAT, 1, height,
+                                 new Float32Array(TEXTURE_WIDTH * height));
+    const framebuffer = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+                            gl.TEXTURE_2D, texture, 0);
+    return {texture, framebuffer, height};
+  }
+
+  // ---- weights -------------------------------------------------------------
 
   /** Repacks a Q4_K matrix into quants + (d*sc, dmin*m) textures. */
   uploadQ4K(bytes, blocks) {
@@ -253,13 +460,13 @@ class WebGl2Backend {
     }
     return [
       this.byteTexture(quants),
-      this.texture(gl.RG32F, gl.RG, gl.FLOAT, 2, scales)
+      this.texture(gl.RG32F, gl.RG, gl.FLOAT, 2,
+                   WebGl2Backend.height(blocks * 8), scales),
     ];
   }
 
   /** Repacks a Q6_K matrix into ql, qh and d*sc textures. */
   uploadQ6K(bytes, blocks) {
-    const gl = this.gl;
     const ql = new Uint8Array(blocks * 128);
     const qh = new Uint8Array(blocks * 64);
     const scales = new Float32Array(blocks * 16);
@@ -273,91 +480,235 @@ class WebGl2Backend {
         scales[b * 16 + i] = Math.fround(d * sc);
       }
     }
-    return [
-      this.byteTexture(ql), this.byteTexture(qh),
-      this.texture(gl.R32F, gl.RED, gl.FLOAT, 1, scales)
-    ];
+    return [this.byteTexture(ql), this.byteTexture(qh),
+            this.floatTexture(scales)];
   }
 
-  /** Uploads weight `index` (bytes of a Q4_K or Q6_K matrix). */
+  /** Uploads GGUF tensor `index`: F32 (norms) or a Q4_K/Q6_K matrix. */
   upload(index, type, cols, rows, bytes) {
-    const blocks = rows * cols / SUPER;
     let textures;
-    if (type === GGML_Q4_K)
-      textures = this.uploadQ4K(bytes, blocks);
-    else if (type === GGML_Q6_K)
-      textures = this.uploadQ6K(bytes, blocks);
-    else
+    if (type === GGML_F32) {
+      textures = [this.floatTexture(new Float32Array(bytes.slice().buffer))];
+    } else if (type === GGML_Q4_K) {
+      textures = this.uploadQ4K(bytes, rows * cols / SUPER);
+    } else if (type === GGML_Q6_K) {
+      textures = this.uploadQ6K(bytes, rows * cols / SUPER);
+    } else {
       throw new Error(`ggml type ${type} not supported on WebGL2 yet`);
+    }
     this.weights.set(index, {type, cols, rows, textures});
   }
 
-  /** A float render target with one pixel per output row. */
-  target(rows) {
-    if (this.targets.has(rows)) return this.targets.get(rows);
-    const gl = this.gl;
-    const width = Math.min(rows, TEXTURE_WIDTH);
-    const height = Math.ceil(rows / width);
-    const texture = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, width, height);
-    const framebuffer = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-    gl.framebufferTexture2D(
-        gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    const result = {
-      framebuffer,
-      width,
-      height,
-      pixels: new Float32Array(width * height * 4)
-    };
-    this.targets.set(rows, result);
-    return result;
+  // ---- tensors -------------------------------------------------------------
+
+  /** Allocates a zero-filled rows x cols tensor; returns its id. */
+  allocate(rows, cols) {
+    const size = rows * cols;
+    const record = {rows, cols, size, ...this.renderTarget(WebGl2Backend.height(size))};
+    this.tensors.push(record);
+    return this.tensors.length - 1;
   }
 
-  /** The RGBA32F input texture for vectors of `cols` values, filled with x. */
-  input(cols, x) {
+  /** An internal tensor of at least `size` elements, kept by name. */
+  internal(name, size) {
+    const have = this.scratch.get(name);
+    if (have && have.size >= size) return have;
+    const record = {rows: 1, cols: size, size,
+                    ...this.renderTarget(WebGl2Backend.height(size))};
+    this.scratch.set(name, record);
+    return record;
+  }
+
+  /** Writes host floats into elements [0, values.length) of a tensor (the
+   *  rest of the last texture row is zeroed). */
+  write(tensor, values) {
     const gl = this.gl;
-    let texture = this.inputs.get(cols);
-    if (!texture) {
-      texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, cols / 4, 1);
-      this.inputs.set(cols, texture);
+    const height = WebGl2Backend.height(values.length);
+    const padded = new Float32Array(TEXTURE_WIDTH * height);
+    padded.set(values);
+    gl.bindTexture(gl.TEXTURE_2D, tensor.texture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TEXTURE_WIDTH, height, gl.RED,
+                     gl.FLOAT, padded);
+  }
+
+  /** Elements [begin, begin + count) of a tensor, read from the GPU. */
+  read(tensor, begin, count) {
+    const gl = this.gl;
+    const y0 = begin >> TEXTURE_SHIFT;
+    const rows = ((begin + count - 1) >> TEXTURE_SHIFT) - y0 + 1;
+    const pixels = new Float32Array(TEXTURE_WIDTH * rows * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, tensor.framebuffer);
+    gl.readPixels(0, y0, TEXTURE_WIDTH, rows, gl.RGBA, gl.FLOAT, pixels);
+    const out = new Float32Array(count);
+    const offset = begin - y0 * TEXTURE_WIDTH;
+    for (let i = 0; i < count; ++i) out[i] = pixels[(offset + i) * 4];
+    return out;
+  }
+
+  // ---- passes --------------------------------------------------------------
+
+  /** Compiles (once) and returns the program for `key`. */
+  program(key, source) {
+    if (this.programs.has(key)) return this.programs.get(key);
+    const gl = this.gl;
+    const compile = (type, text) => {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, text);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(`shader ${key}: ${gl.getShaderInfoLog(shader)}`);
+      }
+      return shader;
+    };
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX_SHADER));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, source));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(`link ${key}: ${gl.getProgramInfoLog(program)}`);
     }
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols / 4, 1, gl.RGBA, gl.FLOAT, x);
-    return texture;
+    // Every sampler gets its own texture unit on every draw, so no unit is
+    // ever shared by a float and an integer sampler.
+    const samplers = [...source.matchAll(/uniform (?:highp )?(u?)sampler2D (\w+);/g)]
+                         .map((m) => ({name: m[2], uint: m[1] === 'u',
+                                       location: gl.getUniformLocation(program, m[2])}));
+    const entry = {program, samplers, uniforms: new Map()};
+    this.programs.set(key, entry);
+    return entry;
   }
 
   /**
-   * y = W x for weight `index`; x is a Float32Array of cols; returns rows
-   * floats.
+   * One pass: writes elements [begin, begin + count) of `target` with
+   * program `p`. textures: sampler name -> texture; ints/floats: uniforms.
+   * When the pass reads the target itself, it renders into a spare texture
+   * (copying the other elements) and swaps it in.
    */
-  matvec(index, x, y) {
+  pass(p, target, begin, count, {textures = {}, ints = {}, floats = {}}, readsTarget) {
     const gl = this.gl;
-    const w = this.weights.get(index);
-    const p = this.programs[w.type];
-    const target = this.target(w.rows);
-    const textures = [...w.textures, this.input(w.cols, x)];
     gl.useProgram(p.program);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-    gl.viewport(0, 0, target.width, target.height);
-    textures.forEach((texture, unit) => {
+    let into = target;
+    if (readsTarget) {
+      into = this.spares.get(target.height) || this.renderTarget(target.height);
+      textures = {...textures, u_old: target.texture};
+    }
+    p.samplers.forEach(({name, uint, location}, unit) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.uniform1i(p.samplers[unit], unit);
+      gl.bindTexture(gl.TEXTURE_2D,
+                     textures[name] || (uint ? this.dummyUint : this.dummyFloat));
+      gl.uniform1i(location, unit);
     });
-    gl.uniform1i(p.rows, w.rows);
-    gl.uniform1i(p.superblocks, w.cols / SUPER);
-    gl.uniform1i(p.outWidth, target.width);
+    const uniform = (name) => {
+      if (!p.uniforms.has(name)) {
+        p.uniforms.set(name, gl.getUniformLocation(p.program, name));
+      }
+      return p.uniforms.get(name);
+    };
+    const allInts = {...ints, u_begin: begin, u_count: count, u_swap: readsTarget ? 1 : 0};
+    for (const [name, value] of Object.entries(allInts)) gl.uniform1i(uniform(name), value);
+    for (const [name, value] of Object.entries(floats)) gl.uniform1f(uniform(name), value);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, into.framebuffer);
+    if (readsTarget) {
+      gl.viewport(0, 0, TEXTURE_WIDTH, target.height);
+    } else {
+      const y0 = begin >> TEXTURE_SHIFT;
+      gl.viewport(0, y0, TEXTURE_WIDTH, ((begin + count - 1) >> TEXTURE_SHIFT) - y0 + 1);
+    }
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.readPixels(
-        0, 0, target.width, target.height, gl.RGBA, gl.FLOAT, target.pixels);
-    for (let r = 0; r < w.rows; ++r) y[r] = target.pixels[r * 4];
+    if (readsTarget) {  // the spare now holds the result: swap it in
+      const old = {texture: target.texture, framebuffer: target.framebuffer, height: target.height};
+      target.texture = into.texture;
+      target.framebuffer = into.framebuffer;
+      this.spares.set(target.height, old);
+    }
+  }
+
+  /** Sampler textures of weight w under prefix p. */
+  weightTextures(w, p) {
+    const names = WEIGHT_SAMPLERS[w.type](p);
+    return Object.fromEntries(names.map((name, i) => [name, w.textures[i]]));
+  }
+
+  /** Uniforms and textures describing an input row (with optional norm). */
+  inputRow(x, xFirst, norm, eps) {
+    return {
+      textures: {u_x: x.texture,
+                 u_g: norm === NO_NORM ? null : this.weights.get(norm).textures[0]},
+      ints: {u_x_first: xFirst, u_x_cols: x.cols, u_norm: norm === NO_NORM ? 0 : 1},
+      floats: {u_eps: eps},
+    };
+  }
+
+  // ---- operations (backend.h) ----------------------------------------------
+
+  linear(weight, x, xFirst, n, norm, eps, add, y, yFirst) {
+    const w = this.weights.get(weight);
+    const X = this.tensors[x], Y = this.tensors[y];
+    const p = this.program(`linear${w.type}`, linearShader(w.type));
+    const input = this.inputRow(X, xFirst, norm, eps);
+    this.pass(p, Y, yFirst * Y.cols, n * w.rows, {
+      textures: {...input.textures, ...this.weightTextures(w, 'w_')},
+      ints: {...input.ints, u_rows: w.rows, u_add: add, w_sb: w.cols / SUPER},
+      floats: input.floats,
+    }, add === 1 || x === y);
+  }
+
+  gateUp(gate, up, x, n, norm, eps, out) {
+    const g = this.weights.get(gate), u = this.weights.get(up);
+    const p = this.program(`gateup${g.type}_${u.type}`, gateUpShader(g.type, u.type));
+    const input = this.inputRow(this.tensors[x], 0, norm, eps);
+    this.pass(p, this.tensors[out], 0, n * g.rows, {
+      textures: {...input.textures, ...this.weightTextures(g, 'g_'),
+                 ...this.weightTextures(u, 'u_')},
+      ints: {...input.ints, u_rows: g.rows, g_sb: g.cols / SUPER, u_sb: u.cols / SUPER},
+      floats: input.floats,
+    }, x === out);
+  }
+
+  normRope(x, n, norm, eps, headDim, table, firstPosition, out, outFirst) {
+    const X = this.tensors[x], O = this.tensors[out];
+    const p = this.program('normrope', NORM_ROPE_SHADER);
+    this.pass(p, O, outFirst * O.cols, n * X.cols, {
+      textures: {u_x: X.texture, u_g: this.weights.get(norm).textures[0],
+                 u_table: this.tensors[table].texture},
+      ints: {u_cols: X.cols, u_head_dim: headDim, u_first_position: firstPosition},
+      floats: {u_eps: eps},
+    }, x === out);
+  }
+
+  attention(q, n, keys, values, heads, kvHeads, headDim, scale, firstPosition, out) {
+    const Q = this.tensors[q], K = this.tensors[keys], V = this.tensors[values];
+    const length = firstPosition + n;
+    const scores = this.internal('scores', n * heads * length);
+    const shape = {u_heads: heads, u_group: heads / kvHeads, u_head_dim: headDim,
+                   u_kv_cols: K.cols, u_length: length, u_first_position: firstPosition};
+    this.pass(this.program('scores', SCORES_SHADER), scores, 0, n * heads * length, {
+      textures: {u_q: Q.texture, u_k: K.texture}, ints: shape, floats: {u_scale: scale},
+    }, false);
+    this.pass(this.program('attend', ATTEND_SHADER), this.tensors[out], 0,
+              n * heads * headDim, {
+      textures: {u_scores: scores.texture, u_v: V.texture}, ints: shape,
+    }, false);
+  }
+
+  /** Index of the first largest value of row `row`: two passes on the GPU,
+   *  then one 1-pixel readback. */
+  argmax(id, row) {
+    const X = this.tensors[id];
+    const chunks = Math.ceil(X.cols / ARGMAX_CHUNK);
+    const partial = this.internal('argmax_chunks', chunks);
+    const result = this.internal('argmax_result', 1);
+    this.pass(this.program('argmax1', ARGMAX_CHUNKS_SHADER), partial, 0, chunks, {
+      textures: {u_x: X.texture}, ints: {u_base: row * X.cols, u_size: X.cols},
+    }, false);
+    this.pass(this.program('argmax2', ARGMAX_FINAL_SHADER), result, 0, 1, {
+      textures: {u_x: X.texture, u_chunks: partial.texture},
+      ints: {u_base: row * X.cols, u_chunk_count: chunks},
+    }, false);
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, result.framebuffer);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, this.pixel);
+    return this.pixel[0];
   }
 }
 
@@ -429,52 +780,54 @@ function readVocabulary(api, memory) {
 }
 let headerPtr = 0;
 
+/** Byte address rounded up to a whole float (Float32Array views need it). */
+function alignFloat(address) {
+  const size = Float32Array.BYTES_PER_ELEMENT;
+  return Math.ceil(address / size) * size;
+}
+
 /** Loads the engine (see the file comment). */
-async function load({wasm, source, maxContext, onProgress = () => {}}) {
+async function load({wasm, source, maxContext, maxBatch = DEFAULT_MAX_BATCH,
+                     onProgress = () => {}}) {
   const gpu = new WebGl2Backend();
-  const f32 = new Map();          // index -> Float32Array (host copy)
-  const f32Pointers = new Map();  // index -> pointer in WASM memory
-  const rowBytes = new Map();     // index -> {type, cols, bytes} for Row()
+  const embedRows = new Map();  // index -> {type, cols, bytes, perRow}
   let api = null;
   let memory = null;
   let rowScratch = 0;
+  const floats = (ptr, count) => new Float32Array(memory.buffer, ptr >>> 0, count);
   const imports = {
     env: {
-      odana_backend_matvec(index, x, y) {
-        const w = gpu.weights.get(index);
-        gpu.matvec(
-            index, new Float32Array(memory.buffer, x >>> 0, w.cols),
-            new Float32Array(memory.buffer, y >>> 0, w.rows));
+      odana_gpu_allocate: (rows, cols) => gpu.allocate(rows, cols),
+      odana_gpu_upload(id, values) {
+        const t = gpu.tensors[id];
+        gpu.write(t, floats(values, t.size));
       },
-      odana_backend_row(index, row, out) {
-        const {type, cols, bytes, perRow} = rowBytes.get(index);
-        new Uint8Array(memory.buffer, rowScratch, perRow)
-            .set(bytes.subarray(row * perRow, (row + 1) * perRow));
-        api.odana_engine_dequantize(type, rowScratch, cols, out);
+      odana_gpu_read(id, row, out) {
+        const t = gpu.tensors[id];
+        floats(out, t.cols).set(gpu.read(t, row * t.cols, t.cols));
       },
-      odana_backend_f32(index) {
-        if (!f32Pointers.has(index)) {
-          const values = f32.get(index);
-          const ptr = api.odana_alloc(values.byteLength) >>> 0;
-          new Float32Array(memory.buffer, ptr, values.length).set(values);
-          f32Pointers.set(index, ptr);
-        }
-        return f32Pointers.get(index);
+      odana_gpu_argmax: (id, row) => gpu.argmax(id, row),
+      odana_gpu_embed(weight, tokens, n, out) {
+        // Embedding rows are dequantized on the CPU (one row per token) and
+        // uploaded: n * cols floats, far less than one matrix product.
+        const {type, cols, bytes, perRow} = embedRows.get(weight);
+        const valuesAt = alignFloat(rowScratch + perRow);
+        const ids = new Int32Array(memory.buffer, tokens >>> 0, n).slice();
+        const values = new Float32Array(n * cols);
+        ids.forEach((token, r) => {
+          new Uint8Array(memory.buffer, rowScratch, perRow)
+              .set(bytes.subarray(token * perRow, (token + 1) * perRow));
+          api.odana_engine_dequantize(type, rowScratch, cols, valuesAt);
+          values.set(floats(valuesAt, cols), r * cols);
+        });
+        gpu.write(gpu.tensors[out], values);
       },
+      odana_gpu_linear: (...args) => gpu.linear(...args),
+      odana_gpu_gate_up: (...args) => gpu.gateUp(...args),
+      odana_gpu_norm_rope: (...args) => gpu.normRope(...args),
+      odana_gpu_attention: (...args) => gpu.attention(...args),
     },
   };
-  /** Stores one tensor: F32 on the host, others as GPU textures (plus the
-   *  raw bytes of token_embd for Row()). */
-  function keepTensor(i, name, type, cols, rows, bytes) {
-    if (type === GGML_F32) {
-      f32.set(i, new Float32Array(bytes.slice().buffer));
-      return;
-    }
-    gpu.upload(i, type, cols, rows, bytes);
-    if (name === 'token_embd.weight') {
-      rowBytes.set(i, {type, cols, bytes, perRow: bytes.length / rows});
-    }
-  }
   const {instance} = await WebAssembly.instantiate(wasm, imports);
   api = instance.exports;
   memory = api.memory;
@@ -498,26 +851,36 @@ async function load({wasm, source, maxContext, onProgress = () => {}}) {
     const start = dataOffset + api.odana_gguf_tensor_offset(i);
     const bytes =
         await source.read(start, start + api.odana_gguf_tensor_size(i));
-    keepTensor(i, name, type, cols, rows, bytes);
+    gpu.upload(i, type, cols, rows, bytes);
+    if (name === 'token_embd.weight') {
+      embedRows.set(i, {type, cols, bytes, perRow: bytes.length / rows});
+    }
     done += bytes.length;
     onProgress({stage: 'weights', done, total, tensor: name});
   }
-  const largestRow =
-      Math.max(0, ...[...rowBytes.values()].map((r) => r.perRow));
-  rowScratch = api.odana_alloc(largestRow) >>> 0;
-  const status = api.odana_engine_init(maxContext);
+  // Scratch for one quantized row followed by its float32 values (aligned).
+  const largest = Math.max(0, ...[...embedRows.values()].map(
+      (r) => alignFloat(r.perRow) + r.cols * Float32Array.BYTES_PER_ELEMENT));
+  rowScratch = api.odana_alloc(largest) >>> 0;
+  const status = api.odana_engine_init(maxContext, maxBatch);
   if (status !== 0) throw new Error(`engine init failed (${status})`);
 
   const vocabulary = readVocabulary(api, memory);
   const bytesOf = symbolToByte();
+  const tokenBuffer =
+      api.odana_alloc(maxContext * Int32Array.BYTES_PER_ELEMENT) >>> 0;
+  /** Greedy next token after tokens at positions firstPosition, ... */
+  const forward = (tokens, firstPosition) => {
+    new Int32Array(memory.buffer, tokenBuffer, tokens.length).set(tokens);
+    return api.odana_engine_forward(tokenBuffer, tokens.length, firstPosition);
+  };
   return {
     backendName: 'webgl2',
     renderer: gpu.renderer,
-    step: (token, position) => api.odana_engine_step(token, position),
-    logits: () => new Float32Array(
-                      memory.buffer, api.odana_engine_logits() >>> 0,
-                      api.odana_engine_vocab())
-                      .slice(),
+    forward,
+    step: (token, position) => forward([token], position),
+    logits: () =>
+        floats(api.odana_engine_logits(), api.odana_engine_vocab()).slice(),
     tokenText(id) {
       const symbols = [...(vocabulary[id] || '')];
       const special = /^<\|.*\|>$|^<\/?think>$/.test(vocabulary[id] || '');

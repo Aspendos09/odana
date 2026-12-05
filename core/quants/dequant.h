@@ -15,6 +15,8 @@
 
 #include <stdint.h>
 
+#include "base/bytes.h"
+
 namespace odana::quants {
 
 float HalfToFloat(uint16_t half);
@@ -22,5 +24,11 @@ float HalfToFloat(uint16_t half);
 bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst);
 
 int64_t RowBytes(uint32_t type, int64_t n);
+
+/// Span form: dst.size values from src (which must hold RowBytes(type,
+/// dst.size) bytes).
+inline bool Dequantize(uint32_t type, Span<const uint8_t> src, Span<float> dst) {
+  return Dequantize(type, src.data, int64_t(dst.size), dst.data);
+}
 
 }  // namespace odana::quants

@@ -62,8 +62,8 @@ int main(int argc, char** argv) {
     return 0;
   }
   auto start = std::chrono::steady_clock::now();
-  int32_t next = 0, position = 0;
-  for (int32_t id : ids) next = model.Step(id, position++);
+  int32_t next = model.Forward(ids, 0);  // the whole prompt in one call
+  int32_t position = int32_t(ids.size());
   const double prompt_s = Seconds(start);
   start = std::chrono::steady_clock::now();
   int generated = 0;
