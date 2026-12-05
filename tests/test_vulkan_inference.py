@@ -34,6 +34,15 @@ def model_path(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(scope="module")
+def fp16_model_path(tmp_path_factory) -> Path:
+    """Tiny model whose activations fit FP16 (tiny_qwen3.FP16_SAFE_SCALE_RANGE)."""
+    return tiny_qwen3.write(
+        tmp_path_factory.mktemp("tiny_vk16") / "tiny-qwen3-fp16.gguf",
+        scale_range=tiny_qwen3.FP16_SAFE_SCALE_RANGE,
+    )
+
+
+@pytest.fixture(scope="module")
 def vk_build(tmp_path_factory) -> dict:
     from tools import build
 
@@ -67,7 +76,9 @@ def _error_text(lib) -> str:
     return buf.raw[: min(n, len(buf))].decode("utf-8", errors="replace")
 
 
-def _run_steps(lib_path: Path, model: Path, vulkan: bool) -> tuple[list[int], list[np.ndarray]]:
+def _run_steps(
+    lib_path: Path, model: Path, vulkan: bool
+) -> tuple[list[int], list[np.ndarray]]:
     lib = _load_lib(lib_path)
     load_fn = lib.odana_model_load_vulkan if vulkan else lib.odana_model_load
     rc = load_fn(str(model).encode())
@@ -116,7 +127,9 @@ def test_vulkan_non_tile_multiple_prompt_matches_native_cpu(
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
     monkeypatch.delenv("ODANA_VK_FAST", raising=False)
     prompt = [(i * 11 + 5) % tiny_qwen3.VOCAB for i in range(67)]
-    want_tok, want_logits = _run_forward(vk_build["lib"], model_path, prompt, vulkan=False)
+    want_tok, want_logits = _run_forward(
+        vk_build["lib"], model_path, prompt, vulkan=False
+    )
     got_tok, got_logits = _run_forward(vk_build["lib"], model_path, prompt, vulkan=True)
     scale = float(np.max(np.abs(want_logits)))
     error = float(np.max(np.abs(got_logits - want_logits)))
@@ -152,7 +165,9 @@ def test_vulkan_flash_decoding_320_context_matches_native_cpu(
     for step, (gpu, cpu) in enumerate(zip(got_logits, want_logits)):
         scale = float(np.max(np.abs(cpu)))
         error = float(np.max(np.abs(gpu - cpu)))
-        assert error <= GPU_TOLERANCE * scale, f"split-KV step {step}: {error} vs {scale}"
+        assert error <= GPU_TOLERANCE * scale, (
+            f"split-KV step {step}: {error} vs {scale}"
+        )
     assert got_tokens == want_tokens
 
 
@@ -163,7 +178,9 @@ def test_vulkan_prompt_exceeding_max_batch_matches_native_cpu(
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
     monkeypatch.delenv("ODANA_VK_FAST", raising=False)
     prompt = [(i * 13 + 1) % tiny_qwen3.VOCAB for i in range(520)]
-    want_tok, want_logits = _run_forward(vk_build["lib"], model_path, prompt, vulkan=False)
+    want_tok, want_logits = _run_forward(
+        vk_build["lib"], model_path, prompt, vulkan=False
+    )
     got_tok, got_logits = _run_forward(vk_build["lib"], model_path, prompt, vulkan=True)
     scale = float(np.max(np.abs(want_logits)))
     error = float(np.max(np.abs(got_logits - want_logits)))
@@ -190,7 +207,17 @@ def test_vulkan_fast_mode_dp4a_fp16kv_stays_close_to_cpu(
 
 
 PROFILE_PROMPT = list(range(1, 68))  # 67 tokens: one chunk, not a tile multiple
-PROFILE_COLUMNS = ["kernel", "kind", "rows", "cols", "n", "calls", "us", "flops", "bytes"]
+PROFILE_COLUMNS = [
+    "kernel",
+    "kind",
+    "rows",
+    "cols",
+    "n",
+    "calls",
+    "us",
+    "flops",
+    "bytes",
+]
 
 
 def _expected_matmul_flops(n: int) -> int:
@@ -217,7 +244,9 @@ def _profile_rows(lib) -> list[dict]:
     return rows
 
 
-def test_vulkan_profile_reports_every_kernel_with_its_work(vk_build, model_path, monkeypatch):
+def test_vulkan_profile_reports_every_kernel_with_its_work(
+    vk_build, model_path, monkeypatch
+):
     """With profiling on, one Forward(67 tokens) is reported per kernel and
     shape: calls, GPU microseconds, FLOPs and bytes. The matrix-product FLOPs
     add up exactly to the model's shapes, so TFLOPS and GB/s computed from the
@@ -237,5 +266,46 @@ def test_vulkan_profile_reports_every_kernel_with_its_work(vk_build, model_path,
     assert {"matmul", "attention", "norm"} <= kinds
     assert all(row["calls"] >= 1 and row["us"] >= 0 for row in rows)
     matmul = [row for row in rows if row["kind"] == "matmul"]
-    assert sum(row["flops"] for row in matmul) == _expected_matmul_flops(len(PROFILE_PROMPT))
+    assert sum(row["flops"] for row in matmul) == _expected_matmul_flops(
+        len(PROFILE_PROMPT)
+    )
     assert all(row["bytes"] > 0 for row in matmul)
+
+
+FP16_GEMM_TOLERANCE = 2e-2  # FP16 weights/inputs, FP32 sums per 32-value tile
+
+
+def test_vulkan_fp16_gemm_prompt_stays_close_to_cpu(
+    vk_build, fp16_model_path, monkeypatch
+):
+    """The fast mode's FP16 prompt GEMM (mul_mm_*_f16) really runs on Lavapipe
+    (ODANA_VK_FORCE_FP16=1) and its 67-token prompt logits stay within
+    FP16_GEMM_TOLERANCE of the CPU reference's largest magnitude, with the
+    same greedy token. Guards every rewrite of the FP16 GEMM kernels. Uses the
+    FP16-safe tiny model: the default one overflows FP16 partial sums."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
+    want_tok, want = _run_forward(
+        vk_build["lib"], fp16_model_path, PROFILE_PROMPT, vulkan=False
+    )
+
+    lib = _load_lib(vk_build["lib"])
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_profile_report.restype = ctypes.c_double
+    assert lib.odana_model_load_vulkan(str(fp16_model_path).encode()) == 0, _error_text(
+        lib
+    )
+    lib.odana_profile_enable(1)
+    ids = (ctypes.c_int32 * len(PROFILE_PROMPT))(*PROFILE_PROMPT)
+    got_tok = lib.odana_model_forward(ids, len(PROFILE_PROMPT), 0)
+    got = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+    assert lib.odana_model_logits(got.ctypes.data, got.size) == got.size
+
+    kernels = {row["kernel"] for row in _profile_rows(lib)}
+    assert {"mul_mm_q4k_f16", "mul_mm_q6k_f16"} <= kernels, kernels
+    scale = float(np.max(np.abs(want)))
+    error = float(np.max(np.abs(got - want)))
+    assert error <= FP16_GEMM_TOLERANCE * scale, f"{error} vs {scale}"
+    assert got_tok == want_tok

@@ -346,3 +346,21 @@ istatistiği; doluluk hesabı bizim çıkarımımız [U]).
 yazmaç döşemesi ve iş grubu başına daha çok çıktı, iş grubu içinde alt-döşeme, şekle göre seçilen döşeme varyantları).
 Sıradaki adım: llama.cpp'nin `mul_mm.comp` tasarımını (MIT) ve AMD için seçtiği döşeme ayarlarını incelemek, sonra
 kendi çekirdeğimizi ona göre yeniden kurmak; her varyant bu tablo ve VGPR/LDS istatistikleriyle ölçülür.
+
+### 11.7 llama.cpp bu GPU'da prompt GEMM'inde FP16 değil int8 (MMQ) kullanıyor; FP16 taşma sınırı (2026-12-05)
+
+- **Yol seçimi:** `ggml_vk_mul_mat_q_f16`, cihazda `integer_dot_product` varsa ve B (aktivasyon) FP32 ve bitişikse
+  B'yi **Q8_1'e nicemler** (`can_quantize_y`) ve `matmul_q4_k_q8_1` / `matmul_q6_k_q8_1` (MMQ, int8 nokta çarpımı)
+  pipeline'larını seçer. Q8_1 B ile FP16 biriktirme hiç seçilmez (`ggml_vk_get_mul_mat_mat_f16acc`:
+  `src1_type == Q8_1 → false`). Coopmat'sız RDNA2'de (RX 6700 XT) geçerli olan bu MMQ yoludur. [D] (llama.cpp
+  `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, https://github.com/ggml-org/llama.cpp, b12628 kaynakları;
+  `ggml_vk_mul_mat_b_type`, `ggml_vk_get_mul_mat_mat_f16acc`, `sg_create_mmq(... "matmul_q4_k_q8_1" ...)`)
+- **Düzeltme:** 11.5'teki "hızları FP16 biriktirmeden geliyor" çıkarımı bu GPU için yanlıştı. Yeniden yazılacak hızlı
+  GEMM, `--fast`'ın zaten kullandığı Q8_1 aktivasyonları ve DP4A ile MMQ tarzı olacak (int32 biriktirme + FP32 ölçek).
+- **FP16 taşması:** mevcut `mul_mm_*_f16` karo başına 32 çarpımı FP16'da topluyor. Küçük test modelinin
+  (`tests/tiny_qwen3.py`, ölçekler 0,002-0,02) Q6_K ağırlıkları ~80'e çıktığı için `ffn_down` ara toplamları 65504'ü
+  aşıyor ve logitler sıfıra düşüyordu. Ölçekler 100 kat küçültülünce (`FP16_SAFE_SCALE_RANGE`) çekirdek CPU'ya
+  4,5e-3 göreli hatayla uyuyor; 10 kat küçültmek yetmedi. Gerçek Qwen3-1.7B'de FP16 yol doğru cevap verdi, ama büyük
+  aktivasyonlu kanallarda FP16 toplam riski sürüyor; MMQ'ya geçişin bir gerekçesi de bu. [D] (bizim ölçümümüz, Lavapipe)
+- **Windows CLI:** Türkçe sorulara verilen anlamsız cevaplar Vulkan'dan değil, argv'nin ANSI kod sayfasıyla gelmesinden
+  kaynaklanıyordu (32 yerine 38 token). Exe'ye `activeCodePage=UTF-8` manifesti gömüldü (`native/windows/odana.manifest`).

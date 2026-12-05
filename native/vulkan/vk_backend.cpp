@@ -483,7 +483,12 @@ bool VkBackend::CreateDevice() {
     }
     g_vk.vkGetPhysicalDeviceFeatures2(phys_, &feats2);
     has_int_dot_ = ext_int_dot && (dot_feat.shaderIntegerDotProduct == VK_TRUE);
-    has_fp16_ = !is_cpu_dev && ext_fp16 && (f16_feat.shaderFloat16 == VK_TRUE);
+    // FP16 kernels are off on CPU devices (no speed gain there); tests turn
+    // them on with ODANA_VK_FORCE_FP16=1 so Lavapipe checks their results.
+    const char* force_fp16 = std::getenv("ODANA_VK_FORCE_FP16");
+    const bool allow_fp16 =
+        !is_cpu_dev || (force_fp16 && std::strcmp(force_fp16, "1") == 0);
+    has_fp16_ = allow_fp16 && ext_fp16 && (f16_feat.shaderFloat16 == VK_TRUE);
   }
 
   const float prio = 1.0f;

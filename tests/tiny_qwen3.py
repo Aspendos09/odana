@@ -26,30 +26,35 @@ HIDDEN, LAYERS, HEADS, KV_HEADS, HEAD_DIM, FFN, VOCAB = 256, 2, 2, 1, 128, 512, 
 SUPER = 256  # values per K-quant super-block
 Q4K_BYTES, Q6K_BYTES = 144, 210
 SCALE_RANGE = (0.002, 0.02)  # fp16 block scales: small so activations stay sane
+# 100x smaller block scales keep activations and FP16 partial sums (32 products
+# per GEMM k-tile) inside the FP16 range (max 65504), as in real models; for
+# tests of FP16 compute paths. With SCALE_RANGE the Q6_K weights reach ~80 and
+# the ffn_down partial sums overflow FP16 (10x smaller still overflows).
+FP16_SAFE_SCALE_RANGE = (0.00002, 0.0002)
 
 
-def half_bytes(rng, count: int) -> np.ndarray:
-    """count random positive fp16 values in SCALE_RANGE, as bytes (count, 2)."""
-    values = rng.uniform(*SCALE_RANGE, size=count).astype(np.float16)
+def half_bytes(rng, count: int, scale_range: tuple[float, float]) -> np.ndarray:
+    """count random positive fp16 values in scale_range, as bytes (count, 2)."""
+    values = rng.uniform(*scale_range, size=count).astype(np.float16)
     return values.view(np.uint8).reshape(count, 2)
 
 
-def q4k(rng, rows: int, cols: int) -> np.ndarray:
+def q4k(rng, rows: int, cols: int, scale_range=SCALE_RANGE) -> np.ndarray:
     """Random Q4_K matrix bytes (rows, cols / 256 * 144)."""
     blocks = rng.integers(
         0, 256, size=(rows * cols // SUPER, Q4K_BYTES), dtype=np.uint8
     )
-    blocks[:, 0:2] = half_bytes(rng, len(blocks))  # d
-    blocks[:, 2:4] = half_bytes(rng, len(blocks))  # dmin
+    blocks[:, 0:2] = half_bytes(rng, len(blocks), scale_range)  # d
+    blocks[:, 2:4] = half_bytes(rng, len(blocks), scale_range)  # dmin
     return blocks.reshape(rows, -1)
 
 
-def q6k(rng, rows: int, cols: int) -> np.ndarray:
+def q6k(rng, rows: int, cols: int, scale_range=SCALE_RANGE) -> np.ndarray:
     """Random Q6_K matrix bytes (rows, cols / 256 * 210)."""
     blocks = rng.integers(
         0, 256, size=(rows * cols // SUPER, Q6K_BYTES), dtype=np.uint8
     )
-    blocks[:, 208:210] = half_bytes(rng, len(blocks))  # d
+    blocks[:, 208:210] = half_bytes(rng, len(blocks), scale_range)  # d
     return blocks.reshape(rows, -1)
 
 
@@ -57,11 +62,18 @@ def norm(rng, n: int) -> np.ndarray:
     return rng.uniform(0.8, 1.2, size=n).astype(np.float32)
 
 
-def write(path: Path, seed: int = 20261205, padding: int = 0) -> Path:
+def write(
+    path: Path,
+    seed: int = 20261205,
+    padding: int = 0,
+    scale_range: tuple[float, float] = SCALE_RANGE,
+) -> Path:
     """Writes the tiny model to path and returns path.
 
     padding: number of extra strings in the metadata key "odana.test.padding"
     (about 20 bytes each); 0 writes no such key.
+    scale_range: range of the Q4_K/Q6_K fp16 block scales (d, dmin);
+    FP16_SAFE_SCALE_RANGE for tests of FP16 compute paths.
     """
     rng = np.random.default_rng(seed)
     w = GGUFWriter(path, ARCH)
@@ -109,31 +121,45 @@ def write(path: Path, seed: int = 20261205, padding: int = 0) -> Path:
             sub_type=GGUFValueType.STRING,
         )
 
-    w.add_tensor("token_embd.weight", q6k(rng, VOCAB, HIDDEN), raw_dtype=Q.Q6_K)
+    w.add_tensor(
+        "token_embd.weight", q6k(rng, VOCAB, HIDDEN, scale_range), raw_dtype=Q.Q6_K
+    )
     w.add_tensor("output_norm.weight", norm(rng, HIDDEN))
     for layer in range(LAYERS):
         p = f"blk.{layer}."
         w.add_tensor(p + "attn_norm.weight", norm(rng, HIDDEN))
         w.add_tensor(
-            p + "attn_q.weight", q4k(rng, HEADS * HEAD_DIM, HIDDEN), raw_dtype=Q.Q4_K
+            p + "attn_q.weight",
+            q4k(rng, HEADS * HEAD_DIM, HIDDEN, scale_range),
+            raw_dtype=Q.Q4_K,
         )
         w.add_tensor(
-            p + "attn_k.weight", q4k(rng, KV_HEADS * HEAD_DIM, HIDDEN), raw_dtype=Q.Q4_K
+            p + "attn_k.weight",
+            q4k(rng, KV_HEADS * HEAD_DIM, HIDDEN, scale_range),
+            raw_dtype=Q.Q4_K,
         )
         w.add_tensor(
-            p + "attn_v.weight", q6k(rng, KV_HEADS * HEAD_DIM, HIDDEN), raw_dtype=Q.Q6_K
+            p + "attn_v.weight",
+            q6k(rng, KV_HEADS * HEAD_DIM, HIDDEN, scale_range),
+            raw_dtype=Q.Q6_K,
         )
         w.add_tensor(p + "attn_q_norm.weight", norm(rng, HEAD_DIM))
         w.add_tensor(p + "attn_k_norm.weight", norm(rng, HEAD_DIM))
         w.add_tensor(
             p + "attn_output.weight",
-            q4k(rng, HIDDEN, HEADS * HEAD_DIM),
+            q4k(rng, HIDDEN, HEADS * HEAD_DIM, scale_range),
             raw_dtype=Q.Q4_K,
         )
         w.add_tensor(p + "ffn_norm.weight", norm(rng, HIDDEN))
-        w.add_tensor(p + "ffn_gate.weight", q4k(rng, FFN, HIDDEN), raw_dtype=Q.Q4_K)
-        w.add_tensor(p + "ffn_up.weight", q4k(rng, FFN, HIDDEN), raw_dtype=Q.Q4_K)
-        w.add_tensor(p + "ffn_down.weight", q6k(rng, HIDDEN, FFN), raw_dtype=Q.Q6_K)
+        w.add_tensor(
+            p + "ffn_gate.weight", q4k(rng, FFN, HIDDEN, scale_range), raw_dtype=Q.Q4_K
+        )
+        w.add_tensor(
+            p + "ffn_up.weight", q4k(rng, FFN, HIDDEN, scale_range), raw_dtype=Q.Q4_K
+        )
+        w.add_tensor(
+            p + "ffn_down.weight", q6k(rng, HIDDEN, FFN, scale_range), raw_dtype=Q.Q6_K
+        )
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
