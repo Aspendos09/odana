@@ -150,3 +150,23 @@ kazandırmaz. Kazanç olası yerler: önek KV anlık görüntülerinin ana belle
 taslağı CPU'da (GPU ile çakışır), Pi 5'te ölçülmüş prompt bölmesi. Arayüz etkisi: `Backend` arayüzü bir "bileşik
 arka uç" ile (işlemi tensörün bulunduğu aygıta yönlendiren) genişletilebilir, grafik değişmez; bu yüzden aygıt
 etiketi, eşzamansız gönderim ve KV anlık görüntüsü işlemi gerektiğinde eklenir (ARCHITECTURE 4.5).
+
+## 9. Sahibinin paylaştığı üç iddia (2026-12-05)
+
+Ucuz bir ajanın (Haiku) incelemesi; bazı sayfalar özetleyici üzerinden okundu. [D]/[U] işaretleri ajanındır.
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| llm.asm gerçek: Qwen3-0.6B Q8_0, çıplak donanım çekirdeği, 2 MiB büyük sayfalar, 32 konumluk sayfalı KV. `FAST_Q8=1`: etkinleştirme matmul başına bir kez int8'e (32'lik blok, max/127 ölçek), sonra int8×int8 (`vpmaddubsw`/`vpmaddwd`) | [D] | https://github.com/alesha-pro/llm.asm/tree/main/02-baremetal-os |
+| llm.asm'in paylaşılan başlık sayıları (+31-54%, 24 KB, +%10 büyük sayfa, PyTorch eşleşmesi) depoda yok. Depodaki tablo: EPYC 7642'de llama.cpp Q8_0'a göre +%18-36; llama.cpp sürümü ve bayrakları yazmıyor; SMP ölçümleri QEMU/KVM altında | [D] | aynı depo, kök README |
+| llama.cpp #32768 (Inkling 2 Mini döngü KV paylaşımı) açık, bakımcı yanıtı yok; yama satır sayısı ve PPL/NIAH sonuçları yok. Yapılandırma: 24 katman, 6-17 arası 3 geçiş, global katmanlar 5/11/17/23 | [D] | https://github.com/ggml-org/llama.cpp/issues/32768 |
+| vLLM'de `loop_share_cache` var ama yalnız varloop araştırma checkpoint'inde; vLLM bunu Inkling 2 Mini gibi sabit döngülü checkpoint'lerde reddediyor. vLLM ölçümünde kapasite kazancı ~%11 (geçiş başına durum önbellekleri kalıyor) | [D] | vLLM blogu (2026-11-20, ajan) |
+| Döngü KV paylaşımında, parçalı prompt işlemede aynı parçadaki tokenler çözümlemeden farklı bir geçişe bakabilir: yalnız bellek değil doğruluk riski | [D] | #32768 |
+| openset-llm gerçek: llama.cpp üstüne üçlü (ternary) çekirdek yaması (AVX-512, AVX2/VNNI), MTP spekülatif başlık, KV sıkıştırma. Manşetteki 19,67 tok/s spekülatif; spekülatifsiz rakiplerle kıyaslanıyor. Adil oran: 10,01 / 4,58 = 2,2 kat (ik_llama.cpp), 3,2 kat (PrismML) | [D] | https://github.com/opensetlabs/openset-llm |
+| openset-llm modeli Bonsai 2 27B (Qwen3.8 tabanı), bizim Bonsai 2.5 (`qwen35`, FWHT, Q2_0) değil; rakiplerin iş parçacığı sayısı ve prompt uzunluğu yayımlanmamış; spekülatif çıktının açgözlüyle aynı olduğu gösterilmemiş | [D]/[U] | aynı depo |
+
+**Bizim için (2026-12-05):** Hemen alınabilecek ucuz tasarım kararları: (1) KV önbelleğini "katman" yerine "dikkat
+katmanı örneği" yuvasıyla adreslemek (varsayılan birebir; Inkling döngüsü için şart, çıktıyı değiştirmez); (2) yerelde
+ağırlıkları 2 MiB hizalı tek bölgede tutmak (büyük sayfalara kapı); (3) CPU matmul'de etkinleştirmeyi bir kez int8'e
+çevirip satırlar arasında paylaşmak (ARCHITECTURE bölüm 7'deki plan). Üçlü çekirdekler, MTP ve Inkling KV paylaşımı
+sonra; KV nicemleme çıktıyı değiştirdiği için T2 kuralıyla çelişir.

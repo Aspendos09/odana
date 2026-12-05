@@ -566,10 +566,26 @@ kuram).
 - **Texel başına okuma:** Q4_K/Q6_K nokta çarpımı 16 baytlık texel'i bir kez okur, 4'lü baytları `vec4` girdiyle
   `dot()` eder; Q4_K'de `Σ(d·q − m)·x = d·dot(q,x) − m·Σx`.
 
-Sonuç: **136 → 36,6 ms/token (~27 tok/s)**, 5 tokenlik prompt 195 → 47 ms; çıktı aynı, CPU ile eşleşiyor. Sıradaki
-adaylar (ölçülmeden yapılmayacak): `ffn_down` gibi uzun satırlarda bölünmüş toplam (split-K, satır başına birden çok
-parça + indirgeme; 2048 parça × 6144 uzunluk GPU'yu doldurmuyor), parça başına birden çok çıktı satırı, geçiş başına
-JS yükü (token başına ~370 geçiş).
+Sonuç: **136 → 36,6 ms/token (~27 tok/s)**, 5 tokenlik prompt 195 → 47 ms; çıktı aynı, CPU ile eşleşiyor.
+
+**İkinci tur (2026-12-05).** Ölçüm yöntemi: işlem türünü atlayıp (çizmeyip) adım süresinin ne kadar düştüğüne bakmak
+(ablasyon); 1 piksellik eşzamanlama okuması her çizime ~1-2 ms ekleyip farkları bastırıyordu. 36 ms'nin dağılımı:
+`linear` 16,8, `pack` 8,3, `gateUp` 5,0 ms. Üç değişiklik:
+- **İki aşamalı norm:** satır başına 16 kısmi kareler toplamı (`NORM_PARTS`), pack yalnız 16 sayıyı toplar
+  (pack 8,3 → 1,4 ms).
+- **Split-K:** `Linear`/`GateUp` satırı süper blok aralıklarına böler, parça sayısı `targetFragments`'a (16384)
+  ulaşana kadar; sonra indirgeme geçişi toplar (artık eklemeyle). k/v gibi 1024 satırlık çarpımlar artık GPU'yu
+  doldurur. Testte `targetFragments` çok büyük verilerek bölme her yerde zorlanır
+  (`test_split_k_products_match_native_cpu`).
+- **Satır serpiştirmeli ağırlık düzeni:** satır r'nin j. texel'i `j·satır_sayısı + r`'ye yüklenir; komşu parçalar
+  (komşu satırlar) aynı adımda komşu texel'leri okur (birleşik okuma; RESEARCH 7). Kısmi toplamlar da segment
+  öncelikli: komşu parçalar komşu satırlar.
+- Yüklemenin sonunda tek tokenlık ısınma geçişi: sürücünün ilk tek-token geçişindeki bir kerelik ~190 ms'si
+  kullanıcının ilk tokenına düşmez.
+
+Sonuç: **36,6 → 15 ms/token (~67 tok/s)**, ilk token 14,8 ms, 5 tokenlik prompt 25 ms; çıktı aynı. İlk sürümden
+(310 ms) 20 kat. Kuramsal sınır (~2,5-3 ms) hâlâ uzakta; sıradaki adaylar yeniden ablasyonla seçilir (parça başına
+birden çok çıktı satırı, geçiş sayısı, lm_head).
 
 **Mimari modele özgü mü? (sahibinin sorusu, 2026-12-05)** Hayır, ama iki zayıf nokta var:
 - Modele özgü olan yalnız `core/models/qwen3` (bölüm 4: her mimari kendi grafik dosyası). `gguf`, `quants`, `backend`,

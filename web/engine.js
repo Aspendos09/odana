@@ -8,6 +8,8 @@
  *   source  {size, read(start, end) -> Promise<Uint8Array>} over a GGUF file
  *           (a File through file.slice, or bytes in tests)
  *   maxBatch    prompt tokens per GPU pass (default 64)
+ *   targetFragments  fragments a matrix product aims for (split-K; default
+ *           16384; tests force splitting with a huge value)
  *   onProgress  optional; called with {stage: 'weights', done, total, tensor}
  *           after each tensor is read and uploaded (done/total in bytes of
  *           tensor data, tensor = its GGUF name), so a page can show progress
@@ -51,6 +53,10 @@ const NAME_BUFFER = 64;
 const NO_NORM = -1;           // norm weight index meaning "no input norm"
 const ARGMAX_CHUNK = 256;     // values per first-pass argmax fragment
 const DEFAULT_MAX_BATCH = 64; // prompt tokens per pass
+// Fragments a matrix product aims for: rows are split into segments (split-K)
+// until n * rows * segments reaches this, so short products fill the GPU.
+const DEFAULT_TARGET_FRAGMENTS = 16384;
+const NORM_PARTS = 16;  // partial sums of squares per row for the input norm
 const NEGATIVE_HUGE = -3.4e38;  // masked attention score (below any real one)
 
 /** IEEE fp16 bits to a number. */
@@ -124,6 +130,22 @@ vec4 X4(int k) { return texelFetch(u_xp, Texel(g_xrow + k), 0); }
 float Sum4(vec4 v) { return v.x + v.y + v.z + v.w; }
 `;
 
+// Partial sums of squares: NORM_PARTS per row, each over cols / NORM_PARTS.
+const NORM_PARTS_SHADER = SHADER_COMMON + `
+uniform sampler2D u_x;
+uniform int u_x_first;
+uniform int u_x_cols;
+void main() {
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  int t = r / ${NORM_PARTS};
+  int chunk = u_x_cols / ${NORM_PARTS};
+  int base = (u_x_first + t) * u_x_cols + (r - t * ${NORM_PARTS}) * chunk;
+  float sum = 0.0;
+  for (int i = 0; i < chunk; ++i) { float a = At(u_x, base + i); sum += a * a; }
+  out_value = vec4(sum, 0.0, 0.0, 0.0);
+}`;
+
 // Packs n rows of x (from row u_x_first) into RGBA32F texels, 4 values each,
 // optionally RMS-normalized (x * scale * weight, as the CPU reference). One
 // pass per distinct input instead of re-normalizing in every output fragment.
@@ -133,6 +155,7 @@ uniform int u_x_first;
 uniform int u_x_cols;
 uniform int u_norm;
 uniform sampler2D u_g;
+uniform sampler2D u_parts;
 uniform float u_eps;
 void main() {
   int r = Relative();
@@ -145,7 +168,7 @@ void main() {
                 At(u_x, base + 4 * k + 2), At(u_x, base + 4 * k + 3));
   if (u_norm == 1) {
     float sum = 0.0;
-    for (int i = 0; i < u_x_cols; ++i) { float a = At(u_x, base + i); sum += a * a; }
+    for (int k = 0; k < ${NORM_PARTS}; ++k) sum += At(u_parts, t * ${NORM_PARTS} + k);
     float inv = 1.0 / sqrt(sum / float(u_x_cols) + u_eps);
     v = v * inv * vec4(At(u_g, 4 * k), At(u_g, 4 * k + 1), At(u_g, 4 * k + 2),
                        At(u_g, 4 * k + 3));
@@ -170,17 +193,18 @@ const DOT_GENERATORS = {
 uniform usampler2D ${p}q;
 uniform sampler2D ${p}s;
 uniform int ${p}sb;
-float Dot${p}(int row) {
+uniform int ${p}rows;
+// Texel j of the given row in the row-interleaved layout (see interleave()).
+ivec2 ${p}At(int j, int row) { return Texel(j * ${p}rows + row); }
+float Dot${p}(int row, int s0, int s1) {
   float acc = 0.0;
-  for (int s = 0; s < ${p}sb; ++s) {
-    int block = row * ${p}sb + s;
+  for (int s = s0; s < s1; ++s) {
     for (int c = 0; c < 4; ++c) {
-      vec2 lo = texelFetch(${p}s, Texel(block * 8 + 2 * c), 0).rg;
-      vec2 hi = texelFetch(${p}s, Texel(block * 8 + 2 * c + 1), 0).rg;
-      int qt = (block * 128 + 32 * c) >> 4;  // first of two quant texels
+      vec2 lo = texelFetch(${p}s, ${p}At(s * 8 + 2 * c, row), 0).rg;
+      vec2 hi = texelFetch(${p}s, ${p}At(s * 8 + 2 * c + 1, row), 0).rg;
       int xb = (s * 256 + 64 * c) >> 2;      // first input texel
       for (int h = 0; h < 2; ++h) {
-        uvec4 q = texelFetch(${p}q, Texel(qt + h), 0);
+        uvec4 q = texelFetch(${p}q, ${p}At(s * 8 + 2 * c + h, row), 0);
         for (int w = 0; w < 4; ++w) {
           uvec4 b = Bytes4(q[w]);
           vec4 xl = X4(xb + 4 * h + w);
@@ -200,30 +224,31 @@ uniform usampler2D ${p}ql;
 uniform usampler2D ${p}qh;
 uniform sampler2D ${p}s;
 uniform int ${p}sb;
-float Dot${p}(int row) {
+uniform int ${p}rows;
+// Texel j of the given row in the row-interleaved layout (see interleave()).
+ivec2 ${p}At(int j, int row) { return Texel(j * ${p}rows + row); }
+float Dot${p}(int row, int s0, int s1) {
   float acc = 0.0;
-  for (int s = 0; s < ${p}sb; ++s) {
-    int block = row * ${p}sb + s;
+  for (int s = s0; s < s1; ++s) {
     for (int n = 0; n < 2; ++n) {
       int xb = (s * 256 + 128 * n) >> 2;
-      int sc = block * 16 + 8 * n;
-      int at = (block * 128 + 64 * n) >> 4;  // ql texels: a at, b at + 2
-      int ht = (block * 64 + 32 * n) >> 4;   // qh texels
+      int at = s * 8 + 4 * n;   // ql texels in the row: a at, b at + 2
+      int ht = s * 4 + 2 * n;   // qh texels in the row
       for (int g = 0; g < 8; ++g) {
         int half_index = g >> 2;
         int w = g & 3;
-        uvec4 a = Bytes4(texelFetch(${p}ql, Texel(at + half_index), 0)[w]);
-        uvec4 b = Bytes4(texelFetch(${p}ql, Texel(at + 2 + half_index), 0)[w]);
-        uvec4 h = Bytes4(texelFetch(${p}qh, Texel(ht + half_index), 0)[w]);
+        uvec4 a = Bytes4(texelFetch(${p}ql, ${p}At(at + half_index, row), 0)[w]);
+        uvec4 b = Bytes4(texelFetch(${p}ql, ${p}At(at + 2 + half_index, row), 0)[w]);
+        uvec4 h = Bytes4(texelFetch(${p}qh, ${p}At(ht + half_index, row), 0)[w]);
         vec4 q1 = vec4((a & 15u) | ((h & 3u) << 4)) - 32.0;
         vec4 q2 = vec4((b & 15u) | (((h >> 2) & 3u) << 4)) - 32.0;
         vec4 q3 = vec4((a >> 4) | (((h >> 4) & 3u) << 4)) - 32.0;
         vec4 q4 = vec4((b >> 4) | (((h >> 6) & 3u) << 4)) - 32.0;
-        int is = sc + half_index;
-        acc += At(${p}s, is) * dot(q1, X4(xb + g));
-        acc += At(${p}s, is + 2) * dot(q2, X4(xb + 8 + g));
-        acc += At(${p}s, is + 4) * dot(q3, X4(xb + 16 + g));
-        acc += At(${p}s, is + 6) * dot(q4, X4(xb + 24 + g));
+        int is = s * 16 + 8 * n + half_index;  // scale index in the row
+        acc += texelFetch(${p}s, ${p}At(is, row), 0).r * dot(q1, X4(xb + g));
+        acc += texelFetch(${p}s, ${p}At(is + 2, row), 0).r * dot(q2, X4(xb + 8 + g));
+        acc += texelFetch(${p}s, ${p}At(is + 4, row), 0).r * dot(q3, X4(xb + 16 + g));
+        acc += texelFetch(${p}s, ${p}At(is + 6, row), 0).r * dot(q4, X4(xb + 24 + g));
       }
     }
   }
@@ -237,36 +262,82 @@ const WEIGHT_SAMPLERS = {
   [GGML_Q6_K]: (p) => [`${p}ql`, `${p}qh`, `${p}s`],
 };
 
-/** y rows (+)= W norm(x rows): one fragment per (token, output row). */
-function linearShader(type) {
-  return SHADER_COMMON + BYTES_OF + INPUT_ROW + DOT_GENERATORS[type]('w_') + `
+// Fragment r of a product with u_splits segments per row: segment
+// r / (n * rows) of output row o of token t, over super-blocks [g_s0, g_s1).
+// Partial sums are laid out segment-major, as REDUCE_SHADER reads them.
+const SEGMENT = `
 uniform int u_rows;
+uniform int u_splits;
+int g_t, g_o, g_s0, g_s1;
+void Segment(int r, int superblocks) {
+  int rows_total = u_count / u_splits;  // n * rows
+  int seg = r / rows_total;
+  int row = r - seg * rows_total;
+  g_t = row / u_rows;
+  g_o = row - g_t * u_rows;
+  g_s0 = seg * superblocks / u_splits;
+  g_s1 = (seg + 1) * superblocks / u_splits;
+}
+`;
+
+/** y rows (+)= W norm(x rows): one fragment per (token, output row, segment);
+ *  with several segments it writes partial sums for REDUCE_SHADER. */
+function linearShader(type) {
+  return SHADER_COMMON + BYTES_OF + INPUT_ROW + DOT_GENERATORS[type]('w_') +
+      SEGMENT + `
 uniform int u_add;
 void main() {
   int r = Relative();
   if (r < 0) { if (u_swap == 0) discard; return; }
-  int t = r / u_rows;
-  BeginRow(t);
-  float acc = Dotw_(r - t * u_rows);
+  Segment(r, w_sb);
+  BeginRow(g_t);
+  float acc = Dotw_(g_o, g_s0, g_s1);
   if (u_add == 1) acc += At(u_old, Element());
   out_value = vec4(acc, 0.0, 0.0, 0.0);
 }`;
 }
 
-/** out = silu(Wg h) * (Wu h), h = norm(x row). */
-function gateUpShader(gateType, upType) {
-  return SHADER_COMMON + BYTES_OF + INPUT_ROW + DOT_GENERATORS[gateType]('g_') +
-      DOT_GENERATORS[upType]('u_') + `
-uniform int u_rows;
+// Sums u_splits partial products per output element (+ the old value).
+const REDUCE_SHADER = SHADER_COMMON + `
+uniform sampler2D u_parts;
+uniform int u_splits;
+uniform int u_add;
 void main() {
   int r = Relative();
   if (r < 0) { if (u_swap == 0) discard; return; }
-  int t = r / u_rows;
-  BeginRow(t);
-  int o = r - t * u_rows;
-  out_value = vec4(Silu(Dotg_(o)) * Dotu_(o), 0.0, 0.0, 0.0);
+  float acc = 0.0;
+  for (int k = 0; k < u_splits; ++k) acc += At(u_parts, k * u_count + r);
+  if (u_add == 1) acc += At(u_old, Element());
+  out_value = vec4(acc, 0.0, 0.0, 0.0);
+}`;
+
+/** out = silu(Wg h) * (Wu h), h = norm(x row); with several segments it
+ *  writes (gate, up) partial sums for GATE_UP_REDUCE_SHADER. */
+function gateUpShader(gateType, upType) {
+  return SHADER_COMMON + BYTES_OF + INPUT_ROW + DOT_GENERATORS[gateType]('g_') +
+      DOT_GENERATORS[upType]('up_') + SEGMENT + `
+void main() {
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  Segment(r, g_sb);
+  BeginRow(g_t);
+  float g = Dotg_(g_o, g_s0, g_s1);
+  float u = Dotup_(g_o, g_s0, g_s1);
+  out_value = u_splits == 1 ? vec4(Silu(g) * u, 0.0, 0.0, 0.0) : vec4(g, u, 0.0, 0.0);
 }`;
 }
+
+// Sums (gate, up) partials, then silu(gate) * up.
+const GATE_UP_REDUCE_SHADER = SHADER_COMMON + `
+uniform sampler2D u_parts;
+uniform int u_splits;
+void main() {
+  int r = Relative();
+  if (r < 0) { if (u_swap == 0) discard; return; }
+  vec2 acc = vec2(0.0);
+  for (int k = 0; k < u_splits; ++k) acc += texelFetch(u_parts, Texel(k * u_count + r), 0).xy;
+  out_value = vec4(Silu(acc.x) * acc.y, 0.0, 0.0, 0.0);
+}`;
 
 // Per-head RMSNorm then NEOX RoPE; table row p holds half cosines, then sines.
 const NORM_ROPE_SHADER = SHADER_COMMON + `
@@ -396,7 +467,8 @@ void main() {
 
 /** Every tensor operation of backend.h on WebGL2 (see the file comment). */
 class WebGl2Backend {
-  constructor() {
+  constructor(targetFragments = DEFAULT_TARGET_FRAGMENTS) {
+    this.targetFragments = targetFragments;
     const canvas = document.createElement('canvas');
     const gl = canvas.getContext('webgl2', {
       antialias: false,
@@ -480,8 +552,26 @@ class WebGl2Backend {
 
   // ---- weights -------------------------------------------------------------
 
+  /**
+   * Row-interleaved layout: unit j of row r goes to slot j * rows + r, so
+   * fragments of adjacent rows read adjacent texels at the same loop step
+   * (coalesced reads; RESEARCH section 7). `unit` is the size of one texel's
+   * worth of data (16 bytes, or the floats of one scale texel).
+   */
+  static interleave(rowMajor, rows, unit) {
+    const perRow = rowMajor.length / rows / unit;
+    const out = new rowMajor.constructor(rowMajor.length);
+    for (let r = 0; r < rows; ++r) {
+      for (let j = 0; j < perRow; ++j) {
+        const from = (r * perRow + j) * unit;
+        out.set(rowMajor.subarray(from, from + unit), (j * rows + r) * unit);
+      }
+    }
+    return out;
+  }
+
   /** Repacks a Q4_K matrix into quants + (d*sc, dmin*m) textures. */
-  uploadQ4K(bytes, blocks) {
+  uploadQ4K(bytes, blocks, rows) {
     const gl = this.gl;
     const quants = new Uint8Array(blocks * 128);
     const scales = new Float32Array(blocks * 16);
@@ -498,14 +588,14 @@ class WebGl2Backend {
       quants.set(block.subarray(16, 144), b * 128);
     }
     return [
-      this.byteTexture(quants),
-      this.texture(gl.RG32F, gl.RG, gl.FLOAT, 2,
-                   WebGl2Backend.height(blocks * 8), scales),
+      this.byteTexture(WebGl2Backend.interleave(quants, rows, 16)),
+      this.texture(gl.RG32F, gl.RG, gl.FLOAT, 2, WebGl2Backend.height(blocks * 8),
+                   WebGl2Backend.interleave(scales, rows, 2)),
     ];
   }
 
   /** Repacks a Q6_K matrix into ql, qh and d*sc textures. */
-  uploadQ6K(bytes, blocks) {
+  uploadQ6K(bytes, blocks, rows) {
     const ql = new Uint8Array(blocks * 128);
     const qh = new Uint8Array(blocks * 64);
     const scales = new Float32Array(blocks * 16);
@@ -519,8 +609,9 @@ class WebGl2Backend {
         scales[b * 16 + i] = Math.fround(d * sc);
       }
     }
-    return [this.byteTexture(ql), this.byteTexture(qh),
-            this.floatTexture(scales)];
+    return [this.byteTexture(WebGl2Backend.interleave(ql, rows, 16)),
+            this.byteTexture(WebGl2Backend.interleave(qh, rows, 16)),
+            this.floatTexture(WebGl2Backend.interleave(scales, rows, 1))];
   }
 
   /** Uploads GGUF tensor `index`: F32 (norms) or a Q4_K/Q6_K matrix. */
@@ -529,9 +620,9 @@ class WebGl2Backend {
     if (type === GGML_F32) {
       textures = [this.floatTexture(new Float32Array(bytes.slice().buffer))];
     } else if (type === GGML_Q4_K) {
-      textures = this.uploadQ4K(bytes, rows * cols / SUPER);
+      textures = this.uploadQ4K(bytes, rows * cols / SUPER, rows);
     } else if (type === GGML_Q6_K) {
-      textures = this.uploadQ6K(bytes, rows * cols / SUPER);
+      textures = this.uploadQ6K(bytes, rows * cols / SUPER, rows);
     } else {
       throw new Error(`ggml type ${type} not supported on WebGL2 yet`);
     }
@@ -683,9 +774,16 @@ class WebGl2Backend {
       return last.uniforms;
     }
     const texels = n * x.cols / 4;
+    const xInts = {u_x_first: xFirst, u_x_cols: x.cols};
+    let parts = null;
+    if (norm !== NO_NORM) {
+      parts = this.internal('norm_parts', n * NORM_PARTS);
+      this.pass(this.program('normparts', NORM_PARTS_SHADER), parts, 0,
+                n * NORM_PARTS, {textures: {u_x: x.texture}, ints: xInts}, false);
+    }
     const packed = this.internal('packed', texels, true);
     this.pass(this.program('pack', PACK_SHADER), packed, 0, texels, {
-      textures: {u_x: x.texture,
+      textures: {u_x: x.texture, u_parts: parts && parts.texture,
                  u_g: norm === NO_NORM ? null : this.weights.get(norm).textures[0]},
       ints: {u_x_first: xFirst, u_x_cols: x.cols, u_norm: norm === NO_NORM ? 0 : 1},
       floats: {u_eps: eps},
@@ -698,14 +796,35 @@ class WebGl2Backend {
 
   // ---- operations (backend.h) ----------------------------------------------
 
+  /** Segments per output row so that n * rows * segments reaches
+   *  targetFragments (at most one per super-block). */
+  splits(n, rows, superblocks) {
+    const wanted = Math.ceil(this.targetFragments / (n * rows));
+    return Math.max(1, Math.min(superblocks, wanted));
+  }
+
   linear(weight, x, xFirst, n, norm, eps, add, y, yFirst) {
     const w = this.weights.get(weight);
     const X = this.tensors[x], Y = this.tensors[y];
     const p = this.program(`linear${w.type}`, linearShader(w.type));
     const input = this.packedInput(X, xFirst, n, norm, eps);
-    this.pass(p, Y, yFirst * Y.cols, n * w.rows, {
+    const superblocks = w.cols / SUPER;
+    const splits = this.splits(n, w.rows, superblocks);
+    const product = {
       textures: {...input.textures, ...this.weightTextures(w, 'w_')},
-      ints: {...input.ints, u_rows: w.rows, u_add: add, w_sb: w.cols / SUPER},
+      ints: {...input.ints, u_rows: w.rows, u_splits: splits, w_sb: superblocks,
+             w_rows: w.rows},
+    };
+    if (splits === 1) {
+      product.ints.u_add = add;
+      this.pass(p, Y, yFirst * Y.cols, n * w.rows, product, add === 1);
+      return;
+    }
+    const parts = this.internal('linear_parts', n * w.rows * splits);
+    product.ints.u_add = 0;
+    this.pass(p, parts, 0, n * w.rows * splits, product, false);
+    this.pass(this.program('reduce', REDUCE_SHADER), Y, yFirst * Y.cols, n * w.rows, {
+      textures: {u_parts: parts.texture}, ints: {u_splits: splits, u_add: add},
     }, add === 1);
   }
 
@@ -713,11 +832,23 @@ class WebGl2Backend {
     const g = this.weights.get(gate), u = this.weights.get(up);
     const p = this.program(`gateup${g.type}_${u.type}`, gateUpShader(g.type, u.type));
     const input = this.packedInput(this.tensors[x], 0, n, norm, eps);
-    this.pass(p, this.tensors[out], 0, n * g.rows, {
+    const superblocks = g.cols / SUPER;
+    const splits = this.splits(n, g.rows, superblocks);
+    const product = {
       textures: {...input.textures, ...this.weightTextures(g, 'g_'),
-                 ...this.weightTextures(u, 'u_')},
-      ints: {...input.ints, u_rows: g.rows, g_sb: g.cols / SUPER, u_sb: u.cols / SUPER},
-    }, false);
+                 ...this.weightTextures(u, 'up_')},
+      ints: {...input.ints, u_rows: g.rows, u_splits: splits, g_sb: superblocks,
+             up_sb: u.cols / SUPER, g_rows: g.rows, up_rows: u.rows},
+    };
+    if (splits === 1) {
+      this.pass(p, this.tensors[out], 0, n * g.rows, product, false);
+      return;
+    }
+    const parts = this.internal('gate_up_parts', n * g.rows * splits, true);
+    this.pass(p, parts, 0, n * g.rows * splits, product, false);
+    this.pass(this.program('gateupreduce', GATE_UP_REDUCE_SHADER), this.tensors[out],
+              0, n * g.rows, {textures: {u_parts: parts.texture}, ints: {u_splits: splits}},
+              false);
   }
 
   normRope(x, n, norm, eps, headDim, table, firstPosition, out, outFirst) {
@@ -843,8 +974,9 @@ function alignFloat(address) {
 
 /** Loads the engine (see the file comment). */
 async function load({wasm, source, maxContext, maxBatch = DEFAULT_MAX_BATCH,
+                     targetFragments = DEFAULT_TARGET_FRAGMENTS,
                      onProgress = () => {}}) {
-  const gpu = new WebGl2Backend();
+  const gpu = new WebGl2Backend(targetFragments);
   const embedRows = new Map();  // index -> {type, cols, bytes, perRow}
   let api = null;
   let memory = null;
@@ -929,6 +1061,11 @@ async function load({wasm, source, maxContext, maxBatch = DEFAULT_MAX_BATCH,
     new Int32Array(memory.buffer, tokenBuffer, tokens.length).set(tokens);
     return api.odana_engine_forward(tokenBuffer, tokens.length, firstPosition);
   };
+  // Warm-up: the first single-token pass pays a one-time driver cost (~190 ms
+  // on an RX 6700 XT); pay it here, not on the user's first token. It writes
+  // KV position 0, which any real forward from position 0 rewrites before
+  // attention reads it.
+  forward([0], 0);
   return {
     backendName: 'webgl2',
     renderer: gpu.renderer,

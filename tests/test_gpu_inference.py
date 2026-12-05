@@ -294,3 +294,65 @@ def test_webgl2_forward_of_n_tokens_matches_native_steps(builds, model_path, bro
     error = float(np.max(np.abs(np.array(got["logits"], dtype=np.float32) - want)))
     assert error <= GPU_TOLERANCE * scale
     assert got["token"] == want_tokens[len(PROMPT) - 1]
+
+
+SPLIT_JS = """
+async ({wasm, model, prompt, generated, maxContext, targetFragments}) => {
+  const decode = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const bytes = decode(model);
+  const source = {size: bytes.length, read: async (a, b) => bytes.slice(a, b)};
+  let draws = 0;
+  const original = WebGL2RenderingContext.prototype.drawArrays;
+  WebGL2RenderingContext.prototype.drawArrays = function(...args) {
+    ++draws;
+    return original.apply(this, args);
+  };
+  const engine = await OdanaEngine.load({wasm: decode(wasm), source, maxContext,
+                                         targetFragments});
+  const tokens = [], logits = [];
+  const before = draws;
+  for (let step = 0; step < prompt.length + generated; ++step) {
+    const token = step < prompt.length ? prompt[step] : tokens[tokens.length - 1];
+    tokens.push(engine.step(token, step));
+    logits.push(Array.from(engine.logits()));
+  }
+  WebGL2RenderingContext.prototype.drawArrays = original;
+  return {tokens, logits, drawsPerStep: (draws - before) / tokens.length};
+}
+"""
+
+FORCE_SPLIT = 1 << 30  # fragments wanted per matrix product: split every row
+
+
+def gpu_run_split(builds, model_path, browser, target):
+    page = browser.new_page()
+    page.goto("about:blank")
+    page.add_script_tag(content=(REPO / "web" / "engine.js").read_text())
+    got = page.evaluate(
+        SPLIT_JS,
+        {
+            "wasm": base64.b64encode(builds["wasm"].read_bytes()).decode(),
+            "model": base64.b64encode(model_path.read_bytes()).decode(),
+            "prompt": PROMPT,
+            "generated": GENERATED,
+            "maxContext": MAX_CONTEXT,
+            "targetFragments": target,
+        },
+    )
+    page.close()
+    return got
+
+
+def test_split_k_products_match_native_cpu(builds, model_path, browser):
+    """With every matrix product split along its rows (split-K: partial dot
+    products in more fragments, then a reduction pass), the WebGL2 engine
+    still matches the CPU reference, and it really draws more passes."""
+    want_tokens, want_logits = native_run(builds["lib"], model_path)
+    split = gpu_run_split(builds, model_path, browser, FORCE_SPLIT)
+    plain = gpu_run_split(builds, model_path, browser, 1)
+    assert split["drawsPerStep"] > plain["drawsPerStep"]
+    for step, (gpu, cpu) in enumerate(zip(split["logits"], want_logits)):
+        scale = float(np.max(np.abs(cpu)))
+        error = float(np.max(np.abs(np.array(gpu, dtype=np.float32) - cpu)))
+        assert error <= GPU_TOLERANCE * scale, f"step {step}: {error} vs {scale}"
+    assert split["tokens"] == want_tokens
