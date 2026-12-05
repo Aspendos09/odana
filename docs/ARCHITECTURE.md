@@ -796,7 +796,9 @@ olarak damgalar; `odana_profile_enable/report` (CSV), `odana --bench --profile`.
    duvar süresi; her dispatch sonrası tam bariyer yerine yalnız gerçek bağımlılıklarda bariyer (hipotez, ölçülecek).
 
 Kıyas çerçevesi: llama.cpp içeride FP16 ve nicemlenmiş etkinleştirme kullanır; elmayla elma kıyas `--fast` ↔
-llama.cpp'dir. Hedef: `--fast` her testte llama.cpp'nin en iyi ayarını geçer; `exact` daha katı moddur.
+llama.cpp'dir. **Hedef donanım tavanıdır, llama.cpp değil** (sahibi, 2026-12-05): her çekirdek ölçülen tavanın
+(int8/FP16 tepe, bant genişliği; adım 2) yüzdesi olarak raporlanır, llama.cpp ikinci sütundur. llama.cpp'yi geçmek
+alt sınırdır, bitiş çizgisi değil. `exact` daha katı moddur.
 
 ### 5.3.2 `--fast` prompt GEMM'i: int8 MMQ (`mul_mmq_q4k`, `mul_mmq_q6k`) (2026-12-05)
 
