@@ -283,3 +283,45 @@ projeksiyonu (87 GB/s), `attention_reduce` (d1024'te 309 µs), o projeksiyonu (2
 
 **llama.cpp çekirdek karşılaştırması:** kurulu llama.cpp'de (`E:\local-llm\bin`, `b12628`) `test-backend-ops` yok;
 aynı şekillerde çekirdek çekirdek kıyas için edinilmesi (indirme veya derleme) gerekiyor.
+
+### 11.5 Çekirdek çekirdek kıyas: llama.cpp `GGML_VK_PERF_LOGGER` (2026-12-05)
+
+Resmi `b12628` Windows Vulkan paketinde `test-backend-ops` yok (indirildi ve bakıldı:
+https://github.com/ggml-org/llama.cpp/releases/tag/b12628 , `llama-b12628-bin-win-vulkan-x64.zip`). Bunun yerine
+llama.cpp'nin Vulkan arka ucundaki yerleşik zamanlayıcı kullanıldı: `GGML_VK_PERF_LOGGER=1 llama-bench ...`, işlem ve
+şekil başına µs ve GFLOPS basar. Aynı dosya, aynı GPU. [D] (bizim ölçümümüz). Bizim sayılar 11.4'teki profilden;
+onların damga yükü bizimkinden düşük olabilir, kaba bir kıyas.
+
+**Prompt (`pp512`, `-fa 0`), aynı şekiller, TFLOPS:**
+
+| Şekil (m × k, n = 512) | llama.cpp | odana `exact` | Oran |
+|---|---:|---:|---:|
+| q4_K 6144 × 2048 (gate, up) | **13,1** | 4,6 | 2,9× |
+| q4_K 1024 × 2048 (k, v) | **9,4** | 2,0 | 4,8× |
+| q4_K 2048 × 2048 (q, o) | **9,2-10,9** | 5,9 | 1,6-1,9× |
+| q4_K 2048 × 6144 (down) | **11,8** | 6,2 | 1,9× |
+| q6_K 2048 × 6144 (down) | **8,0-8,4** | 5,6 | 1,4-1,5× |
+| q6_K 1024 × 2048 (v) | **6,1** | 1,7 | 3,7× |
+| Dikkat (`-fa 0`: QKᵀ + PV f16 GEMM + softmax) | **~10,5 ms** | 24 ms | 2,3× |
+
+**Sonuç (prompt):** llama.cpp, birleştirme yapmadan 1024 satırlık k/v'de bile 9,4 TFLOPS alıyor. Yani asıl açık
+**GEMM çekirdeğinin kendisi**, birleştirme ikincil. Küçük m'de de GPU'yu dolduran döşeme seçimi gerekli.
+
+**Decode (`tg`, `-fa 1`), aynı şekiller, µs/adım (çağrılar toplamı):**
+
+| İşlem | llama.cpp | odana `exact` | Not |
+|---|---:|---:|---|
+| gate + up (2 × 6144 × 2048) | 1523 (56 çağrı) | **1344** (28 birleşik) | biz iyiyiz |
+| lm_head q6_K 151936 × 2048 | **696** | 733 | eşit |
+| down q4_K 2048 × 6144 | **388** | 404 | eşit |
+| down q6_K 2048 × 6144 | **459** | 586 | biz %28 yavaş |
+| v q6_K 1024 × 2048 | **117** | 279 | biz 2,4× yavaş |
+| q, k, o (q4_K) | ~904 | ~819 (qkv birleşik + o) | eşit |
+| Normlar + RoPE + KV yazımı | 570 | **250** | biz iyiyiz |
+| Toplam (damgalı) | 5,09 ms | 4,70 ms | |
+
+**Sonuç (decode):** Çekirdek çekirdek toplamda eşit, hatta öndeyiz. Açık iki yerde: (1) **Q6_K matvec çekirdeği**
+(v ve down); (2) **duvar süresi**: bizim duvar süremiz damgalı GPU toplamına eşit (4,83 ≈ 4,70 ms), llama.cpp'nin
+duvar süresi (4,24 ms) damgalı toplamından (5,09) kısa. Bu, llama.cpp'nin bağımsız işlemleri üst üste bindirdiğini
+düşündürüyor; bizde her dispatch'ten sonra tam bir bariyer var. [U] hipotez, ölçülecek (bariyerleri yalnız gerçek
+bağımlılıklara indirmek).
