@@ -534,7 +534,11 @@ yalnızca hız ölçmek; GGUF türleri motor aşamasında eklenecek.
 
 ## 8. Doğruluk stratejisi
 
-Referans **llama.cpp**'dir: aynı GGUF, aynı prompt.
+Referans **llama.cpp**'dir: aynı GGUF, aynı prompt. **Ama tek referans değildir (2026-12-05 kararı):** yeni
+mimarilerde llama.cpp'nin kendisi hatalı olabilir; o zaman onun hatasını kopyalarız. Bu yüzden:
+- Küçük modellerde Hugging Face transformers ile CPU'da **BF16 referans** çıktısı alınır; nicemlenmiş model ona karşı
+  **KL ıraksaması ve perplexity** ile ölçülür (özellikle Qwen3.5 DeltaNet).
+- Hangi nicemlemenin kullanılacağı ölçümle seçilir: her aday dosya için BF16'ya karşı bozulma ve panel puanı.
 1. **İşlem testleri:** her çekirdek aynı girdide yavaş ama apaçık bir skaler uygulamayla karşılaştırılır. Ölçüm sayfası
    da ölçmeden önce bunu yapar.
 2. **Katman testleri:** sabit bir promptta llama.cpp'nin ara tensörleriyle (`llama-eval-callback`) katman katman
