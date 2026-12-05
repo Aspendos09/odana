@@ -5,12 +5,16 @@
 // WebGL2 demo page. Without --raw the prompt is wrapped in Qwen's ChatML turn
 // with thinking switched off (empty <think></think>). Greedy decoding, stops
 // at the end-of-sequence token. Prints the text as it is generated and the
-// prompt/generation speed (tokens/s) to stderr. CPU only.
+// prompt/generation speed (tokens/s) to stderr.
+// --vulkan [--fast] runs on the GPU; --bench [--profile] prints the standard
+// benchmark (and per-kernel profiles); --roofline prints the GPU's measured
+// ceilings (ARCHITECTURE 5.3.3) and exits.
 //
 // Extending: options (temperature, context) move here once the engine has
 // them.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -147,6 +151,38 @@ void RunStandardBench(odana::engine::Engine& model, bool profile) {
   std::fflush(stdout);
   if (profile) PrintBenchProfiles(model, prompt_ids, depth_ids, kGenN);
 }
+// Prints the device ceilings (Engine::RooflineCsv) as a table: GB/s for the
+// read bandwidth, TFLOPS/TOPS for the compute peaks.
+void PrintRoofline(odana::engine::Engine& model) {
+  const std::string csv = model.RooflineCsv();
+  if (csv.empty()) {
+    std::fprintf(stderr,
+                 "roofline needs --vulkan on a device with timestamps\n");
+    return;
+  }
+  constexpr double kGigaPerTera = 1e3;
+  std::printf("| ceiling | value | checksum |\n|---|---:|---|\n");
+  size_t start = csv.find('\n') + 1;  // skip the header
+  while (start < csv.size()) {
+    const size_t end = csv.find('\n', start);
+    const std::string line = csv.substr(start, end - start);
+    start = end + 1;
+    std::array<char, 32> kernel{}, unit{};
+    double work = 0, us = 0, rate = 0;
+    int ok = 0;
+    if (std::sscanf(line.c_str(), "%31[^,],%31[^,],%lf,%lf,%lf,%d",
+                    kernel.data(), unit.data(), &work, &us, &rate, &ok) != 6) {
+      continue;
+    }
+    const bool bytes = std::strcmp(unit.data(), "byte") == 0;
+    std::printf("| %s | %8.2f %s | %s |\n", kernel.data(),
+                bytes ? rate : rate / kGigaPerTera,
+                bytes
+                    ? "GB/s"
+                    : (std::strcmp(unit.data(), "op") == 0 ? "TOPS" : "TFLOPS"),
+                ok ? "ok" : "MISMATCH");
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -159,7 +195,7 @@ int main(int argc, char** argv) {
   const int max_new =
       argc > 3 && argv[3][0] != '-' ? std::atoi(argv[3]) : kDefaultNewTokens;
   bool raw = false, ids_only = false, use_vulkan = false, fast_math = false,
-       profile = false, bench = false;
+       profile = false, bench = false, roofline = false;
   for (int i = 2; i < argc; ++i) {
     raw = raw || std::strcmp(argv[i], "--raw") == 0;
     ids_only = ids_only || std::strcmp(argv[i], "--ids") == 0;
@@ -167,6 +203,7 @@ int main(int argc, char** argv) {
     fast_math = fast_math || std::strcmp(argv[i], "--fast") == 0;
     profile = profile || std::strcmp(argv[i], "--profile") == 0;
     bench = bench || std::strcmp(argv[i], "--bench") == 0;
+    roofline = roofline || std::strcmp(argv[i], "--roofline") == 0;
   }
   std::string prompt = argv[2];
   if (!raw) {
@@ -183,6 +220,10 @@ int main(int argc, char** argv) {
   std::fprintf(stderr, "[backend: %s, load %.2f s]\n",
                model.backend_info().c_str(), Seconds(load_start));
   std::fflush(stderr);
+  if (roofline) {
+    PrintRoofline(model);
+    return 0;
+  }
   if (bench) {
     RunStandardBench(model, profile);
     return 0;

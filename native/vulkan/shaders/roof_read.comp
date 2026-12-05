@@ -1,0 +1,30 @@
+#version 450
+// Roofline: device-memory read bandwidth (ARCHITECTURE 5.3.3).
+// Input: src, count4 vec4s (the host fills it with 1.0). Output: out[gid] =
+// the sum of the vec4 components this thread read (grid-stride loop, 4
+// independent accumulators). The host checks sum(out) == 4 * count4.
+// Extending: a write or copy bandwidth kernel would follow the same pattern.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufSrc { vec4 src[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { float out_sum[]; };
+
+layout(push_constant) uniform PC {
+  uint count4;  // vec4s in src
+} pc;
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+  uint i = gid;
+  for (; i + 3u * stride < pc.count4; i += 4u * stride) {
+    acc0 += src[i];
+    acc1 += src[i + stride];
+    acc2 += src[i + 2u * stride];
+    acc3 += src[i + 3u * stride];
+  }
+  for (; i < pc.count4; i += stride) acc0 += src[i];
+  vec4 s = acc0 + acc1 + acc2 + acc3;
+  out_sum[gid] = s.x + s.y + s.z + s.w;
+}

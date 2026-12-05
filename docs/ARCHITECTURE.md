@@ -833,6 +833,36 @@ yapıyor (RESEARCH 11.7). `--fast` decode'da Q8_1 + DP4A'yı zaten kullandığı
   Kalan açıklar: `gate_up` 6144×2048 10,4 TOPS, 1024 satırlık k/v 3-4 TOPS (az iş grubu), Q6_K 7,8; uzun bağlamda
   prompt dikkati (pp512 @ d1024: biz 2180, llama.cpp 3107).
 
+### 5.3.3 Tavan ölçümü (roofline): `odana_vk --roofline` (2026-12-05)
+
+Hedefler llama.cpp'ye değil, bu GPU'nun **ölçülen** tavanına göre konur (5.3.1). Dört mikro çekirdek, her biri tek bir
+kaynağı doyurur; süre profil altyapısının zaman damgalarıyla ölçülür (5 tekrar, en kısası alınır, önce bir ısınma):
+
+| Çekirdek | Ölçtüğü | İş birimi | Sağlama |
+|---|---|---|---|
+| `roof_read` | VRAM okuma bant genişliği (Infinity Cache'i aşan tampon, GPU'da 512 MB) | bayt | tampon 1,0 ile dolu: kısmi toplamların toplamı = eleman sayısı |
+| `roof_fp32` | FP32 FMA tepe | 2 FLOP / FMA | `x = fma(x, a, b)`, `a = 1, b = 0` push constant'tan (derleyici katlayamaz); sonuç başlangıç değerleri |
+| `roof_fp16` | paketli FP16 FMA tepe (`f16vec2`, yalnız FP16 varsa) | 4 FLOP / `v_pk_fma` | aynı |
+| `roof_int8` | DP4A tepe (`dotPacked4x8AccSatEXT(acc, b, acc)`, yalnız DP4A varsa) | 8 işlem / dot4 | `b = 0` → acc değişmez; bağımlılık acc üzerinden olduğundan döngüden çıkarılamaz |
+
+- Hesap çekirdekleri iş parçacığı başına 8 bağımsız biriktirici taşır (gecikmeyi örter) ve sonucu `out[gid]`'e yazar
+  (ölü kod elenmesin; yazma işi ihmal edilir). Host her değeri beklenenle karşılaştırır → `ok`. Zincirler `b·gid`
+  (= 0) ile iş parçacığına bağlanır: tek tip zincirlerde AMD derleyicisi her FMA'ya `readfirstlane` + `mov` ekleyip
+  hızı 1/3'e düşürdü (RESEARCH 11.9). Her mikro çekirdeğin döngüsü ISA dökümüyle doğrulandı (aşağıda).
+- Boyutlar cihaza göre: GPU'da hesap 4096 iş grubu × 256 iş parçacığı × 32768 tur, okuma 512 MB; CPU cihazında
+  (Lavapipe, testler) küçük boyutlar.
+- **ISA dökümü:** `ODANA_VK_PIPELINE_STATS=1 ODANA_VK_PIPELINE_ISA=<pipeline adı>` sürücünün ürettiği makine kodunu
+  (AMD'de GFX10 assembly) stderr'e basar (`VK_KHR_pipeline_executable_properties`, iç gösterimler). Çekirdek ayarında
+  komut karışımı (ör. `v_dot4_i32_i8`'in biriktirici işleneni) buradan okunur.
+- **Arayüz:** `VkBackend::RooflineCsv()` (`vk_backend.cpp` sonunda ayrı bölüm: Vulkan işlev tablosu `g_vk` dosyaya
+  özel), `Engine::RooflineCsv()`,
+  C API `odana_roofline_report(out, cap)`, CLI `odana_vk MODEL x --vulkan --fast --roofline`. CSV:
+  `kernel,unit,work,us,rate,ok` (`rate = work / us / 1e3`: GB/s veya G-işlem/s).
+- **Test (önce):** `test_vulkan_roofline_reports_checked_ceilings` — Lavapipe'ta `--fast` + `ODANA_VK_FORCE_FP16=1`:
+  dört satır, hepsi `ok = 1`, `work, us > 0`, `rate = work / us / 1e3`.
+- **Kullanım:** her çekirdek profili bu tavanların yüzdesiyle okunur (GEMM → `roof_int8`, decode → `roof_read`,
+  FP16 dikkat → `roof_fp16`).
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.

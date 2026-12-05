@@ -1,0 +1,33 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+// Roofline: int8 dot4 (DP4A) peak (ARCHITECTURE 5.3.3). 8 independent chains
+// acc = dotPacked4x8AccSatEXT(acc, b, acc): one v_dot4_i32_i8 with the
+// accumulator as its third operand (written as dot + acc, the AMD compiler
+// emitted a separate v_add per dot4 and halved the rate). b = 0 comes from a
+// push constant, so acc never changes, yet each round depends on the last
+// and cannot be hoisted. Chains start at 0..7: out[gid] = 28.
+// Work: 8 integer operations (4 multiplies, 4 adds) per dot4.
+// Extending: keep 8 chains.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) writeonly buffer BufOut { float out_sum[]; };
+
+layout(push_constant) uniform PC {
+  uint iters;
+  int b;  // 0
+} pc;
+
+void main() {
+  int acc[8];
+  // b * gid (= 0) makes every chain per-thread (see roof_fp32).
+  int lane = pc.b * int(gl_GlobalInvocationID.x);
+  for (int k = 0; k < 8; ++k) acc[k] = k + lane;
+  for (uint i = 0u; i < pc.iters; ++i) {
+    for (uint k = 0u; k < 8u; ++k) {
+      acc[k] = dotPacked4x8AccSatEXT(acc[k], pc.b, acc[k]);
+    }
+  }
+  int s = 0;
+  for (uint k = 0u; k < 8u; ++k) s += acc[k];
+  out_sum[gl_GlobalInvocationID.x] = float(s);
+}

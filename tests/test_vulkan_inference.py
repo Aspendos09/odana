@@ -360,3 +360,35 @@ def test_vulkan_fast_prompt_gemm_uses_mmq_and_matches_decode(
     error = float(np.max(np.abs(got - want)))
     assert error <= MMQ_TOLERANCE * scale, f"{error} vs {scale}"
     assert got_tok == want_tok
+
+
+ROOFLINE_COLUMNS = ["kernel", "unit", "work", "us", "rate", "ok"]
+ROOFLINE_KERNELS = {"roof_read", "roof_fp32", "roof_fp16", "roof_int8"}
+
+
+def test_vulkan_roofline_reports_checked_ceilings(vk_build, model_path, monkeypatch):
+    """odana_roofline_report (ARCHITECTURE 5.3.3) on Lavapipe with --fast and
+    forced FP16: one row per micro-kernel (read bandwidth, FP32, FP16, int8
+    DP4A), each with a matching checksum (ok = 1), positive work and time, and
+    rate = work / us / 1e3."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
+    monkeypatch.delenv("ODANA_VK_NO_INT_DOT", raising=False)
+    lib = _load_lib(vk_build["lib"])
+    lib.odana_roofline_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_roofline_report.restype = ctypes.c_double
+    assert lib.odana_model_load_vulkan(str(model_path).encode()) == 0, _error_text(lib)
+
+    need = int(lib.odana_roofline_report(None, 0))
+    buf = ctypes.create_string_buffer(need)
+    assert int(lib.odana_roofline_report(buf, need)) == need
+    lines = buf.raw[:need].decode().strip().splitlines()
+    assert lines[0].split(",") == ROOFLINE_COLUMNS
+    rows = [dict(zip(ROOFLINE_COLUMNS, line.split(","))) for line in lines[1:]]
+    assert {row["kernel"] for row in rows} == ROOFLINE_KERNELS
+    for row in rows:
+        work, us, rate = float(row["work"]), float(row["us"]), float(row["rate"])
+        assert row["ok"] == "1", row
+        assert work > 0 and us > 0, row
+        assert rate == pytest.approx(work / us / 1e3, rel=1e-3), row

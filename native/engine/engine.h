@@ -82,6 +82,14 @@ class Engine {
 #endif
     return "";
   }
+  /// The Vulkan device's measured ceilings as CSV (VkBackend::RooflineCsv);
+  /// empty on the CPU backend.
+  [[nodiscard]] std::string RooflineCsv() {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) return vk_backend_->RooflineCsv();
+#endif
+    return "";
+  }
   [[nodiscard]] int32_t Forward(std::span<const int32_t> tokens,
                                 int32_t first_position) {
     return model_.Forward({tokens.data(), tokens.size()}, first_position);

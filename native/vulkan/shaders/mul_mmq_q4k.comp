@@ -7,7 +7,10 @@
 // (9 uints per 32-value block: half2(d, d*sum q), then 8 x int8x4; block of
 // token t, k-block kb at word (t * cols/32 + kb) * 9), Y: FP32 [n][rows].
 // Per 32-value block: sum w*x = (d*sc) * d_x * sum(q*q_x) - (dmin*m) * (d_x*sum q_x)
-// with sum(q*q_x) in int32 by dotPacked4x8EXT (DP4A).
+// with sum(q*q_x) in int32 by dotPacked4x8AccSatEXT (DP4A with the sum as
+// its third operand: one v_dot4_i32_i8 each; written as dot + sum, the AMD
+// compiler emitted a separate add per dot4, RESEARCH 11.9). Sums stay far
+// below the int32 saturation bound (32 * 15 * 127).
 // Tile: 128 threads compute BM x BN = 128 rows x 32 tokens; per barrier
 // BK_STEP = 4 blocks (128 k). Thread tile: TM = 4 rows (32 apart, so LDS reads
 // do not conflict) x TN = 8 tokens = 32 FP32 accumulators. Measured on RX 6700
@@ -153,7 +156,7 @@ void main() {
         [[unroll]] for (uint m = 0u; m < kTM; ++m) {
           int q = 0;
           [[unroll]] for (uint g = 0u; g < 8u; ++g) {
-            q = dotPacked4x8EXT(a[m][g], bq[g]) + q;
+            q = dotPacked4x8AccSatEXT(a[m][g], bq[g], q);
           }
           sums[m * kTN + c] += ds.x * dm[m].x * float(q) - dm[m].y * ds.y;
         }

@@ -11,8 +11,10 @@
 //                                               tokens (prompt in one call)
 //   odana_model_eos()                        -> end-of-sequence id
 //   odana_model_logits(out, cap)             -> vocab size; logits of last step
-//   odana_profile_enable(on)                 Vulkan per-kernel GPU profile on/off
-//   odana_profile_report(out, cap)           -> bytes of the profile CSV
+//   odana_profile_enable(on)                 Vulkan per-kernel GPU profile
+//   on/off odana_profile_report(out, cap)           -> bytes of the profile CSV
+//   odana_roofline_report(out, cap)          -> bytes of the device ceilings
+//   CSV
 //
 // Extending: sampling options and chat templates come with the API module
 // (ARCHITECTURE 4.1); this file stays a thin wrapper.
@@ -97,6 +99,14 @@ ODANA_EXPORT(odana_profile_enable) void odana_profile_enable(int32_t on) {
 ODANA_EXPORT(odana_profile_report)
 double odana_profile_report(uint8_t* out, double capacity) {
   return !g_model ? 0 : Copy(g_model->ProfileCsv(), out, capacity);
+}
+
+/// The Vulkan device's measured ceilings as CSV (Engine::RooflineCsv,
+/// ARCHITECTURE 5.3.3; computed once per load); copies it into out when
+/// capacity allows and returns its size in bytes.
+ODANA_EXPORT(odana_roofline_report)
+double odana_roofline_report(uint8_t* out, double capacity) {
+  return !g_model ? 0 : Copy(g_model->RooflineCsv(), out, capacity);
 }
 
 ODANA_EXPORT(odana_model_eos) int32_t odana_model_eos() {

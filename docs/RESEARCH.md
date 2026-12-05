@@ -390,3 +390,37 @@ Qwen3-1.7B Q4_K_M, `odana_vk --bench --fast` (r = 5), aynı oturumda `llama-benc
   (değişmedi); kısa prompt (30-32 token) 1108-1154 t/s (FP16 yolu ~555).
 - **Sıradaki:** uzun bağlamda açık prompt dikkatinde (`attention_f16` d0'da bile 1,56 TFLOPS); sonra 1024 satırlık
   şekiller (k+v birleştirme veya satır karosu 64) ve Q6_K.
+
+### 11.9 RX 6700 XT'nin ölçülen tavanları; derleyici tuzakları (2026-12-05)
+
+`odana_vk ... --vulkan --fast --roofline` (ARCHITECTURE 5.3.3), birkaç koşuda ±%0,5 içinde tutarlı. [D] (bizim
+ölçümümüz; üretici değerleri https://www.amd.com/en/products/graphics/amd-radeon-rx-6700-xt [U])
+
+| Tavan | Ölçülen | Üretici değeri | Not |
+|---|---:|---:|---|
+| VRAM okuma | **380 GB/s** | 384 GB/s | 512 MB tampon (Infinity Cache'in 5 katı) |
+| FP32 FMA | **9,73 TFLOPS** | 13,2 (2,58 GHz) | yük altında saat ~1,9 GHz demek |
+| FP16 paketli FMA | **18,6 TFLOPS** | 26,4 | = 2 × FP32 |
+| int8 dot4 (DP4A) | **38,8 TOPS** | - | = 4 × FP32 işlem: dot4 hızı FMA hızına eşit |
+
+- **Tuzak 1 (tek tip değerler):** zincirler tüm iş parçacıklarında aynıysa AMD derleyicisi değerleri skaler tutup her
+  FMA'nın ardına `v_readfirstlane` + `v_mov` koydu: 3 komutta 1 iş, ölçüm 4,35 TFLOPS. `b·gid` (b = 0) ile çözüldü.
+- **Tuzak 2 (DP4A toplaması):** `dotPacked4x8EXT(a, b) + acc` biçimi `v_dot4_i32_i8 ..., 0` + ayrı `v_add` olarak
+  derlendi (yarı hız). `dotPacked4x8AccSatEXT(a, b, acc)` tek `v_dot4_i32_i8 ..., acc` üretiyor. Aynı tuzak
+  `mul_mmq_*`'da da vardı (döngüde 1024 dot4'e 3277 komut): düzeltince `pp512` 3752 → **3997 t/s** (llama.cpp
+  3512'nin %14 üstü), `pp512 @ d1024` 2180 → 2258.
+- **Tuzak 3 (f16vec2 dizisi):** dizide tutulan `f16vec2` zincirler yarılara bölünüp fazladan `v_mov` üretti; ayrı
+  değişkenler bunu (neredeyse) kaldırdı.
+
+**Tavanın yüzdesi olarak bugünkü durum** (`--fast`, profil; llama.cpp ikinci sütun):
+
+| İş | Biz | Tavan | Tavanın % | llama.cpp |
+|---|---:|---:|---:|---:|
+| GEMM 2048×6144 Q4_K | 14,0 TOPS | 38,8 | %36 | 9-13 |
+| GEMM 6144×2048 Q4_K (gate/up) | 11,5 TOPS | 38,8 | %30 | 13,1 |
+| GEMM Q6_K 2048×6144 | 8,1 TOPS | 38,8 | %21 | - |
+| GEMM 1024×2048 (k/v) | 3,5-4,7 TOPS | 38,8 | %9-12 | 9,4 |
+| Prompt dikkati (`attention_f16`) | 1,58 TFLOPS | 18,6 | %8 | - |
+| Decode (matvec, okuma) | ~230 GB/s | 380 | ~%60 | - |
+
+Sıradaki en büyük boşluklar: prompt dikkati (%8), küçük GEMM şekilleri (%9-12), Q6_K (%21).

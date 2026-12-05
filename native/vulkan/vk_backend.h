@@ -181,6 +181,13 @@ class VkBackend final : public backend::Backend {
   /// kernel,kind,rows,cols,n,calls,us,flops,bytes (us, flops, bytes summed
   /// over calls; kind is matmul, attention, norm or other).
   [[nodiscard]] std::string ProfileCsv() const;
+  /// Measured ceilings of this device (ARCHITECTURE 5.3.3) as CSV with a
+  /// header line: kernel,unit,work,us,rate,ok. Rows: roof_read (byte),
+  /// roof_fp32 (flop), roof_fp16 (flop, only with FP16), roof_int8 (op, only
+  /// with DP4A); us is the fastest of 5 runs, rate = work / us / 1e3 (G/s),
+  /// ok = 1 when the kernel's checksum matched. Computed once, then cached;
+  /// clears the kernel profile. Empty when the device has no timestamps.
+  [[nodiscard]] std::string RooflineCsv();
 
   [[nodiscard]] backend::Tensor Allocate(int64_t rows, int64_t cols) override;
   void Upload(backend::Tensor t, Span<const float> values) override;
@@ -322,9 +329,20 @@ class VkBackend final : public backend::Backend {
   /// Subgroup size asked for the MMQ GEMM (kMmqSubgroupSize, or the
   /// ODANA_VK_MMQ_SUBGROUP override for tuning; 0 = the driver's choice).
   uint32_t MmqSubgroupSize() const;
+  /// Runs one roofline kernel (a warm-up, then kRoofRepeats timed runs of
+  /// `groups` workgroups) and returns its fastest GPU time in microseconds.
+  double TimeRoofKernel(const char* name, const VkPipelineObj& p,
+                        std::span<const VkBuffer> bufs,
+                        std::span<const std::byte> push, uint32_t groups);
   /// Prints the driver's statistics (registers, LDS, occupancy) of a pipeline
   /// to stderr (VK_KHR_pipeline_executable_properties).
   void PrintPipelineStats(const char* name, VkPipeline pipeline) const;
+  /// True when ODANA_VK_PIPELINE_ISA names this pipeline (with
+  /// ODANA_VK_PIPELINE_STATS=1): its driver ISA is then captured and printed.
+  [[nodiscard]] bool IsaWanted(const char* name) const;
+  /// Prints the driver's internal representations (e.g. AMD GPU assembly) of
+  /// one pipeline executable to stderr.
+  void PrintPipelineIsa(const VkPipelineExecutableInfoKHR& exec) const;
   [[nodiscard]] InputBinding PrepareInput(uint32_t x_id, int64_t x_first,
                                           int64_t n, backend::Norm norm);
   void DispatchLinear(const backend::Weight& w, InputBinding in, int64_t n,
@@ -361,6 +379,8 @@ class VkBackend final : public backend::Backend {
   // Range a pipeline may require (VK_EXT_subgroup_size_control); 0/0 when
   // the device cannot set it.
   uint32_t min_subgroup_size_ = 0;
+  bool is_cpu_device_ = false;  // Lavapipe or another CPU implementation
+  std::string roofline_csv_;    // RooflineCsv() cache
   uint32_t max_subgroup_size_ = 0;
 
   VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
@@ -373,6 +393,7 @@ class VkBackend final : public backend::Backend {
   bool pipeline_stats_ = false;  // ODANA_VK_PIPELINE_STATS=1 and supported
   PFN_vkGetPipelineExecutablePropertiesKHR get_exec_props_ = nullptr;
   PFN_vkGetPipelineExecutableStatisticsKHR get_exec_stats_ = nullptr;
+  PFN_vkGetPipelineExecutableInternalRepresentationsKHR get_exec_ir_ = nullptr;
   bool recording_ = false;
   struct DescCacheEntry {
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;

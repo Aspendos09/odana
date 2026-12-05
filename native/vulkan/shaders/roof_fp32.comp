@@ -1,0 +1,29 @@
+#version 450
+// Roofline: FP32 FMA peak (ARCHITECTURE 5.3.3). Each thread runs `iters`
+// rounds of 8 independent chains x = fma(x, a, b); a = 1 and b = 0 come from
+// push constants so the compiler cannot fold them, and the chains start at
+// 0..7, so out[gid] = 28 (the host checks it). Work: 2 FLOP per FMA.
+// Extending: keep 8 chains; fewer cannot hide the FMA latency.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) writeonly buffer BufOut { float out_sum[]; };
+
+layout(push_constant) uniform PC {
+  uint iters;
+  float a;  // 1.0
+  float b;  // 0.0
+} pc;
+
+void main() {
+  float x[8];
+  // b * gid (= 0) makes every chain per-thread: with uniform chains the
+  // compiler keeps them scalar and adds readfirstlane/mov per FMA (1/3 rate).
+  float lane = pc.b * float(gl_GlobalInvocationID.x);
+  for (uint k = 0u; k < 8u; ++k) x[k] = float(k) + lane;
+  for (uint i = 0u; i < pc.iters; ++i) {
+    for (uint k = 0u; k < 8u; ++k) x[k] = fma(x[k], pc.a, pc.b);
+  }
+  float s = 0.0;
+  for (uint k = 0u; k < 8u; ++k) s += x[k];
+  out_sum[gl_GlobalInvocationID.x] = s;
+}

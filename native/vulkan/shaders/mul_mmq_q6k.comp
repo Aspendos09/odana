@@ -9,7 +9,9 @@
 // kb at word (t * cols/32 + kb) * 9), Y: FP32 [n][rows].
 // Per 32-value block (two 16-value halves with scales sc0, sc1):
 //   sum w*x = d * d_x * (sc0 * sum_0((q-32)*q_x) + sc1 * sum_1((q-32)*q_x))
-// with q-32 stored as signed int8 and the sums in int32 by dotPacked4x8EXT.
+// with q-32 stored as signed int8 and the sums in int32 by
+// dotPacked4x8AccSatEXT (one v_dot4_i32_i8 each, see mul_mmq_q4k; sums stay
+// far below saturation: 16 * 32 * 127).
 // Tile and threads as mul_mmq_q4k: 128 threads, 128 rows x 32 tokens, 4
 // blocks per barrier, 4 rows x 8 tokens per thread. Requires cols % 256 == 0.
 // Extending: keep the tile in step with mul_mmq_q4k; measure with
@@ -174,8 +176,8 @@ void main() {
           int q0 = 0;
           int q1 = 0;
           [[unroll]] for (uint g = 0u; g < 4u; ++g) {
-            q0 = dotPacked4x8EXT(a[m][g], bq[g]) + q0;
-            q1 = dotPacked4x8EXT(a[m][g + 4u], bq[g + 4u]) + q1;
+            q0 = dotPacked4x8AccSatEXT(a[m][g], bq[g], q0);
+            q1 = dotPacked4x8AccSatEXT(a[m][g + 4u], bq[g + 4u], q1);
           }
           sums[m * kTN + c] += dx * (sc[m].x * float(q0) + sc[m].y * float(q1));
         }

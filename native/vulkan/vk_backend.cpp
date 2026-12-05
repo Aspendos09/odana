@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -82,6 +84,7 @@ constexpr uint32_t kMaxWorkgroupsX = 65535;
   X(vkCmdPushConstants)            \
   X(vkCmdDispatch)                 \
   X(vkCmdCopyBuffer)               \
+  X(vkCmdFillBuffer)               \
   X(vkCmdPipelineBarrier)          \
   X(vkCreateFence)                 \
   X(vkDestroyFence)                \
@@ -451,6 +454,8 @@ bool VkBackend::CreateDevice() {
   }
   if (!found_q) return false;
 
+  is_cpu_device_ = is_cpu_dev;
+
   // Probe optional VK_KHR_shader_integer_dot_product (DP4A) for Q8_1 decode.
   uint32_t ext_count = 0;
   g_vk.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_count,
@@ -606,6 +611,10 @@ bool VkBackend::CreateDevice() {
         reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
             g_vk.vkGetDeviceProcAddr(device_,
                                      "vkGetPipelineExecutableStatisticsKHR"));
+    get_exec_ir_ =
+        reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
+            g_vk.vkGetDeviceProcAddr(
+                device_, "vkGetPipelineExecutableInternalRepresentationsKHR"));
     pipeline_stats_ = get_exec_props_ != nullptr && get_exec_stats_ != nullptr;
   }
 #undef LOAD_DEV
@@ -890,6 +899,34 @@ void VkBackend::PrintPipelineStats(const char* name,
       }
     }
     std::fprintf(stderr, "\n");
+    if (IsaWanted(name)) PrintPipelineIsa(exec);
+  }
+}
+
+bool VkBackend::IsaWanted(const char* name) const {
+  const char* want = std::getenv("ODANA_VK_PIPELINE_ISA");
+  return want != nullptr && get_exec_ir_ != nullptr &&
+         std::strcmp(want, name) == 0;
+}
+
+void VkBackend::PrintPipelineIsa(
+    const VkPipelineExecutableInfoKHR& exec) const {
+  uint32_t n = 0;
+  get_exec_ir_(device_, &exec, &n, nullptr);
+  std::vector<VkPipelineExecutableInternalRepresentationKHR> irs(n);
+  for (auto& ir : irs)
+    ir.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+  get_exec_ir_(device_, &exec, &n, irs.data());  // sizes only
+  std::vector<std::vector<char>> text(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    text[i].resize(irs[i].dataSize + 1);
+    irs[i].pData = text[i].data();
+  }
+  get_exec_ir_(device_, &exec, &n, irs.data());
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!irs[i].isText) continue;
+    std::fprintf(stderr, "----- %s -----\n%s\n", irs[i].name, text[i].data());
   }
 }
 
@@ -955,6 +992,8 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
   }
   if (pipeline_stats_)
     cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+  if (pipeline_stats_ && IsaWanted(name))
+    cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
   VkPipeline handle = VK_NULL_HANDLE;
   const VkResult r = g_vk.vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1,
                                                    &cpci, nullptr, &handle);
@@ -1952,6 +1991,173 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
   StampEnd();
   Barrier();
   ++tensors_[out.id].version;
+}
+
+// ---- Roofline micro-benchmarks (ARCHITECTURE 5.3.3) -------------------------
+
+namespace {
+
+struct RoofReadPC {
+  uint32_t count4;
+};
+struct RoofFmaPC {
+  uint32_t iters;
+  float a;
+  float b;
+};
+struct RoofIntPC {
+  uint32_t iters;
+  int32_t b;
+};
+
+constexpr uint32_t kRoofThreads = 256;  // local_size_x of roof_*.comp
+constexpr int kRoofRepeats = 5;         // timed runs after one warm-up; min
+constexpr uint32_t kRoofChains = 8;     // independent chains per thread
+constexpr double kFlopPerFma = 2;
+constexpr double kFlopPerPackedFma = 4;         // two FP16 lanes
+constexpr double kOpsPerDot4 = 8;               // 4 multiplies + 4 adds
+constexpr uint32_t kOneFloatBits = 0x3f800000;  // 1.0f, fills the read buffer
+// Chain start values 0..7 sum to this; fp16 chains count both lanes.
+constexpr float kChainSum = 28.0f;
+
+// Problem sizes: a GPU needs enough work to reach its peak (and a read
+// buffer far larger than the 96 MB Infinity Cache); a CPU device (Lavapipe,
+// tests) only needs to run the kernels.
+struct RoofSizes {
+  uint32_t compute_groups;
+  uint32_t iters;
+  uint32_t read_groups;
+  VkDeviceSize read_bytes;
+};
+constexpr RoofSizes kRoofGpu{4096, 32768, 1024, VkDeviceSize(512) << 20};
+constexpr RoofSizes kRoofCpu{8, 64, 8, VkDeviceSize(4) << 20};
+
+}  // namespace
+
+double VkBackend::TimeRoofKernel(const char* name, const VkPipelineObj& p,
+                                 std::span<const VkBuffer> bufs,
+                                 std::span<const std::byte> push,
+                                 uint32_t groups) {
+  double best = std::numeric_limits<double>::infinity();
+  for (int r = 0; r <= kRoofRepeats; ++r) {
+    ResetProfile();
+    BeginCmd();
+    const VkDescriptorSet set = BindBuffers(p, bufs);
+    g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+    g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                 p.layout(), 0, 1, &set, 0, nullptr);
+    g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                            uint32_t(push.size()), push.data());
+    StampBegin(Stamp{name, ProfileKind::kOther, 0, 0, 0, 0, 0});
+    g_vk.vkCmdDispatch(cmd_, groups, 1, 1);
+    StampEnd();
+    Flush();
+    if (r == 0) continue;  // warm-up: clocks, caches, shader upload
+    double us = 0;
+    for (const auto& [key, totals] : profile_) us += totals.us;
+    best = std::min(best, us);
+  }
+  // The caller's pipeline is temporary: drop descriptor sets cached for it.
+  ClearDescCache();
+  return best;
+}
+
+std::string VkBackend::RooflineCsv() {
+  if (!roofline_csv_.empty()) return roofline_csv_;
+  const bool was_profiling = profiling_;
+  EnableProfiling(true);
+  if (!profiling_) return "";  // no GPU timestamps on this device
+  const RoofSizes sz = is_cpu_device_ ? kRoofCpu : kRoofGpu;
+  const uint32_t compute_threads = sz.compute_groups * kRoofThreads;
+  const uint32_t read_threads = sz.read_groups * kRoofThreads;
+  auto out = CreateBuffer(
+      VkDeviceSize(std::max(compute_threads, read_threads)) * sizeof(float),
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      true);
+  if (!out) return "";
+  const auto out_floats = [&](uint32_t count) {
+    const std::span<const std::byte> bytes = out->mapped();
+    std::vector<float> v(count);
+    std::memcpy(v.data(), bytes.data(), size_t(count) * sizeof(float));
+    return v;
+  };
+  const auto all_equal = [&](uint32_t count, float want) {
+    const std::vector<float> v = out_floats(count);
+    return std::ranges::all_of(v, [&](float x) { return x == want; });
+  };
+
+  std::string csv = "kernel,unit,work,us,rate,ok\n";
+  const auto add_row = [&](const char* kernel, const char* unit, double work,
+                           double us, bool ok) {
+    std::array<char, 256> line{};
+    std::snprintf(line.data(), line.size(), "%s,%s,%.0f,%.3f,%.6f,%d\n", kernel,
+                  unit, work, us, work / us / 1e3, ok ? 1 : 0);
+    csv += line.data();
+  };
+
+  // Read bandwidth: a device-local buffer of ones.
+  auto src = CreateBuffer(
+      sz.read_bytes,
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+  auto p_read =
+      CreateComputePipeline("roof_read", kSpvRoofRead, 2, sizeof(RoofReadPC));
+  if (src && p_read) {
+    BeginCmd();
+    g_vk.vkCmdFillBuffer(cmd_, src->handle(), 0, VK_WHOLE_SIZE, kOneFloatBits);
+    Barrier();
+    Flush();
+    const RoofReadPC pc{uint32_t(sz.read_bytes / (4 * sizeof(float)))};
+    const std::array<VkBuffer, 2> bufs = {src->handle(), out->handle()};
+    const double us =
+        TimeRoofKernel("roof_read", *p_read, bufs,
+                       std::as_bytes(std::span(&pc, 1)), sz.read_groups);
+    const std::vector<float> partial = out_floats(read_threads);
+    double sum = 0;
+    for (float x : partial) sum += x;
+    add_row("roof_read", "byte", double(sz.read_bytes), us,
+            sum == double(sz.read_bytes / sizeof(float)));
+  }
+
+  const std::array<VkBuffer, 1> out_buf = {out->handle()};
+  const double chain_rounds =
+      double(compute_threads) * double(sz.iters) * kRoofChains;
+  if (auto p = CreateComputePipeline("roof_fp32", kSpvRoofFp32, 1,
+                                     sizeof(RoofFmaPC))) {
+    const RoofFmaPC pc{sz.iters, 1.0f, 0.0f};
+    const double us =
+        TimeRoofKernel("roof_fp32", *p, out_buf,
+                       std::as_bytes(std::span(&pc, 1)), sz.compute_groups);
+    add_row("roof_fp32", "flop", chain_rounds * kFlopPerFma, us,
+            all_equal(compute_threads, kChainSum));
+  }
+  if (has_fp16_) {
+    if (auto p = CreateComputePipeline("roof_fp16", kSpvRoofFp16, 1,
+                                       sizeof(RoofFmaPC))) {
+      const RoofFmaPC pc{sz.iters, 1.0f, 0.0f};
+      const double us =
+          TimeRoofKernel("roof_fp16", *p, out_buf,
+                         std::as_bytes(std::span(&pc, 1)), sz.compute_groups);
+      add_row("roof_fp16", "flop", chain_rounds * kFlopPerPackedFma, us,
+              all_equal(compute_threads, 2 * kChainSum));
+    }
+  }
+  if (has_int_dot_) {
+    if (auto p = CreateComputePipeline("roof_int8", kSpvRoofInt8, 1,
+                                       sizeof(RoofIntPC))) {
+      const RoofIntPC pc{sz.iters, 0};
+      const double us =
+          TimeRoofKernel("roof_int8", *p, out_buf,
+                         std::as_bytes(std::span(&pc, 1)), sz.compute_groups);
+      add_row("roof_int8", "op", chain_rounds * kOpsPerDot4, us,
+              all_equal(compute_threads, kChainSum));
+    }
+  }
+  EnableProfiling(was_profiling);
+  roofline_csv_ = csv;
+  return csv;
 }
 
 }  // namespace odana::vulkan
