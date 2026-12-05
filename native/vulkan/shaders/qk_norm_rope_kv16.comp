@@ -1,0 +1,101 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Fused Q NormRope (FP32 in-place) + K NormRope (packed FP16 into KV cache) +
+// V FP16 pack (v_scratch -> packed FP16 KV cache) in ONE single dispatch.
+// Cuts 28 dispatches/step and halves KV cache memory bandwidth (core GLSL 4.50).
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufKs { float Ks[]; };
+layout(set = 0, binding = 2) readonly buffer BufVs { vec4 Vs4[]; };
+layout(set = 0, binding = 3) readonly buffer BufGq { float Gq[]; };
+layout(set = 0, binding = 4) readonly buffer BufGk { float Gk[]; };
+layout(set = 0, binding = 5) readonly buffer BufTable { float Table[]; };
+layout(set = 0, binding = 6) writeonly buffer BufKeys16 { uint Keys16[]; };
+layout(set = 0, binding = 7) writeonly buffer BufVals16 { uvec2 Vals16[]; };
+
+layout(push_constant) uniform PC {
+  uint q_heads;
+  uint kv_heads;
+  uint head_dim;
+  uint first_pos;
+  float q_eps;
+  float k_eps;
+} pc;
+
+shared float s_part[32];
+
+float ReduceSum(float sum) {
+  float total = subgroupAdd(sum);
+  if (gl_SubgroupSize < 32u) {
+    if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = total;
+    barrier();
+    total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
+  }
+  return total;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint wg = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint half_dim = pc.head_dim >> 1u;
+  uint angle_base = (pc.first_pos + t) * pc.head_dim;
+
+  if (wg < pc.q_heads) {
+    uint q_cols = pc.q_heads * pc.head_dim;
+    uint xbase = t * q_cols + wg * pc.head_dim;
+    float sum = 0.0;
+    for (uint i = tid; i < pc.head_dim; i += 32u) {
+      float v = Q[xbase + i];
+      sum += v * v;
+    }
+    float inv = inversesqrt(ReduceSum(sum) / float(pc.head_dim) + pc.q_eps);
+    for (uint j = tid; j < half_dim; j += 32u) {
+      float a = Q[xbase + j] * inv * Gq[j];
+      float b = Q[xbase + j + half_dim] * inv * Gq[j + half_dim];
+      float co = Table[angle_base + j];
+      float si = Table[angle_base + half_dim + j];
+      Q[xbase + j] = a * co - b * si;
+      Q[xbase + half_dim + j] = a * si + b * co;
+    }
+  } else if (wg < pc.q_heads + pc.kv_heads) {
+    uint head = wg - pc.q_heads;
+    uint kv_cols = pc.kv_heads * pc.head_dim;
+    uint xbase = t * kv_cols + head * pc.head_dim;
+    uint obase2 = ((pc.first_pos + t) * kv_cols + head * pc.head_dim) >> 1u;
+    float sum = 0.0;
+    for (uint i = tid; i < pc.head_dim; i += 32u) {
+      float v = Ks[xbase + i];
+      sum += v * v;
+    }
+    float inv = inversesqrt(ReduceSum(sum) / float(pc.head_dim) + pc.k_eps);
+    uint half_dim2 = half_dim >> 1u;
+    for (uint p = tid; p < half_dim2; p += 32u) {
+      uint j0 = p * 2u;
+      uint j1 = j0 + 1u;
+      float a0 = Ks[xbase + j0] * inv * Gk[j0];
+      float b0 = Ks[xbase + j0 + half_dim] * inv * Gk[j0 + half_dim];
+      float co0 = Table[angle_base + j0];
+      float si0 = Table[angle_base + half_dim + j0];
+
+      float a1 = Ks[xbase + j1] * inv * Gk[j1];
+      float b1 = Ks[xbase + j1 + half_dim] * inv * Gk[j1 + half_dim];
+      float co1 = Table[angle_base + j1];
+      float si1 = Table[angle_base + half_dim + j1];
+
+      Keys16[obase2 + p] = packHalf2x16(vec2(a0 * co0 - b0 * si0, a1 * co1 - b1 * si1));
+      Keys16[obase2 + half_dim2 + p] = packHalf2x16(vec2(a0 * si0 + b0 * co0, a1 * si1 + b1 * co1));
+    }
+  } else {
+    uint head = wg - pc.q_heads - pc.kv_heads;
+    uint head4 = pc.head_dim >> 2u;
+    if (tid >= head4) return;
+    uint kv_cols4 = (pc.kv_heads * pc.head_dim) >> 2u;
+    uint src = t * kv_cols4 + head * head4 + tid;
+    uint dst = (pc.first_pos + t) * kv_cols4 + head * head4 + tid;
+    vec4 v = Vs4[src];
+    Vals16[dst] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+  }
+}

@@ -140,8 +140,9 @@ bool Tokenizer::Load(const gguf::File& file) {
 }
 
 void Tokenizer::EncodePiece(std::string_view piece,
-                            std::vector<int32_t>* out) const {
+                            std::vector<int32_t>& out) const {
   std::vector<std::string> symbols;
+  symbols.reserve(piece.size());
   for (uint8_t b : piece) symbols.push_back(byte_symbol_[b]);
   while (symbols.size() > 1) {
     int32_t best_rank = INT32_MAX;
@@ -159,12 +160,12 @@ void Tokenizer::EncodePiece(std::string_view piece,
   }
   for (const std::string& symbol : symbols) {
     const auto it = ids_.find(symbol);
-    if (it != ids_.end()) out->push_back(it->second);
+    if (it != ids_.end()) out.push_back(it->second);
   }
 }
 
 void Tokenizer::EncodeText(std::string_view text,
-                           std::vector<int32_t>* out) const {
+                           std::vector<int32_t>& out) const {
   for (size_t i = 0; i < text.size();) {
     const size_t length = MatchLength(text, i);
     EncodePiece(text.substr(i, length), out);
@@ -187,12 +188,12 @@ std::vector<int32_t> Tokenizer::Encode(std::string_view text) const {
       i += Utf8Length(uint8_t(text[i]));
       continue;
     }
-    EncodeText(text.substr(plain, i - plain), &out);
+    EncodeText(text.substr(plain, i - plain), out);
     out.push_back(found);
     i += tokens_[found].size();
     plain = i;
   }
-  EncodeText(text.substr(plain), &out);
+  EncodeText(text.substr(plain), out);
   return out;
 }
 

@@ -1,0 +1,154 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+// Tiled DP4A Q4_K GEMM for prefill (n >= 4) using Q8_1 activations:
+//   - BM=64, BN=64, BK=32, 128 threads/WG, 8x4 register tile
+//   - Only 4.7 KB LDS (vs 16.6 KB FP32) -> 3x higher occupancy
+//   - Inner loop is 8 iterations of hardware v_dot4_i32_i8 (4x RDNA2 throughput).
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint n;
+  uint x_first;
+  uint y_first;
+  uint add;
+} pc;
+
+uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
+  uint b0 = (w0 >> ((j & 3u) * 8u)) & 0xffu;
+  uint b1 = (w1 >> ((j & 3u) * 8u)) & 0xffu;
+  if (j < 4u) return uvec2(b0 & 63u, b1 & 63u);
+  uint b2 = (w2 >> (((j - 4u) & 3u) * 8u)) & 0xffu;
+  return uvec2((b2 & 0xfu) | ((b0 >> 6u) << 4u),
+               (b2 >> 4u) | ((b1 >> 6u) << 4u));
+}
+
+shared int shW[8][65];
+shared int shX[8][65];
+shared float shWd[64];
+shared float shWm[64];
+shared float shXd[64];
+shared float shXs[64];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint r_base = gl_WorkGroupID.x * 64u;
+  uint t_base = gl_WorkGroupID.y * 64u;
+  uint sb = pc.cols >> 8u;
+  uint num_blocks = pc.cols >> 5u;
+
+  uint load_row = tid >> 3u;  // 0..15
+  uint lane = tid & 7u;       // 0..7 (4 elements per lane)
+
+  uint ty = tid >> 4u;        // 0..7
+  uint tx = tid & 15u;        // 0..15
+
+  vec4 acc[8];
+  for (uint i = 0u; i < 8u; ++i) acc[i] = vec4(0.0);
+
+  for (uint blk = 0u; blk < num_blocks; ++blk) {
+    uint s = blk >> 3u;
+    uint j = blk & 7u;
+    uint c = j >> 1u;
+    uint shift = (j & 1u) * 4u;
+    uint q_word_off = 4u + c * 8u + lane;
+
+    for (uint iter = 0u; iter < 4u; ++iter) {
+      uint r_loc = load_row + iter * 16u;
+      uint r_glob = r_base + r_loc;
+      if (r_glob < pc.rows) {
+        uint base = (r_glob * sb + s) * 36u;
+        uint qw = W[base + q_word_off];
+        shW[lane][r_loc] = int((qw >> shift) & 0x0f0f0f0fu);
+        if (lane == 0u) {
+          vec2 dm = unpackHalf2x16(W[base]);
+          uvec2 sm = ScaleMinK4(j, W[base + 1u], W[base + 2u], W[base + 3u]);
+          shWd[r_loc] = dm.x * float(sm.x);
+          shWm[r_loc] = dm.y * float(sm.y);
+        }
+      } else {
+        shW[lane][r_loc] = 0;
+        if (lane == 0u) {
+          shWd[r_loc] = 0.0;
+          shWm[r_loc] = 0.0;
+        }
+      }
+
+      uint t_loc = load_row + iter * 16u;
+      uint t_glob = t_base + t_loc;
+      if (t_glob < pc.n) {
+        uint xq_base = ((pc.x_first + t_glob) * num_blocks + blk) * 9u;
+        shX[lane][t_loc] = int(Xq[xq_base + 1u + lane]);
+        if (lane == 0u) {
+          vec2 ds = unpackHalf2x16(Xq[xq_base]);
+          shXd[t_loc] = ds.x;
+          shXs[t_loc] = ds.y;
+        }
+      } else {
+        shX[lane][t_loc] = 0;
+        if (lane == 0u) {
+          shXd[t_loc] = 0.0;
+          shXs[t_loc] = 0.0;
+        }
+      }
+    }
+
+    barrier();
+
+    ivec4 iacc[8];
+    for (uint i = 0u; i < 8u; ++i) iacc[i] = ivec4(0);
+
+    for (uint k = 0u; k < 8u; ++k) {
+      int bx0 = shX[k][tx + 0u];
+      int bx1 = shX[k][tx + 16u];
+      int bx2 = shX[k][tx + 32u];
+      int bx3 = shX[k][tx + 48u];
+      for (uint i = 0u; i < 8u; ++i) {
+        int aw = shW[k][ty + i * 8u];
+        iacc[i].x = dotPacked4x8EXT(aw, bx0) + iacc[i].x;
+        iacc[i].y = dotPacked4x8EXT(aw, bx1) + iacc[i].y;
+        iacc[i].z = dotPacked4x8EXT(aw, bx2) + iacc[i].z;
+        iacc[i].w = dotPacked4x8EXT(aw, bx3) + iacc[i].w;
+      }
+    }
+
+    vec4 b_dx = vec4(shXd[tx + 0u], shXd[tx + 16u], shXd[tx + 32u], shXd[tx + 48u]);
+    vec4 b_sx = vec4(shXs[tx + 0u], shXs[tx + 16u], shXs[tx + 32u], shXs[tx + 48u]);
+    for (uint i = 0u; i < 8u; ++i) {
+      uint r_loc = ty + i * 8u;
+      acc[i] += (shWd[r_loc] * b_dx) * vec4(iacc[i]) - shWm[r_loc] * b_sx;
+    }
+
+    barrier();
+  }
+
+  for (uint i = 0u; i < 8u; ++i) {
+    uint r_glob = r_base + ty + i * 8u;
+    if (r_glob >= pc.rows) continue;
+    uint t0 = t_base + tx;
+    if (t0 < pc.n) {
+      uint yi = (pc.y_first + t0) * pc.rows + r_glob;
+      Y[yi] = (pc.add != 0u) ? (Y[yi] + acc[i].x) : acc[i].x;
+    }
+    uint t1 = t_base + tx + 16u;
+    if (t1 < pc.n) {
+      uint yi = (pc.y_first + t1) * pc.rows + r_glob;
+      Y[yi] = (pc.add != 0u) ? (Y[yi] + acc[i].y) : acc[i].y;
+    }
+    uint t2 = t_base + tx + 32u;
+    if (t2 < pc.n) {
+      uint yi = (pc.y_first + t2) * pc.rows + r_glob;
+      Y[yi] = (pc.add != 0u) ? (Y[yi] + acc[i].z) : acc[i].z;
+    }
+    uint t3 = t_base + tx + 48u;
+    if (t3 < pc.n) {
+      uint yi = (pc.y_first + t3) * pc.rows + r_glob;
+      Y[yi] = (pc.add != 0u) ? (Y[yi] + acc[i].w) : acc[i].w;
+    }
+  }
+}

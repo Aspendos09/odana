@@ -1,0 +1,101 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// High-occupancy 4-rows-per-WG Wave32 Q6_K matvec:
+//   - layout(local_size_x = 32, local_size_y = 4): 4 wave32s/WG -> 32 waves/CU
+//   - Each thread loads ql and qh ONCE for both low and high nibbles
+//   - Zero barriers and zero LDS traffic when subgroupSize == 32.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { vec4 X4[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint x_first;
+  uint y_first;
+  uint add;
+} pc;
+
+uint LoadU32HalfAligned(uint off) {
+  uint idx = off >> 2u;
+  if ((off & 2u) == 0u) return W[idx];
+  return (W[idx] >> 16u) | (W[idx + 1u] << 16u);
+}
+
+float LoadHalf(uint off) {
+  uint idx = off >> 2u;
+  uint h = ((off & 2u) == 0u) ? (W[idx] & 0xffffu) : (W[idx] >> 16u);
+  return unpackHalf2x16(h).x;
+}
+
+int LoadI8(uint off) {
+  uint v = (W[off >> 2u] >> ((off & 3u) * 8u)) & 0xffu;
+  return v >= 128u ? int(v) - 256 : int(v);
+}
+
+shared float s_acc[4][32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4u + ry;
+  uint t = gl_WorkGroupID.z;
+  uint sb = pc.cols >> 8u;
+  uint xrow4 = (pc.x_first + t) * (pc.cols >> 2u);
+
+  uint n_half = tid >> 4u;
+  uint p = (tid >> 3u) & 1u;
+  uint g = tid & 7u;
+  uint l0 = g * 4u;
+  uint is_lo = 192u + n_half * 8u + p * 2u + (g >> 2u);
+  uint is_hi = is_lo + 4u;
+  uint ql_off = n_half * 64u + p * 32u + l0;
+  uint qh_off = 128u + n_half * 32u + l0;
+  uint qh_shift_lo = p * 2u;
+  uint qh_shift_hi = (p + 2u) * 2u;
+  uint x4_lo = n_half * 32u + p * 8u + g;
+  uint x4_hi = x4_lo + 16u;
+
+  float acc = 0.0;
+  if (row < pc.rows) {
+    uint row_bytes = row * sb * 210u;
+    for (uint s = 0u; s < sb; ++s) {
+      uint base = row_bytes + s * 210u;
+      float d = LoadHalf(base + 208u);
+      float sc_lo = d * float(LoadI8(base + is_lo));
+      float sc_hi = d * float(LoadI8(base + is_hi));
+      uint qlw = LoadU32HalfAligned(base + ql_off);
+      uint qhw = LoadU32HalfAligned(base + qh_off);
+
+      uvec4 ql_bytes = uvec4(qlw, qlw >> 8u, qlw >> 16u, qlw >> 24u);
+      uvec4 qh_bytes = uvec4(qhw, qhw >> 8u, qhw >> 16u, qhw >> 24u);
+
+      uvec4 q_lo = (ql_bytes & 15u) | (((qh_bytes >> qh_shift_lo) & 3u) << 4u);
+      uvec4 q_hi = ((ql_bytes >> 4u) & 15u) | (((qh_bytes >> qh_shift_hi) & 3u) << 4u);
+
+      vec4 xv_lo = X4[xrow4 + s * 64u + x4_lo];
+      vec4 xv_hi = X4[xrow4 + s * 64u + x4_hi];
+
+      acc += sc_lo * dot(vec4(q_lo) - 32.0, xv_lo)
+           + sc_hi * dot(vec4(q_hi) - 32.0, xv_hi);
+    }
+  }
+
+  float total;
+  if (gl_SubgroupSize == 32u) {
+    total = subgroupAdd(acc);
+  } else {
+    s_acc[ry][tid] = acc;
+    barrier();
+    total = 0.0;
+    if (tid == 0u) {
+      for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+    }
+  }
+  if (tid == 0u && row < pc.rows) {
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+  }
+}

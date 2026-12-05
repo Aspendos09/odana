@@ -1,0 +1,141 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// High-occupancy 4-rows-per-WG Wave32 fused Q+K+V projection (Q4_K):
+//   - layout(local_size_x = 32, local_size_y = 4): 4 wave32s/WG -> 32 waves/CU
+//   - Zero barriers and zero LDS traffic when subgroupSize == 32.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufWq { uint Wq[]; };
+layout(set = 0, binding = 1) readonly buffer BufWk { uint Wk[]; };
+layout(set = 0, binding = 2) readonly buffer BufWv { uint Wv[]; };
+layout(set = 0, binding = 3) readonly buffer BufX { vec4 X4[]; };
+layout(set = 0, binding = 4) writeonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 5) writeonly buffer BufK { float K[]; };
+layout(set = 0, binding = 6) writeonly buffer BufV { float V[]; };
+
+layout(push_constant) uniform PC {
+  uint q_rows;
+  uint k_rows;
+  uint v_rows;
+  uint cols;
+  uint v_first;
+} pc;
+
+uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
+  uint b0 = (w0 >> ((j & 3u) * 8u)) & 0xffu;
+  uint b1 = (w1 >> ((j & 3u) * 8u)) & 0xffu;
+  if (j < 4u) return uvec2(b0 & 63u, b1 & 63u);
+  uint b2 = (w2 >> (((j - 4u) & 3u) * 8u)) & 0xffu;
+  return uvec2((b2 & 0xfu) | ((b0 >> 6u) << 4u),
+               (b2 >> 4u) | ((b1 >> 6u) << 4u));
+}
+
+shared float s_acc[4][32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint gid = gl_WorkGroupID.x * 4u + ry;
+  uint total_rows = pc.q_rows + pc.k_rows + pc.v_rows;
+  uint t = gl_WorkGroupID.y;
+  uint sb = pc.cols >> 8u;
+  uint xrow4 = t * (pc.cols >> 2u);
+  uint row_stride = sb * 36u;
+
+  uint c = tid >> 3u;
+  uint lane = tid & 7u;
+  uint j_lo = c * 2u;
+  uint j_hi = j_lo + 1u;
+  uint x4_lo = c * 16u + lane;
+  uint x4_hi = x4_lo + 8u;
+
+  float acc = 0.0;
+  if (gid < pc.q_rows) {
+    uint row_base = gid * row_stride;
+    for (uint s = 0u; s < sb; ++s) {
+      uint base = row_base + s * 36u;
+      vec2 dm = unpackHalf2x16(Wq[base]);
+      uint w1 = Wq[base + 1u];
+      uint w2 = Wq[base + 2u];
+      uint w3 = Wq[base + 3u];
+      uvec2 sm_lo = ScaleMinK4(j_lo, w1, w2, w3);
+      uvec2 sm_hi = ScaleMinK4(j_hi, w1, w2, w3);
+      uint qw = Wq[base + 4u + tid];
+      vec4 q_lo = vec4(float(qw & 15u), float((qw >> 8u) & 15u),
+                       float((qw >> 16u) & 15u), float((qw >> 24u) & 15u));
+      vec4 q_hi = vec4(float((qw >> 4u) & 15u), float((qw >> 12u) & 15u),
+                       float((qw >> 20u) & 15u), float((qw >> 28u) & 15u));
+      vec4 xv_lo = X4[xrow4 + s * 64u + x4_lo];
+      vec4 xv_hi = X4[xrow4 + s * 64u + x4_hi];
+      acc += (dm.x * float(sm_lo.x)) * dot(q_lo, xv_lo)
+           - (dm.y * float(sm_lo.y)) * (xv_lo.x + xv_lo.y + xv_lo.z + xv_lo.w)
+           + (dm.x * float(sm_hi.x)) * dot(q_hi, xv_hi)
+           - (dm.y * float(sm_hi.y)) * (xv_hi.x + xv_hi.y + xv_hi.z + xv_hi.w);
+    }
+  } else if (gid < pc.q_rows + pc.k_rows) {
+    uint row_base = (gid - pc.q_rows) * row_stride;
+    for (uint s = 0u; s < sb; ++s) {
+      uint base = row_base + s * 36u;
+      vec2 dm = unpackHalf2x16(Wk[base]);
+      uint w1 = Wk[base + 1u];
+      uint w2 = Wk[base + 2u];
+      uint w3 = Wk[base + 3u];
+      uvec2 sm_lo = ScaleMinK4(j_lo, w1, w2, w3);
+      uvec2 sm_hi = ScaleMinK4(j_hi, w1, w2, w3);
+      uint qw = Wk[base + 4u + tid];
+      vec4 q_lo = vec4(float(qw & 15u), float((qw >> 8u) & 15u),
+                       float((qw >> 16u) & 15u), float((qw >> 24u) & 15u));
+      vec4 q_hi = vec4(float((qw >> 4u) & 15u), float((qw >> 12u) & 15u),
+                       float((qw >> 20u) & 15u), float((qw >> 28u) & 15u));
+      vec4 xv_lo = X4[xrow4 + s * 64u + x4_lo];
+      vec4 xv_hi = X4[xrow4 + s * 64u + x4_hi];
+      acc += (dm.x * float(sm_lo.x)) * dot(q_lo, xv_lo)
+           - (dm.y * float(sm_lo.y)) * (xv_lo.x + xv_lo.y + xv_lo.z + xv_lo.w)
+           + (dm.x * float(sm_hi.x)) * dot(q_hi, xv_hi)
+           - (dm.y * float(sm_hi.y)) * (xv_hi.x + xv_hi.y + xv_hi.z + xv_hi.w);
+    }
+  } else if (gid < total_rows) {
+    uint row_base = (gid - pc.q_rows - pc.k_rows) * row_stride;
+    for (uint s = 0u; s < sb; ++s) {
+      uint base = row_base + s * 36u;
+      vec2 dm = unpackHalf2x16(Wv[base]);
+      uint w1 = Wv[base + 1u];
+      uint w2 = Wv[base + 2u];
+      uint w3 = Wv[base + 3u];
+      uvec2 sm_lo = ScaleMinK4(j_lo, w1, w2, w3);
+      uvec2 sm_hi = ScaleMinK4(j_hi, w1, w2, w3);
+      uint qw = Wv[base + 4u + tid];
+      vec4 q_lo = vec4(float(qw & 15u), float((qw >> 8u) & 15u),
+                       float((qw >> 16u) & 15u), float((qw >> 24u) & 15u));
+      vec4 q_hi = vec4(float((qw >> 4u) & 15u), float((qw >> 12u) & 15u),
+                       float((qw >> 20u) & 15u), float((qw >> 28u) & 15u));
+      vec4 xv_lo = X4[xrow4 + s * 64u + x4_lo];
+      vec4 xv_hi = X4[xrow4 + s * 64u + x4_hi];
+      acc += (dm.x * float(sm_lo.x)) * dot(q_lo, xv_lo)
+           - (dm.y * float(sm_lo.y)) * (xv_lo.x + xv_lo.y + xv_lo.z + xv_lo.w)
+           + (dm.x * float(sm_hi.x)) * dot(q_hi, xv_hi)
+           - (dm.y * float(sm_hi.y)) * (xv_hi.x + xv_hi.y + xv_hi.z + xv_hi.w);
+    }
+  }
+
+  float total;
+  if (gl_SubgroupSize == 32u) {
+    total = subgroupAdd(acc);
+  } else {
+    s_acc[ry][tid] = acc;
+    barrier();
+    total = 0.0;
+    if (tid == 0u) {
+      for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+    }
+  }
+  if (tid == 0u && gid < total_rows) {
+    if (gid < pc.q_rows) {
+      Q[t * pc.q_rows + gid] = total;
+    } else if (gid < pc.q_rows + pc.k_rows) {
+      K[t * pc.k_rows + (gid - pc.q_rows)] = total;
+    } else {
+      V[(pc.v_first + t) * pc.v_rows + (gid - pc.q_rows - pc.k_rows)] = total;
+    }
+  }
+}

@@ -1,0 +1,46 @@
+#version 450
+// Zero-barrier, zero-LDS Q8_1 quantizer: each thread owns 1 complete 32-element
+// block (8 vec4s) in registers and writes 9 uints.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { vec4 X4[]; };
+layout(set = 0, binding = 1) writeonly buffer BufXq { uint Xq[]; };
+
+layout(push_constant) uniform PC {
+  uint cols;
+  uint x_first;
+} pc;
+
+uint Pack4(ivec4 q) {
+  return (uint(q.x) & 0xffu) | ((uint(q.y) & 0xffu) << 8u) |
+         ((uint(q.z) & 0xffu) << 16u) | ((uint(q.w) & 0xffu) << 24u);
+}
+
+void main() {
+  uint b = gl_GlobalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  uint num_blocks = pc.cols >> 5u;
+  if (b >= num_blocks) return;
+
+  uint cols4 = pc.cols >> 2u;
+  uint xbase4 = (pc.x_first + t) * cols4 + b * 8u;
+  uint out_base = (t * num_blocks + b) * 9u;
+
+  vec4 vals[8];
+  float amax = 0.0;
+  for (uint k = 0u; k < 8u; ++k) {
+    vec4 v = X4[xbase4 + k];
+    vals[k] = v;
+    vec4 av = abs(v);
+    amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
+  }
+  float d = amax / 127.0;
+  float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+  int qsum = 0;
+  for (uint k = 0u; k < 8u; ++k) {
+    ivec4 q = clamp(ivec4(round(vals[k] * inv_d)), ivec4(-127), ivec4(127));
+    qsum += q.x + q.y + q.z + q.w;
+    Xq[out_base + 1u + k] = Pack4(q);
+  }
+  Xq[out_base] = packHalf2x16(vec2(d, d * float(qsum)));
+}

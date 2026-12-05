@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -32,15 +33,15 @@ class Tokenizer {
   int32_t eos() const { return eos_; }
 
  private:
-  void EncodePiece(std::string_view piece, std::vector<int32_t>* out) const;
-  void EncodeText(std::string_view text, std::vector<int32_t>* out) const;
+  void EncodePiece(std::string_view piece, std::vector<int32_t>& out) const;
+  void EncodeText(std::string_view text, std::vector<int32_t>& out) const;
 
   std::vector<std::string> tokens_;
-  std::vector<bool> special_;
+  std::vector<uint8_t> special_;
   std::unordered_map<std::string, int32_t> ids_;
   std::unordered_map<std::string, int32_t> merge_rank_;
   std::vector<int32_t> specials_;  // special token ids, longest text first
-  std::string byte_symbol_[256];   // GPT-2 byte -> UTF-8 symbol
+  std::array<std::string, 256> byte_symbol_;  // GPT-2 byte -> UTF-8 symbol
   std::unordered_map<std::string, uint8_t> symbol_byte_;
   int32_t eos_ = -1;
 };

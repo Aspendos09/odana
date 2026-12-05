@@ -1,0 +1,87 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Flash-Decoding pass 1 (split-KV) over FP32 KV cache (exact T2 mode).
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { vec4 K4[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { vec4 V4[]; };
+layout(set = 0, binding = 3) writeonly buffer BufPart { vec4 Part4[]; };
+
+layout(push_constant) uniform PC {
+  uint heads;
+  uint group;
+  uint head_dim;
+  uint kv_cols;
+  uint first_pos;
+  uint num_splits;
+  float scale;
+} pc;
+
+const float kLog2E = 1.4426950408889634;
+
+shared float s_part[32];
+shared float s_score;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint s = gl_WorkGroupID.z;
+  uint head4 = pc.head_dim >> 2u;
+  uint kv_cols4 = pc.kv_cols >> 2u;
+  uint qbase = (t * pc.heads + h) * head4;
+  uint kv_head_off = (h / pc.group) * head4;
+
+  uint total = pc.first_pos + t + 1u;
+  uint chunk = (total + pc.num_splits - 1u) / pc.num_splits;
+  uint j_start = s * chunk;
+  uint j_end = min(j_start + chunk, total);
+
+  bool in_head = tid < head4;
+  vec4 q_reg = in_head ? Q4[qbase + tid] : vec4(0.0);
+  vec4 acc = vec4(0.0);
+  float m = -3.4e38;
+  float denom = 0.0;
+  float scale_log2 = pc.scale * kLog2E;
+
+  if (gl_SubgroupSize >= 32u) {
+    for (uint j = j_start; j < j_end; ++j) {
+      uint kbase = j * kv_cols4 + kv_head_off;
+      float dot_part = in_head ? dot(q_reg, K4[kbase + tid]) : 0.0;
+      float score = subgroupAdd(dot_part) * scale_log2;
+      float m_new = max(m, score);
+      float alpha = exp2(m - m_new);
+      float w = exp2(score - m_new);
+      denom = denom * alpha + w;
+      m = m_new;
+      if (in_head) acc = acc * alpha + w * V4[kbase + tid];
+    }
+  } else {
+    for (uint j = j_start; j < j_end; ++j) {
+      uint kbase = j * kv_cols4 + kv_head_off;
+      float dot_part = in_head ? dot(q_reg, K4[kbase + tid]) : 0.0;
+      float sg = subgroupAdd(dot_part) * scale_log2;
+      if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = sg;
+      barrier();
+      if (tid == 0u) {
+        float total_s = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) total_s += s_part[i];
+        s_score = total_s;
+      }
+      barrier();
+      float score = s_score;
+      float m_new = max(m, score);
+      float alpha = exp2(m - m_new);
+      float w = exp2(score - m_new);
+      denom = denom * alpha + w;
+      m = m_new;
+      if (in_head) acc = acc * alpha + w * V4[kbase + tid];
+    }
+  }
+
+  uint stride = head4 + 1u;
+  uint out_base = ((t * pc.heads + h) * pc.num_splits + s) * stride;
+  if (in_head) Part4[out_base + tid] = acc;
+  if (tid == 0u) Part4[out_base + head4] = vec4(m, denom, 0.0, 0.0);
+}

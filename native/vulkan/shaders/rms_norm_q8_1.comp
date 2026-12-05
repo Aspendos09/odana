@@ -1,0 +1,75 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Ultra-fast fused RMSNorm + Q8_1 quantization (9 uints/block):
+//   - 64 threads per row: each thread owns 1 complete 32-element block (8 vec4s)
+//     in registers for cols=2048 (loops for wider cols).
+//   - Only 1 barrier total (for RMSNorm sum-of-squares); quantization runs 100%
+//     in registers with ZERO barriers and ZERO LDS.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer BufG { vec4 G4[]; };
+layout(set = 0, binding = 2) writeonly buffer BufXq { uint Xq[]; };
+
+layout(push_constant) uniform PC {
+  uint x_first;
+  uint cols;
+  float eps;
+} pc;
+
+shared float s_part[16];
+
+uint Pack4(ivec4 q) {
+  return (uint(q.x) & 0xffu) | ((uint(q.y) & 0xffu) << 8u) |
+         ((uint(q.z) & 0xffu) << 16u) | ((uint(q.w) & 0xffu) << 24u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.x;
+  uint cols4 = pc.cols >> 2u;
+  uint num_blocks = pc.cols >> 5u;
+  uint xbase4 = (pc.x_first + t) * cols4;
+  uint xq_row = t * num_blocks;
+
+  float sum = 0.0;
+  for (uint b = tid; b < num_blocks; b += 64u) {
+    uint off4 = b * 8u;
+    for (uint k = 0u; k < 8u; ++k) {
+      vec4 v = X4[xbase4 + off4 + k];
+      sum += dot(v, v);
+    }
+  }
+
+  float sg = subgroupAdd(sum);
+  float total = sg;
+  if (gl_SubgroupSize < 64u) {
+    if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = sg;
+    barrier();
+    total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
+  }
+  float inv = inversesqrt(total / float(pc.cols) + pc.eps);
+
+  for (uint b = tid; b < num_blocks; b += 64u) {
+    uint off4 = b * 8u;
+    vec4 vals[8];
+    float amax = 0.0;
+    for (uint k = 0u; k < 8u; ++k) {
+      vec4 v = X4[xbase4 + off4 + k] * inv * G4[off4 + k];
+      vals[k] = v;
+      vec4 av = abs(v);
+      amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
+    }
+    float d = amax / 127.0;
+    float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    uint out_base = (xq_row + b) * 9u;
+    int qsum = 0;
+    for (uint k = 0u; k < 8u; ++k) {
+      ivec4 q = clamp(ivec4(round(vals[k] * inv_d)), ivec4(-127), ivec4(127));
+      qsum += q.x + q.y + q.z + q.w;
+      Xq[out_base + 1u + k] = Pack4(q);
+    }
+    Xq[out_base] = packHalf2x16(vec2(d, d * float(qsum)));
+  }
+}

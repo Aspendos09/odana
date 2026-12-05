@@ -1,0 +1,44 @@
+#version 450
+// Flash-Decoding pass 2: merges num_splits partial (acc, m, denom) chunks via
+// exact online log-sum-exp rescaling. Zero barriers, zero shared memory.
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufPart { vec4 Part4[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { vec4 Out4[]; };
+
+layout(push_constant) uniform PC {
+  uint heads;
+  uint head_dim;
+  uint num_splits;
+} pc;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint head4 = pc.head_dim >> 2u;
+  if (tid >= head4) return;
+
+  uint stride = head4 + 1u;
+  uint base0 = (t * pc.heads + h) * pc.num_splits * stride;
+
+  vec4 acc = vec4(0.0);
+  float m = -3.4e38;
+  float denom = 0.0;
+
+  for (uint s = 0u; s < pc.num_splits; ++s) {
+    uint slot = base0 + s * stride;
+    vec2 md = Part4[slot + head4].xy;
+    if (md.y > 0.0) {
+      float m_new = max(m, md.x);
+      float a = exp2(m - m_new);
+      float b = exp2(md.x - m_new);
+      denom = denom * a + md.y * b;
+      acc = acc * a + Part4[slot + tid] * b;
+      m = m_new;
+    }
+  }
+
+  uint qbase = (t * pc.heads + h) * head4;
+  Out4[qbase + tid] = acc / denom;
+}

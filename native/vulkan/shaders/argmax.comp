@@ -1,0 +1,45 @@
+#version 450
+// Parallel multi-workgroup GPU argmax (up to 256 WGs x 256 threads = 65536
+// threads): each WG reduces its strided slice of the vocab row and writes one
+// (floatBitsToUint(val), idx) pair; host reduces the <= 256 pairs in < 1 us.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { uvec2 Out[]; };
+
+layout(push_constant) uniform PC {
+  uint base;
+  uint size;
+} pc;
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * 256u;
+  float best_v = -3.4e38;
+  uint best_i = pc.size;
+  for (uint i = gl_WorkGroupID.x * 256u + tid; i < pc.size; i += stride) {
+    float v = X[pc.base + i];
+    if (v > best_v || (v == best_v && i < best_i)) {
+      best_v = v;
+      best_i = i;
+    }
+  }
+  s_val[tid] = best_v;
+  s_idx[tid] = best_i;
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      float ov = s_val[tid + s];
+      uint oi = s_idx[tid + s];
+      if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+        s_val[tid] = ov;
+        s_idx[tid] = oi;
+      }
+    }
+    barrier();
+  }
+  if (tid == 0u) Out[gl_WorkGroupID.x] = uvec2(floatBitsToUint(s_val[0]), s_idx[0]);
+}

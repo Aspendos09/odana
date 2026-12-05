@@ -1,0 +1,189 @@
+"""The qwen3 graph on the native Vulkan Compute backend equals the CPU reference.
+
+What it checks (docs/ARCHITECTURE.md section 5.3): a tiny random qwen3 model
+(tests/tiny_qwen3.py) is run
+  - on the CPU reference backend (odana_model_load), and
+  - on the Vulkan Compute backend (odana_model_load_vulkan) using Lavapipe
+    (ODANA_VK_DEVICE=cpu) so pytest stays GPU-free and reproducible.
+Default exact FP32 mode (T2 determinism) must agree with CPU logits within
+GPU_TOLERANCE (1e-3) of their largest magnitude with identical greedy tokens
+across:
+  - step-by-step decoding,
+  - non-tile-multiple prompt (67 tokens, 67 % 64 == 3),
+  - long-context multi-split Flash-Decoding (320 positions, 27 KV splits),
+  - multi-chunk prompt exceeding kMaxBatchVulkan = 512 (520 tokens).
+Opt-in fast mode (ODANA_VK_FAST=1: FP16 KV + DP4A Q8_1) is verified separately.
+"""
+
+import ctypes
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tests import tiny_qwen3
+
+PROMPT = [1, 2, 3, 4, 5]
+GENERATED = 3
+GPU_TOLERANCE = 1e-3
+
+
+@pytest.fixture(scope="module")
+def model_path(tmp_path_factory) -> Path:
+    return tiny_qwen3.write(tmp_path_factory.mktemp("tiny_vk") / "tiny-qwen3.gguf")
+
+
+@pytest.fixture(scope="module")
+def vk_build(tmp_path_factory) -> dict:
+    from tools import build
+
+    out = tmp_path_factory.mktemp("vk")
+    try:
+        return build.build_vulkan(out)
+    except (build.ZigNotFoundError, build.GlslangNotFoundError) as error:
+        pytest.skip(f"toolchain missing: {error}")
+
+
+def _load_lib(lib_path: Path):
+    lib = ctypes.CDLL(str(lib_path))
+    lib.odana_model_load.argtypes = [ctypes.c_char_p]
+    lib.odana_model_load.restype = ctypes.c_int32
+    lib.odana_model_load_vulkan.argtypes = [ctypes.c_char_p]
+    lib.odana_model_load_vulkan.restype = ctypes.c_int32
+    lib.odana_model_error.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_model_error.restype = ctypes.c_double
+    lib.odana_model_step.argtypes = [ctypes.c_int32, ctypes.c_int32]
+    lib.odana_model_step.restype = ctypes.c_int32
+    lib.odana_model_forward.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]
+    lib.odana_model_forward.restype = ctypes.c_int32
+    lib.odana_model_logits.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_model_logits.restype = ctypes.c_double
+    return lib
+
+
+def _error_text(lib) -> str:
+    buf = ctypes.create_string_buffer(512)
+    n = int(lib.odana_model_error(buf, len(buf)))
+    return buf.raw[: min(n, len(buf))].decode("utf-8", errors="replace")
+
+
+def _run_steps(lib_path: Path, model: Path, vulkan: bool) -> tuple[list[int], list[np.ndarray]]:
+    lib = _load_lib(lib_path)
+    load_fn = lib.odana_model_load_vulkan if vulkan else lib.odana_model_load
+    rc = load_fn(str(model).encode())
+    assert rc == 0, f"load failed (vulkan={vulkan}): {_error_text(lib)}"
+    tokens, logits = [], []
+    for step in range(len(PROMPT) + GENERATED):
+        token = PROMPT[step] if step < len(PROMPT) else tokens[-1]
+        tokens.append(lib.odana_model_step(token, step))
+        out = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+        assert lib.odana_model_logits(out.ctypes.data, out.size) == out.size
+        logits.append(out)
+    return tokens, logits
+
+
+def _run_forward(
+    lib_path: Path, model: Path, tokens: list[int], vulkan: bool
+) -> tuple[int, np.ndarray]:
+    lib = _load_lib(lib_path)
+    load_fn = lib.odana_model_load_vulkan if vulkan else lib.odana_model_load
+    rc = load_fn(str(model).encode())
+    assert rc == 0, f"load failed (vulkan={vulkan}): {_error_text(lib)}"
+    ids = (ctypes.c_int32 * len(tokens))(*tokens)
+    tok = lib.odana_model_forward(ids, len(tokens), 0)
+    out = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+    assert lib.odana_model_logits(out.ctypes.data, out.size) == out.size
+    return tok, out
+
+
+def test_vulkan_step_matches_native_cpu(vk_build, model_path, monkeypatch):
+    """Exact FP32 step-by-step decoding on Vulkan matches CPU within 1e-3."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+    want_tokens, want_logits = _run_steps(vk_build["lib"], model_path, vulkan=False)
+    got_tokens, got_logits = _run_steps(vk_build["lib"], model_path, vulkan=True)
+    for step, (gpu, cpu) in enumerate(zip(got_logits, want_logits)):
+        scale = float(np.max(np.abs(cpu)))
+        error = float(np.max(np.abs(gpu - cpu)))
+        assert error <= GPU_TOLERANCE * scale, f"step {step}: {error} vs {scale}"
+    assert got_tokens == want_tokens
+
+
+def test_vulkan_non_tile_multiple_prompt_matches_native_cpu(
+    vk_build, model_path, monkeypatch
+):
+    """67-token prompt (67 % 64 == 3) exercises partial GEMM tiles within 1e-3."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+    prompt = [(i * 11 + 5) % tiny_qwen3.VOCAB for i in range(67)]
+    want_tok, want_logits = _run_forward(vk_build["lib"], model_path, prompt, vulkan=False)
+    got_tok, got_logits = _run_forward(vk_build["lib"], model_path, prompt, vulkan=True)
+    scale = float(np.max(np.abs(want_logits)))
+    error = float(np.max(np.abs(got_logits - want_logits)))
+    assert error <= GPU_TOLERANCE * scale, f"67-tok forward: {error} vs {scale}"
+    assert got_tok == want_tok
+
+
+def test_vulkan_flash_decoding_320_context_matches_native_cpu(
+    vk_build, model_path, monkeypatch
+):
+    """Decode at 320+ positions exercises 27-split Flash-Decoding within 1e-3."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+    long_prompt = [(i * 7 + 3) % tiny_qwen3.VOCAB for i in range(320)]
+
+    def run_long(vulkan: bool) -> tuple[list[int], list[np.ndarray]]:
+        lib = _load_lib(vk_build["lib"])
+        load_fn = lib.odana_model_load_vulkan if vulkan else lib.odana_model_load
+        assert load_fn(str(model_path).encode()) == 0, _error_text(lib)
+        ids = (ctypes.c_int32 * len(long_prompt))(*long_prompt)
+        tok = lib.odana_model_forward(ids, len(long_prompt), 0)
+        tokens, logits = [tok], []
+        for s in range(3):
+            tok = lib.odana_model_step(tokens[-1], len(long_prompt) + s)
+            out = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+            assert lib.odana_model_logits(out.ctypes.data, out.size) == out.size
+            tokens.append(tok)
+            logits.append(out)
+        return tokens, logits
+
+    want_tokens, want_logits = run_long(vulkan=False)
+    got_tokens, got_logits = run_long(vulkan=True)
+    for step, (gpu, cpu) in enumerate(zip(got_logits, want_logits)):
+        scale = float(np.max(np.abs(cpu)))
+        error = float(np.max(np.abs(gpu - cpu)))
+        assert error <= GPU_TOLERANCE * scale, f"split-KV step {step}: {error} vs {scale}"
+    assert got_tokens == want_tokens
+
+
+def test_vulkan_prompt_exceeding_max_batch_matches_native_cpu(
+    vk_build, model_path, monkeypatch
+):
+    """520-token prompt exceeds kMaxBatchVulkan (512), testing multi-chunk prefill."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+    prompt = [(i * 13 + 1) % tiny_qwen3.VOCAB for i in range(520)]
+    want_tok, want_logits = _run_forward(vk_build["lib"], model_path, prompt, vulkan=False)
+    got_tok, got_logits = _run_forward(vk_build["lib"], model_path, prompt, vulkan=True)
+    scale = float(np.max(np.abs(want_logits)))
+    error = float(np.max(np.abs(got_logits - want_logits)))
+    assert error <= GPU_TOLERANCE * scale, f"520-tok forward: {error} vs {scale}"
+    assert got_tok == want_tok
+
+
+def test_vulkan_fast_mode_dp4a_fp16kv_stays_close_to_cpu(
+    vk_build, model_path, monkeypatch
+):
+    """Opt-in fast mode (ODANA_VK_FAST=1: FP16 KV + DP4A Q8_1) correlates with CPU."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    _, want_logits = _run_forward(vk_build["lib"], model_path, PROMPT, vulkan=False)
+    _, got_logits = _run_forward(vk_build["lib"], model_path, PROMPT, vulkan=True)
+    assert np.all(np.isfinite(got_logits))
+    corr = float(np.corrcoef(got_logits, want_logits)[0, 1])
+    assert corr > 0.99, f"fast mode forward correlation too low: {corr}"
+    _, want_steps = _run_steps(vk_build["lib"], model_path, vulkan=False)
+    _, got_steps = _run_steps(vk_build["lib"], model_path, vulkan=True)
+    assert np.all(np.isfinite(got_steps[0]))
+    step_corr = float(np.corrcoef(got_steps[0], want_steps[0])[0, 1])
+    assert step_corr > 0.95, f"fast mode step 0 correlation too low: {step_corr}"

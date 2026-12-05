@@ -1,6 +1,8 @@
 # Build output (WASM, probe page, native binaries)
 dist/
 build/
+.zig-cache/
+zig-out/
 # Python
 .venv/
 __pycache__/

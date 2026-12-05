@@ -1,0 +1,100 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+// High-occupancy 4-rows-per-WG Wave32 DP4A fused GateUp (Q4_K + Q4_K, Q8_1 X).
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufWg { uint Wg[]; };
+layout(set = 0, binding = 1) readonly buffer BufWu { uint Wu[]; };
+layout(set = 0, binding = 2) readonly buffer BufXq { uint Xq[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+} pc;
+
+uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
+  uint b0 = (w0 >> ((j & 3u) * 8u)) & 0xffu;
+  uint b1 = (w1 >> ((j & 3u) * 8u)) & 0xffu;
+  if (j < 4u) return uvec2(b0 & 63u, b1 & 63u);
+  uint b2 = (w2 >> (((j - 4u) & 3u) * 8u)) & 0xffu;
+  return uvec2((b2 & 0xfu) | ((b0 >> 6u) << 4u),
+               (b2 >> 4u) | ((b1 >> 6u) << 4u));
+}
+
+shared vec2 s_acc[4][32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint row = gl_WorkGroupID.x * 4u + ry;
+  uint t = gl_WorkGroupID.y;
+  uint sb = pc.cols >> 8u;
+  uint xq_row = t * (pc.cols >> 5u);
+
+  uint c = tid >> 3u;
+  uint lane = tid & 7u;
+  uint j_lo = c * 2u;
+  uint j_hi = j_lo + 1u;
+
+  vec2 acc = vec2(0.0);
+  if (row < pc.rows) {
+    uint row_base = row * sb * 36u;
+    for (uint s = 0u; s < sb; ++s) {
+      uint base = row_base + s * 36u;
+      uint xq_lo_base = (xq_row + s * 8u + j_lo) * 9u;
+      uint xq_hi_base = (xq_row + s * 8u + j_hi) * 9u;
+      vec2 ds_lo = unpackHalf2x16(Xq[xq_lo_base]);
+      vec2 ds_hi = unpackHalf2x16(Xq[xq_hi_base]);
+      int xq_lo = int(Xq[xq_lo_base + 1u + lane]);
+      int xq_hi = int(Xq[xq_hi_base + 1u + lane]);
+
+      vec2 gdm = unpackHalf2x16(Wg[base]);
+      uint gw1 = Wg[base + 1u];
+      uint gw2 = Wg[base + 2u];
+      uint gw3 = Wg[base + 3u];
+      uvec2 gsm_lo = ScaleMinK4(j_lo, gw1, gw2, gw3);
+      uvec2 gsm_hi = ScaleMinK4(j_hi, gw1, gw2, gw3);
+      uint gqw = Wg[base + 4u + tid];
+      int gd_lo = dotPacked4x8EXT(int(gqw & 0x0f0f0f0fu), xq_lo);
+      int gd_hi = dotPacked4x8EXT(int((gqw >> 4u) & 0x0f0f0f0fu), xq_hi);
+      acc.x += (gdm.x * float(gsm_lo.x)) * (ds_lo.x * float(gd_lo))
+             + (gdm.x * float(gsm_hi.x)) * (ds_hi.x * float(gd_hi));
+
+      vec2 udm = unpackHalf2x16(Wu[base]);
+      uint uw1 = Wu[base + 1u];
+      uint uw2 = Wu[base + 2u];
+      uint uw3 = Wu[base + 3u];
+      uvec2 usm_lo = ScaleMinK4(j_lo, uw1, uw2, uw3);
+      uvec2 usm_hi = ScaleMinK4(j_hi, uw1, uw2, uw3);
+      uint uqw = Wu[base + 4u + tid];
+      int ud_lo = dotPacked4x8EXT(int(uqw & 0x0f0f0f0fu), xq_lo);
+      int ud_hi = dotPacked4x8EXT(int((uqw >> 4u) & 0x0f0f0f0fu), xq_hi);
+      acc.y += (udm.x * float(usm_lo.x)) * (ds_lo.x * float(ud_lo))
+             + (udm.x * float(usm_hi.x)) * (ds_hi.x * float(ud_hi));
+
+      if (lane == 0u) {
+        acc.x -= (gdm.y * float(gsm_lo.y)) * ds_lo.y
+               + (gdm.y * float(gsm_hi.y)) * ds_hi.y;
+        acc.y -= (udm.y * float(usm_lo.y)) * ds_lo.y
+               + (udm.y * float(usm_hi.y)) * ds_hi.y;
+      }
+    }
+  }
+
+  vec2 total;
+  if (gl_SubgroupSize == 32u) {
+    total = subgroupAdd(acc);
+  } else {
+    s_acc[ry][tid] = acc;
+    barrier();
+    total = vec2(0.0);
+    if (tid == 0u) {
+      for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+    }
+  }
+  if (tid == 0u && row < pc.rows) {
+    Out[t * pc.rows + row] = (total.x / (1.0 + exp(-total.x))) * total.y;
+  }
+}

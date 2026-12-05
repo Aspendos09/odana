@@ -10,11 +10,14 @@
 // Extending: options (temperature, context) move here once the engine has
 // them.
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "engine/engine.h"
 
@@ -25,6 +28,89 @@ constexpr int32_t kImEnd = 151645;  // <|im_end|> in Qwen vocabularies
 double Seconds(std::chrono::steady_clock::time_point since) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - since)
       .count();
+}
+
+void RunStandardBench(odana::engine::Engine& model) {
+  constexpr int kReps = 5;
+  constexpr int kPromptN = 512;
+  constexpr int kGenN = 128;
+  constexpr int kDepth = 1024;
+  std::vector<int32_t> prompt_ids(kPromptN, 100);
+  std::vector<int32_t> depth_ids(kDepth, 100);
+
+  auto stats = [](const std::vector<double>& vals) {
+    double mean = 0.0;
+    for (double v : vals) mean += v;
+    mean /= double(vals.size());
+    double var = 0.0;
+    for (double v : vals) var += (v - mean) * (v - mean);
+    const double sd = std::sqrt(var / double(vals.size()));
+    return std::pair<double, double>{mean, sd};
+  };
+
+  // Warm-up (unmeasured): stabilize GPU clocks and driver caches.
+  (void)model.Forward(prompt_ids, 0);
+  int32_t tok = 100;
+  for (int i = 0; i < 8; ++i) tok = model.Step(tok, kPromptN + i);
+
+  // 1. pp512 @ d=0
+  std::vector<double> pp_ts;
+  for (int r = 0; r < kReps; ++r) {
+    const auto t0 = std::chrono::steady_clock::now();
+    (void)model.Forward(prompt_ids, 0);
+    pp_ts.push_back(double(kPromptN) / Seconds(t0));
+  }
+  const auto [pp_mean, pp_sd] = stats(pp_ts);
+
+  // 2. tg128 @ d=0 (with ITL p50/p95/p99)
+  std::vector<double> tg_ts;
+  std::vector<double> itl_ms;
+  itl_ms.reserve(size_t(kReps * kGenN));
+  for (int r = 0; r < kReps; ++r) {
+    int32_t cur = 100;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kGenN; ++i) {
+      const auto s0 = std::chrono::steady_clock::now();
+      cur = model.Step(cur, i);
+      itl_ms.push_back(Seconds(s0) * 1000.0);
+    }
+    tg_ts.push_back(double(kGenN) / Seconds(t0));
+  }
+  const auto [tg_mean, tg_sd] = stats(tg_ts);
+  std::sort(itl_ms.begin(), itl_ms.end());
+  const double p50 = itl_ms[itl_ms.size() / 2];
+  const double p95 = itl_ms[(itl_ms.size() * 95) / 100];
+  const double p99 = itl_ms[(itl_ms.size() * 99) / 100];
+
+  // 3. pp512 @ d=1024
+  std::vector<double> pp_d_ts;
+  for (int r = 0; r < kReps; ++r) {
+    (void)model.Forward(depth_ids, 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    (void)model.Forward(prompt_ids, kDepth);
+    pp_d_ts.push_back(double(kPromptN) / Seconds(t0));
+  }
+  const auto [ppd_mean, ppd_sd] = stats(pp_d_ts);
+
+  // 4. tg128 @ d=1024
+  std::vector<double> tg_d_ts;
+  for (int r = 0; r < kReps; ++r) {
+    (void)model.Forward(depth_ids, 0);
+    int32_t cur = 100;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kGenN; ++i) cur = model.Step(cur, kDepth + i);
+    tg_d_ts.push_back(double(kGenN) / Seconds(t0));
+  }
+  const auto [tgd_mean, tgd_sd] = stats(tg_d_ts);
+
+  std::printf("| test | t/s (mean +/- sd) | ITL ms (p50 / p95 / p99) |\n");
+  std::printf("|---|---:|---:|\n");
+  std::printf("| pp512 @ d0 | %7.2f +/- %5.2f | - |\n", pp_mean, pp_sd);
+  std::printf("| tg128 @ d0 | %7.2f +/- %5.2f | %.2f / %.2f / %.2f |\n",
+              tg_mean, tg_sd, p50, p95, p99);
+  std::printf("| pp512 @ d1024 | %7.2f +/- %5.2f | - |\n", ppd_mean, ppd_sd);
+  std::printf("| tg128 @ d1024 | %7.2f +/- %5.2f | - |\n", tgd_mean, tgd_sd);
+  std::fflush(stdout);
 }
 }  // namespace
 
@@ -37,10 +123,15 @@ int main(int argc, char** argv) {
   }
   const int max_new =
       argc > 3 && argv[3][0] != '-' ? std::atoi(argv[3]) : kDefaultNewTokens;
-  bool raw = false, ids_only = false;
-  for (int i = 3; i < argc; ++i) {
+  bool raw = false, ids_only = false, use_vulkan = false, fast_math = false,
+       profile = false, bench = false;
+  for (int i = 2; i < argc; ++i) {
     raw = raw || std::strcmp(argv[i], "--raw") == 0;
     ids_only = ids_only || std::strcmp(argv[i], "--ids") == 0;
+    use_vulkan = use_vulkan || std::strcmp(argv[i], "--vulkan") == 0;
+    fast_math = fast_math || std::strcmp(argv[i], "--fast") == 0;
+    profile = profile || std::strcmp(argv[i], "--profile") == 0;
+    bench = bench || std::strcmp(argv[i], "--bench") == 0;
   }
   std::string prompt = argv[2];
   if (!raw) {
@@ -48,10 +139,18 @@ int main(int argc, char** argv) {
              "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
   }
   odana::engine::Engine model;
-  const std::string error = model.Load(argv[1]);
+  auto load_start = std::chrono::steady_clock::now();
+  const std::string error = model.Load(argv[1], use_vulkan, fast_math);
   if (!error.empty()) {
     std::fprintf(stderr, "error: %s\n", error.c_str());
     return 1;
+  }
+  std::fprintf(stderr, "[backend: %s, load %.2f s]\n",
+               model.backend_info().c_str(), Seconds(load_start));
+  std::fflush(stderr);
+  if (bench) {
+    RunStandardBench(model);
+    return 0;
   }
   const auto ids = model.tokenizer().Encode(prompt);
   if (ids_only) {  // for web/demo.html, which has no tokenizer yet
@@ -65,6 +164,7 @@ int main(int argc, char** argv) {
   int32_t next = model.Forward(ids, 0);  // the whole prompt in one call
   int32_t position = int32_t(ids.size());
   const double prompt_s = Seconds(start);
+  if (profile) model.EnableProfiling(true);
   start = std::chrono::steady_clock::now();
   int generated = 0;
   while (generated < max_new && next != model.tokenizer().eos() &&
@@ -78,5 +178,6 @@ int main(int argc, char** argv) {
                "\n[prompt %zu tok, %.2f tok/s; generated %d tok, %.2f tok/s]\n",
                ids.size(), double(ids.size()) / prompt_s, generated,
                generated / Seconds(start));
+  if (profile) model.PrintProfile(generated);
   return 0;
 }

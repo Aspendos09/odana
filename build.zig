@@ -1,0 +1,371 @@
+// Od Ana build system (Zig 0.17.1).
+//
+// Targets (install flat into --prefix, default zig-out; pass --prefix dist):
+//   zig build kernels      -> q4_simd.wasm, q4_relaxed.wasm
+//   zig build core         -> odana_core.wasm, libodana_core.so
+//   zig build native       -> libodana.so, odana (Linux x86_64 CPU)
+//   zig build web          -> odana_engine.wasm
+//   zig build vulkan       -> libodana_vk.so, odana_vk (Linux x86_64 + Vulkan)
+//   zig build vulkan-win   -> odana_vk.exe (Windows x86_64 + Vulkan cross-build)
+//   zig build              -> kernels + core + native + web
+//
+// Options:
+//   -Dglslang=/path/to/glslangValidator   (default: ~/.local/opt/glslang-16.7.0/bin/glslangValidator)
+//   -Dvk-inc=/path/to/vulkan/headers      (default: /usr/include)
+//
+// Incremental, cached, and parallel out of the box; no CMake or Python needed
+// for compiling C++, WASM, or SPIR-V shaders.
+
+const std = @import("std");
+
+const wasm_max_memory: u64 = 4294901760; // 4 GiB - 64 KiB page
+
+const common_cpp_flags: []const []const u8 = &.{
+    "-std=c++20",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+};
+
+const wasm_cpp_flags: []const []const u8 = &.{
+    "-std=c++20",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-O3",
+    "-msimd128",
+};
+
+const wasm_relaxed_cpp_flags: []const []const u8 = &.{
+    "-std=c++20",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-O3",
+    "-msimd128",
+    "-mrelaxed-simd",
+    "-DODANA_RELAXED_SIMD",
+};
+
+const native_shared_flags: []const []const u8 = &.{
+    "-std=c++20",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-O2",
+    "-fvisibility=hidden",
+};
+
+const native_vk_flags: []const []const u8 = &.{
+    "-std=c++20",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-O3",
+    "-DODANA_WITH_VULKAN",
+    "-fvisibility=hidden",
+};
+
+const win_vk_flags: []const []const u8 = &.{
+    "-std=c++20",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-O3",
+    "-DODANA_WITH_VULKAN",
+};
+
+const core_sources: []const []const u8 = &.{
+    "core/backend/cpu_backend.cpp",
+    "core/base/heap.cpp",
+    "core/gguf/gguf.cpp",
+    "core/gguf/gguf_c_api.cpp",
+    "core/gguf/gguf_static_tests.cpp",
+    "core/models/qwen3.cpp",
+    "core/quants/dequant.cpp",
+};
+
+const engine_sources: []const []const u8 = &.{
+    "native/engine/c_api.cpp",
+    "native/engine/engine.cpp",
+    "native/engine/tokenizer.cpp",
+};
+
+const ShaderSpec = struct {
+    file: []const u8,
+    header: []const u8,
+    symbol: []const u8,
+};
+
+const vk_shaders: []const ShaderSpec = &.{
+    .{ .file = "native/vulkan/shaders/rms_norm.comp", .header = "spv_rms_norm.h", .symbol = "kSpvRmsNorm" },
+    .{ .file = "native/vulkan/shaders/rms_norm_q8_1.comp", .header = "spv_rms_norm_q8_1.h", .symbol = "kSpvRmsNormQ8_1" },
+    .{ .file = "native/vulkan/shaders/quantize_q8_1.comp", .header = "spv_quantize_q8_1.h", .symbol = "kSpvQuantizeQ8_1" },
+    .{ .file = "native/vulkan/shaders/linear_q4k.comp", .header = "spv_linear_q4k.h", .symbol = "kSpvLinearQ4k" },
+    .{ .file = "native/vulkan/shaders/linear_q6k.comp", .header = "spv_linear_q6k.h", .symbol = "kSpvLinearQ6k" },
+    .{ .file = "native/vulkan/shaders/linear_q4k_dp4a.comp", .header = "spv_linear_q4k_dp4a.h", .symbol = "kSpvLinearQ4kDp4a" },
+    .{ .file = "native/vulkan/shaders/linear_q6k_dp4a.comp", .header = "spv_linear_q6k_dp4a.h", .symbol = "kSpvLinearQ6kDp4a" },
+    .{ .file = "native/vulkan/shaders/mul_mm_q4k.comp", .header = "spv_mul_mm_q4k.h", .symbol = "kSpvMulMmQ4k" },
+    .{ .file = "native/vulkan/shaders/mul_mm_q4k_f16.comp", .header = "spv_mul_mm_q4k_f16.h", .symbol = "kSpvMulMmQ4kF16" },
+    .{ .file = "native/vulkan/shaders/mul_mm_q4k_dp4a.comp", .header = "spv_mul_mm_q4k_dp4a.h", .symbol = "kSpvMulMmQ4kDp4a" },
+    .{ .file = "native/vulkan/shaders/mul_mm_q6k.comp", .header = "spv_mul_mm_q6k.h", .symbol = "kSpvMulMmQ6k" },
+    .{ .file = "native/vulkan/shaders/mul_mm_q6k_f16.comp", .header = "spv_mul_mm_q6k_f16.h", .symbol = "kSpvMulMmQ6kF16" },
+    .{ .file = "native/vulkan/shaders/silu_mul.comp", .header = "spv_silu_mul.h", .symbol = "kSpvSiluMul" },
+    .{ .file = "native/vulkan/shaders/gate_up_q4k.comp", .header = "spv_gate_up_q4k.h", .symbol = "kSpvGateUpQ4k" },
+    .{ .file = "native/vulkan/shaders/gate_up_q4k_dp4a.comp", .header = "spv_gate_up_q4k_dp4a.h", .symbol = "kSpvGateUpQ4kDp4a" },
+    .{ .file = "native/vulkan/shaders/qkv_q4k.comp", .header = "spv_qkv_q4k.h", .symbol = "kSpvQkvQ4k" },
+    .{ .file = "native/vulkan/shaders/qkv_q4k_dp4a.comp", .header = "spv_qkv_q4k_dp4a.h", .symbol = "kSpvQkvQ4kDp4a" },
+    .{ .file = "native/vulkan/shaders/norm_rope.comp", .header = "spv_norm_rope.h", .symbol = "kSpvNormRope" },
+    .{ .file = "native/vulkan/shaders/qk_norm_rope_kv16.comp", .header = "spv_qk_norm_rope_kv16.h", .symbol = "kSpvQkNormRopeKv16" },
+    .{ .file = "native/vulkan/shaders/attention.comp", .header = "spv_attention.h", .symbol = "kSpvAttention" },
+    .{ .file = "native/vulkan/shaders/attention_split.comp", .header = "spv_attention_split.h", .symbol = "kSpvAttentionSplit" },
+    .{ .file = "native/vulkan/shaders/attention_f16.comp", .header = "spv_attention_f16.h", .symbol = "kSpvAttentionF16" },
+    .{ .file = "native/vulkan/shaders/attention_split_f16.comp", .header = "spv_attention_split_f16.h", .symbol = "kSpvAttentionSplitF16" },
+    .{ .file = "native/vulkan/shaders/attention_reduce.comp", .header = "spv_attention_reduce.h", .symbol = "kSpvAttentionReduce" },
+    .{ .file = "native/vulkan/shaders/argmax.comp", .header = "spv_argmax.h", .symbol = "kSpvArgmax" },
+};
+
+fn addWasmModule(
+    b: *std.Build,
+    name: []const u8,
+    sources: []const []const u8,
+    flags: []const []const u8,
+    relaxed: bool,
+) *std.Build.Step.Compile {
+    var features = std.Target.wasm.featureSet(&.{.simd128});
+    if (relaxed) features.addFeature(@intFromEnum(std.Target.wasm.Feature.relaxed_simd));
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+        .cpu_features_add = features,
+    });
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    mod.addIncludePath(b.path("core"));
+    mod.addCSourceFiles(.{ .files = sources, .flags = flags });
+
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = mod,
+    });
+    exe.entry = .disabled;
+    exe.rdynamic = true;
+    exe.max_memory = wasm_max_memory;
+    return exe;
+}
+
+fn installFlat(b: *std.Build, step: *std.Build.Step, artifact: *std.Build.Step.Compile, dest_name: []const u8) void {
+    const inst = b.addInstallFileWithDir(artifact.getEmittedBin(), .prefix, dest_name);
+    step.dependOn(&inst.step);
+}
+
+fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteFile {
+    const wf = b.addWriteFiles();
+    var umbrella = std.ArrayList(u8).empty;
+    umbrella.appendSlice(b.allocator, "#pragma once\n#include <cstdint>\nnamespace odana::vulkan {\n") catch @panic("OOM");
+    for (vk_shaders) |s| {
+        const run = b.addSystemCommand(&.{
+            glslang,
+            "-s",
+            "-V",
+            "--target-env",
+            "vulkan1.1",
+            "--vn",
+            s.symbol,
+            "-o",
+        });
+        const out_h = run.addOutputFileArg(s.header);
+        run.addFileArg(b.path(s.file));
+        _ = wf.addCopyFile(out_h, s.header);
+        umbrella.appendSlice(b.allocator, "#include \"") catch @panic("OOM");
+        umbrella.appendSlice(b.allocator, s.header) catch @panic("OOM");
+        umbrella.appendSlice(b.allocator, "\"\n") catch @panic("OOM");
+    }
+    umbrella.appendSlice(b.allocator, "}  // namespace odana::vulkan\n") catch @panic("OOM");
+    _ = wf.add("vk_shaders.h", umbrella.items);
+    return wf;
+}
+
+pub fn build(b: *std.Build) void {
+    const linux_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .gnu,
+    });
+    const win_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .windows,
+        .abi = .gnu,
+    });
+
+    const glslang_opt = b.option(
+        []const u8,
+        "glslang",
+        "Path to glslangValidator for SPIR-V shaders",
+    ) orelse "glslangValidator";
+
+    const vk_inc_opt = b.option(
+        []const u8,
+        "vk-inc",
+        "Directory containing vulkan/ and vk_video/ headers",
+    );
+
+    // ---- kernels -----------------------------------------------------------
+    const kernels_step = b.step("kernels", "Build Q4 WASM SIMD128 and relaxed-SIMD kernels");
+    const q4_simd = addWasmModule(b, "q4_simd", &.{"kernels/q4.cpp"}, wasm_cpp_flags, false);
+    const q4_relaxed = addWasmModule(b, "q4_relaxed", &.{"kernels/q4.cpp"}, wasm_relaxed_cpp_flags, true);
+    installFlat(b, kernels_step, q4_simd, "q4_simd.wasm");
+    installFlat(b, kernels_step, q4_relaxed, "q4_relaxed.wasm");
+
+    // ---- core --------------------------------------------------------------
+    const core_step = b.step("core", "Build core/ for WASM and Linux shared library");
+    const core_wasm = addWasmModule(b, "odana_core", core_sources, wasm_cpp_flags, false);
+    installFlat(b, core_step, core_wasm, "odana_core.wasm");
+
+    const core_so_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    core_so_mod.addIncludePath(b.path("core"));
+    core_so_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_shared_flags });
+    const core_so = b.addLibrary(.{
+        .name = "odana_core",
+        .linkage = .dynamic,
+        .root_module = core_so_mod,
+    });
+    installFlat(b, core_step, core_so, "libodana_core.so");
+
+    // ---- native (CPU) ------------------------------------------------------
+    const native_step = b.step("native", "Build native CPU engine (libodana.so + odana)");
+    const native_lib_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    native_lib_mod.addIncludePath(b.path("core"));
+    native_lib_mod.addIncludePath(b.path("native"));
+    native_lib_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_shared_flags });
+    native_lib_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_shared_flags });
+    const native_so = b.addLibrary(.{
+        .name = "odana",
+        .linkage = .dynamic,
+        .root_module = native_lib_mod,
+    });
+    installFlat(b, native_step, native_so, "libodana.so");
+
+    const native_cli_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    native_cli_mod.addIncludePath(b.path("core"));
+    native_cli_mod.addIncludePath(b.path("native"));
+    native_cli_mod.addCSourceFiles(.{ .files = core_sources, .flags = common_cpp_flags });
+    native_cli_mod.addCSourceFiles(.{ .files = engine_sources, .flags = common_cpp_flags });
+    native_cli_mod.addCSourceFiles(.{ .files = &.{"native/cli.cpp"}, .flags = common_cpp_flags });
+    const native_cli = b.addExecutable(.{
+        .name = "odana",
+        .root_module = native_cli_mod,
+    });
+    installFlat(b, native_step, native_cli, "odana");
+
+    // ---- web (WASM engine) -------------------------------------------------
+    const web_step = b.step("web", "Build browser WASM engine (odana_engine.wasm)");
+    const web_sources = b.allocator.alloc([]const u8, core_sources.len + 1) catch @panic("OOM");
+    @memcpy(web_sources[0..core_sources.len], core_sources);
+    web_sources[core_sources.len] = "web/wasm/engine_api.cpp";
+    const web_wasm = addWasmModule(b, "odana_engine", web_sources, wasm_cpp_flags, false);
+    installFlat(b, web_step, web_wasm, "odana_engine.wasm");
+
+    // ---- vulkan (Linux) & vulkan-win (Windows cross-compile) ---------------
+    const vulkan_step = b.step("vulkan", "Build Linux Vulkan Compute engine (libodana_vk.so + odana_vk)");
+    const vulkan_win_step = b.step("vulkan-win", "Cross-compile Windows Vulkan Compute CLI (odana_vk.exe)");
+
+    const shader_wf = buildShaderHeaders(b, glslang_opt);
+    const shader_dir = shader_wf.getDirectory();
+
+    const vk_lib_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    vk_lib_mod.addIncludePath(b.path("core"));
+    vk_lib_mod.addIncludePath(b.path("native"));
+    vk_lib_mod.addIncludePath(shader_dir);
+    if (vk_inc_opt) |inc| vk_lib_mod.addIncludePath(.{ .cwd_relative = inc });
+    vk_lib_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
+    vk_lib_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_vk_flags });
+    vk_lib_mod.addCSourceFiles(.{ .files = &.{"native/vulkan/vk_backend.cpp"}, .flags = native_vk_flags });
+    vk_lib_mod.linkSystemLibrary("dl", .{});
+    const vk_so = b.addLibrary(.{
+        .name = "odana_vk",
+        .linkage = .dynamic,
+        .root_module = vk_lib_mod,
+    });
+    installFlat(b, vulkan_step, vk_so, "libodana_vk.so");
+
+    const vk_cli_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    vk_cli_mod.addIncludePath(b.path("core"));
+    vk_cli_mod.addIncludePath(b.path("native"));
+    vk_cli_mod.addIncludePath(shader_dir);
+    if (vk_inc_opt) |inc| vk_cli_mod.addIncludePath(.{ .cwd_relative = inc });
+    vk_cli_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
+    vk_cli_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_vk_flags });
+    vk_cli_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/cli.cpp" }, .flags = native_vk_flags });
+    vk_cli_mod.linkSystemLibrary("dl", .{});
+    const vk_cli = b.addExecutable(.{
+        .name = "odana_vk",
+        .root_module = vk_cli_mod,
+    });
+    installFlat(b, vulkan_step, vk_cli, "odana_vk");
+
+    const win_cli_mod = b.createModule(.{
+        .target = win_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    win_cli_mod.addIncludePath(b.path("core"));
+    win_cli_mod.addIncludePath(b.path("native"));
+    win_cli_mod.addIncludePath(shader_dir);
+    if (vk_inc_opt) |inc| win_cli_mod.addIncludePath(.{ .cwd_relative = inc });
+    win_cli_mod.addCSourceFiles(.{ .files = core_sources, .flags = win_vk_flags });
+    win_cli_mod.addCSourceFiles(.{ .files = engine_sources, .flags = win_vk_flags });
+    win_cli_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/cli.cpp" }, .flags = win_vk_flags });
+    const win_cli = b.addExecutable(.{
+        .name = "odana_vk",
+        .root_module = win_cli_mod,
+    });
+    installFlat(b, vulkan_win_step, win_cli, "odana_vk.exe");
+
+    // Default `zig build`: kernels + core + native + web
+    const all = b.getInstallStep();
+    all.dependOn(kernels_step);
+    all.dependOn(core_step);
+    all.dependOn(native_step);
+    all.dependOn(web_step);
+}

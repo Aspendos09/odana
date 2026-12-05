@@ -1,0 +1,82 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Barrier-free Wave32 Flash-Attention over packed FP16 KV cache (fast mode).
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uvec2 K16[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uvec2 V16[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { vec4 Out4[]; };
+
+layout(push_constant) uniform PC {
+  uint heads;
+  uint group;
+  uint head_dim;
+  uint kv_cols;
+  uint first_pos;
+  float scale;
+} pc;
+
+const float kLog2E = 1.4426950408889634;
+
+shared float s_part[32];
+shared float s_score;
+
+vec4 Unpack4(uvec2 p) {
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint head4 = pc.head_dim >> 2u;
+  uint kv_cols4 = pc.kv_cols >> 2u;
+  uint qbase = (t * pc.heads + h) * head4;
+  uint kv_head_off = (h / pc.group) * head4;
+
+  bool in_head = tid < head4;
+  vec4 q_reg = in_head ? Q4[qbase + tid] : vec4(0.0);
+  vec4 acc = vec4(0.0);
+  float m = -3.4e38;
+  float denom = 0.0;
+  float scale_log2 = pc.scale * kLog2E;
+  uint last = pc.first_pos + t;
+
+  if (gl_SubgroupSize >= 32u) {
+    for (uint j = 0u; j <= last; ++j) {
+      uint kbase = j * kv_cols4 + kv_head_off;
+      float dot_part = in_head ? dot(q_reg, Unpack4(K16[kbase + tid])) : 0.0;
+      float score = subgroupAdd(dot_part) * scale_log2;
+      float m_new = max(m, score);
+      float alpha = exp2(m - m_new);
+      float w = exp2(score - m_new);
+      denom = denom * alpha + w;
+      m = m_new;
+      if (in_head) acc = acc * alpha + w * Unpack4(V16[kbase + tid]);
+    }
+  } else {
+    for (uint j = 0u; j <= last; ++j) {
+      uint kbase = j * kv_cols4 + kv_head_off;
+      float dot_part = in_head ? dot(q_reg, Unpack4(K16[kbase + tid])) : 0.0;
+      float sg = subgroupAdd(dot_part) * scale_log2;
+      if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = sg;
+      barrier();
+      if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
+        s_score = total;
+      }
+      barrier();
+      float score = s_score;
+      float m_new = max(m, score);
+      float alpha = exp2(m - m_new);
+      float w = exp2(score - m_new);
+      denom = denom * alpha + w;
+      m = m_new;
+      if (in_head) acc = acc * alpha + w * Unpack4(V16[kbase + tid]);
+    }
+  }
+
+  if (in_head) Out4[qbase + tid] = acc / denom;
+}

@@ -1,0 +1,370 @@
+// Vulkan 1.1+ Compute backend for local GPUs (AMD, NVIDIA, Intel, Pi 5 v3dv,
+// and Lavapipe CPU for GPU-free tests). Docs: docs/ARCHITECTURE.md section 5.3.
+//
+// Modern C++20 design:
+//   - Move-only RAII types (ScopedDynLib, VkBufferAlloc, VkPipelineObj) own
+//     every OS/Vulkan handle — no manual teardown loops or raw void* members.
+//   - Zero heap allocations during inference: fixed std::array buffers on the
+//     stack for Vulkan queries/descriptors, std::span for buffer views,
+//     std::optional for fallible creation.
+//   - ReBAR / AMD SAM (RESEARCH.md section 10): when DEVICE_LOCAL |
+//     HOST_VISIBLE | HOST_COHERENT exceeds 256 MiB, weights upload directly via
+//     memcpy with no staging buffer; otherwise DEVICE_LOCAL + staging is used.
+//   - Single-submit batched command buffer: 1 vkQueueSubmit per token.
+//
+// Extending: a new quant format is a .comp shader in native/vulkan/shaders/,
+// an entry in build.zig's vk_shaders table, and a PipelineSpec in vk_backend.cpp.
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
+
+#include "backend/backend.h"
+#include "gguf/gguf.h"
+
+namespace odana::vulkan {
+
+/// Move-only RAII owner for a dynamically loaded shared library (dlopen /
+/// LoadLibraryA) so Vulkan needs no link-time vendor SDK.
+class ScopedDynLib {
+ public:
+  ScopedDynLib() = default;
+  ScopedDynLib(const ScopedDynLib&) = delete;
+  ScopedDynLib& operator=(const ScopedDynLib&) = delete;
+  ScopedDynLib(ScopedDynLib&& other) noexcept
+      : handle_(std::exchange(other.handle_, 0)) {}
+  ScopedDynLib& operator=(ScopedDynLib&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      handle_ = std::exchange(other.handle_, 0);
+    }
+    return *this;
+  }
+  ~ScopedDynLib() { Reset(); }
+
+  [[nodiscard]] bool Open(const char* name);
+  [[nodiscard]] uintptr_t Symbol(const char* name) const;
+  void Reset();
+
+ private:
+  uintptr_t handle_ = 0;
+};
+
+/// Move-only RAII owner for a Vulkan storage/transfer buffer + its device
+/// memory and optional persistent host mapping.
+class VkBufferAlloc {
+ public:
+  VkBufferAlloc() = default;
+  VkBufferAlloc(VkDevice device, VkBuffer handle, VkDeviceMemory memory,
+                VkDeviceSize size, std::span<std::byte> mapped = {})
+      : device_(device),
+        handle_(handle),
+        memory_(memory),
+        size_(size),
+        mapped_(mapped) {}
+  VkBufferAlloc(const VkBufferAlloc&) = delete;
+  VkBufferAlloc& operator=(const VkBufferAlloc&) = delete;
+  VkBufferAlloc(VkBufferAlloc&& other) noexcept
+      : device_(std::exchange(other.device_, VK_NULL_HANDLE)),
+        handle_(std::exchange(other.handle_, VK_NULL_HANDLE)),
+        memory_(std::exchange(other.memory_, VK_NULL_HANDLE)),
+        size_(std::exchange(other.size_, 0)),
+        mapped_(std::exchange(other.mapped_, std::span<std::byte>{})) {}
+  VkBufferAlloc& operator=(VkBufferAlloc&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      handle_ = std::exchange(other.handle_, VK_NULL_HANDLE);
+      memory_ = std::exchange(other.memory_, VK_NULL_HANDLE);
+      size_ = std::exchange(other.size_, 0);
+      mapped_ = std::exchange(other.mapped_, std::span<std::byte>{});
+    }
+    return *this;
+  }
+  ~VkBufferAlloc() { Reset(); }
+
+  void Unmap();
+  void Reset();
+
+  [[nodiscard]] VkBuffer handle() const { return handle_; }
+  [[nodiscard]] VkDeviceSize size() const { return size_; }
+  [[nodiscard]] std::span<std::byte> mapped() const { return mapped_; }
+
+ private:
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkBuffer handle_ = VK_NULL_HANDLE;
+  VkDeviceMemory memory_ = VK_NULL_HANDLE;
+  VkDeviceSize size_ = 0;
+  std::span<std::byte> mapped_{};
+};
+
+/// Move-only RAII owner for a Vulkan compute pipeline and its layouts.
+class VkPipelineObj {
+ public:
+  VkPipelineObj() = default;
+  VkPipelineObj(VkDevice device, VkDescriptorSetLayout set_layout,
+                VkPipelineLayout layout, VkPipeline handle)
+      : device_(device),
+        set_layout_(set_layout),
+        layout_(layout),
+        handle_(handle) {}
+  VkPipelineObj(const VkPipelineObj&) = delete;
+  VkPipelineObj& operator=(const VkPipelineObj&) = delete;
+  VkPipelineObj(VkPipelineObj&& other) noexcept
+      : device_(std::exchange(other.device_, VK_NULL_HANDLE)),
+        set_layout_(std::exchange(other.set_layout_, VK_NULL_HANDLE)),
+        layout_(std::exchange(other.layout_, VK_NULL_HANDLE)),
+        handle_(std::exchange(other.handle_, VK_NULL_HANDLE)) {}
+  VkPipelineObj& operator=(VkPipelineObj&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+      set_layout_ = std::exchange(other.set_layout_, VK_NULL_HANDLE);
+      layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
+      handle_ = std::exchange(other.handle_, VK_NULL_HANDLE);
+    }
+    return *this;
+  }
+  ~VkPipelineObj() { Reset(); }
+
+  void Reset();
+
+  [[nodiscard]] VkDescriptorSetLayout set_layout() const { return set_layout_; }
+  [[nodiscard]] VkPipelineLayout layout() const { return layout_; }
+  [[nodiscard]] VkPipeline handle() const { return handle_; }
+
+ private:
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout layout_ = VK_NULL_HANDLE;
+  VkPipeline handle_ = VK_NULL_HANDLE;
+};
+
+class VkBackend final : public backend::Backend {
+ public:
+  VkBackend() = default;
+  VkBackend(const VkBackend&) = delete;
+  VkBackend& operator=(const VkBackend&) = delete;
+  ~VkBackend();
+
+  /// Initializes Vulkan, selects the device (ODANA_VK_DEVICE=cpu forces
+  /// Lavapipe/CPU; otherwise prefers discrete GPU), compiles pipelines, and
+  /// uploads all model weights from `file`/`tensor_data`. Returns "" on
+  /// success, else an error message.
+  [[nodiscard]] std::string Init(const gguf::File& file, Bytes tensor_data,
+                                 bool fast_math = false);
+
+  [[nodiscard]] const std::string& device_name() const { return device_name_; }
+  [[nodiscard]] bool rebar_active() const { return rebar_active_; }
+  [[nodiscard]] bool fast_math() const { return fast_math_; }
+  void EnableProfiling(bool enable);
+  void ResetProfile();
+  void PrintProfile(int steps) const;
+
+  [[nodiscard]] backend::Tensor Allocate(int64_t rows, int64_t cols) override;
+  void Upload(backend::Tensor t, Span<const float> values) override;
+  void Read(backend::Tensor t, int64_t row, Span<float> out) override;
+  [[nodiscard]] int32_t Argmax(backend::Tensor t, int64_t row) override;
+
+  void Embed(const backend::Weight& w, Span<const int32_t> tokens,
+             backend::Tensor out) override;
+  void Linear(const backend::Weight& w, backend::Rows x, int64_t n,
+              backend::Norm norm, backend::Output mode,
+              backend::Rows y) override;
+  void GateUp(const backend::Weight& gate, const backend::Weight& up,
+              backend::Tensor x, int64_t n, backend::Norm norm,
+              backend::Tensor out) override;
+  void NormRope(backend::Tensor x, int64_t n, backend::Norm norm,
+                int64_t head_dim, backend::Tensor table, int32_t first_position,
+                backend::Rows out) override;
+  void Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
+                 backend::Tensor values, const backend::AttentionShape& shape,
+                 int32_t first_position, backend::Tensor out) override;
+  void QkvNormRope(const backend::Weight& wq, const backend::Weight& wk,
+                   const backend::Weight& wv, backend::Tensor x, int64_t n,
+                   backend::Norm input_norm, backend::Norm q_norm,
+                   backend::Norm k_norm, int64_t head_dim,
+                   backend::Tensor table, int32_t first_position,
+                   backend::Tensor q, backend::Tensor k_scratch,
+                   backend::Tensor keys, backend::Tensor values) override;
+
+ private:
+  struct TensorRecord {
+    int64_t rows = 0;
+    int64_t cols = 0;
+    VkBufferAlloc buf{};
+    uint64_t version = 0;
+  };
+
+  struct WeightRecord {
+    uint32_t type = 0;
+    int64_t cols = 0;
+    int64_t rows = 0;
+    VkBufferAlloc buf{};
+  };
+
+  struct NormCache {
+    uint32_t x_id = 0;
+    uint64_t x_version = 0;
+    int64_t x_first = 0;
+    int64_t n = 0;
+    uint32_t norm_index = 0;
+    float eps = 0.0f;
+    bool valid = false;
+  };
+
+  struct InputBinding {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    uint32_t x_first = 0;
+  };
+
+  [[nodiscard]] bool LoadLoader();
+  [[nodiscard]] bool CreateDevice();
+  [[nodiscard]] bool CreatePipelines();
+  [[nodiscard]] uint32_t FindMemoryType(uint32_t type_bits,
+                                        VkMemoryPropertyFlags want) const;
+  [[nodiscard]] std::optional<VkBufferAlloc> CreateBuffer(
+      VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
+      bool map_memory);
+  [[nodiscard]] std::optional<VkBufferAlloc> UploadBytes(
+      std::span<const std::byte> src);
+  void EnsureStaging(VkDeviceSize size);
+  void EnsureScratchNorm(VkDeviceSize bytes);
+  void EnsureAttnScratch(VkDeviceSize bytes);
+  void EnsureGateScratch(VkDeviceSize bytes);
+  void EnsureQ8Scratch(VkDeviceSize bytes);
+  void EnsureVScratch(VkDeviceSize bytes);
+  [[nodiscard]] VkBuffer PrepareInputQ8(uint32_t x_id, int64_t x_first,
+                                        int64_t n, backend::Norm norm);
+  [[nodiscard]] VkBuffer QuantizeInputQ8(InputBinding in, int64_t cols,
+                                         int64_t n);
+
+  enum class OpKind : uint8_t {
+    kRmsNorm,
+    kLinearQ4k,
+    kLinearQ6k,
+    kLmHead,
+    kGateUp,
+    kNormRope,
+    kAttention,
+    kArgmax,
+    kCount,
+  };
+
+  void BeginCmd();
+  void Barrier();
+  void Flush();
+  void ClearDescCache();
+  void StampBegin(OpKind kind);
+  void StampEnd();
+  [[nodiscard]] VkDescriptorSet BindBuffers(const VkPipelineObj& p,
+                                            std::span<const VkBuffer> bufs);
+  [[nodiscard]] std::optional<VkPipelineObj> CreateComputePipeline(
+      std::span<const uint32_t> spv, uint32_t binding_count,
+      uint32_t push_bytes);
+  [[nodiscard]] InputBinding PrepareInput(uint32_t x_id, int64_t x_first,
+                                          int64_t n, backend::Norm norm);
+  void DispatchLinear(const backend::Weight& w, InputBinding in, int64_t n,
+                      backend::Output mode, backend::Rows y, bool with_barrier,
+                      VkBuffer q8_buf = VK_NULL_HANDLE,
+                      VkBuffer dst_override = VK_NULL_HANDLE);
+  void DispatchMulMm(const backend::Weight& w, InputBinding in, int64_t n,
+                     backend::Output mode, VkBuffer dst_buf, uint32_t y_first,
+                     bool with_barrier, VkBuffer q8_buf = VK_NULL_HANDLE);
+  void DispatchNormRope(backend::Tensor x, int64_t n, backend::Norm norm,
+                        int64_t head_dim, backend::Tensor table,
+                        int32_t first_position, backend::Rows out,
+                        bool with_barrier);
+
+  // Declaration order governs destruction order (reverse of declaration):
+  // lib_ -> instance_ -> device_ -> pools/fence -> pipelines -> buffers.
+  ScopedDynLib lib_{};
+  VkInstance instance_ = VK_NULL_HANDLE;
+  VkPhysicalDevice phys_ = VK_NULL_HANDLE;
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkQueue queue_ = VK_NULL_HANDLE;
+  uint32_t queue_family_ = 0;
+  VkPhysicalDeviceMemoryProperties mem_props_{};
+  std::string device_name_;
+  bool rebar_active_ = false;
+  bool fast_math_ = false;
+  bool has_int_dot_ = false;
+  bool has_fp16_ = false;
+  uint32_t subgroup_size_ = 0;
+
+  VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+  VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+  VkFence fence_ = VK_NULL_HANDLE;
+  VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+  VkQueryPool query_pool_ = VK_NULL_HANDLE;
+  float timestamp_period_ns_ = 0.0f;
+  bool profiling_ = false;
+  bool recording_ = false;
+  struct DescCacheEntry {
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    uint8_t count = 0;
+    std::array<VkBuffer, 8> bufs{};
+    VkDescriptorSet set = VK_NULL_HANDLE;
+  };
+  std::array<DescCacheEntry, 4096> desc_cache_{};
+
+  uint32_t desc_used_ = 0;
+  uint32_t stamp_ops_ = 0;
+  std::array<OpKind, 1024> stamp_kinds_{};
+  std::array<double, size_t(OpKind::kCount)> prof_us_{};
+  std::array<uint64_t, size_t(OpKind::kCount)> prof_calls_{};
+
+  VkPipelineObj p_rms_norm_{};
+  VkPipelineObj p_rms_norm_q8_1_{};
+  VkPipelineObj p_quantize_q8_1_{};
+  VkPipelineObj p_linear_q4k_{};
+  VkPipelineObj p_linear_q6k_{};
+  VkPipelineObj p_linear_q4k_dp4a_{};
+  VkPipelineObj p_linear_q6k_dp4a_{};
+  VkPipelineObj p_mul_mm_q4k_{};
+  VkPipelineObj p_mul_mm_q4k_f16_{};
+  VkPipelineObj p_mul_mm_q4k_dp4a_{};
+  VkPipelineObj p_mul_mm_q6k_{};
+  VkPipelineObj p_mul_mm_q6k_f16_{};
+  VkPipelineObj p_silu_mul_{};
+  VkPipelineObj p_gate_up_q4k_{};
+  VkPipelineObj p_gate_up_q4k_dp4a_{};
+  VkPipelineObj p_qkv_q4k_{};
+  VkPipelineObj p_qkv_q4k_dp4a_{};
+  VkPipelineObj p_norm_rope_{};
+  VkPipelineObj p_qk_norm_rope_kv16_{};
+  VkPipelineObj p_attention_{};
+  VkPipelineObj p_attention_split_{};
+  VkPipelineObj p_attention_f16_{};
+  VkPipelineObj p_attention_split_f16_{};
+  VkPipelineObj p_attention_reduce_{};
+  VkPipelineObj p_argmax_{};
+
+  VkBufferAlloc staging_{};
+  VkBufferAlloc norm_scratch_{};
+  VkBufferAlloc attn_scratch_{};
+  VkBufferAlloc gate_scratch_{};
+  VkBufferAlloc q8_scratch_{};
+  VkBufferAlloc v_scratch_{};
+  VkBufferAlloc argmax_out_{};
+  NormCache norm_cache_{};
+
+  Span<const gguf::TensorInfo> tensor_infos_{};
+  Bytes tensor_data_{};
+  std::vector<float> embed_scratch_;
+
+  std::vector<WeightRecord> weights_;
+  std::vector<TensorRecord> tensors_;  // index 0 is unused sentinel
+};
+
+}  // namespace odana::vulkan

@@ -1,0 +1,18 @@
+#version 450
+// Elementwise Out[i] = silu(Gate[i]) * Out[i] for tiled prefill GateUp.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufGate { vec4 Gate4[]; };
+layout(set = 0, binding = 1) buffer BufOut { vec4 Out4[]; };
+
+layout(push_constant) uniform PC {
+  uint count4;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.count4) return;
+  vec4 g = Gate4[idx];
+  vec4 u = Out4[idx];
+  Out4[idx] = (g / (vec4(1.0) + exp(-g))) * u;
+}

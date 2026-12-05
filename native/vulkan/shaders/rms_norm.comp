@@ -1,0 +1,40 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Vectorized per-row RMSNorm (vec4 loads + subgroup reduction):
+// 256 threads per row (512 vec4s = 2 vec4 loads/thread for dim=2048).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer BufG { vec4 G4[]; };
+layout(set = 0, binding = 2) writeonly buffer BufY { vec4 Y4[]; };
+
+layout(push_constant) uniform PC {
+  uint x_first;
+  uint cols;
+  float eps;
+} pc;
+
+shared float s_part[64];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.x;
+  uint cols4 = pc.cols >> 2u;
+  uint xbase = (pc.x_first + t) * cols4;
+  uint ybase = t * cols4;
+
+  float sum = 0.0;
+  for (uint i = tid; i < cols4; i += 256u) {
+    vec4 v = X4[xbase + i];
+    sum += dot(v, v);
+  }
+  float sg = subgroupAdd(sum);
+  if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = sg;
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
+  float inv = inversesqrt(total / float(pc.cols) + pc.eps);
+  for (uint i = tid; i < cols4; i += 256u) {
+    Y4[ybase + i] = X4[xbase + i] * inv * G4[i];
+  }
+}

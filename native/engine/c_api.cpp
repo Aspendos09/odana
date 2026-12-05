@@ -17,7 +17,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -26,7 +26,7 @@
 #include "quants/dequant.h"
 
 namespace {
-std::unique_ptr<odana::engine::Engine> g_model;
+std::optional<odana::engine::Engine> g_model;
 std::string g_error;
 
 double Copy(const std::string& text, uint8_t* out, double capacity) {
@@ -37,8 +37,15 @@ double Copy(const std::string& text, uint8_t* out, double capacity) {
 }  // namespace
 
 ODANA_EXPORT(odana_model_load) int32_t odana_model_load(const char* path) {
-  g_model = std::make_unique<odana::engine::Engine>();
-  g_error = g_model->Load(path);
+  g_model.emplace();
+  g_error = g_model->Load(path, false);
+  return g_error.empty() ? 0 : 1;
+}
+
+ODANA_EXPORT(odana_model_load_vulkan)
+int32_t odana_model_load_vulkan(const char* path) {
+  g_model.emplace();
+  g_error = g_model->Load(path, true);
   return g_error.empty() ? 0 : 1;
 }
 
@@ -55,7 +62,7 @@ void odana_dequantize(uint32_t type, const uint8_t* src, double n, float* dst) {
 ODANA_EXPORT(odana_tokenize)
 double odana_tokenize(const char* text, double length, int32_t* out,
                       double capacity) {
-  if (g_model == nullptr) return 0;
+  if (!g_model) return 0;
   const auto ids = g_model->tokenizer().Encode({text, size_t(length)});
   for (size_t i = 0; i < ids.size() && double(i) < capacity; ++i)
     out[i] = ids[i];
@@ -64,32 +71,30 @@ double odana_tokenize(const char* text, double length, int32_t* out,
 
 ODANA_EXPORT(odana_token_text)
 double odana_token_text(int32_t id, uint8_t* out, double capacity) {
-  return g_model == nullptr
-             ? 0
-             : Copy(g_model->tokenizer().Decode(id), out, capacity);
+  return !g_model ? 0 : Copy(g_model->tokenizer().Decode(id), out, capacity);
 }
 
 ODANA_EXPORT(odana_model_step)
 int32_t odana_model_step(int32_t token, int32_t position) {
-  return g_model == nullptr ? -1 : g_model->Step(token, position);
+  return !g_model ? -1 : g_model->Step(token, position);
 }
 
 ODANA_EXPORT(odana_model_forward)
 int32_t odana_model_forward(const int32_t* ids, int32_t n,
                             int32_t first_position) {
-  if (g_model == nullptr || n <= 0) return -1;
+  if (!g_model || n <= 0) return -1;
   return g_model->Forward({ids, size_t(n)}, first_position);
 }
 
 ODANA_EXPORT(odana_model_eos) int32_t odana_model_eos() {
-  return g_model == nullptr ? -1 : g_model->tokenizer().eos();
+  return !g_model ? -1 : g_model->tokenizer().eos();
 }
 
 /// Copies the last step's logits (vocab floats) into out when capacity allows;
 /// returns the vocabulary size.
 ODANA_EXPORT(odana_model_logits)
 double odana_model_logits(float* out, double capacity) {
-  if (g_model == nullptr) return 0;
+  if (!g_model) return 0;
   const int64_t n = g_model->vocab();
   if (double(n) <= capacity) std::ranges::copy(g_model->Logits(), out);
   return double(n);
