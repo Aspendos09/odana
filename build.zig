@@ -126,6 +126,7 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/roof_fp32.comp", .header = "spv_roof_fp32.h", .symbol = "kSpvRoofFp32" },
     .{ .file = "native/vulkan/shaders/roof_fp16.comp", .header = "spv_roof_fp16.h", .symbol = "kSpvRoofFp16" },
     .{ .file = "native/vulkan/shaders/roof_int8.comp", .header = "spv_roof_int8.h", .symbol = "kSpvRoofInt8" },
+    .{ .file = "native/vulkan/shaders/roof_mix.comp", .header = "spv_roof_mix.h", .symbol = "kSpvRoofMix" },
     .{ .file = "native/vulkan/shaders/mul_mm_q6k.comp", .header = "spv_mul_mm_q6k.h", .symbol = "kSpvMulMmQ6k" },
     .{ .file = "native/vulkan/shaders/mul_mm_q6k_f16.comp", .header = "spv_mul_mm_q6k_f16.h", .symbol = "kSpvMulMmQ6kF16" },
     .{ .file = "native/vulkan/shaders/silu_mul.comp", .header = "spv_silu_mul.h", .symbol = "kSpvSiluMul" },

@@ -2016,6 +2016,7 @@ constexpr uint32_t kRoofChains = 8;     // independent chains per thread
 constexpr double kFlopPerFma = 2;
 constexpr double kFlopPerPackedFma = 4;         // two FP16 lanes
 constexpr double kOpsPerDot4 = 8;               // 4 multiplies + 4 adds
+constexpr double kFlopPerDot2 = 4;              // FP16 pair products, FP32 sum
 constexpr uint32_t kOneFloatBits = 0x3f800000;  // 1.0f, fills the read buffer
 // Chain start values 0..7 sum to this; fp16 chains count both lanes.
 constexpr float kChainSum = 28.0f;
@@ -2142,6 +2143,17 @@ std::string VkBackend::RooflineCsv() {
                          std::as_bytes(std::span(&pc, 1)), sz.compute_groups);
       add_row("roof_fp16", "flop", chain_rounds * kFlopPerPackedFma, us,
               all_equal(compute_threads, 2 * kChainSum));
+    }
+  }
+  if (has_fp16_) {
+    if (auto p = CreateComputePipeline("roof_mix", kSpvRoofMix, 1,
+                                       sizeof(RoofFmaPC))) {
+      const RoofFmaPC pc{sz.iters, 1.0f, 0.0f};
+      const double us =
+          TimeRoofKernel("roof_mix", *p, out_buf,
+                         std::as_bytes(std::span(&pc, 1)), sz.compute_groups);
+      add_row("roof_mix", "flop", chain_rounds * kFlopPerDot2, us,
+              all_equal(compute_threads, kChainSum));
     }
   }
   if (has_int_dot_) {

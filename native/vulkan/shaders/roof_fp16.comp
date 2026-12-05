@@ -17,10 +17,10 @@ layout(push_constant) uniform PC {
 } pc;
 
 void main() {
-  f16vec2 a = f16vec2(float16_t(pc.a));
-  f16vec2 b = f16vec2(float16_t(pc.b));
-  // b * gid (= 0) makes every chain per-thread (see roof_fp32).
+  // b * gid (= 0) makes every chain and operand per-thread (see roof_fp32).
   f16vec2 lane = f16vec2(float16_t(pc.b * float(gl_GlobalInvocationID.x)));
+  f16vec2 a = f16vec2(float16_t(pc.a)) + lane;
+  f16vec2 b = f16vec2(float16_t(pc.b)) + lane;
   f16vec2 x0 = lane, x1 = lane + f16vec2(1.0hf), x2 = lane + f16vec2(2.0hf),
           x3 = lane + f16vec2(3.0hf), x4 = lane + f16vec2(4.0hf),
           x5 = lane + f16vec2(5.0hf), x6 = lane + f16vec2(6.0hf),

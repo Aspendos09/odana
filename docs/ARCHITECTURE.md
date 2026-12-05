@@ -843,12 +843,14 @@ kaynağı doyurur; süre profil altyapısının zaman damgalarıyla ölçülür 
 | `roof_read` | VRAM okuma bant genişliği (Infinity Cache'i aşan tampon, GPU'da 512 MB) | bayt | tampon 1,0 ile dolu: kısmi toplamların toplamı = eleman sayısı |
 | `roof_fp32` | FP32 FMA tepe | 2 FLOP / FMA | `x = fma(x, a, b)`, `a = 1, b = 0` push constant'tan (derleyici katlayamaz); sonuç başlangıç değerleri |
 | `roof_fp16` | paketli FP16 FMA tepe (`f16vec2`, yalnız FP16 varsa) | 4 FLOP / `v_pk_fma` | aynı |
+| `roof_mix` | FP16 çarpım + FP32 toplam (`fma(w.y, v.y, fma(w.x, v.x, acc))` → `v_dot2_f32_f16`; FP16 dikkatin iç işlemi) | 4 FLOP / dot2 | aynı |
 | `roof_int8` | DP4A tepe (`dotPacked4x8AccSatEXT(acc, b, acc)`, yalnız DP4A varsa) | 8 işlem / dot4 | `b = 0` → acc değişmez; bağımlılık acc üzerinden olduğundan döngüden çıkarılamaz |
 
 - Hesap çekirdekleri iş parçacığı başına 8 bağımsız biriktirici taşır (gecikmeyi örter) ve sonucu `out[gid]`'e yazar
   (ölü kod elenmesin; yazma işi ihmal edilir). Host her değeri beklenenle karşılaştırır → `ok`. Zincirler `b·gid`
   (= 0) ile iş parçacığına bağlanır: tek tip zincirlerde AMD derleyicisi her FMA'ya `readfirstlane` + `mov` ekleyip
-  hızı 1/3'e düşürdü (RESEARCH 11.9). Her mikro çekirdeğin döngüsü ISA dökümüyle doğrulandı (aşağıda).
+  hızı 1/3'e düşürdü (RESEARCH 11.9). İşlenenler (`a`, `b`) de iş parçacığına bağlanır: iki skaler (SGPR) işlenenli
+  FMA ~%75 hızda kaldı. Her mikro çekirdeğin döngüsü ISA dökümüyle doğrulandı (aşağıda).
 - Boyutlar cihaza göre: GPU'da hesap 4096 iş grubu × 256 iş parçacığı × 32768 tur, okuma 512 MB; CPU cihazında
   (Lavapipe, testler) küçük boyutlar.
 - **ISA dökümü:** `ODANA_VK_PIPELINE_STATS=1 ODANA_VK_PIPELINE_ISA=<pipeline adı>` sürücünün ürettiği makine kodunu
@@ -859,9 +861,9 @@ kaynağı doyurur; süre profil altyapısının zaman damgalarıyla ölçülür 
   C API `odana_roofline_report(out, cap)`, CLI `odana_vk MODEL x --vulkan --fast --roofline`. CSV:
   `kernel,unit,work,us,rate,ok` (`rate = work / us / 1e3`: GB/s veya G-işlem/s).
 - **Test (önce):** `test_vulkan_roofline_reports_checked_ceilings` — Lavapipe'ta `--fast` + `ODANA_VK_FORCE_FP16=1`:
-  dört satır, hepsi `ok = 1`, `work, us > 0`, `rate = work / us / 1e3`.
+  beş satır, hepsi `ok = 1`, `work, us > 0`, `rate = work / us / 1e3`.
 - **Kullanım:** her çekirdek profili bu tavanların yüzdesiyle okunur (GEMM → `roof_int8`, decode → `roof_read`,
-  FP16 dikkat → `roof_fp16`).
+  FP16 dikkat → `roof_mix`).
 
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 

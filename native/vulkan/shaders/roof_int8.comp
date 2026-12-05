@@ -22,9 +22,10 @@ void main() {
   // b * gid (= 0) makes every chain per-thread (see roof_fp32).
   int lane = pc.b * int(gl_GlobalInvocationID.x);
   for (int k = 0; k < 8; ++k) acc[k] = k + lane;
+  int b = pc.b + lane;  // per-thread operand (see roof_fp32)
   for (uint i = 0u; i < pc.iters; ++i) {
     for (uint k = 0u; k < 8u; ++k) {
-      acc[k] = dotPacked4x8AccSatEXT(acc[k], pc.b, acc[k]);
+      acc[k] = dotPacked4x8AccSatEXT(acc[k], b, acc[k]);
     }
   }
   int s = 0;

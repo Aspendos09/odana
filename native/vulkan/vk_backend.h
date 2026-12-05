@@ -183,7 +183,8 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] std::string ProfileCsv() const;
   /// Measured ceilings of this device (ARCHITECTURE 5.3.3) as CSV with a
   /// header line: kernel,unit,work,us,rate,ok. Rows: roof_read (byte),
-  /// roof_fp32 (flop), roof_fp16 (flop, only with FP16), roof_int8 (op, only
+  /// roof_fp32 (flop), roof_fp16 (flop, only with FP16), roof_mix (flop: FP16
+  /// products summed in FP32, only with FP16), roof_int8 (op, only
   /// with DP4A); us is the fastest of 5 runs, rate = work / us / 1e3 (G/s),
   /// ok = 1 when the kernel's checksum matched. Computed once, then cached;
   /// clears the kernel profile. Empty when the device has no timestamps.

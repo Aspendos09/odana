@@ -393,34 +393,37 @@ Qwen3-1.7B Q4_K_M, `odana_vk --bench --fast` (r = 5), aynı oturumda `llama-benc
 
 ### 11.9 RX 6700 XT'nin ölçülen tavanları; derleyici tuzakları (2026-12-05)
 
-`odana_vk ... --vulkan --fast --roofline` (ARCHITECTURE 5.3.3), birkaç koşuda ±%0,5 içinde tutarlı. [D] (bizim
-ölçümümüz; üretici değerleri https://www.amd.com/en/products/graphics/amd-radeon-rx-6700-xt [U])
+`odana_vk ... --vulkan --fast --roofline` (ARCHITECTURE 5.3.3), koşular arası ±%0,5. [D] (bizim ölçümümüz; üretici
+değerleri https://www.amd.com/en/products/graphics/amd-radeon-rx-6700-xt [U])
 
 | Tavan | Ölçülen | Üretici değeri | Not |
 |---|---:|---:|---|
 | VRAM okuma | **380 GB/s** | 384 GB/s | 512 MB tampon (Infinity Cache'in 5 katı) |
-| FP32 FMA | **9,73 TFLOPS** | 13,2 (2,58 GHz) | yük altında saat ~1,9 GHz demek |
-| FP16 paketli FMA | **18,6 TFLOPS** | 26,4 | = 2 × FP32 |
-| int8 dot4 (DP4A) | **38,8 TOPS** | - | = 4 × FP32 işlem: dot4 hızı FMA hızına eşit |
+| FP32 FMA | **12,86 TFLOPS** | 13,2 (2,58 GHz) | yük altında ~2,5 GHz |
+| FP16 çarpım + FP32 toplam (`v_dot2_f32_f16`) | **25,6 TFLOPS** | - | = 2 × FP32; dikkat çekirdeğinin tavanı |
+| FP16 paketli FMA (`v_pk_fma_f16`) | 18,6 ölçülen, **~25,6 gerçek** | 26,4 | derleyici döngüye her turda 3 paketleme komutu ekledi (8/11 × 25,6 = 18,6) |
+| int8 dot4 (DP4A) | **51,4 TOPS** | - | = 4 × FP32 işlem |
 
-- **Tuzak 1 (tek tip değerler):** zincirler tüm iş parçacıklarında aynıysa AMD derleyicisi değerleri skaler tutup her
-  FMA'nın ardına `v_readfirstlane` + `v_mov` koydu: 3 komutta 1 iş, ölçüm 4,35 TFLOPS. `b·gid` (b = 0) ile çözüldü.
-- **Tuzak 2 (DP4A toplaması):** `dotPacked4x8EXT(a, b) + acc` biçimi `v_dot4_i32_i8 ..., 0` + ayrı `v_add` olarak
-  derlendi (yarı hız). `dotPacked4x8AccSatEXT(a, b, acc)` tek `v_dot4_i32_i8 ..., acc` üretiyor. Aynı tuzak
-  `mul_mmq_*`'da da vardı (döngüde 1024 dot4'e 3277 komut): düzeltince `pp512` 3752 → **3997 t/s** (llama.cpp
-  3512'nin %14 üstü), `pp512 @ d1024` 2180 → 2258.
-- **Tuzak 3 (f16vec2 dizisi):** dizide tutulan `f16vec2` zincirler yarılara bölünüp fazladan `v_mov` üretti; ayrı
+- **Tuzak 1 (tek tip değerler):** tüm iş parçacıklarında aynı olan zincirleri AMD derleyicisi skaler tuttu, her FMA'nın
+  ardına `v_readfirstlane` + `v_mov` koydu (1/3 hız). `b·gid` (b = 0) ile çözüldü.
+- **Tuzak 2 (iki skaler işlenen):** `fma(x, pc.a, pc.b)` gibi iki SGPR işlenenli komutlar ~%75 hızda kaldı (FP32 9,73;
+  işlenenler vektör yazmacına alınınca 12,86, int8 38,8 → 51,4).
+- **Tuzak 3 (DP4A/dot2 toplaması):** `dotPacked4x8EXT(a, b) + acc` → `v_dot4_i32_i8 ..., 0` + ayrı `v_add` (yarı hız).
+  `dotPacked4x8AccSatEXT(a, b, acc)` tek komut üretir. FP16'da `fma(w.y, v.y, fma(w.x, v.x, acc))` tek
+  `v_dot2_f32_f16 ..., acc` üretir; `acc + (w.x·v.x + w.y·v.y)` ise dot2 + ayrı toplama. Tuzak 3 `mul_mmq_*`'da da
+  vardı (döngüde 1024 dot4'e 3277 komut): düzeltince `pp512` 3752 → **3997 t/s**, `pp512 @ d1024` 2180 → 2258.
+- **Tuzak 4 (`f16vec2` dizileri):** dizide tutulan `f16vec2` değerler yarılara bölünüp fazladan `v_mov` üretti; adlı
   değişkenler bunu (neredeyse) kaldırdı.
 
-**Tavanın yüzdesi olarak bugünkü durum** (`--fast`, profil; llama.cpp ikinci sütun):
+**Tavanın yüzdesi olarak durum** (`--fast`, profil; sahibinin çıtası tavanın %80'i):
 
 | İş | Biz | Tavan | Tavanın % | llama.cpp |
 |---|---:|---:|---:|---:|
-| GEMM 2048×6144 Q4_K | 14,0 TOPS | 38,8 | %36 | 9-13 |
-| GEMM 6144×2048 Q4_K (gate/up) | 11,5 TOPS | 38,8 | %30 | 13,1 |
-| GEMM Q6_K 2048×6144 | 8,1 TOPS | 38,8 | %21 | - |
-| GEMM 1024×2048 (k/v) | 3,5-4,7 TOPS | 38,8 | %9-12 | 9,4 |
-| Prompt dikkati (`attention_f16`) | 1,58 TFLOPS | 18,6 | %8 | - |
+| GEMM 2048×6144 Q4_K | 14,0 TOPS | 51,4 | %27 | 9-13 |
+| GEMM 6144×2048 Q4_K (gate/up) | 11,5 TOPS | 51,4 | %22 | 13,1 |
+| GEMM Q6_K 2048×6144 | 8,1 TOPS | 51,4 | %16 | - |
+| GEMM 1024×2048 (k/v) | 3,5-4,7 TOPS | 51,4 | %7-9 | 9,4 |
+| Prompt dikkati (`attention_f16`) | 1,58 TFLOPS | 25,6 | %6 | - |
 | Decode (matvec, okuma) | ~230 GB/s | 380 | ~%60 | - |
 
-Sıradaki en büyük boşluklar: prompt dikkati (%8), küçük GEMM şekilleri (%9-12), Q6_K (%21).
+Her şey %80 çıtasının çok altında. Sıradaki: prompt dikkati (`v_dot2_f32_f16` ile FlashAttention) ve uzun bağlam.

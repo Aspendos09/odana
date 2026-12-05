@@ -363,7 +363,7 @@ def test_vulkan_fast_prompt_gemm_uses_mmq_and_matches_decode(
 
 
 ROOFLINE_COLUMNS = ["kernel", "unit", "work", "us", "rate", "ok"]
-ROOFLINE_KERNELS = {"roof_read", "roof_fp32", "roof_fp16", "roof_int8"}
+ROOFLINE_KERNELS = {"roof_read", "roof_fp32", "roof_fp16", "roof_mix", "roof_int8"}
 
 
 def test_vulkan_roofline_reports_checked_ceilings(vk_build, model_path, monkeypatch):

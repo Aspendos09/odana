@@ -1,0 +1,49 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Roofline: FP16 products accumulated in FP32 (ARCHITECTURE 5.3.3), the
+// inner operation of FP16 attention (Q.K and P.V with FP32 sums). Each round
+// per chain: acc = fma(w.y, v.y, fma(w.x, v.x, acc)) on f16vec2 inputs
+// widened to float, which the AMD compiler can map to one v_dot2_f32_f16
+// (4 FLOP) with the sum as its third operand. w = 0 comes from a push
+// constant; each chain has its own v (no sharing). Chains are per-thread
+// (b * gid) and start at 0..7, so out[gid] = 28. Work: 4 FLOP per chain-round.
+// Extending: check the emitted instruction with ODANA_VK_PIPELINE_ISA.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) writeonly buffer BufOut { float out_sum[]; };
+
+layout(push_constant) uniform PC {
+  uint iters;
+  float a;  // 1.0 (unused here)
+  float b;  // 0.0
+} pc;
+
+// One chain step: acc + w.x * v.x + w.y * v.y with an FP32 sum.
+float Dot2Acc(f16vec2 w, f16vec2 v, float acc) {
+  return fma(float(w.y), float(v.y), fma(float(w.x), float(v.x), acc));
+}
+
+void main() {
+  float lane = pc.b * float(gl_GlobalInvocationID.x);
+  f16vec2 w = f16vec2(float16_t(pc.b));  // 0: the sums never change
+  // Distinct per-chain operands (named variables: f16vec2 arrays made the
+  // compiler split halves with extra moves).
+  f16vec2 v0 = f16vec2(float16_t(lane)), v1 = v0 + f16vec2(1.0hf),
+          v2 = v0 + f16vec2(2.0hf), v3 = v0 + f16vec2(3.0hf),
+          v4 = v0 + f16vec2(4.0hf), v5 = v0 + f16vec2(5.0hf),
+          v6 = v0 + f16vec2(6.0hf), v7 = v0 + f16vec2(7.0hf);
+  float x0 = lane, x1 = lane + 1.0, x2 = lane + 2.0, x3 = lane + 3.0,
+        x4 = lane + 4.0, x5 = lane + 5.0, x6 = lane + 6.0, x7 = lane + 7.0;
+  for (uint i = 0u; i < pc.iters; ++i) {
+    x0 = Dot2Acc(w, v0, x0);
+    x1 = Dot2Acc(w, v1, x1);
+    x2 = Dot2Acc(w, v2, x2);
+    x3 = Dot2Acc(w, v3, x3);
+    x4 = Dot2Acc(w, v4, x4);
+    x5 = Dot2Acc(w, v5, x5);
+    x6 = Dot2Acc(w, v6, x6);
+    x7 = Dot2Acc(w, v7, x7);
+  }
+  out_sum[gl_GlobalInvocationID.x] =
+      ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+}
