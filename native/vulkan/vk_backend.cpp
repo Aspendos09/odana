@@ -447,7 +447,12 @@ bool VkBackend::CreateDevice() {
   }
   bool ext_int_dot = false;
   bool ext_fp16 = false;
+  bool ext_exec_props = false;
   for (const auto& e : exts) {
+    if (std::strcmp(e.extensionName,
+                    VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) == 0) {
+      ext_exec_props = true;
+    }
     if (std::strcmp(e.extensionName,
                     VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) {
       ext_int_dot = true;
@@ -488,7 +493,7 @@ bool VkBackend::CreateDevice() {
   qci.queueCount = 1;
   qci.pQueuePriorities = &prio;
 
-  std::array<const char*, 2> dev_exts{};
+  std::array<const char*, 3> dev_exts{};
   uint32_t dev_ext_count = 0;
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -507,6 +512,20 @@ bool VkBackend::CreateDevice() {
     *dci_tail = &f16_feat;
     dci_tail = &f16_feat.pNext;
   }
+  // Register and occupancy statistics of every pipeline, for kernel tuning
+  // (ODANA_VK_PIPELINE_STATS=1; ARCHITECTURE 5.3.1).
+  VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR exec_feat{};
+  exec_feat.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+  const char* stats_env = std::getenv("ODANA_VK_PIPELINE_STATS");
+  if (ext_exec_props && stats_env && std::strcmp(stats_env, "1") == 0) {
+    exec_feat.pipelineExecutableInfo = VK_TRUE;
+    dev_exts[dev_ext_count++] =
+        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+    *dci_tail = &exec_feat;
+    dci_tail = &exec_feat.pNext;
+    pipeline_stats_ = true;
+  }
   dci.enabledExtensionCount = dev_ext_count;
   dci.ppEnabledExtensionNames = dev_ext_count > 0 ? dev_exts.data() : nullptr;
   if (g_vk.vkCreateDevice(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
@@ -517,6 +536,13 @@ bool VkBackend::CreateDevice() {
       g_vk.vkGetDeviceProcAddr(device_, #fn));                      \
   if (!g_vk.fn) return false;
   VK_DEVICE_FUNCS(LOAD_DEV)
+  if (pipeline_stats_) {
+    get_exec_props_ = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+        g_vk.vkGetDeviceProcAddr(device_, "vkGetPipelineExecutablePropertiesKHR"));
+    get_exec_stats_ = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+        g_vk.vkGetDeviceProcAddr(device_, "vkGetPipelineExecutableStatisticsKHR"));
+    pipeline_stats_ = get_exec_props_ != nullptr && get_exec_stats_ != nullptr;
+  }
 #undef LOAD_DEV
 
   g_vk.vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
@@ -764,8 +790,44 @@ std::optional<VkBufferAlloc> VkBackend::UploadBytes(
   return dst;
 }
 
+void VkBackend::PrintPipelineStats(const char* name, VkPipeline pipeline) const {
+  VkPipelineInfoKHR info{};
+  info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+  info.pipeline = pipeline;
+  uint32_t count = 0;
+  get_exec_props_(device_, &info, &count, nullptr);
+  for (uint32_t e = 0; e < count; ++e) {
+    VkPipelineExecutableInfoKHR exec{};
+    exec.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+    exec.pipeline = pipeline;
+    exec.executableIndex = e;
+    uint32_t n = 0;
+    get_exec_stats_(device_, &exec, &n, nullptr);
+    std::vector<VkPipelineExecutableStatisticKHR> stats(n);
+    for (auto& st : stats) st.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+    get_exec_stats_(device_, &exec, &n, stats.data());
+    std::fprintf(stderr, "[pipeline %s]", name);
+    for (const auto& st : stats) {
+      switch (st.format) {
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+          std::fprintf(stderr, " %s=%llu", st.name, (unsigned long long)st.value.u64);
+          break;
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+          std::fprintf(stderr, " %s=%lld", st.name, (long long)st.value.i64);
+          break;
+        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
+          std::fprintf(stderr, " %s=%.2f", st.name, st.value.f64);
+          break;
+        default:
+          break;
+      }
+    }
+    std::fprintf(stderr, "\n");
+  }
+}
+
 std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
-    std::span<const uint32_t> spv, uint32_t binding_count,
+    const char* name, std::span<const uint32_t> spv, uint32_t binding_count,
     uint32_t push_bytes) {
   VkShaderModuleCreateInfo smci{};
   smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -816,6 +878,7 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
   cpci.stage.module = mod;
   cpci.stage.pName = "main";
   cpci.layout = layout;
+  if (pipeline_stats_) cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
   VkPipeline handle = VK_NULL_HANDLE;
   const VkResult r = g_vk.vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1,
                                                    &cpci, nullptr, &handle);
@@ -825,51 +888,53 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
     g_vk.vkDestroyDescriptorSetLayout(device_, set_layout, nullptr);
     return std::nullopt;
   }
+  if (pipeline_stats_) PrintPipelineStats(name, handle);
   return VkPipelineObj(device_, set_layout, layout, handle);
 }
 
 bool VkBackend::CreatePipelines() {
   struct Spec {
+    const char* name;
     VkPipelineObj* slot;
     std::span<const uint32_t> spv;
     uint32_t bindings;
     uint32_t push_bytes;
   };
   const std::array<Spec, 18> specs = {{
-      {&p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
-      {&p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3, sizeof(RmsNormPC)},
-      {&p_quantize_q8_1_, kSpvQuantizeQ8_1, 2, sizeof(QuantQ8PC)},
-      {&p_linear_q4k_, kSpvLinearQ4k, 3, sizeof(LinearPC)},
-      {&p_linear_q6k_, kSpvLinearQ6k, 3, sizeof(LinearPC)},
-      {&p_mul_mm_q4k_, kSpvMulMmQ4k, 3, sizeof(MulMmPC)},
-      {&p_mul_mm_q6k_, kSpvMulMmQ6k, 3, sizeof(MulMmPC)},
-      {&p_silu_mul_, kSpvSiluMul, 2, sizeof(SiluMulPC)},
-      {&p_gate_up_q4k_, kSpvGateUpQ4k, 4, sizeof(GateUpPC)},
-      {&p_qkv_q4k_, kSpvQkvQ4k, 7, sizeof(QkvPC)},
-      {&p_norm_rope_, kSpvNormRope, 4, sizeof(NormRopePC)},
-      {&p_qk_norm_rope_kv16_, kSpvQkNormRopeKv16, 8, sizeof(QkNormRopeKv16PC)},
-      {&p_attention_, kSpvAttention, 4, sizeof(AttentionPC)},
-      {&p_attention_split_, kSpvAttentionSplit, 4, sizeof(AttentionSplitPC)},
-      {&p_attention_f16_, kSpvAttentionF16, 4, sizeof(AttentionPC)},
-      {&p_attention_split_f16_, kSpvAttentionSplitF16, 4, sizeof(AttentionSplitPC)},
-      {&p_attention_reduce_, kSpvAttentionReduce, 2, sizeof(AttentionReducePC)},
-      {&p_argmax_, kSpvArgmax, 2, sizeof(ArgmaxPC)},
+      {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
+      {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3, sizeof(RmsNormPC)},
+      {"quantize_q8_1", &p_quantize_q8_1_, kSpvQuantizeQ8_1, 2, sizeof(QuantQ8PC)},
+      {"linear_q4k", &p_linear_q4k_, kSpvLinearQ4k, 3, sizeof(LinearPC)},
+      {"linear_q6k", &p_linear_q6k_, kSpvLinearQ6k, 3, sizeof(LinearPC)},
+      {"mul_mm_q4k", &p_mul_mm_q4k_, kSpvMulMmQ4k, 3, sizeof(MulMmPC)},
+      {"mul_mm_q6k", &p_mul_mm_q6k_, kSpvMulMmQ6k, 3, sizeof(MulMmPC)},
+      {"silu_mul", &p_silu_mul_, kSpvSiluMul, 2, sizeof(SiluMulPC)},
+      {"gate_up_q4k", &p_gate_up_q4k_, kSpvGateUpQ4k, 4, sizeof(GateUpPC)},
+      {"qkv_q4k", &p_qkv_q4k_, kSpvQkvQ4k, 7, sizeof(QkvPC)},
+      {"norm_rope", &p_norm_rope_, kSpvNormRope, 4, sizeof(NormRopePC)},
+      {"qk_norm_rope_kv16", &p_qk_norm_rope_kv16_, kSpvQkNormRopeKv16, 8, sizeof(QkNormRopeKv16PC)},
+      {"attention", &p_attention_, kSpvAttention, 4, sizeof(AttentionPC)},
+      {"attention_split", &p_attention_split_, kSpvAttentionSplit, 4, sizeof(AttentionSplitPC)},
+      {"attention_f16", &p_attention_f16_, kSpvAttentionF16, 4, sizeof(AttentionPC)},
+      {"attention_split_f16", &p_attention_split_f16_, kSpvAttentionSplitF16, 4, sizeof(AttentionSplitPC)},
+      {"attention_reduce", &p_attention_reduce_, kSpvAttentionReduce, 2, sizeof(AttentionReducePC)},
+      {"argmax", &p_argmax_, kSpvArgmax, 2, sizeof(ArgmaxPC)},
   }};
   for (const Spec& s : specs) {
-    auto pipe = CreateComputePipeline(s.spv, s.bindings, s.push_bytes);
+    auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes);
     if (!pipe) return false;
     *s.slot = std::move(*pipe);
   }
   if (has_int_dot_) {
     const std::array<Spec, 5> dp4a_specs = {{
-        {&p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3, sizeof(LinearPC)},
-        {&p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3, sizeof(LinearPC)},
-        {&p_mul_mm_q4k_dp4a_, kSpvMulMmQ4kDp4a, 3, sizeof(MulMmPC)},
-        {&p_gate_up_q4k_dp4a_, kSpvGateUpQ4kDp4a, 4, sizeof(GateUpPC)},
-        {&p_qkv_q4k_dp4a_, kSpvQkvQ4kDp4a, 7, sizeof(QkvPC)},
+        {"linear_q4k_dp4a", &p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3, sizeof(LinearPC)},
+        {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3, sizeof(LinearPC)},
+        {"mul_mm_q4k_dp4a", &p_mul_mm_q4k_dp4a_, kSpvMulMmQ4kDp4a, 3, sizeof(MulMmPC)},
+        {"gate_up_q4k_dp4a", &p_gate_up_q4k_dp4a_, kSpvGateUpQ4kDp4a, 4, sizeof(GateUpPC)},
+        {"qkv_q4k_dp4a", &p_qkv_q4k_dp4a_, kSpvQkvQ4kDp4a, 7, sizeof(QkvPC)},
     }};
     for (const Spec& s : dp4a_specs) {
-      auto pipe = CreateComputePipeline(s.spv, s.bindings, s.push_bytes);
+      auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes);
       if (!pipe) {
         has_int_dot_ = false;
         break;
@@ -879,11 +944,11 @@ bool VkBackend::CreatePipelines() {
   }
   if (has_fp16_) {
     const std::array<Spec, 2> f16_specs = {{
-        {&p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3, sizeof(MulMmPC)},
-        {&p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3, sizeof(MulMmPC)},
+        {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3, sizeof(MulMmPC)},
+        {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3, sizeof(MulMmPC)},
     }};
     for (const Spec& s : f16_specs) {
-      auto pipe = CreateComputePipeline(s.spv, s.bindings, s.push_bytes);
+      auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes);
       if (!pipe) {
         has_fp16_ = false;
         break;

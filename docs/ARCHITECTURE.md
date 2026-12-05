@@ -784,7 +784,10 @@ flowchart TD
 olarak damgalar; `odana_profile_enable/report` (CSV), `odana --bench --profile`. Test:
 `test_vulkan_profile_reports_every_kernel_with_its_work` (matris FLOP toplamı şekillerden tam hesaplanır). İlk profil
 (RESEARCH 11.4) iyileştirme sırasını şöyle netleştirdi:
-1. **Prompt GEMM çekirdeği:** llama.cpp aynı şekillerde 9-13 TFLOPS (Q4_K), biz 2-6 (RESEARCH 11.5). Birleştirme
+0. **Ölçüm araçları:** çekirdek profili (`--profile`) ve sürücü istatistikleri (`ODANA_VK_PIPELINE_STATS=1`: VGPR,
+   SGPR, LDS, scratch; RESEARCH 11.6). Her çekirdek değişikliği ikisiyle ölçülür.
+1. **Prompt GEMM çekirdeği:** llama.cpp aynı şekillerde 9-13 TFLOPS (Q4_K), biz 2-6 (RESEARCH 11.5). Üç küçük yama
+   (vec4 LDS, dolgu, yazmaç önyüklemesi) yavaşlattı (11.6); yeni döşeme tasarımı gerekli. Birleştirme
    yapmayan llama.cpp 1024 satırda bile 9,4 alıyor, yani asıl iş çekirdeğin kendisi: döşeme boyutu, paylaşılan bellek
    yerleşimi, küçük m'de GPU'yu dolduran döşeme seçimi. q+k+v / gate+up birleştirmesi ikincil.
 2. **Prompt dikkati:** d0'da llama.cpp ~10,5 ms, biz 24 ms; d1024'te bizde sürenin %28'i. Sorgu bloğu başına K/V

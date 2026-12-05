@@ -313,9 +313,13 @@ class VkBackend final : public backend::Backend {
   void StampEnd();
   [[nodiscard]] VkDescriptorSet BindBuffers(const VkPipelineObj& p,
                                             std::span<const VkBuffer> bufs);
+  /// Builds a compute pipeline; `name` labels its statistics.
   [[nodiscard]] std::optional<VkPipelineObj> CreateComputePipeline(
-      std::span<const uint32_t> spv, uint32_t binding_count,
+      const char* name, std::span<const uint32_t> spv, uint32_t binding_count,
       uint32_t push_bytes);
+  /// Prints the driver's statistics (registers, LDS, occupancy) of a pipeline
+  /// to stderr (VK_KHR_pipeline_executable_properties).
+  void PrintPipelineStats(const char* name, VkPipeline pipeline) const;
   [[nodiscard]] InputBinding PrepareInput(uint32_t x_id, int64_t x_first,
                                           int64_t n, backend::Norm norm);
   void DispatchLinear(const backend::Weight& w, InputBinding in, int64_t n,
@@ -353,6 +357,9 @@ class VkBackend final : public backend::Backend {
   VkQueryPool query_pool_ = VK_NULL_HANDLE;
   float timestamp_period_ns_ = 0.0f;
   bool profiling_ = false;
+  bool pipeline_stats_ = false;  // ODANA_VK_PIPELINE_STATS=1 and supported
+  PFN_vkGetPipelineExecutablePropertiesKHR get_exec_props_ = nullptr;
+  PFN_vkGetPipelineExecutableStatisticsKHR get_exec_stats_ = nullptr;
   bool recording_ = false;
   struct DescCacheEntry {
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;

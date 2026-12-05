@@ -325,3 +325,24 @@ onların damga yükü bizimkinden düşük olabilir, kaba bir kıyas.
 duvar süresi (4,24 ms) damgalı toplamından (5,09) kısa. Bu, llama.cpp'nin bağımsız işlemleri üst üste bindirdiğini
 düşündürüyor; bizde her dispatch'ten sonra tam bir bariyer var. [U] hipotez, ölçülecek (bariyerleri yalnız gerçek
 bağımlılıklara indirmek).
+
+### 11.6 Prompt GEMM'i: ilk denemeler olumsuz; yazmaç/LDS ölçümü (2026-12-05)
+
+`mul_mm_q4k` (64 × 64 döşeme, BK = 32, 128 iş parçacığı, 8 × 4 yazmaç döşemesi) üzerinde üç deneme, hepsi `pp512 @ d0`
+`exact`'i **yavaşlattı** (taban 2046 t/s): [D] (bizim ölçümümüz, RX 6700 XT)
+
+| Deneme | `pp512 @ d0` | Gerekçe ve sonuç |
+|---|---:|---|
+| Paylaşılan belleği `vec4` okumak (k başına 12 skaler → 3 vektör okuma) | 1886 | LDS okuma darboğazı varsayımı yanlış |
+| + satır dolgusu (yazma bank çakışmasını kaldırmak) | 1798 | daha da yavaş |
+| Yazmaç önyüklemesi (sonraki döşemeyi hesap sırasında yüklemek) | 1539 | yazmaç artışı dolulukla ödendi |
+
+Bunun üzerine sürücü istatistikleri eklendi (`ODANA_VK_PIPELINE_STATS=1`, `VK_KHR_pipeline_executable_properties`;
+her pipeline için VGPR, SGPR, LDS, scratch). Mevcut `mul_mm_q4k`: **82 VGPR, 16,9 KB LDS, taşma yok**. RDNA2'de
+(SIMD başına 1024 VGPR, CU başına 64 KB LDS) doluluğu LDS sınırlıyor: CU başına ~3 iş grubu. [D] (sürücü
+istatistiği; doluluk hesabı bizim çıkarımımız [U]).
+
+**Sonuç:** küçük yamalar yetmiyor; llama.cpp'nin 9-13 TFLOPS'una farklı bir döşeme tasarımıyla ulaşılır (daha büyük
+yazmaç döşemesi ve iş grubu başına daha çok çıktı, iş grubu içinde alt-döşeme, şekle göre seçilen döşeme varyantları).
+Sıradaki adım: llama.cpp'nin `mul_mm.comp` tasarımını (MIT) ve AMD için seçtiği döşeme ayarlarını incelemek, sonra
+kendi çekirdeğimizi ona göre yeniden kurmak; her varyant bu tablo ve VGPR/LDS istatistikleriyle ölçülür.
