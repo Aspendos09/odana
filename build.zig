@@ -360,6 +360,8 @@ pub fn build(b: *std.Build) void {
         .name = "odana_vk",
         .root_module = win_cli_mod,
     });
+    // UTF-8 argv and paths on Windows (native/windows/odana.manifest).
+    win_cli.win32_manifest = b.path("native/windows/odana.manifest");
     installFlat(b, vulkan_win_step, win_cli, "odana_vk.exe");
 
     // Default `zig build`: kernels + core + native + web
