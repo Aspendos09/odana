@@ -555,8 +555,21 @@ testi CPU başvuru uygulamasını doğrular.
 başına tek `readPixels`). Gerçek GPU (RX 6700 XT, Qwen3-1.7B Q4_K_M): çözümleme **310 → 136 ms/token** (~7,4 tok/s),
 5 tokenlik prompt tek geçişte 195 ms, sonraki token yine CPU ile aynı; 16 token " Paris. The capital of Germany is
 Berlin. The capital of Italy is Rome." Hâlâ bant genişliği sınırının çok altında (1 GB ağırlık, ~384 GB/s → ~3 ms
-kuram). Sıradaki hız adımı çekirdeklerin kendisi: her bayt için ayrı `texelFetch` yerine 16 baytlık texel'i bir kez
-okumak, x'i `vec4` okumak, birleştirilmiş norm'un her parçada yeniden toplanmasını ölçüp gerekirse ayrı geçişe almak.
+kuram).
+
+**Çekirdek ayarı (2026-12-05).** Ölçüm (her çizimden sonra 1 piksel okuyarak zorla eşzamanlama; Chrome'da
+`gl.finish()` beklemiyor): sürenin ~%90'ı `Linear` ve `GateUp`. İki değişiklik:
+- **Girdi paketleme geçişi:** `Linear`/`GateUp` girdisini önce ayrı bir geçişte (isteğe bağlı RMSNorm uygulanmış
+  olarak) `RGBA32F`'ye paketler; aynı girdi değişmedikçe (sürüm sayacı) yeniden paketlenmez, q/k/v tek paketi
+  paylaşır. Arayüzdeki "birleştirilmiş norm" anlamı aynı kalır; yalnız WebGL2 içinde iki geçiş olur. Böylece her
+  çıktı satırının normu yeniden hesaplaması ve float başına okuma kalkar.
+- **Texel başına okuma:** Q4_K/Q6_K nokta çarpımı 16 baytlık texel'i bir kez okur, 4'lü baytları `vec4` girdiyle
+  `dot()` eder; Q4_K'de `Σ(d·q − m)·x = d·dot(q,x) − m·Σx`.
+
+Sonuç: **136 → 36,6 ms/token (~27 tok/s)**, 5 tokenlik prompt 195 → 47 ms; çıktı aynı, CPU ile eşleşiyor. Sıradaki
+adaylar (ölçülmeden yapılmayacak): `ffn_down` gibi uzun satırlarda bölünmüş toplam (split-K, satır başına birden çok
+parça + indirgeme; 2048 parça × 6144 uzunluk GPU'yu doldurmuyor), parça başına birden çok çıktı satırı, geçiş başına
+JS yükü (token başına ~370 geçiş).
 
 **Mimari modele özgü mü? (sahibinin sorusu, 2026-12-05)** Hayır, ama iki zayıf nokta var:
 - Modele özgü olan yalnız `core/models/qwen3` (bölüm 4: her mimari kendi grafik dosyası). `gguf`, `quants`, `backend`,
