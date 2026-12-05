@@ -138,6 +138,19 @@ struct SiluMulPC {
   uint32_t count4;
 };
 
+// Output tile edge (rows and tokens per workgroup) of the prompt GEMMs:
+// mul_mm_* (FP32/FP16) and mul_mmq_* (int8 MMQ, ARCHITECTURE 5.3.2).
+constexpr uint32_t kMulMmTile = 64;
+constexpr uint32_t kMmqRowTile = 128;   // mul_mmq_*: kBM
+constexpr uint32_t kMmqTokenTile = 32;  // mul_mmq_*: kBN
+// MMQ reads whole Q4_K/Q6_K super-blocks of this many values.
+constexpr int64_t kSuperBlockValues = 256;
+// Batches of at least this many tokens use a GEMM instead of a matvec.
+constexpr int64_t kGemmMinTokens = 4;
+// Subgroup size the MMQ GEMM asks for (wave32 on RDNA; ignored where the
+// device cannot set it).
+constexpr uint32_t kMmqSubgroupSize = 32;
+
 struct GateUpPC {
   uint32_t rows;
   uint32_t cols;
@@ -297,7 +310,8 @@ VkBackend::~VkBackend() {
     p_linear_q6k_dp4a_.Reset();
     p_mul_mm_q4k_.Reset();
     p_mul_mm_q4k_f16_.Reset();
-    p_mul_mm_q4k_dp4a_.Reset();
+    p_mul_mmq_q4k_.Reset();
+    p_mul_mmq_q6k_.Reset();
     p_mul_mm_q6k_.Reset();
     p_mul_mm_q6k_f16_.Reset();
     p_silu_mul_.Reset();
@@ -449,7 +463,12 @@ bool VkBackend::CreateDevice() {
   bool ext_int_dot = false;
   bool ext_fp16 = false;
   bool ext_exec_props = false;
+  bool ext_sg_size = false;
   for (const auto& e : exts) {
+    if (std::strcmp(e.extensionName,
+                    VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) == 0) {
+      ext_sg_size = true;
+    }
     if (std::strcmp(e.extensionName,
                     VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) ==
         0) {
@@ -484,7 +503,13 @@ bool VkBackend::CreateDevice() {
       tail = &f16_feat.pNext;
     }
     g_vk.vkGetPhysicalDeviceFeatures2(phys_, &feats2);
-    has_int_dot_ = ext_int_dot && (dot_feat.shaderIntegerDotProduct == VK_TRUE);
+    // ODANA_VK_NO_INT_DOT=1 turns DP4A off (tests of the FP16 kernels, which
+    // run only without DP4A since the int8 MMQ GEMM takes priority).
+    const char* no_int_dot = std::getenv("ODANA_VK_NO_INT_DOT");
+    const bool allow_int_dot =
+        !(no_int_dot && std::strcmp(no_int_dot, "1") == 0);
+    has_int_dot_ = allow_int_dot && ext_int_dot &&
+                   (dot_feat.shaderIntegerDotProduct == VK_TRUE);
     // FP16 kernels are off on CPU devices (no speed gain there); tests turn
     // them on with ODANA_VK_FORCE_FP16=1 so Lavapipe checks their results.
     const char* force_fp16 = std::getenv("ODANA_VK_FORCE_FP16");
@@ -500,7 +525,7 @@ bool VkBackend::CreateDevice() {
   qci.queueCount = 1;
   qci.pQueuePriorities = &prio;
 
-  std::array<const char*, 3> dev_exts{};
+  std::array<const char*, 4> dev_exts{};
   uint32_t dev_ext_count = 0;
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -533,6 +558,34 @@ bool VkBackend::CreateDevice() {
     *dci_tail = &exec_feat;
     dci_tail = &exec_feat.pNext;
     pipeline_stats_ = true;
+  }
+  // Required subgroup size for chosen pipelines (VK_EXT_subgroup_size_control):
+  // the MMQ GEMM is tuned for wave32 on RDNA (ARCHITECTURE 5.3.2).
+  VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sg_feat{};
+  sg_feat.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+  if (ext_sg_size) {
+    VkPhysicalDeviceSubgroupSizeControlPropertiesEXT sg_size_props{};
+    sg_size_props.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &sg_size_props;
+    g_vk.vkGetPhysicalDeviceProperties2(phys_, &p2);
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &sg_feat;
+    g_vk.vkGetPhysicalDeviceFeatures2(phys_, &f2);
+    sg_feat.pNext = nullptr;
+    if (sg_feat.subgroupSizeControl == VK_TRUE &&
+        (sg_size_props.requiredSubgroupSizeStages &
+         VK_SHADER_STAGE_COMPUTE_BIT)) {
+      min_subgroup_size_ = sg_size_props.minSubgroupSize;
+      max_subgroup_size_ = sg_size_props.maxSubgroupSize;
+      dev_exts[dev_ext_count++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
+      *dci_tail = &sg_feat;
+      dci_tail = &sg_feat.pNext;
+    }
   }
   dci.enabledExtensionCount = dev_ext_count;
   dci.ppEnabledExtensionNames = dev_ext_count > 0 ? dev_exts.data() : nullptr;
@@ -842,7 +895,7 @@ void VkBackend::PrintPipelineStats(const char* name,
 
 std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
     const char* name, std::span<const uint32_t> spv, uint32_t binding_count,
-    uint32_t push_bytes) {
+    uint32_t push_bytes, uint32_t subgroup_size) {
   VkShaderModuleCreateInfo smci{};
   smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
   smci.codeSize = spv.size_bytes();
@@ -892,6 +945,14 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
   cpci.stage.module = mod;
   cpci.stage.pName = "main";
   cpci.layout = layout;
+  VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT sg_size{};
+  sg_size.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
+  if (subgroup_size != 0 && min_subgroup_size_ <= subgroup_size &&
+      subgroup_size <= max_subgroup_size_) {
+    sg_size.requiredSubgroupSize = subgroup_size;
+    cpci.stage.pNext = &sg_size;
+  }
   if (pipeline_stats_)
     cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
   VkPipeline handle = VK_NULL_HANDLE;
@@ -914,6 +975,7 @@ bool VkBackend::CreatePipelines() {
     std::span<const uint32_t> spv;
     uint32_t bindings;
     uint32_t push_bytes;
+    uint32_t subgroup_size = 0;  // 0: driver's choice
   };
   const std::array<Spec, 18> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
@@ -943,25 +1005,28 @@ bool VkBackend::CreatePipelines() {
       {"argmax", &p_argmax_, kSpvArgmax, 2, sizeof(ArgmaxPC)},
   }};
   for (const Spec& s : specs) {
-    auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes);
+    auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
+                                      s.subgroup_size);
     if (!pipe) return false;
     *s.slot = std::move(*pipe);
   }
   if (has_int_dot_) {
-    const std::array<Spec, 5> dp4a_specs = {{
+    const std::array<Spec, 6> dp4a_specs = {{
         {"linear_q4k_dp4a", &p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3,
          sizeof(LinearPC)},
         {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3,
          sizeof(LinearPC)},
-        {"mul_mm_q4k_dp4a", &p_mul_mm_q4k_dp4a_, kSpvMulMmQ4kDp4a, 3,
-         sizeof(MulMmPC)},
+        {"mul_mmq_q4k", &p_mul_mmq_q4k_, kSpvMulMmqQ4k, 3, sizeof(MulMmPC),
+         MmqSubgroupSize()},
+        {"mul_mmq_q6k", &p_mul_mmq_q6k_, kSpvMulMmqQ6k, 3, sizeof(MulMmPC),
+         MmqSubgroupSize()},
         {"gate_up_q4k_dp4a", &p_gate_up_q4k_dp4a_, kSpvGateUpQ4kDp4a, 4,
          sizeof(GateUpPC)},
         {"qkv_q4k_dp4a", &p_qkv_q4k_dp4a_, kSpvQkvQ4kDp4a, 7, sizeof(QkvPC)},
     }};
     for (const Spec& s : dp4a_specs) {
-      auto pipe =
-          CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes);
+      auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
+                                        s.subgroup_size);
       if (!pipe) {
         has_int_dot_ = false;
         break;
@@ -977,8 +1042,8 @@ bool VkBackend::CreatePipelines() {
          sizeof(MulMmPC)},
     }};
     for (const Spec& s : f16_specs) {
-      auto pipe =
-          CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes);
+      auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
+                                        s.subgroup_size);
       if (!pipe) {
         has_fp16_ = false;
         break;
@@ -1443,17 +1508,35 @@ VkBackend::InputBinding VkBackend::PrepareInput(uint32_t x_id, int64_t x_first,
   return {norm_scratch_.handle(), 0};
 }
 
+uint32_t VkBackend::MmqSubgroupSize() const {
+  // ODANA_VK_MMQ_SUBGROUP overrides for tuning (0 = driver's choice).
+  const char* env = std::getenv("ODANA_VK_MMQ_SUBGROUP");
+  return env ? uint32_t(std::atoi(env)) : kMmqSubgroupSize;
+}
+
+bool VkBackend::UseMmq(const backend::Weight& w, int64_t n) const {
+  return has_int_dot_ && n >= kGemmMinTokens &&
+         (w.cols % kSuperBlockValues == 0) &&
+         (w.type == kGgmlQ4K || w.type == kGgmlQ6K);
+}
+
 void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
                               int64_t n, backend::Output mode, VkBuffer dst_buf,
                               uint32_t y_first, bool with_barrier,
                               VkBuffer q8_buf) {
-  (void)q8_buf;
-  const VkPipelineObj& p =
-      has_fp16_ ? ((w.type == kGgmlQ6K) ? p_mul_mm_q6k_f16_ : p_mul_mm_q4k_f16_)
-                : ((w.type == kGgmlQ6K) ? p_mul_mm_q6k_ : p_mul_mm_q4k_);
+  // Priority (ARCHITECTURE 5.3.2): int8 MMQ on a Q8_1 input, else FP16, else
+  // FP32 tiles.
+  const bool mmq = (q8_buf != VK_NULL_HANDLE) && UseMmq(w, n);
+  const bool q6 = (w.type == kGgmlQ6K);
+  const VkPipelineObj& p = mmq ? (q6 ? p_mul_mmq_q6k_ : p_mul_mmq_q4k_)
+                           : has_fp16_
+                               ? (q6 ? p_mul_mm_q6k_f16_ : p_mul_mm_q4k_f16_)
+                               : (q6 ? p_mul_mm_q6k_ : p_mul_mm_q4k_);
+  const uint32_t row_tile = mmq ? kMmqRowTile : kMulMmTile;
+  const uint32_t token_tile = mmq ? kMmqTokenTile : kMulMmTile;
   BeginCmd();
   const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(),
-                                        in.buffer, dst_buf};
+                                        mmq ? q8_buf : in.buffer, dst_buf};
   const VkDescriptorSet set = BindBuffers(p, bufs);
   g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
   g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
@@ -1463,13 +1546,19 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
                    y_first,          mode == backend::Output::kAdd ? 1u : 0u};
   g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  const uint32_t gx = uint32_t((w.rows + 63) / 64);
-  const uint32_t gy = uint32_t((n + 63) / 64);
-  const char* name = (w.type == kGgmlQ6K)
-                         ? (has_fp16_ ? "mul_mm_q6k_f16" : "mul_mm_q6k")
-                         : (has_fp16_ ? "mul_mm_q4k_f16" : "mul_mm_q4k");
+  const uint32_t gx = uint32_t((w.rows + row_tile - 1) / row_tile);
+  const uint32_t gy = uint32_t((n + token_tile - 1) / token_tile);
+  const char* name = mmq         ? (q6 ? "mul_mmq_q6k" : "mul_mmq_q4k")
+                     : has_fp16_ ? (q6 ? "mul_mm_q6k_f16" : "mul_mm_q4k_f16")
+                                 : (q6 ? "mul_mm_q6k" : "mul_mm_q4k");
   StampBegin(MatmulStamp(name, w, n));
-  g_vk.vkCmdDispatch(cmd_, gx, gy, 1);
+  // mul_mmq_* take token tiles in x (neighbouring workgroups share a weight
+  // tile in cache), mul_mm_* row tiles in x.
+  if (mmq) {
+    g_vk.vkCmdDispatch(cmd_, gy, gx, 1);
+  } else {
+    g_vk.vkCmdDispatch(cmd_, gx, gy, 1);
+  }
   StampEnd();
   if (with_barrier) Barrier();
 }
@@ -1528,7 +1617,8 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
 void VkBackend::Linear(const backend::Weight& w, backend::Rows x, int64_t n,
                        backend::Norm norm, backend::Output mode,
                        backend::Rows y) {
-  if (n < 4 && has_int_dot_ && (w.cols % 256 == 0)) {
+  if (has_int_dot_ && (w.cols % 256 == 0)) {
+    // DP4A matvec (n < 4) and int8 MMQ GEMM (n >= 4) both read Q8_1.
     const VkBuffer q8_buf = PrepareInputQ8(x.tensor.id, x.first, n, norm);
     DispatchLinear(w, {q8_buf, 0u}, n, mode, y, true, q8_buf);
     return;
@@ -1543,11 +1633,16 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
   if (n >= 4) {
     const VkDeviceSize bytes = VkDeviceSize(n * gate.rows) * sizeof(float);
     EnsureGateScratch(bytes);
-    const InputBinding in = PrepareInput(x.id, 0, n, norm);
+    // One Q8_1 quantization feeds both MMQ GEMMs when DP4A applies.
+    const VkBuffer q8_buf =
+        UseMmq(gate, n) ? PrepareInputQ8(x.id, 0, n, norm) : VK_NULL_HANDLE;
+    const InputBinding in = (q8_buf != VK_NULL_HANDLE)
+                                ? InputBinding{q8_buf, 0u}
+                                : PrepareInput(x.id, 0, n, norm);
     DispatchMulMm(gate, in, n, backend::Output::kOverwrite,
-                  gate_scratch_.handle(), 0u, false);
+                  gate_scratch_.handle(), 0u, false, q8_buf);
     DispatchMulMm(up, in, n, backend::Output::kOverwrite,
-                  tensors_[out.id].buf.handle(), 0u, true);
+                  tensors_[out.id].buf.handle(), 0u, true, q8_buf);
     BeginCmd();
     const std::array<VkBuffer, 2> bufs = {gate_scratch_.handle(),
                                           tensors_[out.id].buf.handle()};
@@ -1722,6 +1817,15 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
     }
     ++tensors_[q.id].version;
     ++tensors_[k_scratch.id].version;
+  } else if (UseMmq(wq, n)) {
+    // One Q8_1 quantization feeds the three MMQ GEMMs.
+    const VkBuffer q8_buf = PrepareInputQ8(x.id, 0, n, input_norm);
+    const InputBinding in{q8_buf, 0u};
+    DispatchLinear(wq, in, n, backend::Output::kOverwrite, {q}, false, q8_buf);
+    DispatchLinear(wk, in, n, backend::Output::kOverwrite, {k_scratch}, false,
+                   q8_buf);
+    DispatchLinear(wv, in, n, backend::Output::kOverwrite, {values, 0}, true,
+                   q8_buf, v_scratch_.handle());
   } else {
     const InputBinding in = PrepareInput(x.id, 0, n, input_norm);
     DispatchLinear(wq, in, n, backend::Output::kOverwrite, {q}, false);

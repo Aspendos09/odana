@@ -364,3 +364,29 @@ kendi çekirdeğimizi ona göre yeniden kurmak; her varyant bu tablo ve VGPR/LDS
   aktivasyonlu kanallarda FP16 toplam riski sürüyor; MMQ'ya geçişin bir gerekçesi de bu. [D] (bizim ölçümümüz, Lavapipe)
 - **Windows CLI:** Türkçe sorulara verilen anlamsız cevaplar Vulkan'dan değil, argv'nin ANSI kod sayfasıyla gelmesinden
   kaynaklanıyordu (32 yerine 38 token). Exe'ye `activeCodePage=UTF-8` manifesti gömüldü (`native/windows/odana.manifest`).
+
+### 11.8 `--fast` prompt GEMM'i int8 MMQ ile: llama.cpp'yi pp512'de geçti (2026-12-05)
+
+Yeni `mul_mmq_q4k` / `mul_mmq_q6k` (ARCHITECTURE 5.3.2; Q8_1 aktivasyon + DP4A, int32 biriktirme). RX 6700 XT,
+Qwen3-1.7B Q4_K_M, `odana_vk --bench --fast` (r = 5), aynı oturumda `llama-bench -fa 0,1 -r 5`. [D] (bizim ölçümümüz)
+
+| Deneme (iş grubu / iş parçacığı döşemesi) | VGPR / scratch | `pp512 @ d0` |
+|---|---:|---:|
+| Önceki `--fast` (FP16 `mul_mm_*_f16`, 64×64) | 66 / 0 | 2602 |
+| MMQ 128×128, iş parçacığı 4×32 | 233 / 704 B | 1492 |
+| MMQ 128×64, 4×16 | 230 / 0 | 2445 |
+| + iş grubu sırası (token karosu önce) | 230 / 0 | 2494 |
+| + satırlar 32 aralıklı (LDS bank çakışması yok) | 230 / 0 | 2569 |
+| + wave32 zorunlu (wave64: 2534, sürücü: 2575) | 232 / 0 | 2626 |
+| **MMQ 128×32, 4×8** | **107 / 0** | **3752** |
+| MMQ 128×16, 4×4 | - | 3608 |
+| MMQ 128×32, 8×4 | 172 / 480 B | 2685 |
+| llama.cpp `-fa 0` (aynı oturum) | - | 3512 |
+
+- **Ders:** bu GPU'da MMQ yazmaç sınırlı; iş parçacığı başına 32 biriktirici (4×8) 128'den (4×32) 2,5 kat hızlı.
+  Şekil başına (profil, 4×8): 2048×2048 ve 2048×6144 Q4_K **13,1-13,3 TOPS** (llama.cpp 9-13), 6144×2048 10,4,
+  Q6_K 2048×6144 7,8, 1024×2048 (k/v) 3,2-4,4.
+- **Tam tablo:** `pp512` 3752 (llama.cpp 3512, +%7); `pp512 @ d1024` 2180 (llama.cpp 3107, −%30); `tg128` 232
+  (değişmedi); kısa prompt (30-32 token) 1108-1154 t/s (FP16 yolu ~555).
+- **Sıradaki:** uzun bağlamda açık prompt dikkatinde (`attention_f16` d0'da bile 1,56 TFLOPS); sonra 1024 satırlık
+  şekiller (k+v birleştirme veya satır karosu 64) ve Q6_K.

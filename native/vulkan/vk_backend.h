@@ -313,10 +313,15 @@ class VkBackend final : public backend::Backend {
   void StampEnd();
   [[nodiscard]] VkDescriptorSet BindBuffers(const VkPipelineObj& p,
                                             std::span<const VkBuffer> bufs);
-  /// Builds a compute pipeline; `name` labels its statistics.
+  /// Builds a compute pipeline; `name` labels its statistics. A non-zero
+  /// `subgroup_size` is required of the driver when the device allows it
+  /// (VK_EXT_subgroup_size_control), else ignored.
   [[nodiscard]] std::optional<VkPipelineObj> CreateComputePipeline(
       const char* name, std::span<const uint32_t> spv, uint32_t binding_count,
-      uint32_t push_bytes);
+      uint32_t push_bytes, uint32_t subgroup_size = 0);
+  /// Subgroup size asked for the MMQ GEMM (kMmqSubgroupSize, or the
+  /// ODANA_VK_MMQ_SUBGROUP override for tuning; 0 = the driver's choice).
+  uint32_t MmqSubgroupSize() const;
   /// Prints the driver's statistics (registers, LDS, occupancy) of a pipeline
   /// to stderr (VK_KHR_pipeline_executable_properties).
   void PrintPipelineStats(const char* name, VkPipeline pipeline) const;
@@ -329,6 +334,10 @@ class VkBackend final : public backend::Backend {
   void DispatchMulMm(const backend::Weight& w, InputBinding in, int64_t n,
                      backend::Output mode, VkBuffer dst_buf, uint32_t y_first,
                      bool with_barrier, VkBuffer q8_buf = VK_NULL_HANDLE);
+  // True when the --fast int8 MMQ GEMM applies to w for an n-token batch
+  // (ARCHITECTURE 5.3.2): DP4A on, n >= kGemmMinTokens, whole Q4_K/Q6_K
+  // super-blocks. DispatchMulMm uses it when given a Q8_1 input.
+  bool UseMmq(const backend::Weight& w, int64_t n) const;
   void DispatchNormRope(backend::Tensor x, int64_t n, backend::Norm norm,
                         int64_t head_dim, backend::Tensor table,
                         int32_t first_position, backend::Rows out,
@@ -349,6 +358,10 @@ class VkBackend final : public backend::Backend {
   bool has_int_dot_ = false;
   bool has_fp16_ = false;
   uint32_t subgroup_size_ = 0;
+  // Range a pipeline may require (VK_EXT_subgroup_size_control); 0/0 when
+  // the device cannot set it.
+  uint32_t min_subgroup_size_ = 0;
+  uint32_t max_subgroup_size_ = 0;
 
   VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
@@ -383,7 +396,8 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_linear_q6k_dp4a_{};
   VkPipelineObj p_mul_mm_q4k_{};
   VkPipelineObj p_mul_mm_q4k_f16_{};
-  VkPipelineObj p_mul_mm_q4k_dp4a_{};
+  VkPipelineObj p_mul_mmq_q4k_{};  // int8 MMQ prompt GEMM (--fast, 5.3.2)
+  VkPipelineObj p_mul_mmq_q6k_{};
   VkPipelineObj p_mul_mm_q6k_{};
   VkPipelineObj p_mul_mm_q6k_f16_{};
   VkPipelineObj p_silu_mul_{};

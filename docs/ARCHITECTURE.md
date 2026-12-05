@@ -798,6 +798,39 @@ olarak damgalar; `odana_profile_enable/report` (CSV), `odana --bench --profile`.
 Kıyas çerçevesi: llama.cpp içeride FP16 ve nicemlenmiş etkinleştirme kullanır; elmayla elma kıyas `--fast` ↔
 llama.cpp'dir. Hedef: `--fast` her testte llama.cpp'nin en iyi ayarını geçer; `exact` daha katı moddur.
 
+### 5.3.2 `--fast` prompt GEMM'i: int8 MMQ (`mul_mmq_q4k`, `mul_mmq_q6k`) (2026-12-05)
+
+llama.cpp coopmat'sız RDNA2'de prompt GEMM'ini FP16 ile değil, aktivasyonu Q8_1'e nicemleyip int8 nokta çarpımıyla
+yapıyor (RESEARCH 11.7). `--fast` decode'da Q8_1 + DP4A'yı zaten kullandığından, prompt GEMM'i de aynı yola alınır.
+
+- **Yönlendirme:** `n ≥ 4`, `has_int_dot_` (yalnız `--fast`) ve `cols % 256 == 0` ise `DispatchMulMm` →
+  `mul_mmq_*`. Öncelik: MMQ > FP16 `mul_mm_*_f16` > FP32 `mul_mm_*`. Girdi `PrepareInputQ8` / `QuantizeInputQ8`
+  ile üretilen Q8_1 tampondur (blok başına 9 uint: `half2(d, d·Σq)` + 8 × int8x4; token `t` için blok
+  `t·(cols/32) + kb`).
+- **Matematik (32'lik blok `kb`, satır `r`, token `t`):**
+  - Q4_K: `w = d·sc·q − dmin·m` (q ∈ 0..15) → `Σ w·x = (d·sc)·d_x·Σ(q·q_x) − (dmin·m)·(d_x·Σq_x)`; ikinci terim
+    Q8_1'in hazır `d·Σq` alanından gelir. Biriktirme int32 (`dotPacked4x8EXT`), ölçekleme FP32.
+  - Q6_K: `w = d·sc_j·(q − 32)` (16'lık alt blok `j`) → blok başına iki alt toplam: `d_x·d·(sc_0·Σ_0 + sc_1·Σ_1)`;
+    `q − 32` işaretli int8 olarak paylaşılan belleğe yazılır.
+- **Döşeme (ölçümle seçildi, RESEARCH 11.8):** iş grubu 128 iş parçacığı (wave32 istenir,
+  `VK_EXT_subgroup_size_control`), `BM = 128` satır × `BN = 32` token, bariyer başına 4 blok (128 k). İş parçacığı
+  başına 4 satır (32 aralıklı: paylaşılan bellek okumaları çakışmaz) × 8 token = 32 FP32 biriktirici; Q4_K'de
+  107 VGPR, taşma yok. İş grupları token karosu en hızlı değişecek sırada dağıtılır (komşular aynı ağırlık karosunu
+  önbellekte paylaşır). Paylaşılan bellek: A `4 × 128` blok (Q4_K: paketli q + `(d·sc, dmin·m)`; Q6_K: işaretli
+  q + iki ölçek), B `32 × 4` Q8_1 bloğu olduğu gibi kopyalanır. Daha büyük iş parçacığı döşemeleri (4×16, 4×32,
+  8×8, 8×4) 170-230 VGPR'a çıkıp taştı ve yarı hızda kaldı.
+- **Sınırlar:** satır ve token kenarları sıfırla doldurulur; `Output::kAdd` artık bağlantısını korur.
+- **Test (önce):** `test_vulkan_fast_prompt_gemm_uses_mmq_and_matches_decode[67/200]` — Lavapipe'ta `--fast`: profil
+  `mul_mmq_q4k` ve `mul_mmq_q6k` içerir; son token logitleri, aynı tokenları tek tek işleyen decode yolunun (aynı Q8_1
+  nicemlemesi + DP4A matvec) logitlerine `MMQ_TOLERANCE = 2e-2` içinde eşit (ölçülen ≤ 9e-3; dikkat yollarındaki
+  küçük farklar int8 yuvarlamasını çevirebilir; karo/indeks hatası 1e-1 düzeyinde iz bırakır). FP16 çekirdekleri
+  artık yalnız DP4A'sız cihazlarda çalışır; testleri `ODANA_VK_NO_INT_DOT=1` ile onları zorlar.
+- **Ayarlar (ayar/deney için):** `ODANA_VK_MMQ_SUBGROUP` (0 = sürücü seçer; varsayılan 32), `ODANA_VK_NO_INT_DOT=1`.
+- **Ölçüm:** `odana --bench --profile --fast` ile şekil başına TFLOPS ve `ODANA_VK_PIPELINE_STATS=1` ile VGPR/LDS.
+  Sonuç (RESEARCH 11.8): pp512 3752 t/s, llama.cpp 3512 (+%7); 2048 satırlık şekillerde 13 TOPS (llama.cpp düzeyi).
+  Kalan açıklar: `gate_up` 6144×2048 10,4 TOPS, 1024 satırlık k/v 3-4 TOPS (az iş grubu), Q6_K 7,8; uzun bağlamda
+  prompt dikkati (pp512 @ d1024: biz 2180, llama.cpp 3107).
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.

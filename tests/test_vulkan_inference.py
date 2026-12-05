@@ -286,6 +286,7 @@ def test_vulkan_fp16_gemm_prompt_stays_close_to_cpu(
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
     monkeypatch.setenv("ODANA_VK_FAST", "1")
     monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
+    monkeypatch.setenv("ODANA_VK_NO_INT_DOT", "1")  # else int8 MMQ runs instead
     want_tok, want = _run_forward(
         vk_build["lib"], fp16_model_path, PROFILE_PROMPT, vulkan=False
     )
@@ -308,4 +309,54 @@ def test_vulkan_fp16_gemm_prompt_stays_close_to_cpu(
     scale = float(np.max(np.abs(want)))
     error = float(np.max(np.abs(got - want)))
     assert error <= FP16_GEMM_TOLERANCE * scale, f"{error} vs {scale}"
+    assert got_tok == want_tok
+
+
+# Fast-mode prompt GEMM (MMQ) and the decode path quantize activations to Q8_1
+# the same way; their logits differ by summation order and the prompt/decode
+# attention kernels, whose tiny differences can flip an int8 rounding. Measured
+# on Lavapipe: <= 9e-3 for 67..200 tokens, no jump at the 128-token tile edge
+# (decode vs CPU: 6e-3..8e-2). A tile or index bug gives errors of order 1e-1.
+MMQ_TOLERANCE = 2e-2
+# 67: three token tiles, the last partial; 200: seven (MMQ tiles are 32 tokens).
+MMQ_PROMPT_LENGTHS = [67, 200]
+
+
+@pytest.mark.parametrize("length", MMQ_PROMPT_LENGTHS)
+def test_vulkan_fast_prompt_gemm_uses_mmq_and_matches_decode(
+    vk_build, model_path, monkeypatch, length
+):
+    """--fast on Lavapipe: a prompt of `length` tokens runs its matrices
+    through the int8 MMQ kernels (mul_mmq_q4k, mul_mmq_q6k) and its last-token
+    logits equal those of feeding the same tokens one by one (Q8_1 + DP4A
+    matvec) within MMQ_TOLERANCE of their largest magnitude, with the same
+    greedy token."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.delenv("ODANA_VK_FORCE_FP16", raising=False)
+    monkeypatch.delenv("ODANA_VK_NO_INT_DOT", raising=False)
+    lib = _load_lib(vk_build["lib"])
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_profile_report.restype = ctypes.c_double
+    prompt = [(i * 37 + 11) % tiny_qwen3.VOCAB for i in range(length)]
+
+    assert lib.odana_model_load_vulkan(str(model_path).encode()) == 0, _error_text(lib)
+    for position, token in enumerate(prompt):
+        want_tok = lib.odana_model_step(token, position)
+    want = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+    assert lib.odana_model_logits(want.ctypes.data, want.size) == want.size
+
+    assert lib.odana_model_load_vulkan(str(model_path).encode()) == 0, _error_text(lib)
+    lib.odana_profile_enable(1)
+    ids = (ctypes.c_int32 * length)(*prompt)
+    got_tok = lib.odana_model_forward(ids, length, 0)
+    got = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+    assert lib.odana_model_logits(got.ctypes.data, got.size) == got.size
+
+    kernels = {row["kernel"] for row in _profile_rows(lib)}
+    assert {"mul_mmq_q4k", "mul_mmq_q6k"} <= kernels, kernels
+    scale = float(np.max(np.abs(want)))
+    error = float(np.max(np.abs(got - want)))
+    assert error <= MMQ_TOLERANCE * scale, f"{error} vs {scale}"
     assert got_tok == want_tok
