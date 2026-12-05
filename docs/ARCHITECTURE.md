@@ -59,6 +59,11 @@ llama.cpp genel amaçlı ve çok iyi optimize edilmiş bir motor. Onu her yerde 
 | H3 | Bonsai'nin üçlü ağırlıkları için yalnız toplama/çıkarma yapan çekirdekler (PrismML kendi çalışma zamanında H200'de 150'ye karşı 109 tok/s diyor) | Aynı dosyayla tg/pp |
 | H4 | Panel araçlarının sabit sistem metni ve araç tanımları için kalıcı önek önbelleği (diskten yükleme) | İlk tur prompt süresi |
 
+**Rakip yalnız llama-server değil (2026-12-05 kararı).** Yerelde ölçüt, o donanımda bugün kullanılabilen en iyi
+motordur. RTX 4060'ta (Ada, FP8 tensör çekirdekleri var) bu vLLM ya da SGLang + FP8 nicemleme + modele özel spekülatif
+çözümleme olabilir; RX 6700 XT'de (RDNA2, FP8/NVFP4 yok, vLLM ROCm desteği [U]) büyük olasılıkla llama.cpp Vulkan
+kalır. Her hipotez önce bu motorlarla ölçülür; motor kodu ancak hepsine karşı ölçülmüş bir boşluk varsa yazılır.
+
 H1 ve H4, motor yazmadan llama-server bayraklarıyla da test edilebilir; önce öyle test edilir. Yerel motora yalnızca
 ölçülmüş bir boşluk için yatırım yapılır. İnternet araştırması (`RESEARCH.md` bölüm 5-6) da bunu destekliyor:
 "llama.cpp'den hızlı" iddialarının çoğu toplu iş 1 çözümleme rakamı ve bağımsız doğrulanmamış. Bizim iş yükümüzde en
@@ -109,6 +114,10 @@ yazılacak, sonra Pi'de ölçülecek.
 | Bellek | 4/8/16 GB LPDDR4X, ~17 GB/s kuramsal bant genişliği [U]; CPU ve GPU aynı belleği paylaşır | Çözümleme bant genişliği sınırlı (bölüm 3): 4B Q4 ≈ 2,7 GB → kuramsal üst sınır birkaç tok/s. Ağırlıklar `mmap` ile, kopyasız; GPU ile CPU aynı tamponu paylaşır (birleşik bellek, kopya yok) |
 
 Sonuçlar:
+- **Bant genişliği duvarı:** çözümleme bellek sınırlıdır ve CPU ile GPU aynı LPDDR4X'i paylaşır. Bu yüzden CPU+GPU
+  bölmesi çözümlemeyi hızlandıramaz; üst sınır ≈ bant genişliği / model baytı (4B Q4'te ~17 / 2,7 ≈ 6 tok/s [U]).
+  Bölmenin kazancı yalnız hesap sınırlı prompt işlemededir. Pi'de çözümleme için asıl kaldıraç daha küçük model ya da
+  daha az bit/ağırlık (ölçülmüş bozulmayla, bölüm 8) ve spekülatif çözümlemedir.
 - Arka uç arayüzü (bölüm 4) **aynı modelin katmanlarını birden çok arka uca bölmeyi** desteklemeli: Pi'de CPU ve GPU
   birlikte çalışır (ör. GPU prompt matmul'ü, CPU çözümleme). Bu bölme, tarayıcıdaki çok çalışanlı CPU bölmesiyle
   (bölüm 5.1) aynı kavramdır: senkron noktaları ve kısmi toplamlar. Model kodu yine arka ucu bilmez.
@@ -460,6 +469,12 @@ Tarayıcıda `SharedArrayBuffer` olmadığı için paralellik ağırlıkları b�
 - Sonuç: **katman başına 2 senkron**, token başına yaklaşık 64 + 1 (çıkış katmanı). Her senkronda 2560 float (10 KB)
   gider gelir; maliyet `postMessage` gecikmesidir (ölçülecek, bölüm 10).
 - Her çalışan kendi WASM örneğini ve belleğini taşır; WASM32'nin örnek başına 4 GB sınırı da böylece aşılır.
+- **Çalışan sayısı KV başı sayısını aşınca:** baş sınırına göre bölme en çok KV başı kadar çalışana yayılır (Qwen3.5-4B
+  tam dikkat katmanlarında 4, Gemma 4 E2B/E4B'de 1-2). Fazla çalışanlarda dikkat katmanının K/V izdüşümü ve önbelleği
+  **çoğaltılır** (her çalışan kendi kopyasını hesaplar, Q başları bölünür); FFN ve DeltaNet bölmesi değişmez. Çoğaltma
+  maliyeti küçük (K/V matrisleri Q'nun 1/4'ü) ama KV önbelleği belleği çalışan sayısıyla artar; ölçülerek seçilir.
+- **Prompt işlemede senkron token grubu başınadır:** 64 tokenlik bir grup için katman başına 2 senkron (64 × 2560 float),
+  token başına değil; böylece `postMessage` maliyeti prompt'ta önemsizleşir.
 - Yerelde aynı çekirdekler iş parçacıklarıyla çalışır, bölme aynı kalır (senkron, paylaşılan bellekte bir bariyer olur).
 - Tarayıcı "relaxed SIMD" destekliyorsa o derleme seçilir (`i32x4.relaxed_dot_i8x16_i7x16_add`), yoksa temel SIMD128.
 
@@ -488,12 +503,26 @@ WebGL2'de hesap gölgelendiricisi yok. Her işlem bir "çizim": her çıktı pik
 sonuç kayan noktalı bir dokuya yazılır (`EXT_color_buffer_float`).
 - **Ağırlıklar:** `RGBA32UI` dokular; bir doku elemanı (texel) = 16 bayt = bir 4 bitlik blok (32 ağırlık). Ölçekler ayrı
   bir `R32F` dokuda. GGUF blokları yükleme sırasında bu düzene **kayıpsız yeniden paketlenir**: bit düzeni değişir,
-  değerler değişmez.
-- **Matris-vektör:** çıktı satırı başına bir parça; x vektörü `RGBA32F` dokuda (4 float / texel).
-- **Matris-matris (prompt):** bir parça bir satırın 4 tokenini hesaplar (RGBA çıktı); her ağırlık bloğu 4 kez kullanılır.
-- **DeltaNet prompt işleme:** durumun her sütunu ayrı güncellenir (`S`'nin j. sütunu yalnız kendine bağlı). İlk sürüm
-  token token ilerler, token başına katman başına 2 çizim. Çizim sayısı darboğaz olursa parçalı delta kuralına geçilir.
-  En riskli kısım bu (bölüm 12).
+  değerler değişmez. Bu düzen yalnız ölçüm çekirdeğinin Q4_0 benzeri bloğuna uyar.
+- **K-quant düzenleri (gerçek modeller için zorunlu):** bir süper blok (256 değer) 16 baytlık texel'lere bölünür ve
+  ölçekler ayrı dokuda açılmış float olarak tutulur:
+  | Tür | Blok baytı | Nicem dokusu (`RGBA32UI`) | Ölçek dokusu |
+  |---|---|---|---|
+  | Q4_K | 144 | 8 texel (128 B `qs`) | `RG32F`: 8 alt blok için (d·sc, dmin·m) çiftleri |
+  | Q5_K | 176 | 8 texel `qs` + 2 texel `qh` | `RG32F`, Q4_K gibi |
+  | Q6_K | 210 | 8 texel `ql` + 4 texel `qh` | `R32F`: 16 alt blok için d·sc |
+  | Q8_0 | 34 | 2 texel (32 B) | `R32F` |
+  Ölçeklerin yüklemede açılması float32 çarpımını önceden yapar; değerler değişmez (aynı float32 işlemleri). Her düzen
+  için CPU çekirdeğine karşı öz test (bölüm 10.2 gibi).
+- **Matris-vektör:** çıktı satırı başına bir parça; x vektörü `RGBA32F` dokuda (4 float / texel). Sıcak döngüde bölme
+  ve mod yok: doku genişliği 2'nin kuvveti, adres kaydırma ve maskeyle hesaplanır.
+- **Matris-matris (prompt):** bir parça bir satırın 4 tokenini hesaplar (RGBA çıktı). Çoklu çizim hedefiyle
+  (`drawBuffers`, en az 4 hedef) bir parça 16 token hesaplar; her ağırlık bloğu bir kez açılıp 16 kez kullanılır.
+  Dokular `texStorage2D` ile değişmez ayrılır.
+- **DeltaNet prompt işleme: parçalı delta kuralı zorunlu.** Token token yol 6k promptta 24 katman × 2 çizim × 6000 ≈
+  288 bin çizim demektir; sürücü zaman aşımına (TDR) ve sayfanın donmasına yol açar. Bu yüzden ilk sürümden itibaren
+  64 tokenlik parçalar WY/UT biçimiyle matris çarpımlarına çevrilir (`RESEARCH.md` bölüm 6, madde 2); token token yol yalnız
+  çözümlemede (1 token) kullanılır. En riskli kısım bu (bölüm 12).
 - **Okuma geri:** yalnız son logit vektörü CPU'ya okunur.
 
 ### 5.3 Vulkan (yalnız yerel, koşullu)
@@ -521,7 +550,10 @@ bir kopyası gerekir.
 
 ## 7. Nicemleme biçimleri
 
-Motor GGUF'u olduğu gibi okur. Her tür için:
+Motor bugün GGUF'u olduğu gibi okur. GGUF bir kap dosyasıdır; kaliteyi nicemleme yöntemi ve uygulamanın doğruluğu
+belirler (bölüm 8). Model yükleme `config` katmanından (bölüm 4.1) geçtiği için başka bir kap (ör. safetensors ile
+FP8/AWQ ağırlıkları) ileride yeni bir okuyucu ve tür eklemekle gelir; grafik kodu değişmez. Hangi nicemlemenin
+dağıtılacağı ölçümle seçilir (BF16'ya karşı KL ıraksaması + panel puanı). Her tür için:
 - **CPU:** blok düzenini doğrudan okuyan bir `matvec`/`matmul` çifti. Tanımlar llama.cpp'nin `ggml-common.h` ve
   `ggml-quants.c` dosyalarıyla birebir aynı.
 - **WebGL2:** yükleme sırasında kayıpsız yeniden paketleme + aynı dokuyu okuyan gölgelendirici.
@@ -630,6 +662,17 @@ boyutlar. `sections=webgl2,webgpu` yalnız o bölümleri koşar (ortam her zaman
 
 GPU çekirdekleri ilk sürümdür (satır başına bir parça/iş parçacığı, döşeme yok); sayılar bir **alt sınırdır**.
 
+**Sahibi ölçmeden önce düzeltilecekler (P0, 2026-12-05 incelemesi).** Bunlar düzeltilmeden çıkan sayılarla karar
+verilmez; her biri önce testle (aynı sonuç), sonra ölçümle yapılır:
+1. `webgpu.js`: bir iş grubu bir satırın bloklarını paylaşır ve paylaşılan bellekte indirger (bitişik iş parçacıkları
+   bitişik bloklar okur); satır başına tek iş parçacığı birleşmemiş okuma yapıyor ve GB/s'yi birkaç kat düşük
+   gösterebilir.
+2. `cpu.js` senkron benzetimi: `addPartials` düz `for` döngüsü ve önceden ayrılmış tek tamponla; JS toplama maliyeti
+   `postMessage` maliyetinden ayrı raporlanır.
+3. `kernels/q4.cpp`: relaxed yolda `xsum` etkinleştirme bloğu başına bir kez (nicemlemede) hesaplanır; `MatmulQ4` her
+   ağırlık bloğunu bir kez açıp 4 tokende kullanır; `Dot16` akümülatörü zincirler.
+4. `webgl2.js`: sıcak döngüde bölme/mod yerine kaydırma ve maske (bölüm 5.2).
+
 `file://` sayfası yalıtımlı olmadığı için `performance.now()` kaba çözünürlüklü (gözlenen 0,1 ms adımlar). Bu yüzden tam
 modda her ölçüm en az 0,5 s süren gruplar halinde yapılır; hızlı moddaki sayılar yalnız sayfanın çalıştığını gösterir.
 
@@ -658,7 +701,7 @@ olduğunu doğrular; değilse başarısız olur). `shader-f16`'lı ve WebGPU'suz
 |---|---|---|
 | 0a. Ölçüm (tarayıcı) | `probe/` | Üç makinede sonuç: Windows + AMD (ev), Linux + NVIDIA X11 (şirket), bir dizüstü |
 | 0b. Ölçüm (yerel) | llama-server bayrakları (H1, H4) ve `llama-bench` (H2, H3) | `docs/SERVER_TUNING.md`'deki tablo dolu |
-| Karar | Sayılara göre: WebGL2 ve/veya CPU çalışanları; yerel motor gerekli mi | Tahmini 6k token prompt süresi ve çözümleme hızı panel için kabul edilebilir mi |
+| Karar | Sayılara göre: WebGL2 ve/veya CPU çalışanları; yerel motor gerekli mi (llama-server **ve** vLLM/SGLang'e karşı, bölüm 1.2) | Tahmini 6k token prompt süresi ve çözümleme hızı panel için kabul edilebilir mi; yerelde ölçülmüş bir boşluk var mı |
 | 1. Çekirdek | `gguf`, `tokenizer`, `chat`, `models/qwen35`, skaler referans arka uç | llama.cpp ile ilk 64 açgözlü token aynı (Qwen3.5 2B ve 4B) |
 | 2. Hızlı arka uç | Karar verilen arka uç(lar), K-quant çekirdekleri | Bölüm 8.1-8.3 |
 | 3. Panel | `assistant.js`'te arka uç seçimi, önek anlık görüntüleri | Bölüm 8.4 |
@@ -668,7 +711,9 @@ olduğunu doğrular; değilse başarısız olur). `shader-f16`'lı ve WebGPU'suz
 
 | Risk | Etki | Önlem |
 |---|---|---|
-| DeltaNet prompt işleme WebGL2'de çok çizim gerektirir | Prompt süresi | Token token başla, gerekirse parçalı delta kuralına geç; ölçümde çizim maliyeti ayrıca ölçülür |
+| DeltaNet prompt işleme WebGL2'de çok çizim gerektirir | Prompt süresi, TDR | Baştan parçalı delta kuralı (bölüm 5.2); ölçümde çizim maliyeti ayrıca ölçülür |
+| Doğruluk referansımız (llama.cpp) yeni mimaride hatalıdır | Hatayı kopyalarız | BF16 referansı + KL ıraksaması (bölüm 8) |
+| Kapsam büyüdü (tarayıcı, yerel panel, kodlama ajanı, Pi) | Hiçbiri bitmez | Öncelik tarayıcı motoru; yerel hedefler ancak ölçülmüş boşlukla (bölüm 1.2) |
 | WebGL bağlamı bellek baskısında kaybolabilir | Model yeniden yüklenir | `webglcontextlost` dinlenir, kullanıcıya söylenir, CPU'ya geçilir |
 | Windows'ta uzun çizim (> 2 s) sürücü zaman aşımına (TDR) yol açar | Bağlam kaybı | İşler küçük çizimlere bölünür |
 | CPU'da prompt işleme yavaş (tahmin: 4B'de dakikalar) | Kullanılabilirlik | Önek anlık görüntüleri; CPU'da küçük model önerisi |
