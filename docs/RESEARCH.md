@@ -165,8 +165,78 @@ Ucuz bir ajanın (Haiku) incelemesi; bazı sayfalar özetleyici üzerinden okund
 | openset-llm gerçek: llama.cpp üstüne üçlü (ternary) çekirdek yaması (AVX-512, AVX2/VNNI), MTP spekülatif başlık, KV sıkıştırma. Manşetteki 19,67 tok/s spekülatif; spekülatifsiz rakiplerle kıyaslanıyor. Adil oran: 10,01 / 4,58 = 2,2 kat (ik_llama.cpp), 3,2 kat (PrismML) | [D] | https://github.com/opensetlabs/openset-llm |
 | openset-llm modeli Bonsai 2 27B (Qwen3.8 tabanı), bizim Bonsai 2.5 (`qwen35`, FWHT, Q2_0) değil; rakiplerin iş parçacığı sayısı ve prompt uzunluğu yayımlanmamış; spekülatif çıktının açgözlüyle aynı olduğu gösterilmemiş | [D]/[U] | aynı depo |
 
-**Bizim için (2026-12-05):** Hemen alınabilecek ucuz tasarım kararları: (1) KV önbelleğini "katman" yerine "dikkat
-katmanı örneği" yuvasıyla adreslemek (varsayılan birebir; Inkling döngüsü için şart, çıktıyı değiştirmez); (2) yerelde
-ağırlıkları 2 MiB hizalı tek bölgede tutmak (büyük sayfalara kapı); (3) CPU matmul'de etkinleştirmeyi bir kez int8'e
-çevirip satırlar arasında paylaşmak (ARCHITECTURE bölüm 7'deki plan). Üçlü çekirdekler, MTP ve Inkling KV paylaşımı
-sonra; KV nicemleme çıktıyı değiştirdiği için T2 kuralıyla çelişir.
+*Mimari ve performans kararları (büyük sayfalar, `Q8_1`/DP4A, spekülatif çözümleme ve determinizm ayrımı) `ARCHITECTURE.md` bölüm 1.2, 5.3 ve 8'de tanımlıdır.*
+
+## 10. Resizable BAR (ReBAR) / AMD Smart Access Memory (SAM) (2026-12-05)
+
+BIOS'tan açılan ReBAR/SAM, CPU'nun PCIe üzerinden GPU VRAM'ine erişim penceresini klasik **256 MiB** sınırından
+**tüm VRAM'e** genişletir.
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| Tarayıcıda (WebGL2/WebGPU) doğrudan VRAM eşleme API'si yoktur; uygulama ReBAR'ı seçemez, yalnızca sürücünün doku yükleme yolundan dolaylı yararlanır | [D] | https://registry.khronos.org/webgl/specs/latest/2.0/ ve https://www.w3.org/TR/webgpu/ |
+| Yerel Vulkan'da ReBAR açıkken `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT \| HOST_VISIBLE_BIT \| HOST_COHERENT_BIT` yığını tüm VRAM'i kapsar; kapalıyken yalnız 256 MiB'tir | [D] | https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-vulkan/ggml-vulkan.cpp |
+| Model tamamen VRAM'e sığdığında (ör. Qwen3-1.7B → RX 6700 XT 12 GB) çözümleme ve prompt hızı GPU'nun kendi GDDR6 bant genişliğine (~384 GB/s) bağlıdır; ReBAR yalnız yükleme/aktarım (PCIe) yolunu hızlandırır | [D] | Yerel ölçüm (RX 6700 XT: 1,03 GiB yükleme 0,77 s, staging yok) |
+| VRAM'e sığmayan MoE/hibrit yüklerde uzman kopyalamada staging baypası ile hızlanma bildirilmiştir | [U] | llama.cpp Vulkan SAM/ReBAR PR tartışmaları |
+
+**Bizim için:**
+- Bugünkü **WebGL2** arka ucu ReBAR'ı doğrudan kullanamaz (tarayıcı API'si buna izin vermez).
+- **Yerel Vulkan Compute** arka ucunu yazarken ReBAR'dan doğrudan yararlanacağız: yığın boyutu ≥ VRAM ise `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` bellek seçilerek (1) ara staging tamponu olmadan anlık model yükleme, (2) tek token gömme/çıktı için sıfır kopyalı CPU↔VRAM erişimi, (3) önek KV + DeltaNet anlık görüntülerinin (bölüm 6) ve ileride Bonsai 27B / MoE gibi VRAM'i zorlayan modellerin hızlı aktarımı sağlanır. ReBAR kapalı sistemlerde ise (yığın ≤ 256 MiB) güvenli şekilde saf `DEVICE_LOCAL` + staging yoluna düşülür.
+
+## 11. Standart LLM çıkarım benchmark yöntemi (2026-12-05)
+
+| İlke | Standart (`llama-bench` / MLPerf) | Önceki hatamız |
+|---|---|---|
+| Temel testler | `pp512` (512 token prefill) ve `tg128` (128 token decode), bağlam derinliği `d=0` ve `d=1024+` [D] | Yalnız 5 token prompt + 64 token tek koşu |
+| Isınma ve tekrar | Ölçümsüz ısınma + `r = 5` tekrar → `ortalama ± std sapma` (t/s) [D] | Isınmasız tek koşu |
+| G/Ç izolasyonu | Zamanlama döngüsünde tokenizer / `stdout` / `fflush` yok [D] | Her tokende `fputs` + `fflush` zamanlamaya dahildi |
+| Gecikme dağılımı | TTFT, TPOT ve tokenlar arası gecikme (ITL) p50 / p95 / p99 [D] | Yalnız ortalama tok/s |
+| Rakip kıyaslaması | Aynı GGUF, aynı GPU, aynı `-fa 1` / `pp512` / `tg128` ile `llama-bench.exe` (`b12628` Vulkan) karşısında ölçüm | Rakipsiz tek başına ölçüm |
+
+Kaynaklar: `llama.cpp/tools/llama-bench` (https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench) [D].
+
+### 11.1 İlk başa baş ölçüm: `odana_vk` vs `llama-bench` (`b12628`, Windows Vulkan, RX 6700 XT)
+
+Aynı dosya (`Qwen3-1.7B-Q4_K_M.gguf`, 1,03 GiB, `E:\odana_tmp\qwen3.gguf`), aynı GPU (`AMD Radeon RX 6700 XT`, `rebar: 1`, `fp16: 1`, `warp size: 32`, `shared memory: 32768`, `int dot: 1`, `matrix cores: none`), `r = 5` tekrar:
+
+| Test | `odana_vk --bench` | `llama-bench` (`-fa 1`) | Fark | Ana darboğaz (`odana_vk`) |
+|---|---:|---:|---:|---|
+| `pp512 @ d0` | **391,33 ± 0,79 t/s** | **2767,18 ± 10,61 t/s** | **7,1× yavaş** | 1 token/WG matmul (ağırlık 64× tekrar okunuyor); döşemeli `mul_mm` GEMM yok |
+| `tg128 @ d0` | **168,42 ± 1,57 t/s** (ITL p50/p95/p99: 5,92/7,01/7,21 ms) | **234,35 ± 0,94 t/s** | **1,39× yavaş** | `wave32` GPU'da `local_size_x=64` + `barrier()`/LDS; `fp16` KV ve DP4A (`Q8_1` + `int dot`) yok |
+| `tg128 @ d1024` | **40,13 ± 0,02 t/s** | **217,06 ± 0,77 t/s** | **5,4× yavaş** | `attention.comp` yalnız 16 WG (1/kafa) açıyor, `j=0..1024+t` seri tarıyor; Flash-Decoding (split-KV) yok |
+| `pp512 @ d1024` | — | **753,08 ± 0,63 t/s** | — | — |
+| Model yükleme | **0,96 s** (ReBAR sıfır-staging) | — | — | — |
+
+### 11.2 Optimizasyon turu sonrası başa baş ölçüm (RX 6700 XT — Qwen3-1.7B Q4_K_M, `r = 5`)
+
+Aynı dosya (`E:\odana_tmp\qwen3.gguf`), aynı GPU (`RX 6700 XT`, ReBAR/SAM aktif). Varsayılan **`exact`** modu (tam FP32 KV + FP32 aktivasyon/GEMM, T2 determinizmi) ile isteğe bağlı **`--fast`** modu (paketli FP16 KV + DP4A `Q8_1` + 2× FP16 döşemeli GEMM):
+
+| Test | `odana_vk` (`exact`, FP32) | `odana_vk` (`--fast`, FP16/DP4A) | `llama-bench` (`b12628`, `-fa 1`) | `--fast / llama-bench` |
+|---|---:|---:|---:|---:|
+| **`pp512 @ d0`** | 2041,79 ± 3,73 t/s | **2613,31 ± 7,45 t/s** | 2767,18 ± 10,61 t/s | **%94,4** |
+| **`tg128 @ d0`** | 206,00 ± 0,72 t/s *(p50: 4,86 ms)* | **229,86 ± 0,30 t/s** *(p50: 4,36 ms)* | 234,35 ± 0,94 t/s | **%98,1** |
+| **`pp512 @ d1024`** | 1440,60 ± 0,63 t/s *(1,91×)* | **1740,22 ± 0,91 t/s** *(2,31×)* | 753,08 ± 0,63 t/s | **%231,1** |
+| **`tg128 @ d1024`** | 178,62 ± 0,34 t/s | **197,96 ± 0,49 t/s** | 217,06 ± 0,77 t/s | **%91,2** |
+| **Model yükleme** | 0,77 s | 0,76 s | — | — |
+
+### 11.3 Bağımsız doğrulama ve düzeltme: llama.cpp'nin en iyi ayarı `-fa 0` (2026-12-05)
+
+Claude, mevcut kaynaktan ayrı bir klasöre yeniden derlenen `odana_vk.exe` ile aynı dosyayı ve aynı GPU'yu yeniden
+ölçtü; `llama-bench` bu kez **`-fa 1` ve `-fa 0`** ile koşuldu (`-p 512 -n 128 -d 0,1024 -r 5 -ngl 99`). `pytest`:
+167 test geçti (Vulkan 5/5).
+
+| Test | `odana_vk` `exact` | `odana_vk` `--fast` | `llama-bench` `-fa 1` | `llama-bench` `-fa 0` | En iyiye göre `exact` / `--fast` |
+|---|---:|---:|---:|---:|---:|
+| `pp512 @ d0` | 2037,78 ± 4,15 | 2602,28 ± 8,22 | 2776,52 ± 9,08 | **3509,03 ± 28,37** | %58 / %74 |
+| `tg128 @ d0` | 205,61 ± 0,71 | 226,43 ± 4,85 | **235,82 ± 0,37** | 230,18 ± 1,42 | %87 / %96 |
+| `pp512 @ d1024` | 1436,52 ± 3,95 | 1734,78 ± 2,75 | 750,57 ± 1,05 | **2715,13 ± 887,84** | %53 / %64 |
+| `tg128 @ d1024` | 178,90 ± 0,91 | 197,84 ± 2,26 | **217,84 ± 0,69** | 180,30 ± 2,30 | %82 / %91 |
+
+[D] (bizim ölçümümüz, `b12628` = `8a97fa98a`, RX 6700 XT, `E:\odana_tmp\qwen3.gguf`)
+
+- `odana_vk` sayıları 11.2 ile %1-2 içinde tekrarlandı.
+- **11.2'deki "`pp512 @ d1024`'te 2,31× hızlı" sonucu geçersiz:** yalnız `-fa 1` ile kıyaslanmıştı. RDNA2'de (matris
+  çekirdeği yok) llama.cpp'nin Flash Attention'ı prompt işlemeyi yavaşlatıyor; `-fa 0` prompt'ta en hızlı ayarı.
+  `pp512 @ d1024 -fa 0` sapması çok yüksek (± 888), kesin değer için tekrar ölçülmeli; yön açık.
+- **Doğru tablo:** decode'da yakınız (`--fast` %91-96), prompt işlemede gerideyiz (`--fast` %64-74, `exact` %53-58).
+- Kural: rakip her test için **en iyi ayarıyla** ölçülür (en az `-fa 0` ve `-fa 1`; ileride `-ub` ve `-b` taraması).

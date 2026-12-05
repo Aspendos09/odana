@@ -47,10 +47,11 @@ Tarayıcı motoru aynı GGUF dosyasını iki yeni arka uçla çalıştıracak:
 wllama'nın WebGPU-f16 yolu çalıştığı yerde en hızlı yol olarak kalır; motor onun yerine değil, **yanına** gelir. Panel
 önce WebGPU-f16'yı, sonra WebGL2'yi, en son CPU çalışanlarını dener.
 
-### 1.2 Yerel motorda hedef: ölçülmüş kazanç
+### 1.2 Yerel motorda hedef: bleeding-edge, ölçülmüş kazanç
 
-llama.cpp genel amaçlı ve çok iyi optimize edilmiş bir motor. Onu her yerde geçmek hedef değil. Bizim iş yükümüze özgü
-şu noktalarda kazanç **olabilir**. Her biri önce ölçülecek bir hipotez:
+Hedef yalnız `llama-server`'a yetişmek değil; her hedef donanımda kuramsal bant genişliği ve hesaplama sınırına
+yaklaşarak mevcut motorları **ölçülebilir şekilde geçmektir**. Her agresif optimizasyon hipotezi ölçülerek ve doğruluk
+kapısından geçirilerek devreye alınır:
 
 | # | Hipotez | Nasıl ölçülür |
 |---|---|---|
@@ -584,8 +585,38 @@ Sonuç: **136 → 36,6 ms/token (~27 tok/s)**, 5 tokenlik prompt 195 → 47 ms; 
   kullanıcının ilk tokenına düşmez.
 
 Sonuç: **36,6 → 15 ms/token (~67 tok/s)**, ilk token 14,8 ms, 5 tokenlik prompt 25 ms; çıktı aynı. İlk sürümden
-(310 ms) 20 kat. Kuramsal sınır (~2,5-3 ms) hâlâ uzakta; sıradaki adaylar yeniden ablasyonla seçilir (parça başına
-birden çok çıktı satırı, geçiş sayısı, lm_head).
+(310 ms) 20 kat.
+
+**Üçüncü tur (2026-12-05): doğal `RGBA32F` + `QkvNormRope` birleştirme.** Ablasyon, 15 ms'de 621 draw/adım ve 3,3 ms
+JS/GL yükü ile darboğazın geçiş sayısında (~24 µs/draw) olduğunu gösterdi. Dört kalıcı kazanç:
+- **Doğal `RGBA32F` aktivasyonlar ve grup-şerit ağırlık düzeni (`interleave4`):** `r = 4g + l` satırının `j.` texel'i
+  `(4j + l)·(satır/4) + g` konumunda; komşu parçalar hem split-K (`splits > 1`) hem doğrudan `RGBA32F` (`splits = 1`)
+  yolunda %100 stride-1 birleşik okuma yapar. `NO_NORM` girdileri (`o_proj`, `ffn_down`) doğrudan okunur (-56 `pack`
+  geçişi); `norm_parts`, `norm_rope`, `scores`, `attend` ve `argmax` 4'lü vektörle çalışır.
+- **`Q6_K` ve `Q4_K` çekirdek temizliği:** `DotQ6_K`'da 4 kat gereksiz `ql`/`qh`/`s` doku okuması kaldırıldı;
+  `DotQ4_K`'da alt-blok ölçek/min çarpımı döngü dışına alındı; `gateUp` Q4_K+Q4_K tek döngüde `X4` okumasını paylaşır.
+- **GL durum önbelleği + sıkı viewport:** VAO ve sampler birimleri tek seferde bağlanır, değişmeyen program/FBO/doku
+  çağrıları atlanır, tek satırlık yazımlarda viewport genişliği `count`'a daraltılır (JS/GL yükü 3,3 → 2,4 ms).
+- **Birleştirilmiş `Backend::QkvNormRope`:** Q, K, V tek split-K geçişinde hesaplanır (`q_rows4/k_rows4/v_rows4` 64'ün
+  katı → sıfır dal sapması), Q ve K'nın `reduce + NormRope` işlemi tek geçişte birleşir, V doğrudan önbelleğe indirgenir
+  (katman başına 8 → 4 draw; toplam **621 → 453 draw/adım**).
+
+Sonuç: **15,45 → 13,20 ms/token (~75,8 tok/s)**, ilk token 13,6 ms, çıktı CPU ile birebir aynı.
+
+**Ölçülüp reddedilen adaylar (RX 6700 XT, ANGLE D3D12):**
+- *Tek geçişli `vec4` RMSNorm:* 57 `norm_parts` geçişini kaldırsa da 512 parça × 512 `vec4` okuma yüzünden 4,0 ms'ye
+  çıktı (+1,1 ms yavaş; 2 aşamalı `vec4` `norm_parts` korundu).
+- *Stride-4 `Dot4` Q6_K:* VGPR yazmaç taşması + önbellek çizgisi israfı (`lm_head_q6k` 1,3 → 2,9 ms; grup-şerit
+  `interleave4` ile düzeltildi).
+- *`EXT_float_blend` + `drawArraysInstanced` split-K:* 140 `linear_reduce` geçişini kaldırdı (425 draw), ama üst üste
+  binen 8-16 örneğin ROP renk birleştiricisinde sıralanması yüzünden 15,65 ms'ye çıktı (+1,75 ms yavaş).
+- *Tek geçişli Flash-Attention (online softmax):* 28 `scores` geçişini kaldırdı (425 draw), ama `head_dim/4 = 32`
+  parçanın `Q·K` nokta çarpımını tekrarlaması yüzünden 15,00 ms'ye çıktı (+1,80 ms yavaş).
+
+Kuramsal bant genişliği sınırı (~2,5-3 ms) hâlâ ~4-5 kat aşağıda; WebGL2'de 453 draw × ~20 µs ≈ 9 ms ANGLE/D3D12
+komut tabanına yaklaşıldı. Bundan sonraki en büyük sıçramalar: (1) WebGL2'de kalan geçişleri daha da birleştirme
+(`gateUp` + `norm` / MRT), (2) yerel motorda sıfır ANGLE yüküyle **Vulkan Compute** + sabit komut tamponları (bölüm 5.3)
+ve (3) Qwen3.5 + parçalı Gated DeltaNet.
 
 **Mimari modele özgü mü? (sahibinin sorusu, 2026-12-05)** Hayır, ama iki zayıf nokta var:
 - Modele özgü olan yalnız `core/models/qwen3` (bölüm 4: her mimari kendi grafik dosyası). `gguf`, `quants`, `backend`,
@@ -668,11 +699,55 @@ sonuç kayan noktalı bir dokuya yazılır (`EXT_color_buffer_float`).
   çözümlemede (1 token) kullanılır. En riskli kısım bu (bölüm 12).
 - **Okuma geri:** yalnız son logit vektörü CPU'ya okunur.
 
-### 5.3 Vulkan (yalnız yerel, koşullu)
+### 5.3 Vulkan (yerel GPU)
 
-Yalnızca H2 ya da H3 ölçümle doğrulanırsa yazılır. O zamana kadar yerelde GPU işi llama-server'da kalır. Yazılırsa
-WebGL2'deki çekirdek düzeni (blok başına bir texel, 4 tokenli matmul) hesap gölgelendiricisine taşınır, üstüne paylaşılan
-bellekle döşeme (tiling) eklenir.
+Yerel GPU'da (RX 6700 XT, RTX 4060, Pi 5 v3dv) kuramsal bant genişliği sınırına inmek için doğrudan **Vulkan 1.1+
+Compute** arka ucu (`native/vulkan/`) kullanılır. Tek C++20 ikilisi hem Linux (`libvulkan.so.1`) hem çapraz derlenmiş
+Windows (`vulkan-1.dll`) üzerinde çalışır; dinamik yükleme (`dlopen`/`LoadLibraryA`) sayesinde derleme veya çalışma
+zamanında hiçbir satıcı SDK'sı (CUDA/ROCm/oneAPI) gerekmez.
+
+```mermaid
+flowchart LR
+    G["core/models/qwen3"] --> B{{"Backend (backend.h)"}}
+    B --> VK["native/vulkan: VkBackend<br/>tek komut tamponu (1 submit/token)"]
+    VK --> MEM["ReBAR/SAM bellek seçici<br/>DEVICE_LOCAL|HOST_VISIBLE (>256 MiB)<br/>yoksa DEVICE_LOCAL + staging"]
+    VK --> SPV["GLSL 4.50 → SPIR-V (glslang)<br/>subgroup Q4_K/Q6_K, fused QKV/GateUp,<br/>1-pass Flash-Attention, GPU Argmax"]
+```
+
+- **ReBAR / SAM bellek yönetimi (`RESEARCH.md` bölüm 10):** `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` yığını
+  > 256 MiB ise ağırlıklar ve küçük okuma/yazma tamponları ara staging tamponu olmadan doğrudan VRAM'e `memcpy` ile
+  yüklenir. Kapalı sistemlerde (≤ 256 MiB veya Lavapipe) saf `DEVICE_LOCAL` + yeniden kullanılabilir staging tamponu
+  kullanılır (Windows WDDM `ErrorOutOfDeviceMemory` tuzağından kaçınır).
+- **Tek gönderimli komut tamponu:** Her `Backend` işlemi komutları açık bir `VkCommandBuffer`'a kaydeder; yalnız
+  `Argmax` ve `Read` kuyruğu gönderip bekler (**token başına 1 `vkQueueSubmit`**).
+- **İki ayrı hassasiyet modu (`exact` vs `--fast`):**
+  - **`exact` (varsayılan, T2 determinizmi):** Tüm aktivasyonlar, KV önbelleği (`attention.comp`, `attention_split.comp`,
+    `norm_rope.comp`), decode matvec (`4-wave32/WG` bariyersiz `linear_q4k`/`linear_q6k`/`gate_up_q4k`/`qkv_q4k`) ve
+    döşemeli prefill GEMM (`mul_mm_q4k`/`mul_mm_q6k`, `BM=64, BN=64, BK=32`) tam **FP32** hassasiyetinde çalışır.
+    CPU başvuru uygulamasıyla `1e-3` toleransı içinde birebir aynı açgözlü tokenleri üretir.
+  - **`--fast` (`ODANA_VK_FAST=1`, yerel kodlama ajanı profili):** Paketli FP16 KV önbelleği (`qk_norm_rope_kv16.comp`,
+    `attention_f16.comp`, `attention_split_f16.comp`), donanım DP4A (`VK_KHR_shader_integer_dot_product` + `Q8_1`
+    aktivasyon + birleşik `rms_norm_q8_1.comp`) ve 2× hızlı FP16 döşemeli GEMM (`VK_KHR_shader_float16_int8`:
+    `mul_mm_q4k_f16.comp`, `mul_mm_q6k_f16.comp`) etkinleşir. Yaklaşık hesaptır; varsayılan yapılmadan önce bölüm 8'deki
+    BF16 referansına göre KL ıraksaması ölçütüyle doğrulanır.
+- **Arka uca özgü yığın boyutu (`engine.h`):** `kMaxBatchCpu = 64` (CPU ve WebGL2 bellek bütçesi değişmez);
+  `kMaxBatchVulkan = 512` (Vulkan döşemeli GEMM tek geçişte 512 prompt tokeni işler; ~26 MB ek VRAM).
+- **Tanımlayıcı kümesi önbelleği ve paralel `argmax`:** Sabit boyutlu (`4096` girişli, yığın ayırmasız) açık adreslemeli
+  önbellek tokenler arası `vkAllocateDescriptorSets`/`vkUpdateDescriptorSets` çağrılarını sıfırlar; `argmax.comp`
+  en çok 256 çalışma grubuyla paralel tarar (`141 → 5,3 µs`).
+- **Doğrulama ve ölçülen hız (2026-12-05):** `tests/test_vulkan_inference.py` Linux'ta **Lavapipe** (`ODANA_VK_DEVICE=cpu`)
+  üzerinde GPU'suz koşar (5/5 yeşil): varsayılan `exact` modda adım adım çözümleme, döşeme katı olmayan 67 tokenlik
+  prompt, 320+ konumlu 27-parçalı Flash-Decoding ve `kMaxBatchVulkan` (512) sınırını aşan 520 tokenlik çok parçalı
+  prompt `GPU_TOLERANCE = 1e-3` ile CPU'ya eşleşir; `--fast` modu ayrıca sınanır. Gerçek **RX 6700 XT** üzerinde
+  `llama-bench.exe` (`b12628`, `-fa 1`) ile başa baş ölçüm (`Qwen3-1.7B-Q4_K_M.gguf`, `r = 5`, `RESEARCH.md` 11.2):
+  - `exact` (FP32): yükleme **0,77 s**, `pp512 @ d0` **2041,8 t/s**, `tg128 @ d0` **206,0 t/s** (p50: 4,86 ms),
+    `pp512 @ d1024` **1440,6 t/s**, `tg128 @ d1024` **178,6 t/s**.
+  - `--fast` (FP16/DP4A): yükleme **0,76 s**, `pp512 @ d0` **2613,3 t/s** (`llama-bench` 2767,2), `tg128 @ d0`
+    **229,9 t/s** (p50: 4,36 ms; `llama-bench` 234,4), `pp512 @ d1024` **1740,2 t/s** (`llama-bench -fa 1` 753,1),
+    `tg128 @ d1024` **198,0 t/s** (`llama-bench` 217,1).
+  - **Düzeltme (`RESEARCH.md` 11.3):** llama.cpp bu GPU'da prompt işlemede `-fa 0` ile çok daha hızlı (`pp512 @ d0`
+    3509, `pp512 @ d1024` 2715 ± 888 t/s). En iyi ayarına göre prompt işlemede `--fast` %64-74, `exact` %53-58;
+    decode'da `--fast` %91-96. "2,31× hızlı" sonucu geçersiz.
 
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
@@ -722,6 +797,13 @@ mimarilerde llama.cpp'nin kendisi hatalı olabilir; o zaman onun hatasını kopy
    raporlanır.
 4. **Panel kapısı:** `scratch/panel_bench.py` kısa seti (`N1,N3,N8,N11`) motorla koşulur; puan wllama ve llama-server
    ile aynı aralıkta olmalı.
+
+### 8.0 Hassasiyet ve determinizm kuralı (2026-12-05 kararı)
+- **Test / CI kapısı (değişmez):** `exact` (tam FP32) yolu CPU referansına karşı `1e-3` toleransı ve birebir açgözlü
+  token şartıyla sınanır; amacı indeks, sınır ve döşeme hatalarını yakalamaktır. Test gevşetilmez.
+- **Üretim varsayılanı:** `fast` yolu (FP16 KV + DP4A `Q8_1` + FP16 GEMM — aynı GPU'da koşular arası bit-bit
+  tekrarlanabilir) gerçek modelde `exact`/BF16 referansına karşı **KL ıraksaması (`< 0,01`)** ve `panel_bench.py`
+  puanından geçtikten sonra varsayılan olur; `exact` ise hata ayıklama ve doğrulama bayrağı (`--exact`) olarak kalır.
 
 Testler GPU'suz da koşabilmeli. CPU arka ucu her ortamda referans olarak kullanılır. WebGL2 testleri doğruluk için
 Chromium'un yazılım WebGL'iyle (SwiftShader) küçük boyutlarda koşar; hız ölçümü yalnız gerçek makinede yapılır.
@@ -896,24 +978,27 @@ Genişletme:
 
 ## 14. Derleme
 
-Araç: Zig 0.17.1 (`~/.local/opt/zig-x86_64-linux-0.17.1/zig`, resmi arşiv, SHA256 doğrulandı, sistem kurulumu yok).
-`ZIG` ortam değişkeni başka bir yol gösterebilir. Son kullanıcı bilgisayarında hiçbir şey derlenmez ya da kurulmaz:
-WASM baytları sayfaya gömülü gelir.
+Ana derleme sistemi **Zig 0.17.1 `build.zig`**'dir (`~/.local/opt/zig-x86_64-linux-0.17.1/zig`, artımlı, önbellekli ve
+paralel; Vulkan SPIR-V gölgelendiricileri için `glslangValidator --vn` 16.7.0). `ZIG` ve `GLSLANG` ortam değişkenleri
+yolları geçersiz kılabilir. Son kullanıcı bilgisayarında hiçbir şey derlenmez ya da kurulmaz: WASM baytları sayfaya
+gömülü gelir.
 
-```bash
-.venv/bin/python tools/build.py kernels   # dist/q4_simd.wasm, dist/q4_relaxed.wasm
-.venv/bin/python tools/build.py probe     # yukarıdakiler + dist/probe.html (tek dosya, bölüm 10.1)
-```
-
-`kernels` hedefinin çalıştırdığı komutlar (ölçüm çekirdeği, iki sürüm; `build.py` ayrıca `-Werror` ekler):
 ```bash
 ZIG=~/.local/opt/zig-x86_64-linux-0.17.1/zig
-$ZIG c++ -target wasm32-freestanding -O3 -msimd128 -fno-exceptions -fno-rtti -nostdlib \
-  -Wl,--no-entry -Wl,--max-memory=4294901760 -Wall -Wextra -o dist/q4_simd.wasm kernels/q4.cpp
-$ZIG c++ -target wasm32-freestanding -O3 -msimd128 -mrelaxed-simd -DODANA_RELAXED_SIMD -fno-exceptions -fno-rtti -nostdlib \
-  -Wl,--no-entry -Wl,--max-memory=4294901760 -Wall -Wextra -o dist/q4_relaxed.wasm kernels/q4.cpp
+$ZIG build --prefix dist                    # kernels + core + native + web (artımlı)
+$ZIG build vulkan --prefix dist ...         # libodana_vk.so + odana_vk (Linux)
+$ZIG build vulkan-win --prefix dist ...     # odana_vk.exe (Windows çapraz derleme)
 ```
-(`--max-memory` 4 GiB'dan bir sayfa eksik: tam 4294967296 bağlayıcıda taşma hatası veriyor.)
+
+`tools/build.py` yalnızca `zig build`'i saran ince bir arayüzdür (pytest fikstürleri + tek dosyalık `probe.html` /
+`engine_demo.html` gömme):
+```bash
+.venv/bin/python tools/build.py {kernels,core,native,vulkan,vulkan-win,web,probe}
+```
+
+WASM bayrakları (`build.zig`): `-target wasm32-freestanding -O3 -msimd128 -fno-exceptions -fno-rtti -Wall -Wextra
+-Werror`, `max_memory = 4294901760` (4 GiB'dan bir sayfa eksik: tam 4294967296 bağlayıcıda taşma verir). Yerel ve
+Vulkan hedeflerinde `-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Werror`.
 
 ## 15. Ev sahibi uygulamalara gömme
 
