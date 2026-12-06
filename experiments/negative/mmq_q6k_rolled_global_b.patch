@@ -1,0 +1,69 @@
+diff --git a/native/vulkan/shaders/mul_mmq_q6k.comp b/native/vulkan/shaders/mul_mmq_q6k.comp
+index e1b91ea..a10ceab 100644
+--- a/native/vulkan/shaders/mul_mmq_q6k.comp
++++ b/native/vulkan/shaders/mul_mmq_q6k.comp
+@@ -19,7 +19,7 @@
+ layout(local_size_x = 128) in;
+ 
+ layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+-layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
++layout(set = 0, binding = 1) readonly restrict buffer BufXq { uint Xq[]; };
+ layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+ 
+ layout(push_constant) uniform PC {
+@@ -101,7 +101,6 @@ uint MinusThirtyTwo(uint v) {
+ shared uvec4 shAlo[kBkStep][kBM];  // signed quants 0..15 of each block
+ shared uvec4 shAhi[kBkStep][kBM];  // signed quants 16..31
+ shared vec2 shAsc[kBkStep][kBM];   // (d*sc0, d*sc1) per block
+-shared uint shB[kBN * kBWords];    // 4 Q8_1 blocks per token, as stored
+ 
+ // Loads this thread's weight row (row r_loc = thread id) for the 4 blocks
+ // starting at k-block kb0 (a multiple of 4: one 128-value half of a
+@@ -143,19 +142,6 @@ void LoadA(uint r_base, uint kb0) {
+   }
+ }
+ 
+-// Copies the Q8_1 blocks kb0..kb0+3 of the workgroup's kBN tokens into LDS;
+-// tokens past n get zeros (d = 0 makes them contribute nothing).
+-void LoadB(uint t_base, uint kb0) {
+-  uint nb = pc.cols >> 5u;
+-  [[unroll]] for (uint j = 0u; j < (kBN * kBWords) / kThreads; ++j) {
+-    uint slot = j * kThreads + gl_LocalInvocationID.x;
+-    uint t_loc = slot / kBWords;
+-    uint w = slot - t_loc * kBWords;
+-    uint t_glob = t_base + t_loc;
+-    shB[slot] = (t_glob < pc.n) ? Xq[(t_glob * nb + kb0) * kQ8Words + w] : 0u;
+-  }
+-}
+-
+ void main() {
+   uint tid = gl_LocalInvocationID.x;
+   uint r_base = gl_WorkGroupID.y * kBM;  // token tiles vary fastest: neighbours share weights
+@@ -171,10 +157,10 @@ void main() {
+   uint nb = pc.cols >> 5u;
+   for (uint kb0 = 0u; kb0 < nb; kb0 += kBkStep) {
+     LoadA(r_base, kb0);
+-    LoadB(t_base, kb0);
+     barrier();
+ 
+-    [[dont_unroll]] for (uint i = 0u; i < kBkStep; ++i) {
++    uint steps = min(kBkStep, nb - kb0);  // not a constant: no unroll
++    [[dont_unroll]] for (uint i = 0u; i < steps; ++i) {
+       int a[kTM][8];
+       vec2 sc[kTM];
+       [[unroll]] for (uint m = 0u; m < kTM; ++m) {
+@@ -191,10 +177,11 @@ void main() {
+         a[m][7] = int(hi.w);
+       }
+       [[unroll]] for (uint c = 0u; c < kTN; ++c) {
+-        uint b = (tok0 + c) * kBWords + i * kQ8Words;
+-        float dx = unpackHalf2x16(shB[b]).x;
++        uint t = min(t_base + tok0 + c, pc.n - 1u);  // past n: not written
++        uint b = (t * nb + kb0 + i) * kQ8Words;
++        float dx = unpackHalf2x16(Xq[b]).x;
+         int bq[8];
+-        [[unroll]] for (uint g = 0u; g < 8u; ++g) bq[g] = int(shB[b + 1u + g]);
++        [[unroll]] for (uint g = 0u; g < 8u; ++g) bq[g] = int(Xq[b + 1u + g]);
+         [[unroll]] for (uint m = 0u; m < kTM; ++m) {
+           int q0 = 0;
+           int q1 = 0;

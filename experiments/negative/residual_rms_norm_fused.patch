@@ -1,0 +1,651 @@
+diff --git a/build.zig b/build.zig
+index 6f998a3..15ead3f 100644
+--- a/build.zig
++++ b/build.zig
+@@ -108,6 +108,8 @@ const ShaderSpec = struct {
+     file: []const u8,
+     header: []const u8,
+     symbol: []const u8,
++    /// Optional glslang -D option (one source built as two kernels).
++    define: ?[]const u8 = null,
+ };
+ 
+ const vk_shaders: []const ShaderSpec = &.{
+@@ -117,7 +119,9 @@ const vk_shaders: []const ShaderSpec = &.{
+     .{ .file = "native/vulkan/shaders/linear_q4k.comp", .header = "spv_linear_q4k.h", .symbol = "kSpvLinearQ4k" },
+     .{ .file = "native/vulkan/shaders/linear_q6k.comp", .header = "spv_linear_q6k.h", .symbol = "kSpvLinearQ6k" },
+     .{ .file = "native/vulkan/shaders/linear_q4k_dp4a.comp", .header = "spv_linear_q4k_dp4a.h", .symbol = "kSpvLinearQ4kDp4a" },
++    .{ .file = "native/vulkan/shaders/linear_q4k_dp4a.comp", .header = "spv_linear_q4k_norm_dp4a.h", .symbol = "kSpvLinearQ4kNormDp4a", .define = "-DNORM_EPILOGUE" },
+     .{ .file = "native/vulkan/shaders/linear_q6k_dp4a.comp", .header = "spv_linear_q6k_dp4a.h", .symbol = "kSpvLinearQ6kDp4a" },
++    .{ .file = "native/vulkan/shaders/linear_q6k_dp4a.comp", .header = "spv_linear_q6k_norm_dp4a.h", .symbol = "kSpvLinearQ6kNormDp4a", .define = "-DNORM_EPILOGUE" },
+     .{ .file = "native/vulkan/shaders/mul_mm_q4k.comp", .header = "spv_mul_mm_q4k.h", .symbol = "kSpvMulMmQ4k" },
+     .{ .file = "native/vulkan/shaders/mul_mm_q4k_f16.comp", .header = "spv_mul_mm_q4k_f16.h", .symbol = "kSpvMulMmQ4kF16" },
+     .{ .file = "native/vulkan/shaders/mul_mmq_q4k.comp", .header = "spv_mul_mmq_q4k.h", .symbol = "kSpvMulMmqQ4k" },
+@@ -148,6 +152,7 @@ const vk_shaders: []const ShaderSpec = &.{
+     .{ .file = "native/vulkan/shaders/linear_q5k.comp", .header = "spv_linear_q5k.h", .symbol = "kSpvLinearQ5k" },
+     .{ .file = "native/vulkan/shaders/mul_mm_q5k.comp", .header = "spv_mul_mm_q5k.h", .symbol = "kSpvMulMmQ5k" },
+     .{ .file = "native/vulkan/shaders/linear_q5k_dp4a.comp", .header = "spv_linear_q5k_dp4a.h", .symbol = "kSpvLinearQ5kDp4a" },
++    .{ .file = "native/vulkan/shaders/linear_q5k_dp4a.comp", .header = "spv_linear_q5k_norm_dp4a.h", .symbol = "kSpvLinearQ5kNormDp4a", .define = "-DNORM_EPILOGUE" },
+     .{ .file = "native/vulkan/shaders/mul_mmq_q5k.comp", .header = "spv_mul_mmq_q5k.h", .symbol = "kSpvMulMmqQ5k" },
+     .{ .file = "native/vulkan/shaders/linear_q8_0.comp", .header = "spv_linear_q8_0.h", .symbol = "kSpvLinearQ8_0" },
+     .{ .file = "native/vulkan/shaders/head_norm_rope.comp", .header = "spv_head_norm_rope.h", .symbol = "kSpvHeadNormRope" },
+@@ -206,8 +211,9 @@ fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteF
+             "vulkan1.1",
+             "--vn",
+             s.symbol,
+-            "-o",
+         });
++        if (s.define) |d| run.addArg(d);
++        run.addArg("-o");
+         const out_h = run.addOutputFileArg(s.header);
+         run.addFileArg(b.path(s.file));
+         _ = wf.addCopyFile(out_h, s.header);
+diff --git a/core/backend/backend.h b/core/backend/backend.h
+index 1909ebe..e2f0da3 100644
+--- a/core/backend/backend.h
++++ b/core/backend/backend.h
+@@ -131,6 +131,14 @@ class Backend {
+       Linear(weights[i], x, n, norm, Output::kOverwrite, outputs[i]);
+     }
+   }
++  /// y rows += W x rows (Linear with Output::kAdd and no input norm). `next`
++  /// is the norm y will be read through next (a hint: a backend may compute
++  /// that norm while it still holds y and skip a pass and a barrier).
++  virtual void LinearResidual(const Weight& w, Rows x, int64_t n, Rows y,
++                              Norm next) {
++    (void)next;
++    Linear(w, x, n, Norm::None(), Output::kAdd, y);
++  }
+   /// For r < n: out row r = silu(Wg h) * (Wu h), h = norm(x row r).
+   virtual void GateUp(const Weight& gate, const Weight& up, Tensor x, int64_t n,
+                       Norm norm, Tensor out) = 0;
+diff --git a/core/models/qwen35.cpp b/core/models/qwen35.cpp
+index 79df3b1..f672330 100644
+--- a/core/models/qwen35.cpp
++++ b/core/models/qwen35.cpp
+@@ -319,7 +319,7 @@ void Qwen35::GatedAttention(const Layer& l, int64_t n, int32_t first_position) {
+                                       float(1.0 / Sqrt(double(d)))};
+   b.Attention(q_, n, l.keys, l.values, shape, first_position, attention_);
+   b.SigmoidGate(attention_, n, {q_gate_, d, 2 * d}, d);
+-  b.Linear(l.out, {attention_}, n, Norm::None(), Output::kAdd, {x_});
++  b.LinearResidual(l.out, {attention_}, n, {x_}, NormOf(l.ffn_norm));
+ }
+ 
+ void Qwen35::DeltaNet(const Layer& l, int64_t n) {
+@@ -335,25 +335,30 @@ void Qwen35::DeltaNet(const Layer& l, int64_t n) {
+   b.GatedDeltaNet(mixed_, alpha_, beta_, n, l.dt_bias, l.decay, shape, l.state,
+                   delta_out_);
+   b.GatedRmsNorm(delta_out_, n, NormOf(l.ssm_norm), config_.state, z_);
+-  b.Linear(l.ssm_out, {delta_out_}, n, Norm::None(), Output::kAdd, {x_});
++  b.LinearResidual(l.ssm_out, {delta_out_}, n, {x_}, NormOf(l.ffn_norm));
+ }
+ 
+-void Qwen35::FeedForward(const Layer& l, int64_t n) {
++void Qwen35::FeedForward(const Layer& l, int64_t n, Norm next) {
+   backend::Backend& b = *backend_;
+   b.GateUp(l.gate, l.up, x_, n, NormOf(l.ffn_norm), ffn_hidden_);
+-  b.Linear(l.down, {ffn_hidden_}, n, Norm::None(), Output::kAdd, {x_});
++  b.LinearResidual(l.down, {ffn_hidden_}, n, {x_}, next);
+ }
+ 
+ void Qwen35::Chunk(Span<const int32_t> tokens, int32_t first_position) {
+   const int64_t n = int64_t(tokens.size);
+   backend_->Embed(embed_, tokens, x_);
+-  for (const Layer& l : layers_) {
++  for (uint64_t i = 0; i < layers_.size; ++i) {
++    const Layer& l = layers_[i];
+     if (l.full_attention) {
+       GatedAttention(l, n, first_position);
+     } else {
+       DeltaNet(l, n);
+     }
+-    FeedForward(l, n);
++    // The residual is next read through the next layer's input norm, or the
++    // output norm after the last layer.
++    const Norm next = (i + 1 < layers_.size) ? NormOf(layers_[i + 1].attn_norm)
++                                             : NormOf(output_norm_);
++    FeedForward(l, n, next);
+   }
+   last_row_ = int32_t(n - 1);
+ }
+diff --git a/core/models/qwen35.h b/core/models/qwen35.h
+index 2419318..c3e5d73 100644
+--- a/core/models/qwen35.h
++++ b/core/models/qwen35.h
+@@ -100,7 +100,7 @@ class Qwen35 final : public Model {
+   void Chunk(Span<const int32_t> tokens, int32_t first_position);
+   void GatedAttention(const Layer& l, int64_t n, int32_t first_position);
+   void DeltaNet(const Layer& l, int64_t n);
+-  void FeedForward(const Layer& l, int64_t n);
++  void FeedForward(const Layer& l, int64_t n, backend::Norm next);
+   [[nodiscard]] backend::Norm NormOf(const backend::Weight& w) const {
+     return backend::Norm::With(w, float(config_.eps));
+   }
+diff --git a/native/vulkan/shaders/linear_q4k_dp4a.comp b/native/vulkan/shaders/linear_q4k_dp4a.comp
+index 8ff7630..fa59540 100644
+--- a/native/vulkan/shaders/linear_q4k_dp4a.comp
++++ b/native/vulkan/shaders/linear_q4k_dp4a.comp
+@@ -1,6 +1,9 @@
+ #version 450
+ #extension GL_KHR_shader_subgroup_arithmetic : require
+ #extension GL_EXT_integer_dot_product : require
++#ifdef NORM_EPILOGUE
++#extension GL_GOOGLE_include_directive : require
++#endif
+ // High-occupancy 4-rows-per-WG Wave32 DP4A Q4_K matvec (Q8_1 activations):
+ //   - 4x smaller activation footprint (fits 100% in RDNA2 16 KB L0 cache)
+ //   - Hardware v_dot4_i32_i8 (dotPacked4x8EXT) replaces float unpack + FMA.
+@@ -8,7 +11,11 @@ layout(local_size_x = 32, local_size_y = 4) in;
+ 
+ layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+ layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
++#ifdef NORM_EPILOGUE  // the last workgroup reads every row of Y
++layout(set = 0, binding = 2) coherent buffer BufY { float Y[]; };
++#else
+ layout(set = 0, binding = 2) buffer BufY { float Y[]; };
++#endif
+ 
+ layout(push_constant) uniform PC {
+   uint rows;
+@@ -16,7 +23,13 @@ layout(push_constant) uniform PC {
+   uint x_first;
+   uint y_first;
+   uint add;
++#ifdef NORM_EPILOGUE
++  float next_eps;  // eps of the norm the residual row is read through next
++#endif
+ } pc;
++#ifdef NORM_EPILOGUE
++#include "norm_q8_epilogue.glsl"
++#endif
+ 
+ uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
+   uint b0 = (w0 >> ((j & 3u) * 8u)) & 0xffu;
+@@ -89,4 +102,7 @@ void main() {
+     uint yi = (pc.y_first + t) * pc.rows + row;
+     Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+   }
++#ifdef NORM_EPILOGUE
++  NormEpilogue();
++#endif
+ }
+diff --git a/native/vulkan/shaders/linear_q5k_dp4a.comp b/native/vulkan/shaders/linear_q5k_dp4a.comp
+index 97355fe..dfffae8 100644
+--- a/native/vulkan/shaders/linear_q5k_dp4a.comp
++++ b/native/vulkan/shaders/linear_q5k_dp4a.comp
+@@ -1,6 +1,9 @@
+ #version 450
+ #extension GL_KHR_shader_subgroup_arithmetic : require
+ #extension GL_EXT_integer_dot_product : require
++#ifdef NORM_EPILOGUE
++#extension GL_GOOGLE_include_directive : require
++#endif
+ // DP4A Q5_K matvec (Q8_1 activations), --fast decode (ARCHITECTURE 5.3.6):
+ // linear_q4k_dp4a's layout (4 rows per workgroup, one wave32 per row, token
+ // = workgroup z) with Q5_K blocks (176 bytes = 44 words: d, dmin, 12 scale
+@@ -10,7 +13,11 @@ layout(local_size_x = 32, local_size_y = 4) in;
+ 
+ layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+ layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
++#ifdef NORM_EPILOGUE  // the last workgroup reads every row of Y
++layout(set = 0, binding = 2) coherent buffer BufY { float Y[]; };
++#else
+ layout(set = 0, binding = 2) buffer BufY { float Y[]; };
++#endif
+ 
+ layout(push_constant) uniform PC {
+   uint rows;
+@@ -18,7 +25,13 @@ layout(push_constant) uniform PC {
+   uint x_first;
+   uint y_first;
+   uint add;
++#ifdef NORM_EPILOGUE
++  float next_eps;  // eps of the norm the residual row is read through next
++#endif
+ } pc;
++#ifdef NORM_EPILOGUE
++#include "norm_q8_epilogue.glsl"
++#endif
+ 
+ uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
+   uint b0 = (w0 >> ((j & 3u) * 8u)) & 0xffu;
+@@ -98,4 +111,7 @@ void main() {
+     uint yi = (pc.y_first + t) * pc.rows + row;
+     Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+   }
++#ifdef NORM_EPILOGUE
++  NormEpilogue();
++#endif
+ }
+diff --git a/native/vulkan/shaders/linear_q6k_dp4a.comp b/native/vulkan/shaders/linear_q6k_dp4a.comp
+index a967f4d..4428628 100644
+--- a/native/vulkan/shaders/linear_q6k_dp4a.comp
++++ b/native/vulkan/shaders/linear_q6k_dp4a.comp
+@@ -1,13 +1,20 @@
+ #version 450
+ #extension GL_KHR_shader_subgroup_arithmetic : require
+ #extension GL_EXT_integer_dot_product : require
++#ifdef NORM_EPILOGUE
++#extension GL_GOOGLE_include_directive : require
++#endif
+ // High-occupancy 4-rows-per-WG Wave32 DP4A Q6_K matvec (Q8_1 activations):
+ //   - Branch-free signed (q - 32) conversion in 4 bitwise ops + dotPacked4x8EXT.
+ layout(local_size_x = 32, local_size_y = 4) in;
+ 
+ layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+ layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
++#ifdef NORM_EPILOGUE  // the last workgroup reads every row of Y
++layout(set = 0, binding = 2) coherent buffer BufY { float Y[]; };
++#else
+ layout(set = 0, binding = 2) buffer BufY { float Y[]; };
++#endif
+ 
+ layout(push_constant) uniform PC {
+   uint rows;
+@@ -15,7 +22,13 @@ layout(push_constant) uniform PC {
+   uint x_first;
+   uint y_first;
+   uint add;
++#ifdef NORM_EPILOGUE
++  float next_eps;  // eps of the norm the residual row is read through next
++#endif
+ } pc;
++#ifdef NORM_EPILOGUE
++#include "norm_q8_epilogue.glsl"
++#endif
+ 
+ uint LoadU32HalfAligned(uint off) {
+   uint idx = off >> 2u;
+@@ -106,4 +119,7 @@ void main() {
+     uint yi = (pc.y_first + t) * pc.rows + row;
+     Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+   }
++#ifdef NORM_EPILOGUE
++  NormEpilogue();
++#endif
+ }
+diff --git a/native/vulkan/shaders/norm_q8_epilogue.glsl b/native/vulkan/shaders/norm_q8_epilogue.glsl
+new file mode 100644
+index 0000000..f464941
+--- /dev/null
++++ b/native/vulkan/shaders/norm_q8_epilogue.glsl
+@@ -0,0 +1,104 @@
++// Residual-matvec epilogue (included by linear_q{4,5,6}k_dp4a.comp built with
++// -DNORM_EPILOGUE; --fast decode, one token). The matvec adds W x to the
++// residual row Y (pc.rows values). The workgroups count themselves in
++// Count[0]; the last one computes the next RMSNorm of the whole row,
++// Y * Gamma / sqrt(mean(Y^2) + pc.next_eps), and writes it twice: Q8_1 to
++// XqNext (9 words per 32 values) and float to NormNext. Its first 64
++// invocations repeat rms_norm_q8_1.comp's loops and reductions, so XqNext is
++// bit-identical to that pass. The next PrepareInputQ8 / PrepareInput then
++// find both cached: no norm pass and no barrier (RESEARCH 11.12).
++// Needs from the includer: Y declared coherent, pc.rows, pc.next_eps, and
++// every invocation of the workgroup calling NormEpilogue().
++// Extending: another reduction of the finished output fits the same pattern.
++
++layout(set = 0, binding = 3) readonly buffer BufGamma { float Gamma[]; };
++layout(set = 0, binding = 4) writeonly buffer BufXqNext { uint XqNext[]; };
++layout(set = 0, binding = 5) writeonly buffer BufNormNext { float NormNext[]; };
++layout(set = 0, binding = 6) coherent buffer BufCount { uint Count[]; };
++
++const uint kNormThreads = 64u;  // rms_norm_q8_1.comp's workgroup size
++const uint kNormParts = 16u;    // its s_part size
++
++shared bool s_norm_last;
++shared float s_norm_part[kNormParts];
++
++vec4 RowVec4(uint i4) {
++  return vec4(Y[4u * i4], Y[4u * i4 + 1u], Y[4u * i4 + 2u], Y[4u * i4 + 3u]);
++}
++
++vec4 GammaVec4(uint i4) {
++  return vec4(Gamma[4u * i4], Gamma[4u * i4 + 1u], Gamma[4u * i4 + 2u],
++              Gamma[4u * i4 + 3u]);
++}
++
++uint PackQ8x4(ivec4 q) {
++  return (uint(q.x) & 0xffu) | ((uint(q.y) & 0xffu) << 8u) |
++         ((uint(q.z) & 0xffu) << 16u) | ((uint(q.w) & 0xffu) << 24u);
++}
++
++// Sum of squares of Y with rms_norm_q8_1.comp's order (lid < 64 only).
++float NormSumOfSquares(uint lid, uint num_blocks) {
++  float sum = 0.0;
++  if (lid < kNormThreads) {
++    for (uint b = lid; b < num_blocks; b += kNormThreads) {
++      for (uint k = 0u; k < 8u; ++k) {
++        vec4 v = RowVec4(b * 8u + k);
++        sum += dot(v, v);
++      }
++    }
++  }
++  float sg = subgroupAdd(sum);  // invocations >= 64 add zeros
++  if (gl_SubgroupSize >= kNormThreads) return sg;  // invocation 0's subgroup
++  if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < kNormParts) {
++    s_norm_part[gl_SubgroupID] = sg;
++  }
++  barrier();
++  float total = 0.0;
++  for (uint i = 0u; i < kNormThreads / gl_SubgroupSize; ++i) {
++    total += s_norm_part[i];
++  }
++  return total;
++}
++
++void NormEpilogue() {
++  uint lid = gl_LocalInvocationIndex;
++  uint groups = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
++  memoryBarrierBuffer();  // release this workgroup's Y writes
++  barrier();
++  if (lid == 0u) s_norm_last = atomicAdd(Count[0], 1u) == groups - 1u;
++  barrier();
++  if (!s_norm_last) return;  // workgroup-uniform
++  memoryBarrierBuffer();     // acquire the other workgroups' Y writes
++
++  uint num_blocks = pc.rows >> 5u;
++  float total = NormSumOfSquares(lid, num_blocks);
++  float inv = inversesqrt(total / float(pc.rows) + pc.next_eps);
++  if (lid < kNormThreads) {
++    for (uint b = lid; b < num_blocks; b += kNormThreads) {
++      vec4 vals[8];
++      float amax = 0.0;
++      for (uint k = 0u; k < 8u; ++k) {
++        vec4 v = RowVec4(b * 8u + k) * inv * GammaVec4(b * 8u + k);
++        vals[k] = v;
++        vec4 av = abs(v);
++        amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
++      }
++      float d = amax / 127.0;
++      float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
++      uint out_base = b * 9u;
++      int qsum = 0;
++      for (uint k = 0u; k < 8u; ++k) {
++        ivec4 q = clamp(ivec4(round(vals[k] * inv_d)), ivec4(-127), ivec4(127));
++        qsum += q.x + q.y + q.z + q.w;
++        XqNext[out_base + 1u + k] = PackQ8x4(q);
++        uint f = (b * 8u + k) * 4u;
++        NormNext[f] = vals[k].x;
++        NormNext[f + 1u] = vals[k].y;
++        NormNext[f + 2u] = vals[k].z;
++        NormNext[f + 3u] = vals[k].w;
++      }
++      XqNext[out_base] = packHalf2x16(vec2(d, d * float(qsum)));
++    }
++  }
++  if (lid == 0u) Count[0] = 0u;  // every other workgroup has counted
++}
+diff --git a/native/vulkan/vk_backend.cpp b/native/vulkan/vk_backend.cpp
+index 91cdabc..a84cd63 100644
+--- a/native/vulkan/vk_backend.cpp
++++ b/native/vulkan/vk_backend.cpp
+@@ -131,6 +131,12 @@ struct LinearPC {
+   uint32_t add;
+ };
+ 
++// linear_q*k_norm_dp4a: LinearPC, then the next norm's eps (shader order).
++struct LinearNormPC {
++  LinearPC linear;
++  float next_eps;
++};
++
+ struct MulMmPC {
+   uint32_t rows;
+   uint32_t cols;
+@@ -432,6 +438,9 @@ VkBackend::~VkBackend() {
+     p_linear_q5k_.Reset();
+     p_mul_mm_q5k_.Reset();
+     p_linear_q5k_dp4a_.Reset();
++    p_linear_q4k_norm_dp4a_.Reset();
++    p_linear_q5k_norm_dp4a_.Reset();
++    p_linear_q6k_norm_dp4a_.Reset();
+     p_mul_mmq_q5k_.Reset();
+     p_linear_q8_0_.Reset();
+     p_head_norm_rope_.Reset();
+@@ -1225,7 +1234,7 @@ bool VkBackend::CreatePipelines() {
+     *s.slot = std::move(*pipe);
+   }
+   if (has_int_dot_) {
+-    const std::array<Spec, 8> dp4a_specs = {{
++    const std::array<Spec, 11> dp4a_specs = {{
+         {"linear_q4k_dp4a", &p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3,
+          sizeof(LinearPC)},
+         {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3,
+@@ -1239,6 +1248,12 @@ bool VkBackend::CreatePipelines() {
+         {"qkv_q4k_dp4a", &p_qkv_q4k_dp4a_, kSpvQkvQ4kDp4a, 7, sizeof(QkvPC)},
+         {"linear_q5k_dp4a", &p_linear_q5k_dp4a_, kSpvLinearQ5kDp4a, 3,
+          sizeof(LinearPC)},
++        {"linear_q4k_norm_dp4a", &p_linear_q4k_norm_dp4a_,
++         kSpvLinearQ4kNormDp4a, 7, sizeof(LinearNormPC)},
++        {"linear_q5k_norm_dp4a", &p_linear_q5k_norm_dp4a_,
++         kSpvLinearQ5kNormDp4a, 7, sizeof(LinearNormPC)},
++        {"linear_q6k_norm_dp4a", &p_linear_q6k_norm_dp4a_,
++         kSpvLinearQ6kNormDp4a, 7, sizeof(LinearNormPC)},
+         {"mul_mmq_q5k", &p_mul_mmq_q5k_, kSpvMulMmqQ5k, 3, sizeof(MulMmPC),
+          MmqSubgroupSize()},
+     }};
+@@ -1805,7 +1820,8 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
+ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
+                                int64_t n, backend::Output mode, backend::Rows y,
+                                bool with_barrier, VkBuffer q8_buf,
+-                               VkBuffer dst_override) {
++                               VkBuffer dst_override,
++                               const NormEpilogue* epilogue) {
+   const VkBuffer dst_buf = (dst_override != VK_NULL_HANDLE)
+                                ? dst_override
+                                : tensors_[y.tensor.id].buf.handle();
+@@ -1833,24 +1849,45 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
+       : use_dp4a
+           ? ((w.type == kGgmlQ6K) ? p_linear_q6k_dp4a_ : p_linear_q4k_dp4a_)
+           : ((w.type == kGgmlQ6K) ? p_linear_q6k_ : p_linear_q4k_);
++  // LinearResidual passes an epilogue only for a K-quant DP4A matvec.
++  const VkPipelineObj& pipe =
++      !epilogue                ? p
++      : (w.type == kGgmlQ5K)   ? p_linear_q5k_norm_dp4a_
++      : (w.type == kGgmlQ6K)   ? p_linear_q6k_norm_dp4a_
++                               : p_linear_q4k_norm_dp4a_;
+   BeginCmd();
+-  const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(), x_buf,
+-                                        dst_buf};
+-  const VkDescriptorSet set = BindBuffers(p, bufs);
+-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+-                               0, 1, &set, 0, nullptr);
++  const VkBuffer w_buf = weights_[w.index].buf.handle();
++  const VkDescriptorSet set =
++      epilogue
++          ? BindBuffers(pipe, std::array<VkBuffer, 7>{w_buf, x_buf, dst_buf,
++                                                      epilogue->gamma,
++                                                      epilogue->q8_out,
++                                                      epilogue->out,
++                                                      epilogue->count})
++          : BindBuffers(pipe, std::array<VkBuffer, 3>{w_buf, x_buf, dst_buf});
++  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.handle());
++  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
++                               pipe.layout(), 0, 1, &set, 0, nullptr);
+   const LinearPC pc{uint32_t(w.rows), uint32_t(w.cols), x_first,
+                     uint32_t(y.first), mode == backend::Output::kAdd ? 1u : 0u};
+-  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+-                          sizeof(pc), &pc);
++  const LinearNormPC norm_pc{pc, epilogue ? epilogue->eps : 0.0f};
++  if (epilogue) {
++    g_vk.vkCmdPushConstants(cmd_, pipe.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                            sizeof(norm_pc), &norm_pc);
++  } else {
++    g_vk.vkCmdPushConstants(cmd_, pipe.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                            sizeof(pc), &pc);
++  }
+   const int64_t row_groups = (w.rows + 3) / 4;
+   const uint32_t gx =
+       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
+   const uint32_t gy =
+       uint32_t((row_groups + kMaxWorkgroupsX - 1) / kMaxWorkgroupsX);
+   const char* name =
+-      (w.type == kGgmlQ5K)    ? (use_dp4a ? "linear_q5k_dp4a" : "linear_q5k")
++      epilogue ? ((w.type == kGgmlQ5K)   ? "linear_q5k_norm_dp4a"
++                  : (w.type == kGgmlQ6K) ? "linear_q6k_norm_dp4a"
++                                         : "linear_q4k_norm_dp4a")
++      : (w.type == kGgmlQ5K) ? (use_dp4a ? "linear_q5k_dp4a" : "linear_q5k")
+       : (w.type == kGgmlQ8_0) ? "linear_q8_0"
+       : (w.type == kGgmlQ6K)  ? (use_dp4a ? "linear_q6k_dp4a" : "linear_q6k")
+                               : (use_dp4a ? "linear_q4k_dp4a" : "linear_q4k");
+@@ -1989,18 +2026,57 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
+   q8_shadow_key_ = {out.id, tensors_[out.id].version, 0, n, 0, 0.0f, writes_q8};
+ }
+ 
++void VkBackend::LinearResidual(const backend::Weight& w, backend::Rows x,
++                               int64_t n, backend::Rows y, backend::Norm next) {
++  // The epilogue variants exist for the K-quant DP4A matvecs at n = 1, with
++  // the whole residual row being the output (rows % 32 for Q8_1 blocks).
++  const bool k_quant =
++      w.type == kGgmlQ4K || w.type == kGgmlQ5K || w.type == kGgmlQ6K;
++  const bool fuse = n == 1 && next.enabled && k_quant && UsesQ8Input(w) &&
++                    w.cols % 256 == 0 && w.rows % 32 == 0 && y.first == 0 &&
++                    y.tensor.cols == w.rows && next.weight.cols == w.rows;
++  if (!fuse) {
++    Linear(w, x, n, backend::Norm::None(), backend::Output::kAdd, y);
++    return;
++  }
++  const VkBuffer q8_in =
++      PrepareInputQ8(x.tensor.id, x.first, n, backend::Norm::None());
++  if (q8_in == q8_scratch_.handle()) {  // the epilogue writes q8_scratch_
++    DispatchLinear(w, {q8_in, 0u}, n, backend::Output::kAdd, y, true, q8_in);
++    return;
++  }
++  EnsureQ8Scratch(VkDeviceSize((w.rows / 32) * 9) * sizeof(uint32_t));
++  EnsureScratchNorm(VkDeviceSize(w.rows) * sizeof(float));
++  const VkBuffer count = Counters(norm_count_, 1);
++  const NormEpilogue epilogue{weights_[next.weight.index].buf.handle(),
++                              q8_scratch_.handle(), norm_scratch_.handle(),
++                              count, next.eps};
++  DispatchLinear(w, {q8_in, 0u}, n, backend::Output::kAdd, y, true, q8_in,
++                 VK_NULL_HANDLE, &epilogue);
++  // Both input forms of the next norm are now cached (PrepareInputQ8 and
++  // PrepareInput find them).
++  const NormCache key{y.tensor.id, tensors_[y.tensor.id].version, 0, n,
++                      next.weight.index, next.eps, true};
++  q8_norm_cache_ = key;
++  norm_cache_ = key;
++}
++
+ VkBuffer VkBackend::GateUpCounters(int64_t count) {
++  return Counters(gate_up_count_, count);
++}
++
++VkBuffer VkBackend::Counters(backend::Tensor& counters, int64_t count) {
+   // A tensor serves as the uints, zeroed here once (Allocate does not clear
+   // device memory); the kernel leaves every counter at 0 again. Grows only,
+   // once in practice.
+-  if (gate_up_count_.size() < count) {
+-    gate_up_count_ = Allocate(1, count);
++  if (counters.size() < count) {
++    counters = Allocate(1, count);
+     BeginCmd();
+-    g_vk.vkCmdFillBuffer(cmd_, tensors_[gate_up_count_.id].buf.handle(), 0,
++    g_vk.vkCmdFillBuffer(cmd_, tensors_[counters.id].buf.handle(), 0,
+                          VK_WHOLE_SIZE, 0u);
+     TransferBarrier();
+   }
+-  return tensors_[gate_up_count_.id].buf.handle();
++  return tensors_[counters.id].buf.handle();
+ }
+ 
+ void VkBackend::DispatchNormRope(backend::Tensor x, int64_t n,
+diff --git a/native/vulkan/vk_backend.h b/native/vulkan/vk_backend.h
+index 23dbad2..a4ddd84 100644
+--- a/native/vulkan/vk_backend.h
++++ b/native/vulkan/vk_backend.h
+@@ -203,6 +203,8 @@ class VkBackend final : public backend::Backend {
+   void LinearMany(Span<const backend::Weight> weights, backend::Rows x,
+                   int64_t n, backend::Norm norm,
+                   Span<const backend::Rows> outputs) override;
++  void LinearResidual(const backend::Weight& w, backend::Rows x, int64_t n,
++                      backend::Rows y, backend::Norm next) override;
+   void GateUp(const backend::Weight& gate, const backend::Weight& up,
+               backend::Tensor x, int64_t n, backend::Norm norm,
+               backend::Tensor out) override;
+@@ -298,6 +300,17 @@ class VkBackend final : public backend::Backend {
+   void EnsureQ8Shadow(VkDeviceSize bytes);
+   /// gate_up_q4k_dp4a block counters: `count` zeroed uints.
+   [[nodiscard]] VkBuffer GateUpCounters(int64_t count);
++  /// `count` zeroed uints in `counters` (allocated or grown here); kernels
++  /// that count workgroups leave them at 0 again.
++  [[nodiscard]] VkBuffer Counters(backend::Tensor& counters, int64_t count);
++  /// Buffers of a residual matvec's norm epilogue (norm_q8_epilogue.glsl).
++  struct NormEpilogue {
++    VkBuffer gamma;   // next norm weight
++    VkBuffer q8_out;  // Q8_1 rows (q8_scratch_)
++    VkBuffer out;     // float rows (norm_scratch_)
++    VkBuffer count;   // one zeroed uint
++    float eps;
++  };
+   void EnsureVScratch(VkDeviceSize bytes);
+   // barrier = false leaves the closing barrier to the caller (LinearMany
+   // prepares both input forms, then waits once).
+@@ -391,7 +404,8 @@ class VkBackend final : public backend::Backend {
+   void DispatchLinear(const backend::Weight& w, InputBinding in, int64_t n,
+                       backend::Output mode, backend::Rows y, bool with_barrier,
+                       VkBuffer q8_buf = VK_NULL_HANDLE,
+-                      VkBuffer dst_override = VK_NULL_HANDLE);
++                      VkBuffer dst_override = VK_NULL_HANDLE,
++                      const NormEpilogue* epilogue = nullptr);
+   void DispatchMulMm(const backend::Weight& w, InputBinding in, int64_t n,
+                      backend::Output mode, VkBuffer dst_buf, uint32_t y_first,
+                      bool with_barrier, VkBuffer q8_buf = VK_NULL_HANDLE);
+@@ -487,6 +501,10 @@ class VkBackend final : public backend::Backend {
+   VkPipelineObj p_linear_q6k_{};
+   VkPipelineObj p_linear_q4k_dp4a_{};
+   VkPipelineObj p_linear_q6k_dp4a_{};
++  // The DP4A matvecs with the norm epilogue (-DNORM_EPILOGUE builds).
++  VkPipelineObj p_linear_q4k_norm_dp4a_{};
++  VkPipelineObj p_linear_q5k_norm_dp4a_{};
++  VkPipelineObj p_linear_q6k_norm_dp4a_{};
+   VkPipelineObj p_mul_mm_q4k_{};
+   VkPipelineObj p_mul_mm_q4k_f16_{};
+   VkPipelineObj p_mul_mmq_q4k_{};  // int8 MMQ prompt GEMM (--fast, 5.3.2)
+@@ -536,6 +554,7 @@ class VkBackend final : public backend::Backend {
+   NormCache q8_shadow_key_{};
+   VkBufferAlloc q8_shadow_{};
+   backend::Tensor gate_up_count_{};
++  backend::Tensor norm_count_{};  // NormEpilogue's counter
+ 
+   Span<const gguf::TensorInfo> tensor_infos_{};
+   Bytes tensor_data_{};
+diff --git a/tests/test_vulkan_qwen35.py b/tests/test_vulkan_qwen35.py
+index cded516..80a22a5 100644
+--- a/tests/test_vulkan_qwen35.py
++++ b/tests/test_vulkan_qwen35.py
+@@ -164,6 +164,34 @@ def test_vulkan_fast_decode_writes_q8_inside_producers(vk_build, tiny_model, mon
+     assert ("quantize_q8_1", tiny_qwen35.HEADS * tiny_qwen35.HEAD_DIM) not in rows, rows
+ 
+ 
++def test_vulkan_fast_decode_norms_inside_residual_matvecs(vk_build, tiny_model, monkeypatch):
++    """A --fast decode step computes each RMSNorm (Q8_1 and float forms) in the last workgroup of
++    the matvec that wrote the residual (attn_out, ssm_out, down), so the only separate norm pass
++    is the first layer's, after the embedding."""
++    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
++    monkeypatch.setenv("ODANA_VK_FAST", "1")
++    monkeypatch.delenv("ODANA_VK_NO_INT_DOT", raising=False)
++    lib, error = load(vk_build["lib"], tiny_model)
++    assert not error, error
++    ids = (ctypes.c_int32 * len(FAST_PROMPT))(*FAST_PROMPT)
++    lib.odana_model_forward(ids, len(FAST_PROMPT), 0)
++    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
++    lib.odana_profile_enable(1)
++    lib.odana_model_step(FAST_PROMPT[0], len(FAST_PROMPT))
++    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
++    lib.odana_profile_report.restype = ctypes.c_double
++    need = int(lib.odana_profile_report(None, 0))
++    report = ctypes.create_string_buffer(need)
++    lib.odana_profile_report(report, need)
++    calls: dict[str, float] = {}
++    for line in report.raw[:need].decode().strip().splitlines()[1:]:
++        f = line.split(",")
++        calls[f[0]] = calls.get(f[0], 0.0) + float(f[5])
++    assert any(k.endswith("_norm_dp4a") for k in calls), calls
++    assert calls.get("rms_norm_q8_1", 0.0) == 1.0, calls
++    assert "rms_norm" not in calls, calls
++
++
+ def test_vulkan_fast_runs_mmq_and_matches_q8_oracle(
+     vk_build, tiny_model, oracle_logits_q8, monkeypatch
+ ):

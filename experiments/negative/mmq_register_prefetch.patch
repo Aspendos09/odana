@@ -1,0 +1,104 @@
+diff --git a/native/vulkan/shaders/mul_mmq_q4k.comp b/native/vulkan/shaders/mul_mmq_q4k.comp
+index bec3d04..a84609d 100644
+--- a/native/vulkan/shaders/mul_mmq_q4k.comp
++++ b/native/vulkan/shaders/mul_mmq_q4k.comp
+@@ -65,8 +65,29 @@ shared uvec4 shAq[kBkStep][kBM];   // 32 Q4_K quants per block, 2 per byte
+ shared vec2 shAdm[kBkStep][kBM];   // (d*sc, dmin*m) per block
+ shared uint shB[kBN * kBWords];    // 4 Q8_1 blocks per token, as stored
+ 
+-// Loads this thread's weight row (row r_loc = thread id) for the 4 blocks
+-// starting at k-block kb0 (a multiple of 4: all in one super-block) into LDS.
++// One step's global data of this thread, fetched a step ahead (double
++// buffering in registers: the fetch overlaps the previous step's math).
++uvec4 fa_head;
++uvec4 fa_q[4];  // chunk words: pair 0 (q0, q1), pair 1 (q0, q1)
++uint fb[(kBN * kBWords) / kThreads];
++
++// Fetches this thread's weight row (row r_loc = thread id) for the 4 blocks
++// starting at k-block kb0 (a multiple of 4: all in one super-block).
++void FetchA(uint r_base, uint kb0) {
++  uint r_glob = r_base + gl_LocalInvocationID.x;
++  if (r_glob >= pc.rows) return;
++  uint sb = pc.cols >> 8u;
++  uint base4 = (r_glob * sb + (kb0 >> 3u)) * kSuperWords4;
++  uint j0 = kb0 & 7u;  // 0 or 4
++  fa_head = W4[base4];
++  [[unroll]] for (uint pair = 0u; pair < 2u; ++pair) {
++    uint c = (j0 >> 1u) + pair;
++    fa_q[2u * pair] = W4[base4 + 1u + 2u * c];
++    fa_q[2u * pair + 1u] = W4[base4 + 2u + 2u * c];
++  }
++}
++
++// Stores the fetched weight row into LDS as packed quants and scales.
+ void LoadA(uint r_base, uint kb0) {
+   uint r_loc = gl_LocalInvocationID.x;
+   uint r_glob = r_base + r_loc;
+@@ -77,18 +98,14 @@ void LoadA(uint r_base, uint kb0) {
+     }
+     return;
+   }
+-  uint sb = pc.cols >> 8u;
+-  uint s = kb0 >> 3u;
+-  uint base4 = (r_glob * sb + s) * kSuperWords4;
+-  uvec4 head = W4[base4];
++  uvec4 head = fa_head;
+   vec2 d_dmin = unpackHalf2x16(head.x);  // (d, dmin)
+   uint j0 = kb0 & 7u;  // 0 or 4
+   // Blocks j0, j0+1 share quant chunk c = j0/2 (low/high nibbles); j0+2, j0+3
+   // share chunk c+1. Each chunk is 32 bytes = 2 uvec4 at uvec4 offset 1 + 2c.
+   [[unroll]] for (uint pair = 0u; pair < 2u; ++pair) {
+-    uint c = (j0 >> 1u) + pair;
+-    uvec4 q0 = W4[base4 + 1u + 2u * c];
+-    uvec4 q1 = W4[base4 + 2u + 2u * c];
++    uvec4 q0 = fa_q[2u * pair];
++    uvec4 q1 = fa_q[2u * pair + 1u];
+     [[unroll]] for (uint half_sel = 0u; half_sel < 2u; ++half_sel) {
+       uint shift = half_sel * 4u;
+       uvec4 v0 = (q0 >> shift) & 0x0f0f0f0fu;  // quants 0..15 of the block
+@@ -102,16 +119,23 @@ void LoadA(uint r_base, uint kb0) {
+   }
+ }
+ 
+-// Copies the Q8_1 blocks kb0..kb0+3 of the workgroup's kBN tokens into LDS;
+-// tokens past n get zeros (d = 0 makes them contribute nothing).
+-void LoadB(uint t_base, uint kb0) {
++// Fetches the Q8_1 blocks kb0..kb0+3 of the workgroup's kBN tokens; tokens
++// past n get zeros (d = 0 makes them contribute nothing).
++void FetchB(uint t_base, uint kb0) {
+   uint nb = pc.cols >> 5u;
+   [[unroll]] for (uint j = 0u; j < (kBN * kBWords) / kThreads; ++j) {
+     uint slot = j * kThreads + gl_LocalInvocationID.x;
+     uint t_loc = slot / kBWords;
+     uint w = slot - t_loc * kBWords;
+     uint t_glob = t_base + t_loc;
+-    shB[slot] = (t_glob < pc.n) ? Xq[(t_glob * nb + kb0) * kQ8Words + w] : 0u;
++    fb[j] = (t_glob < pc.n) ? Xq[(t_glob * nb + kb0) * kQ8Words + w] : 0u;
++  }
++}
++
++// Stores the fetched activations into LDS, as stored in memory.
++void LoadB() {
++  [[unroll]] for (uint j = 0u; j < (kBN * kBWords) / kThreads; ++j) {
++    shB[j * kThreads + gl_LocalInvocationID.x] = fb[j];
+   }
+ }
+ 
+@@ -128,10 +152,16 @@ void main() {
+   [[unroll]] for (uint i = 0u; i < kTM * kTN; ++i) sums[i] = 0.0;
+ 
+   uint nb = pc.cols >> 5u;
++  FetchA(r_base, 0u);
++  FetchB(t_base, 0u);
+   for (uint kb0 = 0u; kb0 < nb; kb0 += kBkStep) {
+     LoadA(r_base, kb0);
+-    LoadB(t_base, kb0);
++    LoadB();
+     barrier();
++    if (kb0 + kBkStep < nb) {  // next step's loads fly during this math
++      FetchA(r_base, kb0 + kBkStep);
++      FetchB(t_base, kb0 + kBkStep);
++    }
+ 
+     [[dont_unroll]] for (uint i = 0u; i < kBkStep; ++i) {
+       int a[kTM][8];

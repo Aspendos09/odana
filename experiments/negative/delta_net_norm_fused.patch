@@ -1,0 +1,394 @@
+diff --git a/build.zig b/build.zig
+index 6f998a3..23b36a3 100644
+--- a/build.zig
++++ b/build.zig
+@@ -108,6 +108,8 @@ const ShaderSpec = struct {
+     file: []const u8,
+     header: []const u8,
+     symbol: []const u8,
++    /// Optional glslang -D option (one source built as two kernels).
++    define: ?[]const u8 = null,
+ };
+ 
+ const vk_shaders: []const ShaderSpec = &.{
+@@ -154,6 +156,7 @@ const vk_shaders: []const ShaderSpec = &.{
+     .{ .file = "native/vulkan/shaders/sigmoid_gate.comp", .header = "spv_sigmoid_gate.h", .symbol = "kSpvSigmoidGate" },
+     .{ .file = "native/vulkan/shaders/causal_conv_silu.comp", .header = "spv_causal_conv_silu.h", .symbol = "kSpvCausalConvSilu" },
+     .{ .file = "native/vulkan/shaders/gated_delta_net.comp", .header = "spv_gated_delta_net.h", .symbol = "kSpvGatedDeltaNet" },
++    .{ .file = "native/vulkan/shaders/gated_delta_net.comp", .header = "spv_gated_delta_net_norm.h", .symbol = "kSpvGatedDeltaNetNorm", .define = "-DNORM_EPILOGUE" },
+     .{ .file = "native/vulkan/shaders/gated_rms_norm.comp", .header = "spv_gated_rms_norm.h", .symbol = "kSpvGatedRmsNorm" },
+ };
+ 
+@@ -206,8 +209,9 @@ fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteF
+             "vulkan1.1",
+             "--vn",
+             s.symbol,
+-            "-o",
+         });
++        if (s.define) |d| run.addArg(d);
++        run.addArg("-o");
+         const out_h = run.addOutputFileArg(s.header);
+         run.addFileArg(b.path(s.file));
+         _ = wf.addCopyFile(out_h, s.header);
+diff --git a/core/backend/backend.h b/core/backend/backend.h
+index 1909ebe..f941801 100644
+--- a/core/backend/backend.h
++++ b/core/backend/backend.h
+@@ -226,6 +226,15 @@ class Backend {
+     (void)qkv, (void)alpha, (void)beta, (void)n, (void)dt_bias, (void)decay;
+     (void)shape, (void)state, (void)out;
+   }
++  /// GatedDeltaNet, then GatedRmsNorm(out, n, norm, shape.v_dim, z): a
++  /// backend may apply the norm as the delta rule's epilogue.
++  virtual void GatedDeltaNetNorm(Tensor qkv, Tensor alpha, Tensor beta,
++                                 int64_t n, const Weight& dt_bias,
++                                 const Weight& decay, const DeltaNetShape& shape,
++                                 Tensor state, Tensor out, Norm norm, Tensor z) {
++    GatedDeltaNet(qkv, alpha, beta, n, dt_bias, decay, shape, state, out);
++    GatedRmsNorm(out, n, norm, shape.v_dim, z);
++  }
+   /// In place, for r < n and each head of head_dim values of x:
+   /// x_h = RMSNorm(x_h) * norm.weight * silu(z_h) (z: same layout as x).
+   virtual void GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
+diff --git a/core/models/qwen35.cpp b/core/models/qwen35.cpp
+index 79df3b1..e6faf9f 100644
+--- a/core/models/qwen35.cpp
++++ b/core/models/qwen35.cpp
+@@ -332,9 +332,9 @@ void Qwen35::DeltaNet(const Layer& l, int64_t n) {
+   const backend::DeltaNetShape shape{config_.k_heads, config_.v_heads,
+                                      config_.state, config_.state,
+                                      float(config_.eps)};
+-  b.GatedDeltaNet(mixed_, alpha_, beta_, n, l.dt_bias, l.decay, shape, l.state,
+-                  delta_out_);
+-  b.GatedRmsNorm(delta_out_, n, NormOf(l.ssm_norm), config_.state, z_);
++  // The gated norm runs per value head (shape.v_dim == config_.state).
++  b.GatedDeltaNetNorm(mixed_, alpha_, beta_, n, l.dt_bias, l.decay, shape,
++                      l.state, delta_out_, NormOf(l.ssm_norm), z_);
+   b.Linear(l.ssm_out, {delta_out_}, n, Norm::None(), Output::kAdd, {x_});
+ }
+ 
+diff --git a/native/vulkan/shaders/gated_delta_net.comp b/native/vulkan/shaders/gated_delta_net.comp
+index 5e313ea..a5fe575 100644
+--- a/native/vulkan/shaders/gated_delta_net.comp
++++ b/native/vulkan/shaders/gated_delta_net.comp
+@@ -1,4 +1,5 @@
+ #version 450
++#extension GL_KHR_shader_subgroup_arithmetic : require
+ #extension GL_EXT_control_flow_attributes : require
+ // Backend::GatedDeltaNet (ARCHITECTURE 2.1 steps 3-5, 4.6, 5.3.6), exact FP32.
+ // Workgroup (h, b): value head h (key head h % k_heads) and value columns
+@@ -25,7 +26,20 @@ layout(set = 0, binding = 2) readonly buffer BufBeta { float BetaRaw[]; };
+ layout(set = 0, binding = 3) readonly buffer BufDtBias { float DtBias[]; };
+ layout(set = 0, binding = 4) readonly buffer BufDecay { float A[]; };
+ layout(set = 0, binding = 5) buffer BufState { float State[]; };
++#ifdef NORM_EPILOGUE
++// Built a second time with -DNORM_EPILOGUE (gated_delta_net_norm, decode,
++// n = 1): the last of a head's workgroups (Count[h]) also applies the gated
++// RMSNorm to the head, x = RMSNorm(x) * G * silu(z), with gated_rms_norm.comp's
++// loop and reduction (bit-identical), and writes its Q8_1 form to Xq, so that
++// pass and its barrier go away (ARCHITECTURE 5.3.6).
++layout(set = 0, binding = 6) coherent buffer BufOut { float Out[]; };
++layout(set = 0, binding = 7) readonly buffer BufG { float G[]; };
++layout(set = 0, binding = 8) readonly buffer BufZ { float Z[]; };
++layout(set = 0, binding = 9) writeonly buffer BufXq { uint Xq[]; };
++layout(set = 0, binding = 10) coherent buffer BufCount { uint Count[]; };
++#else
+ layout(set = 0, binding = 6) writeonly buffer BufOut { float Out[]; };
++#endif
+ 
+ layout(push_constant) uniform PC {
+   uint k_heads;
+@@ -36,6 +50,9 @@ layout(push_constant) uniform PC {
+   uint qkv_cols;
+   float eps;
+   float scale;  // 1 / sqrt(k_dim)
++#ifdef NORM_EPILOGUE
++  float norm_eps;  // eps of the gated RMSNorm
++#endif
+ } pc;
+ 
+ const uint kColumns = 32u;                     // value columns per workgroup
+@@ -55,6 +72,86 @@ shared float s_o[kSlices][kColumns];
+ 
+ float Softplus(float x) { return x > kSoftplusLinear ? x : log(1.0 + exp(x)); }
+ 
++#ifdef NORM_EPILOGUE
++const uint kQ8Block = 32u;      // values per Q8_1 block (= kColumns)
++const uint kQ8BlockWords = 9u;  // half2 (d, s) + 32 int8
++
++shared bool s_last;
++shared float s_np[kColumns];  // per-subgroup sums when subgroups < 32
++shared float s_y8[kQ8Block];
++shared int s_q8[kQ8Block];
++
++// Quantizes one block whose value x is v (lanes of wave y = 0); every
++// invocation of the workgroup calls it (barriers). quantize_q8_1.comp's math.
++void WriteQ8(float v, uint block, uint x, uint y) {
++  if (y == 0u) s_y8[x] = v;
++  barrier();
++  float amax = 0.0;
++  for (uint i = 0u; i < kQ8Block; ++i) amax = max(amax, abs(s_y8[i]));
++  float d = amax / 127.0;
++  float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
++  if (y == 0u) s_q8[x] = clamp(int(round(v * inv_d)), -127, 127);
++  barrier();
++  uint out_base = block * kQ8BlockWords;
++  if (y == 0u && x < kQ8Block / 4u) {
++    uint k = x * 4u;
++    Xq[out_base + 1u + x] =
++        (uint(s_q8[k]) & 0xffu) | ((uint(s_q8[k + 1u]) & 0xffu) << 8u) |
++        ((uint(s_q8[k + 2u]) & 0xffu) << 16u) |
++        ((uint(s_q8[k + 3u]) & 0xffu) << 24u);
++  }
++  if (y == 0u && x == 0u) {
++    int qsum = 0;
++    for (uint i = 0u; i < kQ8Block; ++i) qsum += s_q8[i];
++    Xq[out_base] = packHalf2x16(vec2(d, d * float(qsum)));
++  }
++  barrier();
++}
++
++// The head's last workgroup normalizes all v_dim outputs of head h (one
++// token): wave y = 0 runs gated_rms_norm.comp's loops.
++void NormEpilogue(uint h, uint x, uint y) {
++  memoryBarrierBuffer();  // release this workgroup's outputs
++  barrier();
++  if (x == 0u && y == 0u) {
++    s_last = atomicAdd(Count[h], 1u) == gl_NumWorkGroups.y - 1u;
++  }
++  barrier();
++  if (!s_last) return;  // workgroup-uniform
++  memoryBarrierBuffer();  // acquire the other workgroups' outputs
++  uint base = h * pc.v_dim;
++  float sum = 0.0;
++  if (y == 0u) {
++    for (uint i = x; i < pc.v_dim; i += kColumns) {
++      float v = Out[base + i];
++      sum += v * v;
++    }
++  }
++  float total = subgroupAdd(sum);
++  if (gl_SubgroupSize < kColumns) {
++    if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < kColumns) {
++      s_np[gl_SubgroupID] = total;
++    }
++    barrier();
++    total = 0.0;
++    for (uint i = 0u; i < kColumns / gl_SubgroupSize; ++i) total += s_np[i];
++  }
++  float inv = inversesqrt(total / float(pc.v_dim) + pc.norm_eps);
++  bool q8 = pc.v_dim % kQ8Block == 0u;
++  for (uint m = 0u; m * kColumns < pc.v_dim; ++m) {  // uniform trip count
++    uint i = m * kColumns + x;
++    float v = 0.0;
++    if (y == 0u && i < pc.v_dim) {
++      float z = Z[base + i];
++      v = Out[base + i] * inv * G[i] * (z / (1.0 + exp(-z)));
++      Out[base + i] = v;
++    }
++    if (q8) WriteQ8(v, (base + m * kColumns) / kQ8Block, x, y);
++  }
++  if (x == 0u && y == 0u) Count[h] = 0u;  // every other workgroup counted
++}
++#endif
++
+ void main() {
+   uint x = gl_LocalInvocationID.x;
+   uint y = gl_LocalInvocationID.y;
+@@ -129,4 +226,7 @@ void main() {
+     if (in_range && first_row + i < pc.k_dim)
+       State[state_base + i * pc.v_dim] = s[i];
+   }
++#ifdef NORM_EPILOGUE
++  NormEpilogue(h, x, y);
++#endif
+ }
+diff --git a/native/vulkan/vk_backend.cpp b/native/vulkan/vk_backend.cpp
+index 91cdabc..581029e 100644
+--- a/native/vulkan/vk_backend.cpp
++++ b/native/vulkan/vk_backend.cpp
+@@ -35,7 +35,7 @@ constexpr uint32_t kMaxDescSets = 8192;
+ constexpr uint32_t kMaxStorageBufDescs = 32768;
+ constexpr uint32_t kMaxDevices = 16;
+ constexpr uint32_t kMaxQueueFamilies = 16;
+-constexpr uint32_t kMaxBindings = 8;
++constexpr uint32_t kMaxBindings = 12;
+ constexpr uint32_t kMaxWorkgroupsX = 65535;
+ 
+ #define VK_GLOBAL_FUNCS(X) X(vkCreateInstance)
+@@ -299,6 +299,12 @@ struct GatedDeltaNetPC {
+   float scale;
+ };
+ 
++// gated_delta_net_norm: GatedDeltaNetPC, then the gated RMSNorm's eps.
++struct GatedDeltaNetNormPC {
++  GatedDeltaNetPC delta;
++  float norm_eps;
++};
++
+ struct GatedRmsNormPC {
+   uint32_t cols;
+   uint32_t head_dim;
+@@ -438,6 +444,7 @@ VkBackend::~VkBackend() {
+     p_sigmoid_gate_.Reset();
+     p_causal_conv_silu_.Reset();
+     p_gated_delta_net_.Reset();
++    p_gated_delta_net_norm_.Reset();
+     p_gated_rms_norm_.Reset();
+     if (fence_ != VK_NULL_HANDLE) g_vk.vkDestroyFence(device_, fence_, nullptr);
+     if (query_pool_ != VK_NULL_HANDLE) {
+@@ -1178,7 +1185,7 @@ bool VkBackend::CreatePipelines() {
+     uint32_t push_bytes;
+     uint32_t subgroup_size = 0;  // 0: driver's choice
+   };
+-  const std::array<Spec, 26> specs = {{
++  const std::array<Spec, 27> specs = {{
+       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
+       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
+        sizeof(RmsNormPC)},
+@@ -1215,6 +1222,8 @@ bool VkBackend::CreatePipelines() {
+        sizeof(CausalConvPC)},
+       {"gated_delta_net", &p_gated_delta_net_, kSpvGatedDeltaNet, 7,
+        sizeof(GatedDeltaNetPC)},
++      {"gated_delta_net_norm", &p_gated_delta_net_norm_, kSpvGatedDeltaNetNorm,
++       11, sizeof(GatedDeltaNetNormPC)},
+       {"gated_rms_norm", &p_gated_rms_norm_, kSpvGatedRmsNorm, 4,
+        sizeof(GatedRmsNormPC)},
+   }};
+@@ -1989,18 +1998,66 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
+   q8_shadow_key_ = {out.id, tensors_[out.id].version, 0, n, 0, 0.0f, writes_q8};
+ }
+ 
++void VkBackend::GatedDeltaNetNorm(backend::Tensor qkv, backend::Tensor alpha,
++                                  backend::Tensor beta, int64_t n,
++                                  const backend::Weight& dt_bias,
++                                  const backend::Weight& decay,
++                                  const backend::DeltaNetShape& shape,
++                                  backend::Tensor state, backend::Tensor out,
++                                  backend::Norm norm, backend::Tensor z) {
++  // Decode only: the epilogue normalizes one token per head.
++  const bool fuse = n == 1 && norm.enabled &&
++                    shape.k_dim <= kDeltaNetMaxKeyDim &&
++                    norm.weight.cols == shape.v_dim &&
++                    out.cols == shape.v_heads * shape.v_dim;
++  if (!fuse) {
++    Backend::GatedDeltaNetNorm(qkv, alpha, beta, n, dt_bias, decay, shape,
++                               state, out, norm, z);
++    return;
++  }
++  constexpr int64_t kQ8Block = 32;
++  const bool writes_q8 = shape.v_dim % kQ8Block == 0;
++  EnsureQ8Shadow(VkDeviceSize(out.cols / kQ8Block * 9) * sizeof(uint32_t));
++  const VkBuffer count = Counters(delta_net_count_, shape.v_heads);
++  const std::array<VkBuffer, 11> bufs = {
++      tensors_[qkv.id].buf.handle(),      tensors_[alpha.id].buf.handle(),
++      tensors_[beta.id].buf.handle(),     weights_[dt_bias.index].buf.handle(),
++      weights_[decay.index].buf.handle(), tensors_[state.id].buf.handle(),
++      tensors_[out.id].buf.handle(),      weights_[norm.weight.index].buf.handle(),
++      tensors_[z.id].buf.handle(),        q8_shadow_.handle(),
++      count};
++  const GatedDeltaNetNormPC pc{{uint32_t(shape.k_heads), uint32_t(shape.v_heads),
++                                uint32_t(shape.k_dim), uint32_t(shape.v_dim),
++                                uint32_t(n), uint32_t(qkv.cols), shape.eps,
++                                float(1.0 / std::sqrt(double(shape.k_dim)))},
++                               norm.eps};
++  DispatchSimple(
++      p_gated_delta_net_norm_, bufs, std::as_bytes(std::span{&pc, 1}),
++      RowsStamp("gated_delta_net_norm", ProfileKind::kOther, n,
++                shape.v_heads * shape.k_dim * shape.v_dim),
++      uint32_t(shape.v_heads),
++      uint32_t((shape.v_dim + kDeltaNetColumns - 1) / kDeltaNetColumns), 1);
++  ++tensors_[state.id].version;
++  ++tensors_[out.id].version;
++  q8_shadow_key_ = {out.id, tensors_[out.id].version, 0, n, 0, 0.0f, writes_q8};
++}
++
+ VkBuffer VkBackend::GateUpCounters(int64_t count) {
++  return Counters(gate_up_count_, count);
++}
++
++VkBuffer VkBackend::Counters(backend::Tensor& counters, int64_t count) {
+   // A tensor serves as the uints, zeroed here once (Allocate does not clear
+   // device memory); the kernel leaves every counter at 0 again. Grows only,
+   // once in practice.
+-  if (gate_up_count_.size() < count) {
+-    gate_up_count_ = Allocate(1, count);
++  if (counters.size() < count) {
++    counters = Allocate(1, count);
+     BeginCmd();
+-    g_vk.vkCmdFillBuffer(cmd_, tensors_[gate_up_count_.id].buf.handle(), 0,
++    g_vk.vkCmdFillBuffer(cmd_, tensors_[counters.id].buf.handle(), 0,
+                          VK_WHOLE_SIZE, 0u);
+     TransferBarrier();
+   }
+-  return tensors_[gate_up_count_.id].buf.handle();
++  return tensors_[counters.id].buf.handle();
+ }
+ 
+ void VkBackend::DispatchNormRope(backend::Tensor x, int64_t n,
+diff --git a/native/vulkan/vk_backend.h b/native/vulkan/vk_backend.h
+index 23dbad2..f694323 100644
+--- a/native/vulkan/vk_backend.h
++++ b/native/vulkan/vk_backend.h
+@@ -244,6 +244,13 @@ class VkBackend final : public backend::Backend {
+                      const backend::Weight& decay,
+                      const backend::DeltaNetShape& shape, backend::Tensor state,
+                      backend::Tensor out) override;
++  void GatedDeltaNetNorm(backend::Tensor qkv, backend::Tensor alpha,
++                         backend::Tensor beta, int64_t n,
++                         const backend::Weight& dt_bias,
++                         const backend::Weight& decay,
++                         const backend::DeltaNetShape& shape,
++                         backend::Tensor state, backend::Tensor out,
++                         backend::Norm norm, backend::Tensor z) override;
+   void GatedRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
+                     int64_t head_dim, backend::Tensor z) override;
+ 
+@@ -298,6 +305,9 @@ class VkBackend final : public backend::Backend {
+   void EnsureQ8Shadow(VkDeviceSize bytes);
+   /// gate_up_q4k_dp4a block counters: `count` zeroed uints.
+   [[nodiscard]] VkBuffer GateUpCounters(int64_t count);
++  /// `count` zeroed uints in `counters` (allocated or grown here); kernels
++  /// that count workgroups leave them at 0 again.
++  [[nodiscard]] VkBuffer Counters(backend::Tensor& counters, int64_t count);
+   void EnsureVScratch(VkDeviceSize bytes);
+   // barrier = false leaves the closing barrier to the caller (LinearMany
+   // prepares both input forms, then waits once).
+@@ -518,6 +528,8 @@ class VkBackend final : public backend::Backend {
+   VkPipelineObj p_sigmoid_gate_{};
+   VkPipelineObj p_causal_conv_silu_{};
+   VkPipelineObj p_gated_delta_net_{};
++  VkPipelineObj p_gated_delta_net_norm_{};  // -DNORM_EPILOGUE (decode)
++  backend::Tensor delta_net_count_{};       // its per-head counters
+   VkPipelineObj p_gated_rms_norm_{};
+ 
+   VkBufferAlloc staging_{};
+diff --git a/tests/test_vulkan_qwen35.py b/tests/test_vulkan_qwen35.py
+index cded516..3913b2d 100644
+--- a/tests/test_vulkan_qwen35.py
++++ b/tests/test_vulkan_qwen35.py
+@@ -164,6 +164,24 @@ def test_vulkan_fast_decode_writes_q8_inside_producers(vk_build, tiny_model, mon
+     assert ("quantize_q8_1", tiny_qwen35.HEADS * tiny_qwen35.HEAD_DIM) not in rows, rows
+ 
+ 
++def test_vulkan_decode_norms_inside_delta_net(vk_build, tiny_model, monkeypatch):
++    """A decode step applies the gated RMSNorm in the last gated_delta_net workgroup of each
++    head (no separate gated_rms_norm pass and barrier); a prompt keeps the separate pass.
++    Accuracy: the exact and --fast oracle tests, which decode several steps."""
++    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
++    monkeypatch.delenv("ODANA_VK_FAST", raising=False)
++    lib, error = load(vk_build["lib"], tiny_model)
++    assert not error, error
++    ids = (ctypes.c_int32 * len(FAST_PROMPT))(*FAST_PROMPT)
++    lib.odana_model_forward(ids, len(FAST_PROMPT), 0)
++    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
++    lib.odana_profile_enable(1)
++    lib.odana_model_step(FAST_PROMPT[0], len(FAST_PROMPT))
++    kernels = profiled_kernels(lib)
++    assert "gated_delta_net_norm" in kernels, kernels
++    assert "gated_rms_norm" not in kernels, kernels
++
++
+ def test_vulkan_fast_runs_mmq_and_matches_q8_oracle(
+     vk_build, tiny_model, oracle_logits_q8, monkeypatch
+ ):

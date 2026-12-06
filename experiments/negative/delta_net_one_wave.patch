@@ -1,0 +1,214 @@
+diff --git a/build.zig b/build.zig
+index 6f998a3..fae60bc 100644
+--- a/build.zig
++++ b/build.zig
+@@ -154,6 +154,7 @@ const vk_shaders: []const ShaderSpec = &.{
+     .{ .file = "native/vulkan/shaders/sigmoid_gate.comp", .header = "spv_sigmoid_gate.h", .symbol = "kSpvSigmoidGate" },
+     .{ .file = "native/vulkan/shaders/causal_conv_silu.comp", .header = "spv_causal_conv_silu.h", .symbol = "kSpvCausalConvSilu" },
+     .{ .file = "native/vulkan/shaders/gated_delta_net.comp", .header = "spv_gated_delta_net.h", .symbol = "kSpvGatedDeltaNet" },
++    .{ .file = "native/vulkan/shaders/gated_delta_net_wave.comp", .header = "spv_gated_delta_net_wave.h", .symbol = "kSpvGatedDeltaNetWave" },
+     .{ .file = "native/vulkan/shaders/gated_rms_norm.comp", .header = "spv_gated_rms_norm.h", .symbol = "kSpvGatedRmsNorm" },
+ };
+ 
+diff --git a/native/vulkan/shaders/gated_delta_net_wave.comp b/native/vulkan/shaders/gated_delta_net_wave.comp
+new file mode 100644
+index 0000000..e4c22b0
+--- /dev/null
++++ b/native/vulkan/shaders/gated_delta_net_wave.comp
+@@ -0,0 +1,105 @@
++#version 450
++#extension GL_EXT_control_flow_attributes : require
++// Gated delta rule for prompts (n > 1 tokens), the same math as
++// gated_delta_net.comp (ARCHITECTURE 2.1 steps 3-5; inputs, state layout and
++// push constants identical): one workgroup = one wave of 32 invocations = 32
++// value columns j of value head h, each holding all k_dim (<= 128) state rows
++// S[i][j] in registers. The recurrence is sequential over tokens, so the cost
++// per token is what matters: here no cross-slice reductions and only the two
++// barriers that guard the shared q / k (one wave: cheap), where
++// gated_delta_net.comp splits the key rows over 4 waves and pays three
++// workgroup barriers per token. Decode (n = 1) keeps gated_delta_net.comp,
++// whose 4x more waves read and write the state at full bandwidth.
++// Every invocation sums the q and k norms over all key rows itself (no
++// subgroup operations: their width varies between devices).
++// Extending: a chunked (parallel-in-tokens) form would replace the token loop.
++layout(local_size_x = 32) in;
++
++layout(set = 0, binding = 0) readonly buffer BufQkv { float Qkv[]; };
++layout(set = 0, binding = 1) readonly buffer BufAlpha { float Alpha[]; };
++layout(set = 0, binding = 2) readonly buffer BufBeta { float BetaRaw[]; };
++layout(set = 0, binding = 3) readonly buffer BufDtBias { float DtBias[]; };
++layout(set = 0, binding = 4) readonly buffer BufDecay { float A[]; };
++layout(set = 0, binding = 5) buffer BufState { float State[]; };
++layout(set = 0, binding = 6) writeonly buffer BufOut { float Out[]; };
++
++layout(push_constant) uniform PC {
++  uint k_heads;
++  uint v_heads;
++  uint k_dim;
++  uint v_dim;
++  uint n;
++  uint qkv_cols;
++  float eps;
++  float scale;  // 1 / sqrt(k_dim)
++} pc;
++
++const uint kColumns = 32u;     // value columns per workgroup (one wave)
++const uint kMaxKeyDim = 128u;  // state rows per invocation (zero past k_dim)
++// Above this input softplus(x) = x to float precision (same cut-off as the CPU
++// reference and ggml).
++const float kSoftplusLinear = 20.0;
++
++shared float s_q[kMaxKeyDim];
++shared float s_k[kMaxKeyDim];
++
++float Softplus(float x) { return x > kSoftplusLinear ? x : log(1.0 + exp(x)); }
++
++void main() {
++  uint lane = gl_LocalInvocationID.x;
++  uint h = gl_WorkGroupID.x;
++  uint j = gl_WorkGroupID.y * kColumns + lane;
++  bool in_range = j < pc.v_dim;
++  uint kh = h % pc.k_heads;
++  uint key_width = pc.k_heads * pc.k_dim;
++  uint state_base = h * pc.k_dim * pc.v_dim + j;
++  float dt_bias = DtBias[h];
++  float a = A[h];
++
++  float s[kMaxKeyDim];
++  [[unroll]] for (uint i = 0u; i < kMaxKeyDim; ++i) {
++    s[i] = (in_range && i < pc.k_dim) ? State[state_base + i * pc.v_dim] : 0.0;
++  }
++
++  for (uint r = 0u; r < pc.n; ++r) {
++    uint row = r * pc.qkv_cols;
++    [[unroll]] for (uint m = 0u; m < kMaxKeyDim / kColumns; ++m) {
++      uint i = m * kColumns + lane;
++      bool key = i < pc.k_dim;
++      s_q[i] = key ? Qkv[row + kh * pc.k_dim + i] : 0.0;
++      s_k[i] = key ? Qkv[row + key_width + kh * pc.k_dim + i] : 0.0;
++    }
++    float alpha = Alpha[r * pc.v_heads + h];
++    float beta_raw = BetaRaw[r * pc.v_heads + h];
++    float v = in_range ? Qkv[row + 2u * key_width + h * pc.v_dim + j] : 0.0;
++    barrier();  // q, k of token r in shared memory
++
++    float nq = 0.0, nk = 0.0, kv_sum = 0.0;
++    [[unroll]] for (uint i = 0u; i < kMaxKeyDim; ++i) {
++      float q = s_q[i];
++      float k = s_k[i];
++      nq += q * q;
++      nk += k * k;
++      kv_sum += s[i] * k;
++    }
++    float inv_q = inversesqrt(nq + pc.eps);
++    float inv_k = inversesqrt(nk + pc.eps);
++    float decay = exp(Softplus(alpha + dt_bias) * a);
++    float beta = 1.0 / (1.0 + exp(-beta_raw));
++    float kv = decay * inv_k * kv_sum;
++    float delta_k = (v - kv) * beta * inv_k;
++    float o = 0.0;
++    [[unroll]] for (uint i = 0u; i < kMaxKeyDim; ++i) {
++      s[i] = s[i] * decay + s_k[i] * delta_k;
++      o += s[i] * s_q[i];
++    }
++    if (in_range) {
++      Out[r * pc.v_heads * pc.v_dim + h * pc.v_dim + j] = o * inv_q * pc.scale;
++    }
++    barrier();  // s_q, s_k free for token r + 1
++  }
++
++  [[unroll]] for (uint i = 0u; i < kMaxKeyDim; ++i) {
++    if (in_range && i < pc.k_dim) State[state_base + i * pc.v_dim] = s[i];
++  }
++}
+diff --git a/native/vulkan/vk_backend.cpp b/native/vulkan/vk_backend.cpp
+index 91cdabc..3f5df32 100644
+--- a/native/vulkan/vk_backend.cpp
++++ b/native/vulkan/vk_backend.cpp
+@@ -438,6 +438,7 @@ VkBackend::~VkBackend() {
+     p_sigmoid_gate_.Reset();
+     p_causal_conv_silu_.Reset();
+     p_gated_delta_net_.Reset();
++    p_gated_delta_net_wave_.Reset();
+     p_gated_rms_norm_.Reset();
+     if (fence_ != VK_NULL_HANDLE) g_vk.vkDestroyFence(device_, fence_, nullptr);
+     if (query_pool_ != VK_NULL_HANDLE) {
+@@ -1178,7 +1179,7 @@ bool VkBackend::CreatePipelines() {
+     uint32_t push_bytes;
+     uint32_t subgroup_size = 0;  // 0: driver's choice
+   };
+-  const std::array<Spec, 26> specs = {{
++  const std::array<Spec, 27> specs = {{
+       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
+       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
+        sizeof(RmsNormPC)},
+@@ -1215,6 +1216,8 @@ bool VkBackend::CreatePipelines() {
+        sizeof(CausalConvPC)},
+       {"gated_delta_net", &p_gated_delta_net_, kSpvGatedDeltaNet, 7,
+        sizeof(GatedDeltaNetPC)},
++      {"gated_delta_net_wave", &p_gated_delta_net_wave_, kSpvGatedDeltaNetWave,
++       7, sizeof(GatedDeltaNetPC)},
+       {"gated_rms_norm", &p_gated_rms_norm_, kSpvGatedRmsNorm, 4,
+        sizeof(GatedRmsNormPC)},
+   }};
+@@ -2659,9 +2662,14 @@ void VkBackend::GatedDeltaNet(backend::Tensor qkv, backend::Tensor alpha,
+                            uint32_t(qkv.cols),
+                            shape.eps,
+                            float(1.0 / std::sqrt(double(shape.k_dim)))};
++  // Prompts: the sequential token loop dominates, so one wave per group (no
++  // barriers between key slices); decode: 4 waves per group for bandwidth.
++  const bool wave = n > 1;
+   DispatchSimple(
+-      p_gated_delta_net_, bufs, std::as_bytes(std::span{&pc, 1}),
+-      RowsStamp("gated_delta_net", ProfileKind::kOther, n,
++      wave ? p_gated_delta_net_wave_ : p_gated_delta_net_, bufs,
++      std::as_bytes(std::span{&pc, 1}),
++      RowsStamp(wave ? "gated_delta_net_wave" : "gated_delta_net",
++                ProfileKind::kOther, n,
+                 shape.v_heads * shape.k_dim * shape.v_dim),
+       uint32_t(shape.v_heads),
+       uint32_t((shape.v_dim + kDeltaNetColumns - 1) / kDeltaNetColumns), 1);
+diff --git a/native/vulkan/vk_backend.h b/native/vulkan/vk_backend.h
+index 23dbad2..86d83d4 100644
+--- a/native/vulkan/vk_backend.h
++++ b/native/vulkan/vk_backend.h
+@@ -518,6 +518,7 @@ class VkBackend final : public backend::Backend {
+   VkPipelineObj p_sigmoid_gate_{};
+   VkPipelineObj p_causal_conv_silu_{};
+   VkPipelineObj p_gated_delta_net_{};
++  VkPipelineObj p_gated_delta_net_wave_{};  // prompts: one wave per group
+   VkPipelineObj p_gated_rms_norm_{};
+ 
+   VkBufferAlloc staging_{};
+diff --git a/tests/test_vulkan_qwen35.py b/tests/test_vulkan_qwen35.py
+index cded516..b90e34c 100644
+--- a/tests/test_vulkan_qwen35.py
++++ b/tests/test_vulkan_qwen35.py
+@@ -164,6 +164,27 @@ def test_vulkan_fast_decode_writes_q8_inside_producers(vk_build, tiny_model, mon
+     assert ("quantize_q8_1", tiny_qwen35.HEADS * tiny_qwen35.HEAD_DIM) not in rows, rows
+ 
+ 
++def test_vulkan_prompt_runs_one_wave_delta_net(vk_build, tiny_model, monkeypatch):
++    """A prompt (n > 1) runs the gated delta rule with one wave per 32 value columns
++    (gated_delta_net_wave: no workgroup barriers per token); a decode step keeps the
++    bandwidth-oriented gated_delta_net. Accuracy: test_vulkan_exact_matches_oracle."""
++    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
++    monkeypatch.delenv("ODANA_VK_FAST", raising=False)
++    lib, error = load(vk_build["lib"], tiny_model)
++    assert not error, error
++    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
++    lib.odana_profile_enable(1)
++    ids = (ctypes.c_int32 * len(FAST_PROMPT))(*FAST_PROMPT)
++    lib.odana_model_forward(ids, len(FAST_PROMPT), 0)
++    prompt_kernels = profiled_kernels(lib)
++    assert "gated_delta_net_wave" in prompt_kernels, prompt_kernels
++    assert "gated_delta_net" not in prompt_kernels, prompt_kernels
++    lib.odana_profile_enable(1)
++    lib.odana_model_step(FAST_PROMPT[0], len(FAST_PROMPT))
++    step_kernels = profiled_kernels(lib)
++    assert "gated_delta_net" in step_kernels, step_kernels
++
++
+ def test_vulkan_fast_runs_mmq_and_matches_q8_oracle(
+     vk_build, tiny_model, oracle_logits_q8, monkeypatch
+ ):

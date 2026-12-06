@@ -1,0 +1,11 @@
+# bench_interleaved.ps1 -Names matvec_split_k -Reps 2 with ODANA_VK_SPLITK_ROWS, 71fee10, RX 6700 XT, 2026-12-06
+# ODANA_VK_SPLITK_ROWS=2560
+base                       pp512  1688.54 tg128  101.57 pp512@d1024  1497.28 tg128@d1024   99.21
+matvec_split_k             pp512  1687.50 tg128   99.68 pp512@d1024  1491.40 tg128@d1024   99.40
+base                       pp512  1684.77 tg128  101.25 pp512@d1024  1491.39 tg128@d1024   98.75
+matvec_split_k             pp512  1688.20 tg128  101.36 pp512@d1024  1493.01 tg128@d1024   98.57
+# ODANA_VK_SPLITK_ROWS=1000000 (all Q4_K matvecs)
+base                       pp512  1676.04 tg128   98.95 pp512@d1024  1494.43 tg128@d1024   98.19
+matvec_split_k             pp512  1659.13 tg128   95.17 pp512@d1024  1463.77 tg128@d1024   92.00
+base                       pp512  1642.36 tg128   98.23 pp512@d1024  1466.89 tg128@d1024   95.86
+matvec_split_k             pp512  1640.59 tg128   93.54 pp512@d1024  1458.51 tg128@d1024   92.78

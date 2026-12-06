@@ -1,0 +1,14 @@
+diff --git a/native/vulkan/shaders/mul_mmq_q6k.comp b/native/vulkan/shaders/mul_mmq_q6k.comp
+index e1b91ea..14c51aa 100644
+--- a/native/vulkan/shaders/mul_mmq_q6k.comp
++++ b/native/vulkan/shaders/mul_mmq_q6k.comp
+@@ -174,7 +174,8 @@ void main() {
+     LoadB(t_base, kb0);
+     barrier();
+ 
+-    [[dont_unroll]] for (uint i = 0u; i < kBkStep; ++i) {
++    uint steps = min(kBkStep, nb - kb0);  // not a constant: no unroll
++    [[dont_unroll]] for (uint i = 0u; i < steps; ++i) {
+       int a[kTM][8];
+       vec2 sc[kTM];
+       [[unroll]] for (uint m = 0u; m < kTM; ++m) {

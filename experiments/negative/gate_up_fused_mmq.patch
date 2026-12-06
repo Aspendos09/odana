@@ -1,0 +1,268 @@
+diff --git a/build.zig b/build.zig
+index 6f998a3..1535fba 100644
+--- a/build.zig
++++ b/build.zig
+@@ -108,6 +108,8 @@ const ShaderSpec = struct {
+     file: []const u8,
+     header: []const u8,
+     symbol: []const u8,
++    /// Optional glslang -D option (one source built as two kernels).
++    define: ?[]const u8 = null,
+ };
+ 
+ const vk_shaders: []const ShaderSpec = &.{
+@@ -121,6 +123,7 @@ const vk_shaders: []const ShaderSpec = &.{
+     .{ .file = "native/vulkan/shaders/mul_mm_q4k.comp", .header = "spv_mul_mm_q4k.h", .symbol = "kSpvMulMmQ4k" },
+     .{ .file = "native/vulkan/shaders/mul_mm_q4k_f16.comp", .header = "spv_mul_mm_q4k_f16.h", .symbol = "kSpvMulMmQ4kF16" },
+     .{ .file = "native/vulkan/shaders/mul_mmq_q4k.comp", .header = "spv_mul_mmq_q4k.h", .symbol = "kSpvMulMmqQ4k" },
++    .{ .file = "native/vulkan/shaders/mul_mmq_q4k.comp", .header = "spv_mul_mmq_gate_up_q4k.h", .symbol = "kSpvMulMmqGateUpQ4k", .define = "-DGATE_UP" },
+     .{ .file = "native/vulkan/shaders/mul_mmq_q6k.comp", .header = "spv_mul_mmq_q6k.h", .symbol = "kSpvMulMmqQ6k" },
+     // Roofline micro-benchmarks (ARCHITECTURE 5.3.3).
+     .{ .file = "native/vulkan/shaders/roof_read.comp", .header = "spv_roof_read.h", .symbol = "kSpvRoofRead" },
+@@ -206,8 +209,9 @@ fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteF
+             "vulkan1.1",
+             "--vn",
+             s.symbol,
+-            "-o",
+         });
++        if (s.define) |d| run.addArg(d);
++        run.addArg("-o");
+         const out_h = run.addOutputFileArg(s.header);
+         run.addFileArg(b.path(s.file));
+         _ = wf.addCopyFile(out_h, s.header);
+diff --git a/native/vulkan/shaders/mul_mmq_q4k.comp b/native/vulkan/shaders/mul_mmq_q4k.comp
+index bec3d04..386d752 100644
+--- a/native/vulkan/shaders/mul_mmq_q4k.comp
++++ b/native/vulkan/shaders/mul_mmq_q4k.comp
+@@ -20,11 +20,19 @@
+ // Requires cols % 256 == 0 (whole super-blocks; the host routes others away).
+ // Extending: other tile shapes for small n or rows go into sibling shaders
+ // with the same math; tune TM/TN with ODANA_VK_PIPELINE_STATS (VGPR/LDS).
++// Built a second time with -DGATE_UP (mul_mmq_gate_up_q4k): Y = silu(Wg x) *
++// (Wu x) for the FFN. A-tile rows 0..63 are gate rows, 64..127 the up rows of
++// the same 64 outputs, so a thread's accumulators m = 0, 1 (gate) and m = 2, 3
++// (up) belong to the same two output rows: the same registers, one B tile for
++// both products, and no gate scratch, silu_mul pass or barrier.
+ layout(local_size_x = 128) in;
+ 
+ layout(set = 0, binding = 0) readonly buffer BufW { uvec4 W4[]; };
+ layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
+ layout(set = 0, binding = 2) buffer BufY { float Y[]; };
++#ifdef GATE_UP
++layout(set = 0, binding = 3) readonly buffer BufWu { uvec4 Wu4[]; };
++#endif
+ 
+ layout(push_constant) uniform PC {
+   uint rows;
+@@ -36,7 +44,12 @@ layout(push_constant) uniform PC {
+ } pc;
+ 
+ const uint kThreads = 128u;
+-const uint kBM = 128u;          // rows per workgroup (= threads: one load row each)
++const uint kBM = 128u;
++#ifdef GATE_UP
++const uint kBMOut = kBM / 2u;  // output rows per workgroup (gate + up rows)
++#else
++const uint kBMOut = kBM;
++#endif          // rows per workgroup (= threads: one load row each)
+ const uint kTN = 8u;             // tokens per thread
+ const uint kBkStep = 4u;        // 32-value blocks per barrier
+ const uint kTM = 4u;             // rows per thread
+@@ -69,7 +82,14 @@ shared uint shB[kBN * kBWords];    // 4 Q8_1 blocks per token, as stored
+ // starting at k-block kb0 (a multiple of 4: all in one super-block) into LDS.
+ void LoadA(uint r_base, uint kb0) {
+   uint r_loc = gl_LocalInvocationID.x;
++#ifdef GATE_UP
++  bool up_half = r_loc >= kBMOut;  // wave-uniform: waves 2, 3 load up rows
++  uint r_glob = r_base + (r_loc % kBMOut);
++#define A_WORD(i) (up_half ? Wu4[i] : W4[i])
++#else
+   uint r_glob = r_base + r_loc;
++#define A_WORD(i) W4[i]
++#endif
+   if (r_glob >= pc.rows) {
+     [[unroll]] for (uint i = 0u; i < kBkStep; ++i) {
+       shAq[i][r_loc] = uvec4(0u);
+@@ -80,15 +100,15 @@ void LoadA(uint r_base, uint kb0) {
+   uint sb = pc.cols >> 8u;
+   uint s = kb0 >> 3u;
+   uint base4 = (r_glob * sb + s) * kSuperWords4;
+-  uvec4 head = W4[base4];
++  uvec4 head = A_WORD(base4);
+   vec2 d_dmin = unpackHalf2x16(head.x);  // (d, dmin)
+   uint j0 = kb0 & 7u;  // 0 or 4
+   // Blocks j0, j0+1 share quant chunk c = j0/2 (low/high nibbles); j0+2, j0+3
+   // share chunk c+1. Each chunk is 32 bytes = 2 uvec4 at uvec4 offset 1 + 2c.
+   [[unroll]] for (uint pair = 0u; pair < 2u; ++pair) {
+     uint c = (j0 >> 1u) + pair;
+-    uvec4 q0 = W4[base4 + 1u + 2u * c];
+-    uvec4 q1 = W4[base4 + 2u + 2u * c];
++    uvec4 q0 = A_WORD(base4 + 1u + 2u * c);
++    uvec4 q1 = A_WORD(base4 + 2u + 2u * c);
+     [[unroll]] for (uint half_sel = 0u; half_sel < 2u; ++half_sel) {
+       uint shift = half_sel * 4u;
+       uvec4 v0 = (q0 >> shift) & 0x0f0f0f0fu;  // quants 0..15 of the block
+@@ -117,7 +137,7 @@ void LoadB(uint t_base, uint kb0) {
+ 
+ void main() {
+   uint tid = gl_LocalInvocationID.x;
+-  uint r_base = gl_WorkGroupID.y * kBM;  // token tiles vary fastest: neighbours share weights
++  uint r_base = gl_WorkGroupID.y * kBMOut;  // token tiles vary fastest: neighbours share weights
+   uint t_base = gl_WorkGroupID.x * kBN;
+   // Rows row0 + m * kRowStride: neighbouring threads read neighbouring LDS
+   // entries (no bank conflicts) and write neighbouring outputs.
+@@ -165,6 +185,20 @@ void main() {
+     barrier();
+   }
+ 
++#ifdef GATE_UP
++  [[unroll]] for (uint c = 0u; c < kTN; ++c) {
++    uint t = t_base + tok0 + c;
++    if (t >= pc.n) break;
++    [[unroll]] for (uint m = 0u; m < kTM / 2u; ++m) {
++      uint r = r_base + row0 + m * kRowStride;
++      if (r >= pc.rows) continue;
++      float g = sums[m * kTN + c];
++      float u = sums[(m + kTM / 2u) * kTN + c];
++      Y[(pc.y_first + t) * pc.rows + r] = (g / (1.0 + exp(-g))) * u;  // silu_mul
++    }
++  }
++}
++#else
+   [[unroll]] for (uint c = 0u; c < kTN; ++c) {
+     uint t = t_base + tok0 + c;
+     if (t >= pc.n) break;
+@@ -177,3 +211,4 @@ void main() {
+     }
+   }
+ }
++#endif
+diff --git a/native/vulkan/vk_backend.cpp b/native/vulkan/vk_backend.cpp
+index 91cdabc..0df9fae 100644
+--- a/native/vulkan/vk_backend.cpp
++++ b/native/vulkan/vk_backend.cpp
+@@ -411,6 +411,7 @@ VkBackend::~VkBackend() {
+     p_mul_mm_q4k_.Reset();
+     p_mul_mm_q4k_f16_.Reset();
+     p_mul_mmq_q4k_.Reset();
++    p_mul_mmq_gate_up_q4k_.Reset();
+     p_mul_mmq_q6k_.Reset();
+     p_mul_mm_q6k_.Reset();
+     p_mul_mm_q6k_f16_.Reset();
+@@ -1225,13 +1226,15 @@ bool VkBackend::CreatePipelines() {
+     *s.slot = std::move(*pipe);
+   }
+   if (has_int_dot_) {
+-    const std::array<Spec, 8> dp4a_specs = {{
++    const std::array<Spec, 9> dp4a_specs = {{
+         {"linear_q4k_dp4a", &p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3,
+          sizeof(LinearPC)},
+         {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3,
+          sizeof(LinearPC)},
+         {"mul_mmq_q4k", &p_mul_mmq_q4k_, kSpvMulMmqQ4k, 3, sizeof(MulMmPC),
+          MmqSubgroupSize()},
++        {"mul_mmq_gate_up_q4k", &p_mul_mmq_gate_up_q4k_, kSpvMulMmqGateUpQ4k, 4,
++         sizeof(MulMmPC), MmqSubgroupSize()},
+         {"mul_mmq_q6k", &p_mul_mmq_q6k_, kSpvMulMmqQ6k, 3, sizeof(MulMmPC),
+          MmqSubgroupSize()},
+         {"gate_up_q4k_dp4a", &p_gate_up_q4k_dp4a_, kSpvGateUpQ4kDp4a, 6,
+@@ -1756,6 +1759,35 @@ bool VkBackend::UseMmq(const backend::Weight& w, int64_t n) const {
+          (w.type == kGgmlQ4K || w.type == kGgmlQ5K || w.type == kGgmlQ6K);
+ }
+ 
++void VkBackend::DispatchGateUpMmq(const backend::Weight& gate,
++                                  const backend::Weight& up, VkBuffer q8_buf,
++                                  int64_t n, backend::Tensor out) {
++  // One fused GEMM (mul_mmq_q4k.comp -DGATE_UP): kMmqRowTile / 2 outputs per
++  // workgroup, their gate and up rows in one A tile.
++  const VkPipelineObj& p = p_mul_mmq_gate_up_q4k_;
++  BeginCmd();
++  const std::array<VkBuffer, 4> bufs = {
++      weights_[gate.index].buf.handle(), q8_buf, tensors_[out.id].buf.handle(),
++      weights_[up.index].buf.handle()};
++  const VkDescriptorSet set = BindBuffers(p, bufs);
++  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
++  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
++                               0, 1, &set, 0, nullptr);
++  const MulMmPC pc{uint32_t(gate.rows), uint32_t(gate.cols), uint32_t(n), 0u,
++                   0u, 0u};
++  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                          sizeof(pc), &pc);
++  const uint32_t out_tile = kMmqRowTile / 2;
++  const uint32_t gx = uint32_t((gate.rows + out_tile - 1) / out_tile);
++  const uint32_t gy = uint32_t((n + kMmqTokenTile - 1) / kMmqTokenTile);
++  StampBegin(SumStamps(MatmulStamp("mul_mmq_gate_up_q4k", gate, n),
++                       MatmulStamp("", up, n)));
++  g_vk.vkCmdDispatch(cmd_, gy, gx, 1);  // token tiles in x, as mul_mmq_*
++  StampEnd();
++  Barrier();
++  ++tensors_[out.id].version;
++}
++
+ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
+                               int64_t n, backend::Output mode, VkBuffer dst_buf,
+                               uint32_t y_first, bool with_barrier,
+@@ -1925,6 +1957,11 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
+     const InputBinding in = (q8_buf != VK_NULL_HANDLE)
+                                 ? InputBinding{q8_buf, 0u}
+                                 : PrepareInput(x.id, 0, n, norm);
++    if (q8_buf != VK_NULL_HANDLE && gate.type == kGgmlQ4K &&
++        up.type == kGgmlQ4K && UseMmq(up, n)) {
++      DispatchGateUpMmq(gate, up, q8_buf, n, out);
++      return;
++    }
+     DispatchMulMm(gate, in, n, backend::Output::kOverwrite,
+                   gate_scratch_.handle(), 0u, false, q8_buf);
+     DispatchMulMm(up, in, n, backend::Output::kOverwrite,
+diff --git a/native/vulkan/vk_backend.h b/native/vulkan/vk_backend.h
+index 23dbad2..6038046 100644
+--- a/native/vulkan/vk_backend.h
++++ b/native/vulkan/vk_backend.h
+@@ -392,6 +392,10 @@ class VkBackend final : public backend::Backend {
+                       backend::Output mode, backend::Rows y, bool with_barrier,
+                       VkBuffer q8_buf = VK_NULL_HANDLE,
+                       VkBuffer dst_override = VK_NULL_HANDLE);
++  /// FFN gate/up GEMM fused (Q4_K both, Q8_1 input, n >= 4): out =
++  /// silu(Wg x) * (Wu x).
++  void DispatchGateUpMmq(const backend::Weight& gate, const backend::Weight& up,
++                         VkBuffer q8_buf, int64_t n, backend::Tensor out);
+   void DispatchMulMm(const backend::Weight& w, InputBinding in, int64_t n,
+                      backend::Output mode, VkBuffer dst_buf, uint32_t y_first,
+                      bool with_barrier, VkBuffer q8_buf = VK_NULL_HANDLE);
+@@ -490,6 +494,7 @@ class VkBackend final : public backend::Backend {
+   VkPipelineObj p_mul_mm_q4k_{};
+   VkPipelineObj p_mul_mm_q4k_f16_{};
+   VkPipelineObj p_mul_mmq_q4k_{};  // int8 MMQ prompt GEMM (--fast, 5.3.2)
++  VkPipelineObj p_mul_mmq_gate_up_q4k_{};  // -DGATE_UP: silu(Wg x) * (Wu x)
+   VkPipelineObj p_mul_mmq_q6k_{};
+   VkPipelineObj p_mul_mm_q6k_{};
+   VkPipelineObj p_mul_mm_q6k_f16_{};
+diff --git a/tests/test_vulkan_qwen35.py b/tests/test_vulkan_qwen35.py
+index cded516..1e894b0 100644
+--- a/tests/test_vulkan_qwen35.py
++++ b/tests/test_vulkan_qwen35.py
+@@ -164,6 +164,24 @@ def test_vulkan_fast_decode_writes_q8_inside_producers(vk_build, tiny_model, mon
+     assert ("quantize_q8_1", tiny_qwen35.HEADS * tiny_qwen35.HEAD_DIM) not in rows, rows
+ 
+ 
++def test_vulkan_fast_prompt_fuses_gate_up_gemm(vk_build, tiny_model, monkeypatch):
++    """A --fast prompt computes silu(Wg x) * (Wu x) in one int8 GEMM (gate and up rows in one
++    tile): no separate gate GEMM output, silu_mul pass or barrier. Accuracy is covered by
++    test_vulkan_fast_runs_mmq_and_matches_q8_oracle."""
++    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
++    monkeypatch.setenv("ODANA_VK_FAST", "1")
++    monkeypatch.delenv("ODANA_VK_NO_INT_DOT", raising=False)
++    lib, error = load(vk_build["lib"], tiny_model)
++    assert not error, error
++    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
++    lib.odana_profile_enable(1)
++    ids = (ctypes.c_int32 * len(FAST_PROMPT))(*FAST_PROMPT)
++    lib.odana_model_forward(ids, len(FAST_PROMPT), 0)
++    kernels = profiled_kernels(lib)
++    assert "mul_mmq_gate_up_q4k" in kernels, kernels
++    assert "silu_mul" not in kernels, kernels
++
++
+ def test_vulkan_fast_runs_mmq_and_matches_q8_oracle(
+     vk_build, tiny_model, oracle_logits_q8, monkeypatch
+ ):

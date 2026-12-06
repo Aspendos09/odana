@@ -598,10 +598,24 @@ Devam (2026-12-07, aynı makine, ARCHITECTURE 5.3.6 "Bariyer bütçesi"):
   seri aşamalar token başına ~6 µs (sıralı: ~1,7 µs). Geri alındı; kârlı sürüm parça içi işin karo/alt grup
   paralelliğiyle yazılmasını gerektirir. MMQ iç döngüsü ~14 TOPS'ta
   (int8 tavanı 51,4): dört farklı değişiklik (adım boyu, ön-yükleme, LDS hizası, gate+up birleştirme) kazandırmadı.
+  (B'yi LDS'ten çıkarmak sonradan kazandırdı, aşağıda.) Vazgeçilen denemelerin tamamı, yamaları ve aynı gün sıralı
+  A/B ile yeniden ölçümleri: `docs/NEGATIVE_RESULTS.md`.
 - **`HeadNormRopeQK`:** dikkat katmanlarında q ve k'nin `head_norm_rope` geçişleri arasında bariyer yok (8 bariyer):
   tg128 103,9 → **104,2**, d1024 101,7 → **102,1**.
 - **Negatif: DeltaNet + gated norm birleştirme** (decode, head'i son bitiren iş grubu normu ve Q8_1'i yazar; 24 bariyer
   kalkar): 104,18 → 104,24 / 102,11 → 102,09, fark yok. Geri alındı.
+- **MMQ'da B LDS'siz (2026-12-06, ikinci oturum):** Q4_K ve Q5_K MMQ'da Q8_1 aktivasyonları LDS'e kopyalanmıyor; bir
+  wave32'nin 32 iş parçacığı aynı 8 token'ı okuduğu için her kelime dalga içinde yayın, doğrudan global bellekten
+  okunuyor (bir `LoadB` turu ve LDS trafiği kalkar). Aynı oturumda: yalnız Q4_K pp512 1695 → 1730 / d1024 1497 → 1533;
+  Q4_K + Q5_K **1782** / **1560-1570**; tg değişmez. Yükler skaler (`s_buffer_load`) olmadı, vektör yükü kaldı
+  (ISA: 69 `buffer_load_dwordx4` + 36 `buffer_load_dword`, `restrict` yetmedi; skaler yük için uniform buffer
+  gerekir, denenmedi). [D]
+- **Q6_K'da aynı değişiklik zararlı, sebebi taşma:** pp512 1782 → 1668. `mul_mmq_q6k` zaten **228 VGPR**'da (Q4_K
+  108); B yükleri eklenince derleyici 194 VGPR + **672 B scratch**'e düştü, Q6_K down GEMM 12,3 → 7,8 TOPS. 228'in
+  kaynağı: `[[dont_unroll]]`'a rağmen 4 adımlık iç döngü açılıyor (ISA'da 1024 dot4) ve dört adımın açılmış A okumaları
+  (adım başına 32 yazmaç) öne çekiliyor. Döngü sınırı çalışma zamanına bağlanınca (`min(kBkStep, nb - kb0)`) 228 → 151
+  VGPR, ama Q6_K hızı değişmedi (12,0 TOPS); bunun üstüne global B de 148 VGPR'da taşmasız ama nötr (11,8). Q6_K'yı
+  yazmaç/doluluk sınırlamıyor; ikisi de geri alındı. [D]
 - Son durum (aynı oturum): pp512 **~1700-1718**, tg128 **104,2**, pp512@d1024 **1523**, tg128@d1024 **102,1**.
 - Kalan fark: ~300 bağımlılık noktası (bariyer) × ~4,7 µs ≈ 1,4 ms ve büyük matvec'lerin dispatch başı/sonu kaybı
   (gate_up 332 GB/s, lm_head 371). Sıradaki adaylar: q/k `head_norm_rope` arasındaki bariyer (8), DeltaNet conv'unu
@@ -620,6 +634,29 @@ Devam (2026-12-07, aynı makine, ARCHITECTURE 5.3.6 "Bariyer bütçesi"):
 - Kalan açık: prompt %57 (FP32 döşemeler 4,6-6,8 TFLOPS; `--fast` MMQ ve FP16 gerekli), decode %89 (matvec'ler
   227-347 GB/s, 48 minik Q8_0 ve 65 norm dispatch'i).
 
+### 11.13 head_dim 256 hatası: Qwen3.5 dikkati başın yarısını işliyordu (2026-12-06)
+
+- **Hata:** tek dalgalı dikkat çekirdekleri (`attention`, `attention_f16`, `attention_split`, `attention_split_f16`,
+  `attention_reduce`) her iş parçacığına bir `vec4` veriyordu: 32 × 4 = en fazla 128 boyut. `qk_norm_rope_kv16`'nın V
+  kolu da `tid >= head4` ile dönüyordu. Qwen3.5'in başı 256: Q·K yalnız ilk 128 boyutla hesaplanıyor, çıktının 128-255
+  boyutları yazılmıyordu. Tiny Qwen3.5 test modeli 128'lik baş kullandığı için hiçbir test yakalamadı; 24/32 katman
+  DeltaNet olduğundan metin bozuk ama akıcıydı. [D]
+- **Kanıt (gerçek 9B, `--raw`, greedy, 48 token):** llama.cpp b12628 ile düzeltilmiş odana **birebir aynı**; eski
+  sürüm 6. token'da sapıyor ("27 BC" yerine "264 BC"). [D]
+- **Düzeltme:** her dalga şeridi `lane + 32·c` (c < 2) 4'lük gruplarını işliyor (head_dim ≤ 256), V paketleme
+  döngüye çevrildi. Testler: tiny Qwen3 head_dim 256 exact + FP16 KV seri yol; tiny Qwen3.5 exact + `--fast` testleri
+  128 ve 256 ile. FP16 KV seri yolun CPU'dan göreli farkı 256'da 1e-4..5,5e-3 (dört tohum), 128'de ≤1,2e-3;
+  hatalı çekirdek 0,75 veriyordu. [D] (`scratch/hd_fp16_error.py`)
+- **FlashAttention head_dim 256:** K ve V^T 128 boyutluk parçalarla aynı LDS'ten geçiyor (Q 16,9 KB + K/V^T 10,2 KB
+  + P 2,5 KB = 29,7 KB; Vulkan sınırı 32 KB). Lavapipe'ta seri çekirdekle eşleşiyor. Ama **Qwen3.5'te devreye girmiyor**:
+  Qwen3.5 `--fast`'ta FP32 KV tutuyor, FA ve `attention_dec_f16` yalnız FP16 KV okuyor. [D]
+- **Doğru 9B sayıları (aynı oturum, RX 6700 XT, `--fast`):** pp512 955, tg128 **60,0**; d1024: pp 873, tg 58,8;
+  d16384: pp **321** (llama.cpp fa0 577), tg **46,2** (önceki 50,9 yanlış ölçümdü; llama.cpp fa1 52,15). 4B'nin
+  11.12'deki sayıları da bu hatayla alındı; kısa bağlamda dikkatin payı küçük, yeniden ölçülmeli. [D]
+- Sıradaki: Qwen3.5 `--fast` için FP16 KV (partial RoPE'lu `HeadNormRopeQK`'nın FP16 K/V yazan biçimi), böylece FA d256
+  ve 256'ya genişletilmiş `attention_dec_f16` uzun bağlamda devreye girer; sonra RGP ile FA d256 ve decode çekirdeği
+  profili. Backend'in desteklediği en büyük head_dim'i modele bildirmesi (Gemma 4'ün 512'lik başları) açık.
+
 ## 12. Raspberry Pi 5 donanım bilgileri (2026-12-05)
 
 Gemini'nin `PERFORMANCE_LIMITS_RPI5.md` taslağındaki dış bilgilerin kaynak kontrolü (Claude, web araması). Pi'de henüz
@@ -637,3 +674,221 @@ bizim ölçümümüz yok. Hesaplanan CPU tavanları (153,6 GFLOPS FP32, 307,2 FP
 | `v3dv` `get_features`: `shaderIntegerDotProduct = true` (Vulkan 1.3 zorunluluğu; donanım hızlandırması `integerDotProduct*Accelerated` doğrulanmadı); `shaderFloat16` orada açılmıyor | [D] / hızlandırma [U] | aynı `v3dv_device.c` |
 | Hailo-10H LLM çalıştırır ama `.hef`'e derleme ister, keyfi işlem sunmaz | [U] | kaynak yok (sahibinin Pi'sinde NPU yok, karar etkilenmiyor) |
 | llama.cpp Pi 5'te 3B Q4 decode 4-6 tok/s, repacked Q4_0 `pp512` 35-40 tok/s | [U] | kaynak yok |
+
+## 13. Inkling 2 Mini: llama.cpp b12628 ileri geçişi ve dosya biçimi (2026-12-06)
+
+Kaynak: llama.cpp `8a97fa98a` (`b12628`, sahibinin `E:\local-llm\bin` sürümü; MIT):
+`src/models/inkling2-loop.cpp`, `src/models/inkling2.cpp`, `src/models/models.h`, `src/llama-graph.cpp`
+(`build_moe_ffn`), `ggml/include/ggml.h`, `ggml/src/ggml-common.h`, `ggml/src/ggml-quants.c`
+(https://github.com/ggml-org/llama.cpp/tree/8a97fa98a). Dosya üst verisi bizim ham GGUF okuyucumuzla
+(`scratch/gguf_raw_header.py`; kurulu `gguf` paketi tür 42'yi tanımıyor). [D] (kaynak okundu; formüller koddan)
+
+**Dosya** (`Inkling-2-Mini-UD-IQ2_XXS.gguf`, 8 486 237 632 bayt): 24 fiziksel katman, `n_embd` 2304, 24 Q / 8 KV başı,
+baş boyutu 128, 128 uzman × top-8, uzman ara boyutu 1152, sözlük 201 024 (kullanılan 200 058), bağlam 1 048 576,
+kayan pencere 1024 (her 6. katman global: 5, 11, 17, 23), döngü `start 6, end 18` (yarı açık), `count 3`,
+`gate_rank 64`, `attn_res.block_size 6`, `situ_beta 4`, `situ_linear_beta 25`, `expert_weights_scale 8`,
+`final_logit_softcapping 30`, `qk_clip 22,63`, `relative_length 16`, `relative_extent 1024`, `relative_clip 8`,
+`log_scale_floor 8192`, `log_scale_alpha 0,1`. Ağırlık türleri: Q8_0, Q4_K, Q5_K, Q6_K, BF16 (küçük projeksiyonlar);
+uzman `gate_up` IQ2_XXS / IQ2_XS / IQ1_S / IQ3_S; uzman `down` **NVFP4 (40)** ve **Q2_0 (42)**; `attn_q`'nun 3'ü IQ3_XXS.
+
+**Yeni ggml türleri** (`ggml.h`: MXFP4 39, NVFP4 40, Q1_0 41, Q2_0 42, F8_E4M3 43):
+- `NVFP4`: 64 değerlik blok = 4 × UE4M3 ölçek baytı (16 değerlik alt blok başına) + 32 bayt E2M1 nibble (36 bayt).
+  Alt blok `s`, bayt `j`: `y[16s+j] = kv[q & 15]·d_s`, `y[16s+j+8] = kv[q >> 4]·d_s`;
+  `kv = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}` ("doubled" E2M1). `ggml_ue4m3_to_fp32` okunmadı; ölçeğin yarım
+  çarpanının orada olup olmadığı doğrulanmalı [U].
+- `Q2_0`: 64 değerlik blok = fp16 `d` + 16 bayt (2 bit/değer, düşük bitten başlayarak); değer `(q − 1)·d`, seviyeler
+  {−1, 0, +1, +2}. Bonsai'nin türüyle aynı: iki model aynı çekirdeği paylaşır.
+
+**Katman** (`build_layer`):
+1. Girdiler: `attn_res_query` (katman > 0; global katmanda 3, kayan katmanda 1 sorgu) ile derinlik karışımı
+   `mix(blocks, cur, query)`: `states = rms_norm([blocks…, cur])` (ağırlıksız, 1e-6), `softmax(states·query/√n_embd)`
+   ağırlıklı toplamı. `blocks`: her 6. katmanın girdisi (ilki embedding).
+2. Döngü geçişi > 0 ise q/k/v girdilerine `control` (aşağıda).
+3. Normlar: kayan katmanda tek `attn_norm`; global katmanda ayrı `attn_q/k/v_inp_norm`.
+4. `Q = Wq·in0`; `K = conv(Wk·in1)`, `V = conv(Wv·in2)`: 4 uzunluklu nedensel derinlemesine konvolüsyon + artık,
+   `(x + conv(x) [+ dinamik dallar]) / √(n_dyn·4 + 1)`; global katmanda dinamik dallar `attn_k/v_conv_proj·in`
+   (baş başına gecikme ağırlığı). `R = W_rel·in0` (16 boyut × 24 baş), `sinks = W_sink·in0`.
+5. Kırpma (satır başına L2 normunu eşiğe indirir): `Q = clip(Q·attn_q_clip, 22,63)`, `K = clip(K, 22,63)`,
+   `V = rms_norm(V)` (ağırlıksız), `R = clip(R·attn_rel_clip, 8)`. **RoPE yok**; konum göreli biasla gelir.
+6. Global katmanda `Q, R ×= τ`, `τ = 1 + 0,1·ln(max(1, (pos+1)/8192))`.
+7. Göreli bias: `table = pad(attn_rel_bias)·R − sinks`, `kq_b = table[rel_pos]`; sink sıfır logitli ek anahtar gibi
+   davranır. Ölçek `1/√128`.
+8. Dikkat çıkışı `· sigmoid(W_gate·in0)`, sonra `conv(Wo·cur)` (`attn_post_conv`).
+9. Her 6. katmanda artık eklenmez (girdi `blocks`'a eklenir); diğerlerinde `cur = girdi + cur`.
+10. FFN girdisi: `mix(blocks, cur, ffn_res_query)`, (döngüde `control`), `ffn_norm`.
+11. MoE: `p = sigmoid(W_router·x)`; seçim `top8(p + exp_probs_b)`, ağırlık seçilenlerin yansız `p`'si,
+    `w / (Σw + 1e-20) · 8`. Uzman: birleşik `gate_up`, ilk 1152 satır gate, sonraki 1152 up;
+    `situ(g, u) = 4·tanh(g/4)·sigmoid(g) · 25·tanh(u/25)`; `down`; ağırlıklı toplam. Dosyada uzman başına
+    `ffn_gate_up_exps.scale` / `ffn_down_exps.scale` ([128], 20 katman) var; `build_lora_mm_id` bunları
+    `get_w_scale` ile seçilen uzmanın çıkışına çarpıyor, ama `get_w_scale`'in bunları yüklediği doğrulanmadı [U].
+12. `conv(cur)` (`ffn_post_conv`), `çıkış = ffn_girdisi + cur`.
+
+**Döngü** (`inkling2-loop.cpp`): katman 0-5 bir kez, 6-17 üç kez (her geçiş 6'nın çıkışından ve o andaki `blocks`
+ile yeniden başlar), 18-23 bir kez: 48 katman uygulaması, ağırlıklar ortak, her uygulamanın KV'si ve conv durumu ayrı
+(`n_slot = 24 + 2·12 = 48`). Geçiş > 0'da mesajlar `mix(önceki geçişin blokları (ilki hariç), önceki çıkış,
+loop_msg_query[4])`; denetleyici `c ∈ {Q, K, V, FFN}`:
+`g = ctrl_down[c]·[rms(x); rms(m)]` (rank 64), `x ← (1 − tanh(ctrl_forget[c]·g))·x + tanh(ctrl_gain[c]·g)·m`.
+
+**Çıkış:** `mix(blocks, cur, output_res_query)`, `output_norm`, `output` (ayrı tensör, F32 hassasiyet),
+`30·tanh(logit/30)`, ilk 200 058 logit.
+
+**Decode maliyeti (bizim tahminimiz [U], ölçülecek):** token başına 48 katman uygulaması; her biri 8 uzmanın
+`gate_up` (2304 × 2304) ve `down` (1152 × 2304) satırlarını okur (~2-4 bit); çoğu küçük matvec. Sahibinin
+llama-swap notu: llama.cpp ~38 t/s.
+
+## 14. RDNA2 (GFX10.3) Vulkan donanım optimizasyonu: NEGATIVE_RESULTS.md değerlendirmesi ve mimari kaynaklar (2026-12-06)
+
+Bu bölüm, `docs/NEGATIVE_RESULTS.md`'deki 13 yamalı + 14 yamasız negatif denemeyi AMD RDNA2 (RX 6700 XT / Navi 22 /
+GFX10.3) resmi mimari dokümanları, Vulkan bellek/senkronizasyon modeli ve açık kaynak LLM çekirdekleriyle (`llama.cpp`
+`ggml-vulkan`, `fla-org/flash-linear-attention`) karşılaştırır. Amaç, hangi kapıların fiziksel olarak kapandığını ve
+kalan performans boşluğuna hangi araç/yöntemlerle gidileceğini netleştirmektir.
+
+### 14.1 RDNA2 VGPR doluluk tablosu ve `[[dont_unroll]]` / LLPC derleyici davranışı
+
+RDNA2 (GFX10.3) yerel olarak **Wave32** (32 şerit) çalıştırır. Her WGP'de 4 adet **SIMD32** birimi bulunur (CU başına
+2); her SIMD32'de **1024 fiziksel VGPR** ve en fazla **16 dalga yuvası (wave slot)** vardır (dalga başına en fazla 256
+VGPR) [D]. Tahsis adımı [U]: aşağıdaki tablo 8'lik adım varsayıyor; LLVM AMDGPUUsage GFX10.3 wave32 için 16 olabilir
+(doğrulanmalı). Bizim ölçtüğümüz noktalarda (108, 128, 151 VGPR) iki varsayım aynı dalga sayısını verir.
+
+$$\text{SIMD başına maks. dalga} = \min\!\left(16,\ \left\lfloor \frac{1024}{\text{yuvarlanmış VGPR}} \right\rfloor\right)$$
+
+| İstenen VGPR / şerit | Yuvarlanmış tahsis | Dalga / SIMD32 | Doluluk (%) | Etkin şerit / SIMD |
+|---|---:|---:|---:|---:|
+| 1 – 64 | ≤ 64 | 16 | %100,0 | 512 |
+| 65 – 72 | 72 | 14 | %87,5 | 448 |
+| 73 – 80 | 80 | 12 | %75,0 | 384 |
+| 81 – 96 | 96 | 10 | %62,5 | 320 |
+| 97 – 112 | 112 | 9 | %56,25 | 288 |
+| **113 – 128** | **128** | **8** | **%50,0** | **256** |
+| 129 – 144 | 144 | 7 | %43,75 | 224 |
+| **145 – 160** | **160** | **6** | **%37,5** | **192** |
+| 161 – 192 | 192 | 5 | %31,25 | 160 |
+| **193 – 256** | **256** | **4** | **%25,0** | **128** |
+
+**`[[dont_unroll]]` neden yok sayılabiliyor (NEGATIVE_RESULTS 2.5, 3.11–3.13, 5)?** [D]
+- SPIR-V'de `OpLoopMerge DontUnroll`, AMD'nin LLPC/LLVM boru hattında `!llvm.loop.unroll.disable` üst verisine eşlenir.
+- Ancak orta-uç (mid-end) LLVM geçişleri (döngü sadeleştirme, CFG yeniden yazımı, invaryant taşıma) `LoopID` düğümünü
+  koparabilir veya küçük sabit tekrar sayılı (ör. `kBkStep = 4`) döngülerde LLVM'in standart açma sezgisi devreye girer.
+- Döngü açıldığında 4 adımın LDS/global yükleri öne toplanır, değişken ömürleri (live range) çakışır ve VGPR sayısı
+  228–235'e (4 dalga/SIMD) ya da scratch taşmasına (3.11: `194 VGPR + 672 B scratch`) fırlıyor.
+- Döngü sınırını çalışma zamanına (`min(kBkStep, nb - kb0)`) bağlayarak `228 → 151` VGPR (4 → 6 dalga, 3.12) ve 4×16
+  Q4_K karosunda `235 → 128` VGPR (4 → 8 dalga, bölüm 5) elde etmeniz LLVM/LLPC için ders kitabı niteliğinde doğru
+  çözümdür.
+
+**Asıl mimari çıkarım [D]:** VGPR taşması tamamen kalktığı ve SIMD başına dalga sayısı %50–%100 arttığı hâlde hızın
+değişmemesi (`3.12`: 12,0 TOPS, `3.13`: 11,8 TOPS, 4×16: 1756 vs 1762), **mevcut MMQ çekirdeklerinde doluluğun
+(occupancy) artık darboğaz olmadığını** kesinleştirir. AMD GPUOpen RDNA Performans Kılavuzu da %100 doluluk peşinde
+koşmanın her zaman kazandırmadığını; belli bir dalga sayısının üstünde darboğazın LDS/bellek bekleme kuyruklarına
+geçtiğini vurgular.
+
+### 14.2 MMQ darboğazı: LDS, `s_waitcnt`, tek-issue VALU ve `Q8_K` çelişkisi
+
+- **Tek-issue VALU gerçeği [D]:** RDNA2'de `v_dot4_i32_i8` ve `v_dot2_f32_f16` ayrı bir matris çekirdeğinde değil,
+  standart VALU boru hattında koşar ve RDNA3'teki dual-issue VALU yoktur (SIMD32 başına 1 VALU/saat). Her `dot`-dışı
+  VALU komutu doğrudan bir `v_dot4` çevrimini yer (`docs/PERFORMANCE_LIMITS.md` bölüm 1).
+- **`NEGATIVE_RESULTS.md` vs `PERFORMANCE_LIMITS.md` — `Q8_K` değerlendirmesi [D]:**
+  - `PERFORMANCE_LIMITS.md` 3.1, 34,3 TOPS'luk komut karışımı tavanını delmek için aktivasyonu `Q8_1` (32 değer)
+    yerine `Q8_K`'ya (256 değer) taşımayı öneriyordu (~41 TOPS teorik tavan).
+  - Ancak `NEGATIVE_RESULTS.md` bölüm 5'teki "float işlemleri kaldırmak (yalnız zamanlama)" deneyi hız kazandırmadı
+    (`pp512 1642` vs taban `1715`).
+  - **Sonuç:** Mevcut MMQ henüz 34,3 TOPS'luk ALU komut karışımı duvarına değil, **~14–16 TOPS'ta LDS / `s_waitcnt`
+    duvarına** çarpıyor. LDS gecikmesi ve `LoadA` çifte işi çözülmeden `Q8_K`'ya geçmek ölçülebilir hız getirmez;
+    `Q8_K` ancak MMQ ~25+ TOPS'a yaklaşıp gerçekten ALU-bağlı hâle geldiğinde anlam kazanır.
+- **LDS 32-bank ve bekleme ölçümü [D]:** RDNA2 LDS'si 32 bank × 4 B = 128 B/saat/WGP yapısındadır. `3.10` (`mmq_b_lds_aligned`)
+  B okumaları zaten dalga-içi yayın (broadcast) olduğu için bank çakışması yaratmadığını ve `ds_read_b128`'in kazandırmadığını
+  gösterdi; hatta B'yi LDS'ten tamamen çıkarıp global'den yayınla okumak Q4_K/Q5_K'da `1695 → 1782` kazandırdı.
+- **Q6_K'nın 11,8 TOPS'ta takılma nedeni [U]:** 148 VGPR + sıfır spill ile hız gelmemesi, darboğazın (a) 210 baytlık
+  2-bayt hizalı süper blokların açılması (`ql`/`qh` + `MinusThirtyTwo`) ve (b) 16'lık alt-blok ölçekleme
+  (`5 VALU / 8 dot4`) olabileceğini düşündürür; doğrudan ölçülmedi (RGP, 14.5). Adaylar ve durumları:
+  1. Dallanmalı `LoadU32HalfAligned` artık yok: `71fee10`'da 17 (+9) hizalı yük + dalsız seç-kaydır
+     (`LoadWords16/8`) ile değiştirildi (pp512 1634 → 1718, 11.12). Kalan aday: `VK_KHR_16bit_storage` ile yük
+     sayısını azaltmak [U].
+  2. `v_mad_i32_i24` önerisi bugünkü koda doğrudan uymuyor: ölçekleme float'ta yapılıyor
+     (`dx * (sc.x * float(q0) + sc.y * float(q1))`, `sc` = `d·sc_j`), ortada `v_mul_lo_u32` yok. Uygulamak için ölçekleri
+     int8 tutup `sc0·q0 + sc1·q1`'i int'te toplamak gerekir; blok başına komut sayısı yine ~5 (2 int + dönüşüm + `d·dx`
+     çarpımı + FMA), ve Q4_K'da float işlemlerini tamamen kaldırmak hızlandırmamıştı (NEGATIVE_RESULTS bölüm 5):
+     beklenti düşük.
+
+### 14.3 Vulkan bariyerleri, L1→L2 boşaltma, `coherent` (`glc`) ve "son biten iş grubu"
+
+- **Decode'da ~300 sıralı dispatch ve ~4,7 µs/bariyer (NEGATIVE_RESULTS 2.1) [D]:**
+  - RDNA2'de `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` → `COMPUTE_SHADER_BIT` bariyerinde `SHADER_WRITE → SHADER_READ`
+    erişim bağımlılığı, her CU/WGP'nin yerel L0/L1 vektör yazma önbelleklerinin **L2'ye boşaltılmasını (availability)**
+    ve sonraki okuyucu için L1 etiketlerinin **geçersiz kılınmasını (visibility)** gerektirir.
+  - Bu işlem hem önbellek senkronizasyonu hem de yeni dalgaların başlamasını bekleten **pipeline bubble** (dalga açlığı)
+    yaratır. `matvec_split_k` (3.4) ve kalıcı ızgaranın (bölüm 5) hızlandırmaması, darboğazın CU doluluğu değil bu
+    sıralı veri bağımlılıkları olduğunu doğrular.
+- **Global `VkMemoryBarrier` vs `VkBufferMemoryBarrier` ve `vkCmdPipelineBarrier2` [U]:**
+  - Dar erişim maskesi zaten kullanılıyor: `Barrier()` 2026-12-07'den beri yalnız compute→compute,
+    `SHADER_WRITE → SHADER_READ | SHADER_WRITE`; transfer bitleri ayrı `TransferBarrier()`'da. Ölçülen etki yok
+    (11.12, "etkisiz; daha dar olduğu için tutuldu"). `vkCmdPipelineBarrier2` aynı maskeleri farklı bir API ile verir;
+    sürücünün daha az iş yapmasını beklemek için neden yok, denenmedi.
+  - "llama.cpp'de geniş bariyerlerin L2'yi boşalttığı" iddiasının kaynağı bulunmadı [U].
+  - Bağımsız dispatch'leri aynı bariyer diliminde toplamak (barrier coalescing) yapıldı ve kazandırdı: `LinearMany`
+    (qkv/z/α/β, q/k/v: tg128 95,3 → 100,6) ve `HeadNormRopeQK` (103,9 → 104,2). Kalan bariyerler gerçek veri
+    bağımlılıkları; daha fazla birleştirme için iş taşımak gerekiyor, o da 3.1-3.3'te kaybettirdi.
+- **"Son biten iş grubu" kalıbı ve `coherent` (`glc`) maliyeti (3.2 `residual_rms_norm_fused`, 3.3 `delta_net_norm_fused`) [D]:**
+  - AMD'nin bu desen için resmi referansı **FidelityFX Single Pass Downsampler (SPD)**'dir: her iş grubu yerel işini
+    LDS/alt-grupta bitirir, tek bir iş parçacığı `[globallycoherent]` atomik sayacı artırır (`InterlockedAdd`) ve
+    `numWorkGroups - 1` değerini gören son iş grubu kuyruk aşamasını tamamlar.
+  - RDNA2'de atomik komutlar ve `coherent` yük/yazmalar **L1 vektör önbelleğini atlar (`glc` biti)** ve doğrudan **L2
+    atomik birimlerinde** serileşir.
+  - `3.2`'de **640 iş grubunun tek sayaca girmesi** L2 atomik çekişmesi yaratmış, üstüne son iş grubunun 2560 değeri
+    `coherent` (L1 bypass) ile iki kez okuması ~4,7 µs'lik bariyer tasarrufunu fazlasıyla aşmıştır.
+  - **Vulkan Memory Model (`VK_KHR_vulkan_memory_model`) notu [D]:** Tüm tamponu `coherent` işaretlemek yerine,
+    yalnız atomik el sıkışmada `gl_ScopeDevice` acquire/release semantiği kullanmak normal yüklerin L1'den faydalanmasını
+    sağlar. Yine de 640 WG'lik tek sayaç + 2560 elemanlık tek-WG kuyruğu RDNA2'de ~5 µs'nin altına inmesi zor olduğundan
+    bu birleştirme kapalı tutulmalıdır.
+
+### 14.4 Parçalı (Chunked) Gated DeltaNet: monolitik çekirdek vs FLA 3 aşamalı ayrışım (3.5)
+
+Gated DeltaNet geçişi $S_t = \alpha_t S_{t-1}(I - \beta_t k_t k_t^\top) + v_t k_t^\top$ (veya ölçekli eşdeğeri) $C$
+tokenlik parçalarda **WY temsili** (Bischof & Van Loan, 1985) ile blok matris çarpımlarına çevrilir.
+
+- **`3.5` (`delta_net_chunked`) neden 21 ms → 73–148 ms yavaşladı [D]:** Tüm aşamalar (L2 norm, $A$/$P$ nokta
+  çarpımları, üçgensel ileri yerine koyma) tek bir iş grubunda seri yazıldı ve 37 KB LDS yüzünden 128 iş grubu 2–3
+  turda çalıştı (~6 µs/token vs sıralı ~1,7 µs/token).
+- **Literatürdeki hızlı mimari (`fla-org/flash-linear-attention` — `chunk_gated_delta_rule`) [D]:**
+  Hesap tek monolitik çekirdek yerine **3 ayrı boru hattı aşamasına** bölünür:
+  1. **Aşama A (Intra-chunk WY):** Her $C$'lik parça bağımsız olarak yerel nedensel maske, bozunma ($\alpha$), kapı
+     ($\beta$) ve kompakt $W, Y$ matrislerini blok/alt-grup paralelliğiyle (küçük GEMM / paralel üçgensel çözüm) üretir.
+  2. **Aşama B (Inter-chunk durum geçişi):** $c$. parçanın son durumu $S_c$ blok GEMM ile $(c+1)$. parçaya aktarılır
+     (sıralı zincir $N$ adımdan $N/C$ adıma iner).
+  3. **Aşama C (Çıkış birleştirme):** Global durum katkısı $Q \cdot S$ ile parça içi $(Q K^\top \odot M) V$ terimi
+     standart döşemeli GEMM (`v_dot2_f32_f16` / FlashAttention düzeni) olarak hesaplanır.
+- **Karar:** sıralı DeltaNet `pp512`'de toplam sürenin ~%7'si (21 ms). Bu pay prompt uzadıkça **büyümez**: DeltaNet de
+  GEMM'ler gibi token sayısıyla doğrusal; uzun bağlamda payı büyüyen dikkattir (FlashAttention, O(n²)). Yani 3 aşamalı
+  tasarımın üst sınırı her uzunlukta ~%7 kazançtır [D] (11.12 profili + doğrusallık). Yapılacaksa monolitik değil, bu
+  3 aşamalı GEMM ayrışımıyla; öncelik GEMM (MMQ) ve uzun bağlam dikkatinden sonra.
+
+### 14.5 Doğrudan ölçüm araçları (RGP / RGA) ve eylem özeti
+
+Mevcut `ODANA_VK_PIPELINE_ISA` (statik ISA) ve `vkCmdWriteTimestamp` (zaman damgası) ikilisine ek olarak AMD'nin
+**Radeon Developer Tool Suite** araçları RDNA2'de tahmin yürütmeyi bitirir [D]:
+- **Radeon GPU Profiler (RGP):** Windows'ta doğrudan RX 6700 XT üzerinde tek bir `decode` ve `pp512` karesi yakalayarak
+  (1) ~300 bariyerin gerçek *pipeline bubble* süresini zaman çizelgesinde, (2) MMQ'daki **`CSALUStalledByLDSCycles`**
+  donanım sayacını (ALU'nun LDS beklerken kaybettiği çevrim oranını) doğrudan gösterir.
+- **Radeon GPU Analyzer (RGA):** Çevrimdışı SPIR-V → GFX10.3 ISA derlemesi ile VGPR/SGPR tahsisini ve `v_mad_i32_i24`
+  gibi komut seçimlerini hızlıca doğrular.
+
+| Kategori | Durum / Öneri | Gerekçe |
+|---|---|---|
+| **Kapatılan kapılar** | Decode matvec'e ağır epilog/norm gömmek, split-K, kalıcı ızgara, mevcut LDS-bağlı MMQ'da `Q8_K`, tek çekirdekli monolitik chunked DeltaNet | `NEGATIVE_RESULTS.md` (3.1–3.13, bölüm 5) ile ölçüldü; RDNA2 mimari sınırlarıyla uyumlu [D] |
+| **1. RGP yakalaması** | RX 6700 XT'de 1× decode + 1× pp512 profili | `CSALUStalledByLDSCycles` ve bariyer bubble oranını kesinleştirmek [U] |
+| **2. Bariyer birleştirme + `sync2`** | Birleştirme yapıldı (`LinearMany`, `HeadNormRopeQK`); dar maske kullanılıyor; `sync2` ayrıca beklenmiyor | Kalan bariyerler veri bağımlılığı (14.3) |
+| **3. Q6_K `uint16_t`** | `VK_KHR_16bit_storage` ile yük sayısını azaltmak (dallanma zaten kaldırıldı); int ölçekleme beklentisi düşük | Önce RGP ile Q6_K'nın neyi beklediği ölçülmeli [U] |
+| **4. Parçalı DeltaNet** | FLA 3 aşamalı WY ayrışımı | Her prompt uzunluğunda üst sınır ~%7 (pay uzunlukla büyümez) |
+
+### 14.6 Kaynak tablosu
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| RDNA2 Wave32/SIMD32 kuralları, 1024 VGPR/SIMD, 64-VGPR doluluk eşiği, 32-bank LDS bank çakışmaları, `CSALUStalledByLDSCycles`, Vulkan bariyer en iyi uygulamaları | [D] | https://gpuopen.com/learn/rdna-performance-guide/ |
+| AMD RDNA 2 (GFX10.3) ISA Referans Kılavuzu (Doküman #70648): `v_dot4_i32_i8`, `v_dot2_f32_f16`, `v_mad_i32_i24`, `glc`/`dlc` önbellek bayrakları | [D] | https://developer.amd.com/ (Doküman #70648) ; https://llvm.org/docs/amdgpu/AMDGPUUsage.html |
+| LLVM AMDGPU GFX10 VGPR tahsis granülaritesi, scratch spill, `llvm.loop.unroll.disable` üst verisi | [D] | https://llvm.org/docs/amdgpu/AMDGPUUsage.html |
+| AMD FidelityFX Single Pass Downsampler (SPD): `[globallycoherent]` atomik sayaç + son biten iş grubu kalıbı | [D] | https://gpuopen.com/fidelityfx-spd/ |
+| Radeon GPU Profiler (RGP): zaman çizelgesi, doluluk, bariyer boşlukları ve LDS stall sayaçları | [D] | https://gpuopen.com/radeon-gpu-profiler/ |
+| Vulkan senkronizasyon, `VK_KHR_synchronization2` (`vkCmdPipelineBarrier2`) ve erişim/aşama kapsamları | [D] | https://docs.vulkan.org/spec/latest/chapters/sync.html ; https://docs.vulkan.org/spec/latest/chapters/extensions/VK_KHR_synchronization2.html |
+| Vulkan Memory Model (`gl_ScopeDevice`, acquire/release semantiği, `coherent` yerine hedefli görünürlük) | [D] | https://docs.vulkan.org/spec/latest/chapters/memorymodel.html ; https://docs.vulkan.org/guide/latest/memory_model.html |
+| `llama.cpp` `ggml-vulkan` (`mul_mmq.comp`, `mul_mat_vec_q6_k.comp`, `gated_delta_net` ve global vs buffer barrier L2 önbellek tartışmaları) | [D] | https://github.com/ggml-org/llama.cpp |
+| Flash Linear Attention (`chunk_gated_delta_rule`): Gated DeltaNet 3 aşamalı blok-WY algoritması | [D] | https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk.py |

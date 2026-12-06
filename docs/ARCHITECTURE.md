@@ -221,8 +221,13 @@ Kaynak: `thinkingmachines/Inkling-2-Mini` `config.json`, llama.cpp `src/models/i
   (`ctrl_down/gain/forget`, `msg_query`) var.
 - MoE: 128 uzman, token başına 8 etkin, ara boyut 1152, `route_scale` 8; MLP'de softcap (gate 4, up 25).
 - 24 Q / 8 KV başı, baş boyutu 128; 20 kayan pencereli (1024) + 4 global dikkat katmanı; 4 uzunluklu kısa konvolüsyon.
-- Doğrulanmadı: yönlendiricinin türü (softmax ya da sigmoid), `attn_res`, `qk_l2_clip`, `log_scaling` alanlarının anlamı.
-  **En son ele alınacak**, `inkling2.cpp` okunmadan tasarlanmayacak.
+- Ayrıntılı ileri geçiş (llama.cpp `b12628` kaynağından okundu, 2026-12-06): RESEARCH bölüm 13. Özet: yönlendirici
+  sigmoid + seçim biası, ağırlıklar normlu × 8; `situ(g, u) = 4·tanh(g/4)·σ(g) · 25·tanh(u/25)`; RoPE yok, konum
+  göreli bias + sink ile; q/k satır başına L2 kırpma; her 6 katmanda bir derinlik karışımı (`blocks` üzerinde softmax);
+  döngü geçişleri arasında rank-64 denetleyiciler.
+- Yeni ağırlık türleri: IQ2_XXS, IQ2_XS, IQ1_S, IQ3_XXS, IQ3_S, BF16, NVFP4 (40), Q2_0 (42; Bonsai ile ortak).
+  Her biri bölüm 7'deki gibi önce CPU referansı + test, sonra Vulkan matvec.
+- Sıra: Qwen3.5-9B ve kod asistanı sunucusundan sonra.
 
 ### 2.5 Ortak işlem ve biçim kümesi
 
@@ -710,6 +715,41 @@ yükleme raporu sonraki adımdır. Qwen3 şimdilik eski okuyucuyla kalır.
 **Motor.** `native/engine` mimariyi `general.architecture`'dan seçer; iki model ortak küçük bir arayüz
 (`models::Model`: `Forward`, `Logits`, `vocab`) üzerinden çağrılır.
 
+### 4.7 Yerel sunucu: `native/server` (taslak, 2026-12-06)
+
+Amaç (sahibinin önceliği): evde çevrimdışı sohbet ve kod asistanı (Cline, Open WebUI) için
+llama-swap'teki `llama-server` profillerinin yerine geçmek. Ölçüt, aynı istek dizisinde tur başına ilk token süresi
+ve tok/s (bölüm 1.3, H5).
+
+```mermaid
+flowchart LR
+  C[İstemci: Cline / Open WebUI] -->|HTTP JSON, SSE| H[http: tek iş parçacığı, 127.0.0.1]
+  H --> A[api: OpenAI chat + models]
+  A --> T[chat_template: modele göre C++ şablonu]
+  A --> S[sampler: temp, top_k, top_p, min_p, seed]
+  T --> P[prefix_cache: en uzun ortak önek]
+  P --> E[engine: Forward / Step / Logits]
+  E --> M[models: qwen35, qwen3, ...]
+  A --> X[tool_parser: XML tool_call → OpenAI tool_calls]
+```
+
+- **http** (`native/server/http.*`): bağımlılıksız HTTP/1.1, POSIX/Winsock soketleri, `Content-Length` gövdeleri ve
+  SSE akışı; aynı anda tek istek (`-np 1` gibi), sırada bekleyen sonraki.
+- **api**: `GET /v1/models`, `GET /health`, `POST /v1/chat/completions` (`stream`, `tools`, `max_tokens`,
+  `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`). Desteklenmeyen alan açık hata verir (bölüm 4.1 ilkesi).
+  Anthropic Messages (`/v1/messages`) ikinci adım.
+- **chat_template**: Jinja motoru yok; her mimarinin şablonu C++'ta (Qwen3.5: GGUF'taki şablonun birebir karşılığı:
+  `<tools>` JSON satırları, XML `tool_call`, `<think>` blokları, `enable_thinking`). Test: aynı mesaj listeleri için
+  çıktı, llama-server `/apply-template` çıktısıyla bayt bayt aynı.
+- **tool_parser**: üretilen metindeki `<tool_call><function=ad><parameter=p>…</parameter></function></tool_call>`
+  bloklarını OpenAI `tool_calls`'a çevirir (parametre değeri JSON olarak ayrıştırılabiliyorsa JSON, değilse metin).
+- **sampler**: logitlerden; `temperature = 0` açgözlü (bugünkü yol, testlerle aynı).
+- **prefix_cache** (bölüm 6): istek token'ları ile önbellekteki dizinin en uzun ortak öneki. Dikkat katmanlarının KV'si
+  konumla kesilir; DeltaNet/conv durumu geri alınamadığı için mesaj sınırlarında alınan anlık görüntülerden en yakını
+  yüklenir, gerisi yeniden işlenir.
+- **Bellek:** 9B + 128K bağlamda KV yalnız 8 dikkat katmanında (Qwen3.5); FP16 KV ≈ 8 × 2 × 4 × 256 × 2 B ×
+  131 072 ≈ 4,3 GB, model 5,7 GB: 12 GB'a sığar. Q8_0 KV ileride.
+
 ## 5. Arka uçlar
 
 ### 5.1 CPU (tarayıcıda çok çalışanlı)
@@ -899,7 +939,10 @@ yapıyor (RESEARCH 11.7). `--fast` decode'da Q8_1 + DP4A'yı zaten kullandığı
   başına 4 satır (32 aralıklı: paylaşılan bellek okumaları çakışmaz) × 8 token = 32 FP32 biriktirici; Q4_K'de
   107 VGPR, taşma yok. İş grupları token karosu en hızlı değişecek sırada dağıtılır (komşular aynı ağırlık karosunu
   önbellekte paylaşır). Paylaşılan bellek: A `4 × 128` blok (Q4_K: paketli q + `(d·sc, dmin·m)`; Q6_K: işaretli
-  q + iki ölçek), B `32 × 4` Q8_1 bloğu olduğu gibi kopyalanır. Daha büyük iş parçacığı döşemeleri (4×16, 4×32,
+  q + iki ölçek). B (aktivasyon): Q6_K'da `32 × 4` Q8_1 bloğu olduğu gibi kopyalanır; Q4_K ve Q5_K'da LDS'e hiç
+kopyalanmaz: bir wave32'nin 32 iş parçacığı aynı 8 token'ı okur, her B kelimesi dalga içinde yayın olur ve doğrudan
+global bellekten (L0) okunur (2026-12-06, pp512 1695 → 1782, RESEARCH 11.12). Q6_K'da aynı değişiklik nötr: çekirdek
+zaten 228 VGPR'da, B yükleri taşmaya (672 B scratch) yol açtı; taşma giderilince de kazanç yok. Daha büyük iş parçacığı döşemeleri (4×16, 4×32,
   8×8, 8×4) 170-230 VGPR'a çıkıp taştı ve yarı hızda kaldı.
 - **Sınırlar:** satır ve token kenarları sıfırla doldurulur; `Output::kAdd` artık bağlantısını korur.
 - **Test (önce):** `test_vulkan_fast_prompt_gemm_uses_mmq_and_matches_decode[67/200]` — Lavapipe'ta `--fast`: profil

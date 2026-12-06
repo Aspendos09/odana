@@ -1,0 +1,104 @@
+diff --git a/native/vulkan/shaders/linear_q4k_dp4a.comp b/native/vulkan/shaders/linear_q4k_dp4a.comp
+index 8ff7630..1ec0e2d 100644
+--- a/native/vulkan/shaders/linear_q4k_dp4a.comp
++++ b/native/vulkan/shaders/linear_q4k_dp4a.comp
+@@ -16,8 +16,15 @@ layout(push_constant) uniform PC {
+   uint x_first;
+   uint y_first;
+   uint add;
++  uint split;  // 1: 4 rows per workgroup; kSplit: one row, kSplit waves
+ } pc;
+ 
++// Split-K: the 4 waves of a workgroup share one row, wave ry taking
++// super-blocks ry, ry + 4, ... For matrices with few, long rows (down,
++// ssm_out: 2560 rows) this quadruples the waves in flight.
++const uint kSplit = 4u;
++shared float s_part[kSplit];
++
+ uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
+   uint b0 = (w0 >> ((j & 3u) * 8u)) & 0xffu;
+   uint b1 = (w1 >> ((j & 3u) * 8u)) & 0xffu;
+@@ -32,7 +39,11 @@ shared float s_acc[4][32];
+ void main() {
+   uint tid = gl_LocalInvocationID.x;
+   uint ry = gl_LocalInvocationID.y;
+-  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4u + ry;
++  uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;
++  bool split = pc.split == kSplit;  // uniform over the dispatch
++  uint row = split ? group : group * 4u + ry;
++  uint s_first = split ? ry : 0u;
++  uint s_step = split ? kSplit : 1u;
+   uint t = gl_WorkGroupID.z;
+   uint sb = pc.cols >> 8u;
+   uint xq_row = (pc.x_first + t) * (pc.cols >> 5u);
+@@ -45,7 +56,7 @@ void main() {
+   float acc = 0.0;
+   if (row < pc.rows) {
+     uint row_base = row * sb * 36u;
+-    for (uint s = 0u; s < sb; ++s) {
++    for (uint s = s_first; s < sb; s += s_step) {
+       uint base = row_base + s * 36u;
+       vec2 dm = unpackHalf2x16(W[base]);
+       uint w1 = W[base + 1u];
+@@ -85,7 +96,14 @@ void main() {
+       for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+     }
+   }
+-  if (tid == 0u && row < pc.rows) {
++  if (split) {
++    if (tid == 0u) s_part[ry] = total;
++    barrier();
++    if (tid == 0u && ry == 0u) {
++      total = (s_part[0] + s_part[1]) + (s_part[2] + s_part[3]);
++    }
++  }
++  if (tid == 0u && row < pc.rows && (!split || ry == 0u)) {
+     uint yi = (pc.y_first + t) * pc.rows + row;
+     Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+   }
+diff --git a/native/vulkan/vk_backend.cpp b/native/vulkan/vk_backend.cpp
+index 91cdabc..24cd10f 100644
+--- a/native/vulkan/vk_backend.cpp
++++ b/native/vulkan/vk_backend.cpp
+@@ -129,6 +129,7 @@ struct LinearPC {
+   uint32_t x_first;
+   uint32_t y_first;
+   uint32_t add;
++  uint32_t split;  // linear_q4k_dp4a: 1, or kSplitK waves per row
+ };
+ 
+ struct MulMmPC {
+@@ -309,6 +310,7 @@ constexpr uint32_t kElementwiseThreads = 256;  // sigmoid_gate, causal_conv_silu
+ constexpr uint32_t kConvMaxTaps = 8;           // causal_conv_silu window size
+ constexpr int64_t kDeltaNetMaxKeyDim = 128;  // gated_delta_net register column
+ constexpr int64_t kDeltaNetColumns = 32;  // gated_delta_net columns per group
++constexpr uint32_t kSplitK = 4;  // waves per row in split linear_q4k_dp4a
+ 
+ }  // namespace
+ 
+@@ -1840,11 +1842,22 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
+   g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+   g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+                                0, 1, &set, 0, nullptr);
+-  const LinearPC pc{uint32_t(w.rows), uint32_t(w.cols), x_first,
+-                    uint32_t(y.first), mode == backend::Output::kAdd ? 1u : 0u};
++  // Split-K (linear_q4k_dp4a): one row per workgroup for matrices with few
++  // rows (experiment knob ODANA_VK_SPLITK_ROWS: largest row count to split).
++  static const int64_t split_rows = [] {
++    const char* v = std::getenv("ODANA_VK_SPLITK_ROWS");
++    return v ? int64_t(std::atoll(v)) : int64_t(0);
++  }();
++  const bool split = use_dp4a && w.type == kGgmlQ4K && w.rows <= split_rows;
++  const LinearPC pc{uint32_t(w.rows),
++                    uint32_t(w.cols),
++                    x_first,
++                    uint32_t(y.first),
++                    mode == backend::Output::kAdd ? 1u : 0u,
++                    split ? kSplitK : 1u};
+   g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           sizeof(pc), &pc);
+-  const int64_t row_groups = (w.rows + 3) / 4;
++  const int64_t row_groups = split ? w.rows : (w.rows + 3) / 4;
+   const uint32_t gx =
+       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
+   const uint32_t gy =
