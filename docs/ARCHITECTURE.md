@@ -1087,8 +1087,9 @@ sonra `--fast`'a açmak (bölüm sonunda).
 | Q5_K GEMM | `mul_mm_q5k.comp` | `mul_mm_q4k`'nın FP32 döşemesi (64 × 64, BK 32) + `qh` biti; n ≥ 4 |
 | `GatedRmsNorm` | `gated_rms_norm.comp` | (baş, token) başına bir wave32, yerinde |
 
-Dikkat çekirdekleri (`attention`, `attention_split`, `attention_reduce`) baş boyutundan bağımsız; 256 değişiklik
-istemez. **Test (önce):** `tests/test_vulkan_qwen35.py`, Lavapipe (`ODANA_VK_DEVICE=cpu`), minik `qwen35` modeli:
+Dikkat çekirdekleri (`attention`, `attention_split`, `attention_reduce` ve FP16 eşleri) tek wave32: her şerit
+`lane + 32·c` (c < 2) 4'lük boyut gruplarını işler, head_dim ≤ 256. (İlk sürüm şerit başına tek grup veriyordu, 128'de
+kalıyordu; testlerin 128'lik başı bunu gizledi: RESEARCH 11.13. Testler artık 128 ve 256 ile.) **Test (önce):** `tests/test_vulkan_qwen35.py`, Lavapipe (`ODANA_VK_DEVICE=cpu`), minik `qwen35` modeli:
 64'ü aşan prompt + decode adımları, logitler numpy oracle'ına karşı ölçülmüş bir toleransla (politika üst sınırı
 `1e-3`) ve açgözlü tokenler aynı.
 
@@ -1098,8 +1099,7 @@ Q4_K/Q6_K için var olan DP4A matvec ve int8 MMQ GEMM'i aynen kullanılır; Q5_K
 kalır. **KV biçimi tensör başına izlenir:** `TensorRecord.half_kv`, yalnız Qwen3'ün
 `qk_norm_rope_kv16` ile yazdığı önbelleklerde `true`; `Attention` FP16 çekirdeklerini (`attention_f16`,
 FlashAttention, `attention_dec_f16`) yalnız `half_kv` önbelleklerde seçer, diğerlerinde FP32 çekirdekleri. Böylece
-Qwen3.5 `--fast`'ta FP32 KV ile doğru çalışır (dikkat payı d1024'te ~%1); FP16 KV yazan `HeadNormRope` uzun bağlam
-için sonra. `Supports(kRecurrent)` `--fast`'ta da `true`. **Test (önce):** aynı minik model `ODANA_VK_FAST=1`,
+Qwen3.5 `--fast`'ta önce FP32 KV ile doğru çalıştı (dikkat payı d1024'te ~%1); FP16 KV aşağıda. `Supports(kRecurrent)` `--fast`'ta da `true`. **Test (önce):** aynı minik model `ODANA_VK_FAST=1`,
 oracle'ın `q8_activations` kipine karşı (aynı Q8_1 yuvarlaması, FP16 blok toplamı `s` dahil; ölçülen ~2e-7)
 `exact` ile aynı `1e-4` toleransla, **kısa ufukta** (12 token prompt + 3 adım) ve profilde `mul_mmq_q4k/q5k/q6k`
 ile `linear_q5k_dp4a` görünür.
@@ -1115,6 +1115,30 @@ ile `linear_q5k_dp4a` görünür.
 - **Karalama tamponu büyümesi kayıt sırasında:** `Ensure*Scratch` eski tamponu ve tanımlayıcı kümelerini bırakmadan
   önce bekleyen kaydı gönderir (`Flush`); önceden kaydedilmiş dispatch'ler serbest bırakılmış tamponu bağlıyordu
   (tanımsız davranış; büyüme yalnız ilk büyük partide).
+
+**Qwen3.5 `--fast` FP16 KV (2026-12-06, üçüncü adım).** Uzun bağlamda dikkat baskın (9B d16384: prompt'un ~%56'sı
+seri çekirdekte), ve FlashAttention ile `attention_dec_f16` yalnız FP16 KV okur. V eskiden `LinearMany` ile doğrudan
+önbellek satırına yazılıyordu; backend önbellek biçimini seçemiyordu. Değişiklik:
+
+```mermaid
+flowchart LR
+  LM[LinearMany q_gate, k, v] --> QKV[HeadNormRopeQKV]
+  QKV -->|q FP32| A[Attention]
+  QKV -->|K, V önbellek: exact FP32 / --fast FP16| A
+```
+
+- Arayüz: `HeadNormRopeQK` → `HeadNormRopeQKV(q, q_norm, q_out, k, k_norm, k_out, v, v_out, ...)`: q ve k önceki
+  gibi; V satırları (`v`, n satır) `v_out` satırına taşınır. Sözleşme: K ve V bir dikkat önbelleğine gider; backend
+  onları kendi önbellek biçiminde saklayabilir, yeter ki `Attention` aynı biçimi okusun. Model (`qwen35.cpp`) V'yi
+  `v_` ara tensörüne yazar; backend'i bilmez.
+- CPU ve Vulkan `exact`: q, k `HeadNormRope` + V'nin FP32 kopyası (CPU `memcpy`, Vulkan `vkCmdCopyBuffer`).
+- Vulkan `--fast`: tek dispatch `head_norm_rope_kv16.comp` — iş grupları q başları (FP32, `head_norm_rope` ile
+  aynı), sonra K başları (norm + kısmi RoPE, FP16 çiftleri önbelleğe), sonra V başları (FP16 paket). Önbellek
+  tensörleri `half_kv` işaretlenir; `Attention` FA (n > 1) ve split/decode FP16 çekirdeklerini seçer.
+- **Test (önce):** oracle'a `fp16_kv` kipi (K ve V saklanırken FP16'ya yuvarlanır); `--fast` testi seri FP16
+  çekirdekle (`ODANA_VK_ATTN=serial`) bu kipe karşı aynı `1e-4`; ayrı bir test Qwen3.5'te FA'yı seri çekirdeğe
+  karşı `FA_TOLERANCE` ile karşılaştırır (head_dim 128 ve 256) ve profilde `head_norm_rope_kv16` ile
+  `attention_fa_f16` görünür.
 
 **`LinearMany` (2026-12-06).** Aynı girdiye birden çok ağırlık (DeltaNet: qkv, z, α, β; dikkat: q, k, v) tek
 çağrıda: `Backend::LinearMany(weights, x, n, norm, outputs)`. Varsayılan uygulama `Linear`'ı sırayla çağırır (CPU ve

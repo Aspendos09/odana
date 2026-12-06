@@ -4,18 +4,20 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 // Split-KV decode attention for --fast, one token (ARCHITECTURE 5.3.5).
-// Inputs: Q, FP32 [heads * 128] (the one new token at position first_pos);
+// Inputs: Q, FP32 [heads * head_dim] (the one new token at position first_pos);
 // K and V, the FP16 KV cache [position][kv_cols] (two halves per uint).
 // Output: per (query head, slice) the partial (sum p * v, m, l) in the
 // attention_reduce layout: (head4 + 1) vec4 at ((h * splits) + s) * stride,
 // the last one (m, l, 0, 0); m in log2 units. attention_reduce merges slices.
 // Workgroup = one KV head x one key slice; its `group` query heads share every
 // K and V read (the old kernel read K/V once per query head).
-// Pass 1: four lanes per key (32 dims each, 4 uvec4), 32 keys per round; Q
+// head_dim is 128 by default; a second build uses -DHEAD_DIM=256 (Qwen3.5).
+// Pass 1: head_dim / 32 lanes per key (32 dims each, 4 uvec4), 128 / that
+// keys per round (32 at head_dim 128, 16 at 256); Q
 // (FP16, scale * log2 e folded in) in registers; v_dot2_f32_f16 partial dots
-// finished by 4-lane clustered sums; scores to LDS. Softmax over the slice.
-// Pass 2: 16 lanes read one V row (uvec4 each, 256 bytes coalesced), 8 rows
-// per round, two rounds in flight; the 8 row-slot sums merge through LDS
+// finished by clustered sums over a key's lanes; scores to LDS. Softmax over
+// the slice. Pass 2: head_dim / 8 lanes read one V row (uvec4 each, the row
+// coalesced), 128 / that rows per round (8 at 128, 4 at 256), two in flight; the 8 row-slot sums merge through LDS
 // (the score buffer, free by then). Pass 1 keeps two key rounds in flight.
 // Extending: kMaxGroup and kMaxSlice bound registers and LDS; the host routes
 // other shapes to attention_split_f16.
@@ -36,16 +38,21 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint kThreads = 128u;
-const uint kD = 128u;
+#ifndef HEAD_DIM
+#define HEAD_DIM 128
+#endif
+const uint kD = HEAD_DIM;
 const uint kDP = kD / 2u;          // dim pairs (uints) per row
 const uint kHead4 = kD / 4u;       // vec4s per head
 const uint kMaxGroup = 4u;
 const uint kMaxSlice = 1024u;      // keys per slice (LDS bound)
-const uint kLanesPerKey = 4u;
-const uint kKeysPerRound = kThreads / kLanesPerKey;   // 32
+const uint kLanesPerKey = kD / 32u;                  // 4 (128) or 8 (256)
+const uint kKeysPerRound = kThreads / kLanesPerKey;   // 32 or 16
 const uint kWordsPerLane = kDP / kLanesPerKey;        // 16 (4 uvec4)
-const uint kChunksPerRow = kDP / 4u;                 // uvec4s per V row (16)
-const uint kRowSlots = kThreads / kChunksPerRow;     // V rows per round (8)
+const uint kChunksPerRow = kDP / 4u;                 // uvec4s per V row (16 or 32)
+const uint kRowSlots = kThreads / kChunksPerRow;     // V rows per round (8 or 4)
+// The slot sums of pass 2 reuse the score buffer.
+// (kMaxGroup * kRowSlots * kD = 4096 floats at both head sizes.)
 const float kLog2E = 1.4426950408889634;
 const float kNegInf = -1.0 / 0.0;
 

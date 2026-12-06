@@ -263,6 +263,7 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
   q_gate_ = tensor(batch, 2 * q_width);
   q_ = tensor(batch, q_width);
   k_ = tensor(batch, c.kv_heads * c.head_dim);
+  v_ = tensor(batch, c.kv_heads * c.head_dim);
   attention_ = tensor(batch, q_width);
   qkv_ = tensor(batch, c.conv_channels());
   mixed_ = tensor(batch, c.conv_channels());
@@ -309,12 +310,14 @@ void Qwen35::GatedAttention(const Layer& l, int64_t n, int32_t first_position) {
   const int64_t d = config_.head_dim;
   const Norm in = NormOf(l.attn_norm);
   const Weight weights[] = {l.q, l.k, l.v};
-  const backend::Rows outputs[] = {{q_gate_}, {k_}, {l.values, first_position}};
+  const backend::Rows outputs[] = {{q_gate_}, {k_}, {v_}};
   b.LinearMany(SpanOf(weights), {x_}, n, in, SpanOf(outputs));
   // attn_q rows hold [q | gate] per head (ARCHITECTURE 2.1).
-  b.HeadNormRopeQK({q_gate_, 0, 2 * d}, NormOf(l.q_norm), {q_}, {k_, 0, d},
-                   NormOf(l.k_norm), {l.keys, first_position}, n, d,
-                   config_.rope_dims, rope_, first_position);
+  // K and V enter the cache here, in the backend's cache format.
+  b.HeadNormRopeQKV({q_gate_, 0, 2 * d}, NormOf(l.q_norm), {q_}, {k_, 0, d},
+                    NormOf(l.k_norm), {l.keys, first_position}, v_,
+                    {l.values, first_position}, n, d, config_.rope_dims, rope_,
+                    first_position);
   const backend::AttentionShape shape{config_.heads, config_.kv_heads, d,
                                       float(1.0 / Sqrt(double(d)))};
   b.Attention(q_, n, l.keys, l.values, shape, first_position, attention_);

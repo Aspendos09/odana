@@ -259,6 +259,14 @@ void CpuBackend::HeadNormRope(Heads x, int64_t n, Norm norm, int64_t head_dim,
   }
 }
 
+void CpuBackend::CopyRows(Tensor src, int64_t n, Rows dst) {
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> from = Row(src, r);
+    const Span<float> to = Row(dst.tensor, dst.first + r);
+    for (uint64_t i = 0; i < from.size; ++i) to[i] = from[i];
+  }
+}
+
 void CpuBackend::SigmoidGate(Tensor y, int64_t n, Heads gate,
                              int64_t head_dim) {
   const int64_t heads = y.cols / head_dim;

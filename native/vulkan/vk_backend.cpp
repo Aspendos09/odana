@@ -35,7 +35,6 @@ constexpr uint32_t kMaxDescSets = 8192;
 constexpr uint32_t kMaxStorageBufDescs = 32768;
 constexpr uint32_t kMaxDevices = 16;
 constexpr uint32_t kMaxQueueFamilies = 16;
-constexpr uint32_t kMaxBindings = 8;
 constexpr uint32_t kMaxWorkgroupsX = 65535;
 
 #define VK_GLOBAL_FUNCS(X) X(vkCreateInstance)
@@ -274,6 +273,24 @@ struct HeadNormRopePC {
   float eps;
 };
 
+// head_norm_rope_kv.comp's push constants (field meanings there).
+struct HeadNormRopeKvPC {
+  uint32_t q_cols;
+  uint32_t q_offset;
+  uint32_t q_stride;
+  uint32_t k_cols;
+  uint32_t k_offset;
+  uint32_t k_stride;
+  uint32_t q_heads;
+  uint32_t kv_heads;
+  uint32_t head_dim;
+  uint32_t rope_dims;
+  uint32_t first_pos;
+  uint32_t q_out_first;
+  float q_eps;
+  float k_eps;
+};
+
 struct SigmoidGatePC {
   uint32_t n;
   uint32_t y_cols;
@@ -428,6 +445,7 @@ VkBackend::~VkBackend() {
     p_attention_fa_f16_.Reset();
     p_attention_fa_f16_d256_.Reset();
     p_attention_dec_f16_.Reset();
+    p_attention_dec_f16_d256_.Reset();
     p_attention_split_f16_.Reset();
     p_attention_reduce_.Reset();
     p_argmax_.Reset();
@@ -437,6 +455,8 @@ VkBackend::~VkBackend() {
     p_mul_mmq_q5k_.Reset();
     p_linear_q8_0_.Reset();
     p_head_norm_rope_.Reset();
+    p_head_norm_rope_kv_.Reset();
+    p_head_norm_rope_kv16_.Reset();
     p_sigmoid_gate_.Reset();
     p_causal_conv_silu_.Reset();
     p_gated_delta_net_.Reset();
@@ -1180,7 +1200,7 @@ bool VkBackend::CreatePipelines() {
     uint32_t push_bytes;
     uint32_t subgroup_size = 0;  // 0: driver's choice
   };
-  const std::array<Spec, 26> specs = {{
+  const std::array<Spec, 28> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -1211,6 +1231,10 @@ bool VkBackend::CreatePipelines() {
       {"linear_q8_0", &p_linear_q8_0_, kSpvLinearQ8_0, 3, sizeof(LinearPC)},
       {"head_norm_rope", &p_head_norm_rope_, kSpvHeadNormRope, 4,
        sizeof(HeadNormRopePC)},
+      {"head_norm_rope_kv", &p_head_norm_rope_kv_, kSpvHeadNormRopeKv, 9,
+       sizeof(HeadNormRopeKvPC)},
+      {"head_norm_rope_kv16", &p_head_norm_rope_kv16_, kSpvHeadNormRopeKv16, 9,
+       sizeof(HeadNormRopeKvPC)},
       {"sigmoid_gate", &p_sigmoid_gate_, kSpvSigmoidGate, 3,
        sizeof(SigmoidGatePC)},
       {"causal_conv_silu", &p_causal_conv_silu_, kSpvCausalConvSilu, 4,
@@ -1255,7 +1279,7 @@ bool VkBackend::CreatePipelines() {
     }
   }
   if (has_fp16_) {
-    const std::array<Spec, 5> f16_specs = {{
+    const std::array<Spec, 6> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
@@ -1266,6 +1290,8 @@ bool VkBackend::CreatePipelines() {
          kSpvAttentionFaF16D256, 4, sizeof(AttentionFaPC), kMmqSubgroupSize},
         {"attention_dec_f16", &p_attention_dec_f16_, kSpvAttentionDecF16, 4,
          sizeof(AttentionDecPC), kMmqSubgroupSize},
+        {"attention_dec_f16_d256", &p_attention_dec_f16_d256_,
+         kSpvAttentionDecF16D256, 4, sizeof(AttentionDecPC), kMmqSubgroupSize},
     }};
     for (const Spec& s : f16_specs) {
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
@@ -2216,7 +2242,8 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
         tensors_[q.id].buf.handle(), tensors_[keys.id].buf.handle(),
         tensors_[values.id].buf.handle(), attn_scratch_.handle()};
     const VkPipelineObj& p_split =
-        dec ? p_attention_dec_f16_
+        dec ? (shape.head_dim == kFaHeadDimWide ? p_attention_dec_f16_d256_
+                                                : p_attention_dec_f16_)
             : (half_kv ? p_attention_split_f16_ : p_attention_split_);
     const VkDescriptorSet split_set = BindBuffers(p_split, split_bufs);
     g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -2320,7 +2347,8 @@ bool VkBackend::UseDecodeAttention(const backend::AttentionShape& shape,
   const char* env = std::getenv("ODANA_VK_ATTN");
   if (env && std::strcmp(env, "serial") == 0) return false;
   const int64_t group = shape.heads / shape.kv_heads;
-  return fast_math_ && has_fp16_ && n == 1 && shape.head_dim == kFaHeadDim &&
+  return fast_math_ && has_fp16_ && n == 1 &&
+         (shape.head_dim == kFaHeadDim || shape.head_dim == kFaHeadDimWide) &&
          group > 0 && group <= kDecMaxGroup;
 }
 
@@ -2563,16 +2591,47 @@ void VkBackend::HeadNormRope(backend::Heads x, int64_t n, backend::Norm norm,
                      out, true);
 }
 
-void VkBackend::HeadNormRopeQK(backend::Heads q, backend::Norm q_norm,
-                               backend::Rows q_out, backend::Heads k,
-                               backend::Norm k_norm, backend::Rows k_out,
-                               int64_t n, int64_t head_dim, int64_t rope_dims,
-                               backend::Tensor table, int32_t first_position) {
-  // q and k read and write separate tensors: one barrier after both.
-  RecordHeadNormRope(q, n, q_norm, head_dim, rope_dims, table, first_position,
-                     q_out, false);
-  RecordHeadNormRope(k, n, k_norm, head_dim, rope_dims, table, first_position,
-                     k_out, true);
+void VkBackend::HeadNormRopeQKV(backend::Heads q, backend::Norm q_norm,
+                                backend::Rows q_out, backend::Heads k,
+                                backend::Norm k_norm, backend::Rows k_out,
+                                backend::Tensor v, backend::Rows v_out,
+                                int64_t n, int64_t head_dim, int64_t rope_dims,
+                                backend::Tensor table,
+                                int32_t first_position) {
+  // The cache rows must be the ones Attention reads: k_out and v_out start at
+  // first_position (the kernel addresses the cache by position).
+  const bool half = fast_math_;
+  const VkPipelineObj& p = half ? p_head_norm_rope_kv16_ : p_head_norm_rope_kv_;
+  const std::array<VkBuffer, 9> bufs = {
+      tensors_[q.tensor.id].buf.handle(),
+      weights_[q_norm.weight.index].buf.handle(),
+      tensors_[k.tensor.id].buf.handle(),
+      weights_[k_norm.weight.index].buf.handle(),
+      tensors_[v.id].buf.handle(),
+      tensors_[table.id].buf.handle(),
+      tensors_[q_out.tensor.id].buf.handle(),
+      tensors_[k_out.tensor.id].buf.handle(),
+      tensors_[v_out.tensor.id].buf.handle()};
+  const uint32_t q_heads = uint32_t(q_out.tensor.cols / head_dim);
+  const uint32_t kv_heads = uint32_t(k_out.tensor.cols / head_dim);
+  const HeadNormRopeKvPC pc{uint32_t(q.tensor.cols), uint32_t(q.offset),
+                            uint32_t(q.stride),      uint32_t(k.tensor.cols),
+                            uint32_t(k.offset),      uint32_t(k.stride),
+                            q_heads,                 kv_heads,
+                            uint32_t(head_dim),      uint32_t(rope_dims),
+                            uint32_t(k_out.first),   uint32_t(q_out.first),
+                            q_norm.eps,              k_norm.eps};
+  (void)first_position;  // == k_out.first == v_out.first (the cache rows)
+  DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp(half ? "head_norm_rope_kv16" : "head_norm_rope_kv",
+                           ProfileKind::kNorm, n,
+                           q_out.tensor.cols + 2 * k_out.tensor.cols),
+                 q_heads + 2u * kv_heads, uint32_t(n), 1);
+  tensors_[k_out.tensor.id].half_kv = half;
+  tensors_[v_out.tensor.id].half_kv = half;
+  ++tensors_[q_out.tensor.id].version;
+  ++tensors_[k_out.tensor.id].version;
+  ++tensors_[v_out.tensor.id].version;
 }
 
 void VkBackend::RecordHeadNormRope(backend::Heads x, int64_t n,

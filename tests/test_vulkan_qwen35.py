@@ -7,10 +7,13 @@ pytest stays GPU-free:
   - a prompt longer than one CPU chunk (70 tokens) in one call, then greedy
     decode steps: logits equal the independent float64 oracle
     (tests/qwen35_reference.py) within VK_TOLERANCE and greedy tokens agree;
-  - --fast runs the Q4_K/Q5_K/Q6_K prompt matrices through int8 MMQ and equals the
-    oracle in its q8_activations mode (the same Q8_1 rounding, fp16 block
-    sums included) within VK_TOLERANCE over a short horizon (12 prompt tokens
-    + decode steps); qwen35 keeps FP32 KV in --fast.
+  - --fast runs the Q4_K/Q5_K/Q6_K prompt matrices through int8 MMQ, writes the
+    KV cache as FP16 (head_norm_rope_kv16) and, with the serial attention
+    kernels, equals the oracle in its q8_activations + fp16_kv mode (the same
+    Q8_1 rounding, fp16 block sums included) within VK_TOLERANCE over a short
+    horizon (12 prompt tokens + decode steps);
+  - FlashAttention on that FP16 cache equals the serial kernel within
+    FA_TOLERANCE (head sizes 128 and 256).
 
 Extending: real-model --fast quality is the KL rule of ARCHITECTURE 8.0.
 """
@@ -77,7 +80,9 @@ def oracle_logits(tiny_model) -> np.ndarray:
 
 @pytest.fixture(scope="module")
 def oracle_logits_q8(tiny_model) -> np.ndarray:
-    return oracle_run(Qwen35Reference(tiny_model, q8_activations=True), FAST_PROMPT)
+    return oracle_run(
+        Qwen35Reference(tiny_model, q8_activations=True, fp16_kv=True), FAST_PROMPT
+    )
 
 
 def oracle_run(oracle: Qwen35Reference, prompt: list[int] = PROMPT) -> np.ndarray:
@@ -182,11 +187,13 @@ def test_vulkan_fast_decode_writes_q8_inside_producers(
 def test_vulkan_fast_runs_mmq_and_matches_q8_oracle(
     vk_build, tiny_model, oracle_logits_q8, monkeypatch
 ):
-    """--fast runs the Q4_K/Q5_K/Q6_K prompt matrices through int8 MMQ and stays within
-    VK_TOLERANCE of the Q8_1-emulating oracle. Decode steps are fed the oracle's greedy tokens,
+    """--fast runs the Q4_K/Q5_K/Q6_K prompt matrices through int8 MMQ, writes an FP16 KV
+    cache, and with the serial attention kernels (FlashAttention also rounds Q and P)
+    stays within VK_TOLERANCE of the Q8_1 + FP16-KV oracle. Decode steps are fed the oracle's greedy tokens,
     so a near-tie that --fast breaks differently cannot shift the comparison."""
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
     monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.setenv("ODANA_VK_ATTN", "serial")
     monkeypatch.delenv("ODANA_VK_NO_INT_DOT", raising=False)
     lib, error = load(vk_build["lib"], tiny_model)
     assert not error, error
@@ -204,5 +211,51 @@ def test_vulkan_fast_runs_mmq_and_matches_q8_oracle(
         )
 
     kernels = profiled_kernels(lib)
-    assert {"mul_mmq_q4k", "mul_mmq_q5k", "mul_mmq_q6k", "linear_q5k_dp4a"} <= kernels
+    assert {
+        "mul_mmq_q4k",
+        "mul_mmq_q5k",
+        "mul_mmq_q6k",
+        "linear_q5k_dp4a",
+        "head_norm_rope_kv16",
+        "attention_f16",
+    } <= kernels, kernels
     assert max(errors) <= VK_TOLERANCE, f"relative errors {errors}"
+
+
+# FlashAttention vs the serial FP16 kernel on Qwen3.5's FP16 cache, DP4A off so no
+# Q8_1 rounding amplifies the FP16 Q/P differences (the Qwen3 gate of
+# tests/test_vulkan_inference.py). Two calls: the second starts at position > 0.
+FA_TOLERANCE = 5e-3
+FA_SPLIT = 40  # PROMPT[:FA_SPLIT], then the rest (70 tokens in all)
+
+
+def _fa_logits(lib) -> np.ndarray:
+    first = (ctypes.c_int32 * FA_SPLIT)(*PROMPT[:FA_SPLIT])
+    rest = PROMPT[FA_SPLIT:]
+    second = (ctypes.c_int32 * len(rest))(*rest)
+    assert lib.odana_model_forward(first, FA_SPLIT, 0) >= 0
+    assert lib.odana_model_forward(second, len(rest), FA_SPLIT) >= 0
+    return logits(lib)
+
+
+def test_vulkan_fast_flash_attention_matches_serial(vk_build, tiny_model, monkeypatch):
+    """--fast prompt attention on the FP16 KV cache runs as attention_fa_f16 and its logits
+    equal the serial kernel's within FA_TOLERANCE of their largest magnitude."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
+    monkeypatch.setenv("ODANA_VK_NO_INT_DOT", "1")
+    monkeypatch.setenv("ODANA_VK_ATTN", "serial")
+    lib, error = load(vk_build["lib"], tiny_model)
+    assert not error, error
+    want = _fa_logits(lib)
+
+    monkeypatch.delenv("ODANA_VK_ATTN")
+    lib, error = load(vk_build["lib"], tiny_model)
+    assert not error, error
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+    lib.odana_profile_enable(1)
+    got = _fa_logits(lib)
+
+    assert "attention_fa_f16" in profiled_kernels(lib)
+    assert relative_error(got, want) <= FA_TOLERANCE

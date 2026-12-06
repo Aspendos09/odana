@@ -21,7 +21,9 @@ Inputs: a GGUF path (the tiny model or a real one) and token ids. Output: a
 
 Options: `layers` limits the number of blocks (the T2 real-weight slice of
 ARCHITECTURE 8.0.1); `q8_activations` rounds Q4_K/Q5_K/Q6_K product inputs to Q8_1
-like --fast, so --fast is checked against the same rounding with a tight gate.
+like --fast, so --fast is checked against the same rounding with a tight gate;
+`fp16_kv` stores attention keys and values rounded to FP16, as the --fast KV
+cache does (ARCHITECTURE 5.3.6).
 
 Extending: a chunked DeltaNet form would be a second oracle checked against
 this one.
@@ -203,11 +205,17 @@ class Qwen35Reference:
     """Runs tokens one at a time, keeping KV caches and recurrent states."""
 
     def __init__(
-        self, path: Path, layers: int | None = None, q8_activations: bool = False
+        self,
+        path: Path,
+        layers: int | None = None,
+        q8_activations: bool = False,
+        fp16_kv: bool = False,
     ):
         """q8_activations: round the inputs of Q4_K/Q5_K/Q6_K matrix products to
         Q8_1, as --fast does (Q8_0 and the recurrent operations stay FP32,
-        ARCHITECTURE 5.3.6)."""
+        ARCHITECTURE 5.3.6). fp16_kv: keys and values enter the cache rounded
+        to FP16 (the --fast FP16 KV cache)."""
+        self.fp16_kv = fp16_kv
         reader = GGUFReader(path)
         self.cfg = read_config(reader)
         if layers is not None:
@@ -274,6 +282,8 @@ class Qwen35Reference:
         k = rms_norm(k, w.vector(p + "attn_k_norm.weight"), c.eps)
         q = neox_rope(q, self.position, c.rope_dims, c.rope_base)
         k = neox_rope(k, self.position, c.rope_dims, c.rope_base)
+        if self.fp16_kv:
+            k, v = k.astype(np.float16).astype(np.float64), v.astype(np.float16).astype(np.float64)
         self.keys[layer].append(k)
         self.values[layer].append(v)
         keys, values = np.stack(self.keys[layer]), np.stack(self.values[layer])

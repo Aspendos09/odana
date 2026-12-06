@@ -113,7 +113,7 @@ class Qwen35 final : public Model {
   int32_t next_position_ = 0;  // the only first_position > 0 Forward accepts
   // Activations on the backend, max_batch rows each.
   backend::Tensor x_{}, ffn_hidden_{};
-  backend::Tensor q_gate_{}, q_{}, k_{}, attention_{};  // gated attention
+  backend::Tensor q_gate_{}, q_{}, k_{}, v_{}, attention_{};  // gated attention
   backend::Tensor qkv_{}, mixed_{}, z_{}, alpha_{}, beta_{}, delta_out_{};
   backend::Tensor logits_{};  // one row: the last token
   backend::Tensor rope_{};    // max_context x rope_dims: cosines, then sines

@@ -1,0 +1,165 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Backend::HeadNormRopeQKV (ARCHITECTURE 5.3.6) in one dispatch: per token t,
+//   - workgroups [0, q_heads): head h of Q (row t, column q_offset + h *
+//     q_stride) -> RMSNorm with Gq -> NEOX RoPE on the first rope_dims dims
+//     (pairs j, j + rope_dims / 2; Table row first_pos + t holds rope_dims / 2
+//     cosines, then as many sines) -> QOut row q_out_first + t at h * head_dim;
+//   - [q_heads, q_heads + kv_heads): the same for K (Gk) into the KV cache row
+//     first_pos + t;
+//   - [q_heads + kv_heads, q_heads + 2 kv_heads): head h of V (contiguous,
+//     row t) copied into the cache row first_pos + t.
+// The cache format is fixed at build time: -DKV16 packs K and V as FP16 pairs
+// (the --fast cache read by attention_f16, FlashAttention and the decode
+// kernels); without it they stay FP32 (exact). One wave32 per (head, token).
+// Extending: other cache formats (Q8 KV) are another build of this file.
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Qin[]; };
+layout(set = 0, binding = 1) readonly buffer BufGq { float Gq[]; };
+layout(set = 0, binding = 2) readonly buffer BufK { float Kin[]; };
+layout(set = 0, binding = 3) readonly buffer BufGk { float Gk[]; };
+layout(set = 0, binding = 4) readonly buffer BufV { vec4 Vin4[]; };
+layout(set = 0, binding = 5) readonly buffer BufTable { float Table[]; };
+layout(set = 0, binding = 6) writeonly buffer BufQOut { float QOut[]; };
+#ifdef KV16
+layout(set = 0, binding = 7) writeonly buffer BufKeys { uint Keys16[]; };
+layout(set = 0, binding = 8) writeonly buffer BufVals { uvec2 Vals16[]; };
+#else
+layout(set = 0, binding = 7) writeonly buffer BufKeys { float Keys[]; };
+layout(set = 0, binding = 8) writeonly buffer BufVals { vec4 Vals4[]; };
+#endif
+
+layout(push_constant) uniform PC {
+  uint q_cols;      // row width of Qin
+  uint q_offset;    // column of head 0 in Qin
+  uint q_stride;    // columns between heads in Qin
+  uint k_cols;      // row width of Kin
+  uint k_offset;
+  uint k_stride;
+  uint q_heads;
+  uint kv_heads;
+  uint head_dim;
+  uint rope_dims;
+  uint first_pos;   // cache row (and RoPE position) of token 0
+  uint q_out_first; // QOut row of token 0
+  float q_eps;
+  float k_eps;
+} pc;
+
+const uint kWave = 32u;
+
+shared float s_part[32];
+
+// Sum over the workgroup (one wave32; a fallback for smaller subgroups).
+float ReduceSum(float sum) {
+  float total = subgroupAdd(sum);
+  if (gl_SubgroupSize < kWave) {
+    if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = total;
+    barrier();
+    total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
+  }
+  return total;
+}
+
+// 1 / RMS of the head_dim values at X[base..] (X is Qin or Kin).
+float InvRmsQ(uint base, float eps) {
+  float sum = 0.0;
+  for (uint i = gl_LocalInvocationID.x; i < pc.head_dim; i += kWave) {
+    float v = Qin[base + i];
+    sum += v * v;
+  }
+  return inversesqrt(ReduceSum(sum) / float(pc.head_dim) + eps);
+}
+float InvRmsK(uint base, float eps) {
+  float sum = 0.0;
+  for (uint i = gl_LocalInvocationID.x; i < pc.head_dim; i += kWave) {
+    float v = Kin[base + i];
+    sum += v * v;
+  }
+  return inversesqrt(ReduceSum(sum) / float(pc.head_dim) + eps);
+}
+
+// Output dim d of a normed, partially rotated head, given its normed inputs
+// x(d) and x(partner): dims below rope_dims / 2 rotate with d + half, dims in
+// [half, rope_dims) with d - half, the rest pass through.
+float Rotate(uint d, float xd, float xp, uint angle_base) {
+  uint half_rot = pc.rope_dims >> 1u;
+  if (d < half_rot) {
+    return xd * Table[angle_base + d] - xp * Table[angle_base + half_rot + d];
+  }
+  if (d < pc.rope_dims) {
+    uint j = d - half_rot;
+    return xp * Table[angle_base + half_rot + j] + xd * Table[angle_base + j];
+  }
+  return xd;
+}
+
+// Index of the dim that d rotates with (d itself when not rotated).
+uint Partner(uint d) {
+  uint half_rot = pc.rope_dims >> 1u;
+  if (d < half_rot) return d + half_rot;
+  if (d < pc.rope_dims) return d - half_rot;
+  return d;
+}
+
+float QValue(uint base, float inv, uint d, uint angle_base) {
+  uint p = Partner(d);
+  return Rotate(d, Qin[base + d] * inv * Gq[d], Qin[base + p] * inv * Gq[p],
+                angle_base);
+}
+
+float KValue(uint base, float inv, uint d, uint angle_base) {
+  uint p = Partner(d);
+  return Rotate(d, Kin[base + d] * inv * Gk[d], Kin[base + p] * inv * Gk[p],
+                angle_base);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint wg = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint angle_base = (pc.first_pos + t) * pc.rope_dims;
+  uint kv_cols = pc.kv_heads * pc.head_dim;
+  uint cache_row = pc.first_pos + t;
+
+  if (wg < pc.q_heads) {
+    uint base = t * pc.q_cols + pc.q_offset + wg * pc.q_stride;
+    float inv = InvRmsQ(base, pc.q_eps);
+    uint obase = (pc.q_out_first + t) * (pc.q_heads * pc.head_dim) +
+                 wg * pc.head_dim;
+    for (uint d = tid; d < pc.head_dim; d += kWave) {
+      QOut[obase + d] = QValue(base, inv, d, angle_base);
+    }
+  } else if (wg < pc.q_heads + pc.kv_heads) {
+    uint head = wg - pc.q_heads;
+    uint base = t * pc.k_cols + pc.k_offset + head * pc.k_stride;
+    float inv = InvRmsK(base, pc.k_eps);
+    uint obase = cache_row * kv_cols + head * pc.head_dim;
+#ifdef KV16
+    for (uint p = tid; p < pc.head_dim / 2u; p += kWave) {
+      float a = KValue(base, inv, 2u * p, angle_base);
+      float b = KValue(base, inv, 2u * p + 1u, angle_base);
+      Keys16[obase / 2u + p] = packHalf2x16(vec2(a, b));
+    }
+#else
+    for (uint d = tid; d < pc.head_dim; d += kWave) {
+      Keys[obase + d] = KValue(base, inv, d, angle_base);
+    }
+#endif
+  } else {
+    uint head = wg - pc.q_heads - pc.kv_heads;
+    uint head4 = pc.head_dim / 4u;
+    uint kv_cols4 = kv_cols / 4u;
+    for (uint d4 = tid; d4 < head4; d4 += kWave) {
+      vec4 v = Vin4[t * kv_cols4 + head * head4 + d4];
+      uint dst = cache_row * kv_cols4 + head * head4 + d4;
+#ifdef KV16
+      Vals16[dst] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+#else
+      Vals4[dst] = v;
+#endif
+    }
+  }
+}

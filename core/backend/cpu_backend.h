@@ -48,6 +48,7 @@ class CpuBackend final : public Backend {
   void HeadNormRope(Heads x, int64_t n, Norm norm, int64_t head_dim,
                     int64_t rope_dims, Tensor table, int32_t first_position,
                     Rows out) override;
+  void CopyRows(Tensor src, int64_t n, Rows dst) override;
   void SigmoidGate(Tensor y, int64_t n, Heads gate, int64_t head_dim) override;
   void CausalConvSilu(Tensor x, int64_t n, const Weight& kernel, Tensor state,
                       Tensor out) override;

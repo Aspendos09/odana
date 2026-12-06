@@ -187,16 +187,25 @@ class Backend {
     (void)table, (void)first_position, (void)out;
   }
   /// HeadNormRope of q (into q_out) and of k (into k_out) with the same n,
-  /// head_dim, rope_dims, table and positions. The two are independent, so a
-  /// backend may run them without a barrier between.
-  virtual void HeadNormRopeQK(Heads q, Norm q_norm, Rows q_out, Heads k,
-                              Norm k_norm, Rows k_out, int64_t n,
-                              int64_t head_dim, int64_t rope_dims, Tensor table,
-                              int32_t first_position) {
+  /// head_dim, rope_dims, table and positions, and rows 0..n-1 of v (one value
+  /// row per token, k_out's width) into v_out rows v_out.first... k_out and
+  /// v_out are an attention cache: a backend may keep K and V in its own cache
+  /// format (Vulkan --fast: FP16) as long as its Attention reads it back
+  /// (ARCHITECTURE 5.3.6). q, k and v are independent, so a backend may run
+  /// them without barriers between.
+  virtual void HeadNormRopeQKV(Heads q, Norm q_norm, Rows q_out, Heads k,
+                               Norm k_norm, Rows k_out, Tensor v, Rows v_out,
+                               int64_t n, int64_t head_dim, int64_t rope_dims,
+                               Tensor table, int32_t first_position) {
     HeadNormRope(q, n, q_norm, head_dim, rope_dims, table, first_position,
                  q_out);
     HeadNormRope(k, n, k_norm, head_dim, rope_dims, table, first_position,
                  k_out);
+    CopyRows(v, n, v_out);
+  }
+  /// Copies rows 0..n-1 of src into dst rows dst.first... (same width).
+  virtual void CopyRows(Tensor src, int64_t n, Rows dst) {
+    (void)src, (void)n, (void)dst;
   }
   /// For r < n, each head h of y (y.cols / head_dim heads), i < head_dim:
   /// y[r][h * head_dim + i] *= sigmoid(gate row r at gate.offset + h *

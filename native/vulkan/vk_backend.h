@@ -228,11 +228,14 @@ class VkBackend final : public backend::Backend {
   void HeadNormRope(backend::Heads x, int64_t n, backend::Norm norm,
                     int64_t head_dim, int64_t rope_dims, backend::Tensor table,
                     int32_t first_position, backend::Rows out) override;
-  void HeadNormRopeQK(backend::Heads q, backend::Norm q_norm,
-                      backend::Rows q_out, backend::Heads k,
-                      backend::Norm k_norm, backend::Rows k_out, int64_t n,
-                      int64_t head_dim, int64_t rope_dims,
-                      backend::Tensor table, int32_t first_position) override;
+  /// One head_norm_rope_kv dispatch: FP16 cache in --fast (head_norm_rope_kv16,
+  /// read by the FP16 attention kernels), FP32 in exact (ARCHITECTURE 5.3.6).
+  void HeadNormRopeQKV(backend::Heads q, backend::Norm q_norm,
+                       backend::Rows q_out, backend::Heads k,
+                       backend::Norm k_norm, backend::Rows k_out,
+                       backend::Tensor v, backend::Rows v_out, int64_t n,
+                       int64_t head_dim, int64_t rope_dims,
+                       backend::Tensor table, int32_t first_position) override;
   void SigmoidGate(backend::Tensor y, int64_t n, backend::Heads gate,
                    int64_t head_dim) override;
   void CausalConvSilu(backend::Tensor x, int64_t n,
@@ -423,7 +426,7 @@ class VkBackend final : public backend::Backend {
                       uint32_t gx, uint32_t gy, uint32_t gz,
                       bool with_barrier = true);
   /// HeadNormRope's recording; with_barrier = false leaves the closing
-  /// barrier to the caller (HeadNormRopeQK).
+  /// barrier to the caller.
   void RecordHeadNormRope(backend::Heads x, int64_t n, backend::Norm norm,
                           int64_t head_dim, int64_t rope_dims,
                           backend::Tensor table, int32_t first_position,
@@ -467,10 +470,13 @@ class VkBackend final : public backend::Backend {
   PFN_vkGetPipelineExecutableStatisticsKHR get_exec_stats_ = nullptr;
   PFN_vkGetPipelineExecutableInternalRepresentationsKHR get_exec_ir_ = nullptr;
   bool recording_ = false;
+  // Storage buffers per pipeline: sizes the layouts, descriptor writes and
+  // the cache key below (head_norm_rope_kv: q, k, v, 2 norms, table, 3 outputs).
+  static constexpr uint32_t kMaxBindings = 9;
   struct DescCacheEntry {
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     uint8_t count = 0;
-    std::array<VkBuffer, 8> bufs{};
+    std::array<VkBuffer, kMaxBindings> bufs{};
     VkDescriptorSet set = VK_NULL_HANDLE;
   };
   std::array<DescCacheEntry, 4096> desc_cache_{};
@@ -506,6 +512,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_attention_fa_f16_{};   // FlashAttention prompt (5.3.4)
   VkPipelineObj p_attention_fa_f16_d256_{};  // same, head_dim 256 (Qwen3.5)
   VkPipelineObj p_attention_dec_f16_{};  // split-KV decode (5.3.5)
+  VkPipelineObj p_attention_dec_f16_d256_{};  // the same for head_dim 256
   VkPipelineObj p_attention_split_f16_{};
   VkPipelineObj p_attention_reduce_{};
   VkPipelineObj p_argmax_{};
@@ -516,6 +523,8 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_mul_mmq_q5k_{};      // --fast
   VkPipelineObj p_linear_q8_0_{};
   VkPipelineObj p_head_norm_rope_{};
+  VkPipelineObj p_head_norm_rope_kv_{};    // FP32 cache (exact)
+  VkPipelineObj p_head_norm_rope_kv16_{};  // FP16 cache (--fast)
   VkPipelineObj p_sigmoid_gate_{};
   VkPipelineObj p_causal_conv_silu_{};
   VkPipelineObj p_gated_delta_net_{};

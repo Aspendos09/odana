@@ -589,12 +589,19 @@ def _run_decode_steps(lib) -> list[np.ndarray]:
     return steps
 
 
+@pytest.mark.parametrize("head_dim", [128, 256])
 def test_vulkan_long_decode_matches_serial_kernel(
-    vk_build, fp16_model_path, monkeypatch
+    vk_build, tmp_path, monkeypatch, head_dim
 ):
     """--fast on Lavapipe: decode attention runs as attention_dec_f16 and each
     step's logits equal the serial split kernel's (ODANA_VK_ATTN=serial) within
-    FA_TOLERANCE; DP4A off and the FP16-safe model isolate the attention."""
+    FA_TOLERANCE; DP4A off and the FP16-safe model isolate the attention. Head
+    size 256 is Qwen3.5's (a second build of the kernel)."""
+    fp16_model_path = tiny_qwen3.write(
+        tmp_path / f"tiny-qwen3-fp16-d{head_dim}.gguf",
+        scale_range=tiny_qwen3.FP16_SAFE_SCALE_RANGE,
+        head_dim=head_dim,
+    )
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
     monkeypatch.setenv("ODANA_VK_FAST", "1")
     monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
