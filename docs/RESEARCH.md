@@ -653,9 +653,22 @@ Devam (2026-12-07, aynı makine, ARCHITECTURE 5.3.6 "Bariyer bütçesi"):
 - **Doğru 9B sayıları (aynı oturum, RX 6700 XT, `--fast`):** pp512 955, tg128 **60,0**; d1024: pp 873, tg 58,8;
   d16384: pp **321** (llama.cpp fa0 577), tg **46,2** (önceki 50,9 yanlış ölçümdü; llama.cpp fa1 52,15). 4B'nin
   11.12'deki sayıları da bu hatayla alındı; kısa bağlamda dikkatin payı küçük, yeniden ölçülmeli. [D]
-- Sıradaki: Qwen3.5 `--fast` için FP16 KV (partial RoPE'lu `HeadNormRopeQK`'nın FP16 K/V yazan biçimi), böylece FA d256
-  ve 256'ya genişletilmiş `attention_dec_f16` uzun bağlamda devreye girer; sonra RGP ile FA d256 ve decode çekirdeği
-  profili. Backend'in desteklediği en büyük head_dim'i modele bildirmesi (Gemma 4'ün 512'lik başları) açık.
+- **FP16 KV ile (aynı gün; `head_norm_rope_kv16` + FA d256 + `attention_dec_f16` d256):**
+
+  | 9B, RX 6700 XT | odana | llama.cpp b12628 |
+  |---|---:|---:|
+  | pp512 | **984** | 751 |
+  | tg128 | **60,0** | 59,6 |
+  | pp512 @ d1024 | **960** | 745 |
+  | tg128 @ d1024 | **59,5** | 58,7 |
+  | pp512 @ d16384 | **730** (321'den) | 577 (fa0) |
+  | tg128 @ d16384 | **53,4** (46,2'den) | 52,15 (fa1) |
+
+  Greedy metin: "Water boils..." promptunda 40 token llama.cpp ile aynı; "Roman Empire" promptunda 17. token'da
+  ayrılıyor ("ended with" / "was followed by"). FP32 önbellekli exact yol, seri FP16 çekirdek ve FA aynı seçimi
+  yapıyor: yakın eşitlik, çekirdek hatası değil (llama.cpp de Q8 aktivasyonla hesaplıyor). Gerçek modelde nicel ölçüt
+  (KL, bölüm 8.0) hâlâ açık. [D]
+- Sıradaki: RGP ile FA d256 ve decode çekirdeği profili (donanım tavanına uzaklık). Backend'in desteklediği en büyük head_dim'i modele bildirmesi (Gemma 4'ün 512'lik başları) açık.
 
 ## 12. Raspberry Pi 5 donanım bilgileri (2026-12-05)
 
