@@ -703,7 +703,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_clip_qkv_{};
   VkPipelineObj p_clip_qkv_kv16_{};
   VkPipelineObj p_clip_qkv_kv8_{};
-  VkPipelineObj p_depth_mix_{};
+  VkPipelineObj p_depth_mix_partial_{}, p_depth_mix_apply_{};
   VkPipelineObj p_short_conv_{};
   VkPipelineObj p_norm_pair_{};
   VkPipelineObj p_control_mix_{};
@@ -729,6 +729,8 @@ class VkBackend final : public backend::Backend {
   // experts], ids and weights [n x used], expert activations
   // [n * used x ff].
   backend::Tensor moe_logits_{}, moe_ids_{}, moe_weights_{}, moe_h_{};
+  // depth_mix.comp DEPTH_PARTIAL sums: [tokens * slices][kDepthMixValues].
+  backend::Tensor depth_partials_{};
   // Prompt path: expert offsets and tile offsets (2 x (experts + 1)
   // uints), entries grouped by expert (n x used uints), and each
   // entry's down output before the slot sum (n x used x dim).

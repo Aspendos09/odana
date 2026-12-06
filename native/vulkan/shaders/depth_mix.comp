@@ -8,25 +8,30 @@
 //   w = softmax_s(S_s . q_j / sqrt(dim)),  out_j[t] = sum_s w_s S_s,
 // written to out row j * out_stride + t.
 //
-// One workgroup per token (decode runs one: 1024 invocations keep a single
-// CU busy). Pass 1: each invocation takes value i of every state and query
-// at once (kMaxStates x kMaxQueries independent loads, unused states read
-// row 0 with weight 0), so a pass is ~dim / 1024 load latencies rather than
-// states x dim / threads (RESEARCH 21: the old 256-thread state-by-state
-// loop took 22 us per call in decode). Sums of squares and the raw dots
-// S . q = inv_rms * x . q are reduced per wave, then per value by one
-// invocation each; one invocation takes the softmaxes. Pass 2 writes the
-// weighted sums the same way. At most kMaxStates states and kMaxQueries
-// queries.
+// Two dispatches, workgroup (slice g of kSlice values, token t), so a decode
+// token spreads over dim / kSlice workgroups instead of one CU (RESEARCH 21:
+// one 256-thread workgroup took 22 us per call, one of 1024 threads 13 us):
+// DEPTH_PARTIAL: each invocation takes value i = g * kSlice + tid of every
+//   state and query at once; per state its sum of squares and raw dots
+//   x . q_j are reduced over the slice and written to
+//   Partial[(t * slices + g) * kValues + k] (k = s * (1 + kMaxQueries) + 0
+//   for the sum of squares, + 1 + j for query j).
+// DEPTH_APPLY: each workgroup adds the slices' partials of its token in slice
+//   order (every workgroup gets the same totals), takes the softmaxes
+//   (S . q = inv_rms * x . q) and writes the weighted sums of its slice.
+// Unused states (s >= blocks + 1) read the cur row and are weighted 0, so the
+// state loops have no branch around their loads. At most kMaxStates states
+// and kMaxQueries queries.
 //
 // Extending: more states or queries raise the constants (registers and
 // shared arrays grow with their product).
-layout(local_size_x = 1024) in;
+layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0) readonly buffer BufStack { float Stack[]; };
 layout(set = 0, binding = 1) readonly buffer BufCur { float Cur[]; };
 layout(set = 0, binding = 2) readonly buffer BufQuery { float Query[]; };
-layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+layout(set = 0, binding = 3) buffer BufOut { float Out[]; };
+layout(set = 0, binding = 4) buffer BufPartial { float Partial[]; };
 
 layout(push_constant) uniform PC {
   uint dim;
@@ -39,18 +44,12 @@ layout(push_constant) uniform PC {
 
 const uint kMaxStates = 8u;
 const uint kMaxQueries = 4u;
-const uint kThreads = 1024u;
-const uint kMaxWaves = kThreads / 8u;  // smallest subgroup size we allow: 8
-const uint kValues = kMaxStates * (1u + kMaxQueries);  // reduced per state
-
-shared float s_red[kValues][kMaxWaves];  // per-wave partials
-shared float s_total[kValues];
-shared float s_inv[kMaxStates];
-shared float s_w[kMaxQueries][kMaxStates];
+const uint kSlice = 256u;  // values per workgroup (local_size_x)
+const uint kMaxWaves = kSlice / 8u;  // smallest subgroup size we allow: 8
+const uint kValues = kMaxStates * (1u + kMaxQueries);  // reduced per slice
 
 /// Value i of state s for token t; states past the last read the cur row
-/// (in bounds) and are weighted 0 by the caller. Both loads are issued and
-/// one selected, so the state loop has no branch around its loads.
+/// (in bounds). Both loads are issued and one selected (no branch).
 float State(uint s, uint t, uint i) {
   uint b = min(s, max(pc.blocks, 1u) - 1u);
   float stacked = Stack[(b * pc.stack_stride + t) * pc.dim + i];
@@ -58,37 +57,46 @@ float State(uint s, uint t, uint i) {
   return s < pc.blocks ? stacked : cur;
 }
 
-/// Pass 1: per-wave partial sums of squares and query dots into s_red.
-void ReducePartials(uint t, uint states, uint queries) {
-  float sq[kMaxStates];
-  float dots[kMaxStates][kMaxQueries];
-  [[unroll]] for (uint s = 0u; s < kMaxStates; ++s) {
-    sq[s] = 0.0;
-    [[unroll]] for (uint j = 0u; j < kMaxQueries; ++j) dots[s][j] = 0.0;
-  }
-  for (uint i = gl_LocalInvocationID.x; i < pc.dim; i += kThreads) {
-    float q[kMaxQueries];
-    [[unroll]] for (uint j = 0u; j < kMaxQueries; ++j) {
-      q[j] = Query[min(j, queries - 1u) * pc.dim + i];
-    }
-    [[unroll]] for (uint s = 0u; s < kMaxStates; ++s) {
-      float x = State(s, t, i) * (s < states ? 1.0 : 0.0);  // loads unconditional
-      sq[s] += x * x;
-      [[unroll]] for (uint j = 0u; j < kMaxQueries; ++j) dots[s][j] += x * q[j];
-    }
+uint Slices() { return (pc.dim + kSlice - 1u) / kSlice; }
+
+#if defined(DEPTH_PARTIAL)
+shared float s_red[kValues][kMaxWaves];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint g = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint states = pc.blocks + 1u;
+  uint i = g * kSlice + tid;
+  bool in_dim = i < pc.dim;
+  uint ii = in_dim ? i : 0u;
+  float q[kMaxQueries];
+  [[unroll]] for (uint j = 0u; j < kMaxQueries; ++j) {
+    q[j] = Query[min(j, pc.queries - 1u) * pc.dim + ii];
   }
   [[unroll]] for (uint s = 0u; s < kMaxStates; ++s) {
-    float r = subgroupAdd(sq[s]);
+    float x = State(s, t, ii) * ((s < states && in_dim) ? 1.0 : 0.0);
+    float r = subgroupAdd(x * x);
     if (gl_SubgroupInvocationID == 0u) s_red[s * (1u + kMaxQueries)][gl_SubgroupID] = r;
     [[unroll]] for (uint j = 0u; j < kMaxQueries; ++j) {
-      float d = subgroupAdd(dots[s][j]);
+      float d = subgroupAdd(x * q[j]);
       if (gl_SubgroupInvocationID == 0u) s_red[s * (1u + kMaxQueries) + 1u + j][gl_SubgroupID] = d;
     }
   }
+  barrier();
+  if (tid < kValues) {
+    float total = 0.0;
+    for (uint w = 0u; w < gl_NumSubgroups; ++w) total += s_red[tid][w];
+    Partial[(t * Slices() + g) * kValues + tid] = total;
+  }
 }
+#elif defined(DEPTH_APPLY)
+shared float s_total[kValues];
+shared float s_inv[kMaxStates];
+shared float s_w[kMaxQueries][kMaxStates];
 
-/// Softmax weights per query into s_w and inverse RMS per state into s_inv,
-/// from the reduced totals (invocation 0 only; states x queries is small).
+/// Softmax weights per query into s_w and inverse RMS per state into s_inv
+/// (zero for unused states), from s_total.
 void Softmaxes(uint states, uint queries) {
   float scale = inversesqrt(float(pc.dim));
   float raw[kMaxQueries][kMaxStates];
@@ -112,33 +120,33 @@ void Softmaxes(uint states, uint queries) {
     s_inv[s] = 0.0;
     for (uint j = 0u; j < kMaxQueries; ++j) s_w[j][s] = 0.0;
   }
+  for (uint j = queries; j < kMaxQueries; ++j) {
+    for (uint s = 0u; s < kMaxStates; ++s) s_w[j][s] = 0.0;
+  }
 }
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
-  uint t = gl_WorkGroupID.x;
+  uint g = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
   uint states = pc.blocks + 1u;
-  uint queries = pc.queries;
-
-  ReducePartials(t, states, queries);
-  barrier();
-  // One invocation per reduced value adds its per-wave partials in order.
   if (tid < kValues) {
     float total = 0.0;
-    for (uint g = 0u; g < gl_NumSubgroups; ++g) total += s_red[tid][g];
+    for (uint k = 0u; k < Slices(); ++k) total += Partial[(t * Slices() + k) * kValues + tid];
     s_total[tid] = total;
   }
   barrier();
-  if (tid == 0u) Softmaxes(states, queries);
+  if (tid == 0u) Softmaxes(states, pc.queries);
   barrier();
-
-  // Pass 2: weighted sums of the normed states (all states loaded at once).
-  for (uint i = tid; i < pc.dim; i += kThreads) {
-    float acc[kMaxQueries] = float[kMaxQueries](0.0, 0.0, 0.0, 0.0);
-    [[unroll]] for (uint s = 0u; s < kMaxStates; ++s) {
-      float x = State(s, t, i) * s_inv[s];  // s_inv = 0 past the last state
-      [[unroll]] for (uint j = 0u; j < kMaxQueries; ++j) acc[j] += s_w[j][s] * x;
-    }
-    for (uint j = 0u; j < queries; ++j) Out[(j * pc.out_stride + t) * pc.dim + i] = acc[j];
+  uint i = g * kSlice + tid;
+  if (i >= pc.dim) return;
+  float acc[kMaxQueries] = float[kMaxQueries](0.0, 0.0, 0.0, 0.0);
+  [[unroll]] for (uint s = 0u; s < kMaxStates; ++s) {
+    float x = State(s, t, i) * s_inv[s];  // s_inv = 0 past the last state
+    [[unroll]] for (uint j = 0u; j < kMaxQueries; ++j) acc[j] += s_w[j][s] * x;
   }
+  for (uint j = 0u; j < pc.queries; ++j) Out[(j * pc.out_stride + t) * pc.dim + i] = acc[j];
 }
+#else
+#error "define DEPTH_PARTIAL or DEPTH_APPLY"
+#endif

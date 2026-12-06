@@ -345,10 +345,13 @@ struct SoftcapPC {
 // Inkling shader limits (their shared arrays and register windows).
 constexpr int64_t kDepthMixMaxStates = 8;   // depth_mix.comp kMaxStates
 constexpr int64_t kDepthMixMaxQueries = 4;  // depth_mix.comp kMaxQueries
+constexpr int64_t kDepthMixSlice = 256;     // depth_mix.comp kSlice
+constexpr int64_t kDepthMixValues =         // depth_mix.comp kValues
+    kDepthMixMaxStates * (1 + kDepthMixMaxQueries);
 constexpr int64_t kShortConvTaps = 4;       // short_conv.comp kTaps
 constexpr int64_t kInklingHeadDim = 128;    // rel_attention / clip_qkv
 constexpr uint32_t kShortConvThreads = 64;  // short_conv.comp local size
-constexpr uint32_t kRowThreads = 256;       // depth_mix, norm_pair, softcap
+constexpr uint32_t kRowThreads = 256;       // norm_pair, softcap
 
 /// moe_route.comp's workgroup size: the most experts it can rank.
 constexpr int64_t kMaxMoeExperts = 128;
@@ -678,7 +681,8 @@ VkBackend::~VkBackend() {
     p_clip_qkv_.Reset();
     p_clip_qkv_kv16_.Reset();
     p_clip_qkv_kv8_.Reset();
-    p_depth_mix_.Reset();
+    p_depth_mix_partial_.Reset();
+    p_depth_mix_apply_.Reset();
     p_short_conv_.Reset();
     p_norm_pair_.Reset();
     p_control_mix_.Reset();
@@ -1590,14 +1594,17 @@ bool VkBackend::CreatePipelines() {
   if (!sort || !combine) return false;
   p_moe_sort_ = std::move(*sort);
   p_moe_combine_ = std::move(*combine);
-  const std::array<Spec, 11> inkling_specs = {{
+  const std::array<Spec, 12> inkling_specs = {{
       {"rel_attention", &p_rel_attention_, kSpvRelAttention, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
       {"rel_attention_kv16", &p_rel_attention_kv16_, kSpvRelAttentionKv16, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
       {"rel_attention_kv8", &p_rel_attention_kv8_, kSpvRelAttentionKv8, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
       {"clip_qkv", &p_clip_qkv_, kSpvClipQkv, 8, sizeof(ClipQkvPC), kMmqSubgroupSize},
       {"clip_qkv_kv16", &p_clip_qkv_kv16_, kSpvClipQkvKv16, 8, sizeof(ClipQkvPC), kMmqSubgroupSize},
       {"clip_qkv_kv8", &p_clip_qkv_kv8_, kSpvClipQkvKv8, 8, sizeof(ClipQkvPC), kMmqSubgroupSize},
-      {"depth_mix", &p_depth_mix_, kSpvDepthMix, 4, sizeof(DepthMixPC), 0},
+      {"depth_mix_partial", &p_depth_mix_partial_, kSpvDepthMixPartial, 5,
+       sizeof(DepthMixPC), 0},
+      {"depth_mix_apply", &p_depth_mix_apply_, kSpvDepthMixApply, 5,
+       sizeof(DepthMixPC), 0},
       {"short_conv", &p_short_conv_, kSpvShortConv, 6, sizeof(ShortConvPC), 0},
       {"norm_pair", &p_norm_pair_, kSpvNormPair, 3, sizeof(NormPairPC), 0},
       {"control_mix", &p_control_mix_, kSpvControlMix, 5, sizeof(ControlMixPC), 0},
@@ -2560,16 +2567,26 @@ void VkBackend::DepthMix(backend::Tensor stack, int64_t blocks,
     std::fprintf(stderr, "DepthMix: too many states or queries\n");
     return;
   }
-  const std::array<VkBuffer, 4> bufs = {
+  // Two passes over dim slices (depth_mix.comp): partial sums, then the
+  // softmaxes and weighted sums; a decode token spans dim / 256 workgroups.
+  const int64_t slices = (cur.cols + kDepthMixSlice - 1) / kDepthMixSlice;
+  EnsureScratch(depth_partials_, n * slices, kDepthMixValues);
+  const std::array<VkBuffer, 5> bufs = {
       tensors_[stack.id].buf.handle(), tensors_[cur.id].buf.handle(),
-      weights_[query.index].buf.handle(), tensors_[out.id].buf.handle()};
+      weights_[query.index].buf.handle(), tensors_[out.id].buf.handle(),
+      tensors_[depth_partials_.id].buf.handle()};
   const DepthMixPC pc{uint32_t(cur.cols),     uint32_t(blocks),
                       uint32_t(stack_stride), uint32_t(query.rows),
                       uint32_t(out_stride),   eps};
-  DispatchSimple(p_depth_mix_, bufs, std::as_bytes(std::span{&pc, 1}),
-                 RowsStamp("depth_mix", ProfileKind::kNorm, n * (blocks + 1),
-                           cur.cols),
-                 uint32_t(n), 1, 1);
+  const auto pc_bytes = std::as_bytes(std::span{&pc, 1});
+  DispatchSimple(p_depth_mix_partial_, bufs, pc_bytes,
+                 RowsStamp("depth_mix_partial", ProfileKind::kNorm,
+                           n * (blocks + 1), cur.cols),
+                 uint32_t(slices), uint32_t(n), 1);
+  DispatchSimple(p_depth_mix_apply_, bufs, pc_bytes,
+                 RowsStamp("depth_mix_apply", ProfileKind::kNorm,
+                           n * (blocks + 1), cur.cols),
+                 uint32_t(slices), uint32_t(n), 1);
   ++tensors_[out.id].version;
 }
 

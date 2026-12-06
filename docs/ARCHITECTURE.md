@@ -1340,6 +1340,12 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
 - **Decode dikkati (`--fast`, `n = 1`):** `rel_attention_dec.comp` (`-DKV16` / `-DKV8`) + `attention_reduce` (`-DWITH_SINK`).
   Eski seri çekirdek (`rel_attention.comp`, exact/FP16/KV8) exact yolda ve `ODANA_VK_ATTN=serial` ile kalır.
   Test: `tests/test_vk_rel_attention.py` (`odana_kernel_check --rel-attention [--batch 64] [--kv-q8]`).
+- **`DepthMix` iki geçiş:** `depth_mix.comp` `-DDEPTH_PARTIAL` / `-DDEPTH_APPLY`, ızgara (dim / 256 dilim, token).
+  Kısmi geçiş her dilim için durum başına kare toplamı ve sorgu başına ham nokta çarpımı yazar
+  (`[token · dilim][8 · (1 + 4)]` karalama tensörü); uygulama geçişi tüm dilimleri sırayla toplar, softmax'ı alır ve
+  kendi dilimini yazar. Tek token için tek CU yerine ~dim / 256 CU çalışır (RESEARCH 21: çağrı başına 22 → 13 µs tek
+  iş grubuyla; iki geçişle Inkling decode 52,73 → 53,54 tok/s). Test: `tests/test_vk_depth_mix.py`
+  (`odana_kernel_check --depth-mix`, dim 1100 = 5 dilim, son dilim yarım).
 - **Çıkış:** `output` yalnız son tokenin satırı için koşar; argmax ilk 200 058 logit üzerinde (dolgu satırları
   sıfırdır ve negatif logitleri yenebilirdi).
 

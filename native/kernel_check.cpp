@@ -4,7 +4,7 @@
 //
 // Usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast]
 //                           [--embed | --moe [--decode-loop R] [--profile]
-//                            | --rel-attention]
+//                            | --rel-attention | --depth-mix] [--batch B]
 //   W.gguf  weights by name (cols = ne[0], rows = the other dims multiplied)
 //   X.bin   N x cols float32 input rows, row-major (little-endian)
 //   Y.bin   written, float32:
@@ -32,6 +32,11 @@
 //              128) | sinks (heads), before clipping. Y: N x heads x 128.
 //              Constants: kRel* below (Inkling 2 Mini's values, except the
 //              log-scale floor, small so short tests reach tau > 1).
+//     --depth-mix  DepthMix (Inkling 2 Mini attention over depth) of tensor
+//              "query" (F32, queries rows of dim) over u32 key "depth.blocks"
+//              stacked states plus the current one, eps kDepthEps. X row t:
+//              the blocks stacked states then the current state (dim each).
+//              Y: N x queries x dim. Runs B tokens per call (--batch).
 // Without --vulkan the CPU backend runs; with it the Vulkan device that
 // ODANA_VK_DEVICE selects (the real GPU by default). Prints "ok on DEVICE", or
 // an error and exits 1 (e.g. "Vulkan: unsupported ggml tensor type ..." for a
@@ -78,7 +83,10 @@ constexpr float kRelEps = 1e-6f;
 constexpr float kRelLogAlpha = 0.1f;
 constexpr float kRelLogFloor = 64.0f;
 
-enum class Op { kLinear, kEmbed, kMoe, kRelAttention };
+// --depth-mix: Inkling 2 Mini's RMS norm epsilon for the depth states.
+constexpr float kDepthEps = 1e-6f;
+
+enum class Op { kLinear, kEmbed, kMoe, kRelAttention, kDepthMix };
 
 /// The whole file; empty when it cannot be read.
 std::vector<uint8_t> ReadFile(const char* path) {
@@ -263,6 +271,45 @@ std::vector<float> RunRelAttention(backend::Backend& be, const gguf::File& file,
   return y;
 }
 
+/// DepthMix in chunks of `batch` tokens, as the model calls it: stacked
+/// state b of token t in stack row b * batch + t, the output of query j in
+/// out row j * batch + t. Returns N x queries x dim floats.
+std::vector<float> RunDepthMix(backend::Backend& be, const gguf::File& file,
+                               const std::vector<float>& x, int64_t n,
+                               int64_t batch) {
+  const backend::Weight query = Optional(file, "query"_str);
+  const int64_t blocks = KeyInt(file, "depth.blocks"_str);
+  const int64_t dim = query.cols, queries = query.rows;
+  const int64_t cols = (blocks + 1) * dim;
+  // At least one stack block: the kernel reads (and ignores) it at blocks 0.
+  const backend::Tensor stack =
+      be.Allocate(std::max<int64_t>(blocks, 1) * batch, dim);
+  const backend::Tensor cur = be.Allocate(batch, dim);
+  const backend::Tensor out = be.Allocate(queries * batch, dim);
+  std::vector<float> y(size_t(n * queries * dim));
+  std::vector<float> stacked(size_t(stack.size()));
+  for (int64_t pos = 0; pos < n; pos += batch) {
+    const int64_t m = std::min(batch, n - pos);
+    for (int64_t b = 0; b < blocks; ++b) {
+      for (int64_t t = 0; t < m; ++t) {
+        std::memcpy(stacked.data() + (b * batch + t) * dim,
+                    x.data() + (pos + t) * cols + b * dim,
+                    size_t(dim) * sizeof(float));
+      }
+    }
+    be.Upload(stack, {stacked.data(), uint64_t(stacked.size())});
+    UploadBatchPart(be, x, cols, pos, m, blocks * dim, dim, cur);
+    be.DepthMix(stack, blocks, batch, cur, m, query, kDepthEps, out, batch);
+    for (int64_t t = 0; t < m; ++t) {
+      for (int64_t j = 0; j < queries; ++j) {
+        be.Read(out, j * batch + t,
+                {y.data() + ((pos + t) * queries + j) * dim, uint64_t(dim)});
+      }
+    }
+  }
+  return y;
+}
+
 /// Runs the chosen operation on a backend.
 std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
                        const std::vector<float>& x, int64_t n, int64_t batch,
@@ -277,6 +324,8 @@ std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
                       : RunMoe(be, file, x, n);
     case Op::kRelAttention:
       return RunRelAttention(be, file, x, n, batch);
+    case Op::kDepthMix:
+      return RunDepthMix(be, file, x, n, batch);
     case Op::kLinear:
       break;
   }
@@ -290,6 +339,10 @@ int64_t InputCols(Op op, const gguf::File& file) {
     const int64_t kv_heads = KeyInt(file, "rel.kv_heads"_str);
     return heads * (kRelHeadDim + kRelDims + 1) + 2 * kv_heads * kRelHeadDim;
   }
+  if (op == Op::kDepthMix) {
+    return (KeyInt(file, "depth.blocks"_str) + 1) *
+           Optional(file, "query"_str).cols;
+  }
   return Optional(file, op == Op::kMoe ? "router"_str : "w"_str).cols;
 }
 
@@ -299,7 +352,8 @@ int main(int argc, char** argv) {
   if (argc < 5) {
     return Fail(
         "usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast] "
-        "[--embed | --moe [--decode-loop R] [--profile] | --rel-attention]");
+        "[--embed | --moe [--decode-loop R] [--profile] | --rel-attention | "
+        "--depth-mix] [--batch B]");
   }
   bool use_vulkan = false, fast = false, profile = false;
   int64_t batch = 1, loop = 0;
@@ -308,6 +362,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[i], "--embed") == 0) op = Op::kEmbed;
     if (std::strcmp(argv[i], "--moe") == 0) op = Op::kMoe;
     if (std::strcmp(argv[i], "--rel-attention") == 0) op = Op::kRelAttention;
+    if (std::strcmp(argv[i], "--depth-mix") == 0) op = Op::kDepthMix;
     if (std::strcmp(argv[i], "--decode-loop") == 0 && i + 1 < argc) {
       loop = std::max<int64_t>(1, std::atoll(argv[++i]));
     }
