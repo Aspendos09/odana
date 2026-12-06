@@ -1296,3 +1296,55 @@ Q8_1 aktivasyonla).
 **Durum:** Inkling decode bu bölümde 51,2 → 56,8 tok/s (oturum başı 43,1). Kalan fazlalıklar: lm_head,
 `linear_q8_0`, `linear_f32`, `moe_route` (çağrı başına ~8 µs; aynı sabit gecikme zinciri şüphesi), norm çekirdekleri
 ve dispatch sayısı (birleştirme).
+
+## 22. Toplu benchmark: odana ve llama.cpp, üç model (2026-12-07) [D]
+
+RX 6700 XT, aynı oturum. odana `71f6b07` (`odana_vk.exe MODEL x --vulkan --fast --bench --depth N`; Inkling ayrıca
+`--kv-q8`), llama.cpp b12628 (`llama-bench.exe -m MODEL -p 512 -n 128 -d 0,1024,8192 -fa 0,1`, varsayılan F16 KV).
+llama.cpp sütunu her satırda `-fa 0` ve `-fa 1`'in iyisidir. Birim token/s.
+
+**Qwen3.5-4B Q4_K_M** (`E:\odana_tmp\qwen35-4b.gguf`, 2,54 GiB)
+
+| Test | odana | llama.cpp | Oran |
+|---|---|---|---|
+| pp512 | 1836 | 1390 | 1,32× |
+| tg128 | 105,0 | 96,2 | 1,09× |
+| pp512 @ d1024 | 1798 | 1357 | 1,32× |
+| tg128 @ d1024 | 104,7 | 95,4 | 1,10× |
+| pp512 @ d8192 | 1382 | 1154 | 1,20× |
+| tg128 @ d8192 | 97,4 | 85,9 | 1,13× |
+
+**Qwen3.5-9B Q4_K_M** (`E:\local-llm\models\qwen3.5-9b\Qwen3.5-9B-Q4_K_M.gguf`, 5,28 GiB)
+
+| Test | odana | llama.cpp | Oran |
+|---|---|---|---|
+| pp512 | 985 | 747 | 1,32× |
+| tg128 | 62,1 | 60,2 | 1,03× |
+| pp512 @ d1024 | 975 | 738 | 1,32× |
+| tg128 @ d1024 | 62,0 | 59,6 | 1,04× |
+| pp512 @ d8192 | 838 | 674 | 1,24× |
+| tg128 @ d8192 | 59,4 | 55,8 | 1,07× |
+
+**Inkling 2 Mini UD-IQ2_XXS** (`E:\local-llm\models\inkling-2-mini-mainline\Inkling-2-Mini-UD-IQ2_XXS.gguf`,
+7,89 GiB; llama.cpp mimarisi `inkling2_loop`)
+
+| Test | odana (`--kv-q8`) | llama.cpp (F16 KV) | Oran |
+|---|---|---|---|
+| pp512 | 731 | 436 | 1,68× |
+| tg128 | 62,6 | 42,2 | 1,48× |
+| pp512 @ d1024 | 765 | 382 | 2,01× |
+| tg128 @ d1024 | 61,7 | 40,2 | 1,53× |
+| pp512 @ d8192 | 726 | 165 | 4,39× |
+| tg128 @ d8192 | 59,9 | 31,0 | 1,93× |
+
+**Notlar:**
+- Inkling satırları KV biçiminde eşit değil: odana Q8_0 KV (`--kv-q8`, RESEARCH 17–18'de KL ile doğrulandı),
+  llama.cpp F16 KV. Derinlikte KV baytı farkı odana lehine. Eşit karşılaştırma için sıradaki ölçüm llama.cpp
+  `-ctk q8_0 -ctv q8_0`.
+- llama.cpp'de `-fa 1` derin prefill'de çok yavaş (Qwen3.5-4B pp512 @ d8192: 304 t/s, `-fa 0` ile 1154). Tablo
+  ikisinin iyisini aldığı için bu, oranları odana lehine şişirmiyor.
+- Tavana göre: Qwen3.5-4B decode büyük-okuma tavanının (~129 t/s, RESEARCH 11.12) %81'i. Inkling d≈7,4K'da token
+  başına ~2,8 GB → tavan ~131 t/s; ölçülen ~60, %46. Hedef (%80) Inkling'de henüz uzak; kalan fazlalıklar RESEARCH
+  21'in sonunda.
+- Bu bölümdeki Inkling decode artışının kaynağı RESEARCH 21'deki düzeltmeler ve lm_head DP4A IQ4_XS matvec'i
+  (`linear_iq4_xs_dp4a.comp`, lm_head 1,42 → 0,67 ms, 369 GB/s; A/B 57,38 → 59,95 tok/s).
