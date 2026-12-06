@@ -1290,9 +1290,14 @@ Bu decode biçimi (token başına uzman satırlarını yeniden okur). **Prompt y
 5. `moe_sort.comp` (tek iş grubu): `(token, yuva)` girdilerini uzmana göre gruplar; uzman ve 64'lük karo
    ofsetleri + sıralı girdi listesi.
 6. `moe_mm_<tür>` (`moe_mm.comp`, `MOE_MM_GATE_UP` / `MOE_MM_DOWN`): iş grubu (satır karosu, genel karo); genel karo
-   ikili aramayla uzmana eşlenir. 64 satır × 64 girdi × 32 sütun FP32 karo; ağırlıklar `Decode8` ile paylaşılan
-   belleğe bir kez çözülür, yani uzmanın ağırlığı 64 girdide bir okunur (decode biçiminde her tokende). gate_up
-   evresi 32 gate + 32 up satırını aynı karoda tutup situ'yu uygular; down evresi girdi başına ham satır yazar.
+   ikili aramayla uzmana eşlenir. 64 satır × 64 girdi × 32 sütun karo (`MmqSubgroupSize()` ile Wave32 istenir);
+   ağırlıklar `Decode8` ile paylaşılan belleğe bir kez çözülür, yani uzmanın ağırlığı 64 girdide bir okunur (decode
+   biçiminde her tokende). `exact` yolda FP32 karo (`16 896 B` LDS); `--fast` (`has_fp16_`, `-DMOE_MM_F16`) yolda
+   ağırlıklar ve girdiler `packHalf2x16` ile `uint` LDS'e (`8 704 B` LDS, 71–73 VGPR, 0 taşma) yazılır ve iç döngü
+   `Dot2Acc` (`v_dot2_f32_f16`) ile FP32'de biriktirir (FP16 biriktiricili deneme taşma/sapma yüzünden adım 0'da
+   KL = 0,119 üretmişti; FP32 biriktirmeyle KL = 0,00005). gate_up evresi 32 gate + 32 up satırını aynı karoda tutup
+   situ'yu uygular; down evresi girdi başına ham satır yazar. `tests/test_vk_moe.py` hem `exact` (`≤ 3e-6`) hem
+   `--fast` (`≤ 2e-3`) prompt yollarını sınar.
 7. `moe_combine.comp`: token başına yuvaları 0..7 sırasıyla `w·scale·D` toplar (deterministik; atomik sıra sonucu
    etkilemez).
 

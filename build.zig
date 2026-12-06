@@ -126,6 +126,8 @@ const ShaderSpec = struct {
     define: ?[]const u8 = null,
     /// A second -D option (moe_iq.comp: weight type and stage).
     define2: ?[]const u8 = null,
+    /// A third -D option (moe_mm.comp: -DMOE_MM_F16).
+    define3: ?[]const u8 = null,
 };
 
 const vk_shaders: []const ShaderSpec = &.{
@@ -208,6 +210,28 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_iq4_xs.h", .symbol = "kSpvMoeMmDownIq4Xs", .define = "-DQTYPE_IQ4_XS", .define2 = "-DMOE_MM_DOWN" },
     .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_f32.h", .symbol = "kSpvMoeMmGateUpF32", .define = "-DQTYPE_F32", .define2 = "-DMOE_MM_GATE_UP" },
     .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_f32.h", .symbol = "kSpvMoeMmDownF32", .define = "-DQTYPE_F32", .define2 = "-DMOE_MM_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_iq2_xxs_f16.h", .symbol = "kSpvMoeMmGateUpIq2XxsF16", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_iq2_xxs_f16.h", .symbol = "kSpvMoeMmDownIq2XxsF16", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_iq2_xs_f16.h", .symbol = "kSpvMoeMmGateUpIq2XsF16", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_iq2_xs_f16.h", .symbol = "kSpvMoeMmDownIq2XsF16", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_iq1_s_f16.h", .symbol = "kSpvMoeMmGateUpIq1SF16", .define = "-DQTYPE_IQ1_S", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_iq1_s_f16.h", .symbol = "kSpvMoeMmDownIq1SF16", .define = "-DQTYPE_IQ1_S", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_iq3_xxs_f16.h", .symbol = "kSpvMoeMmGateUpIq3XxsF16", .define = "-DQTYPE_IQ3_XXS", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_iq3_xxs_f16.h", .symbol = "kSpvMoeMmDownIq3XxsF16", .define = "-DQTYPE_IQ3_XXS", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_iq3_s_f16.h", .symbol = "kSpvMoeMmGateUpIq3SF16", .define = "-DQTYPE_IQ3_S", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_iq3_s_f16.h", .symbol = "kSpvMoeMmDownIq3SF16", .define = "-DQTYPE_IQ3_S", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_nvfp4_f16.h", .symbol = "kSpvMoeMmGateUpNvfp4F16", .define = "-DQTYPE_NVFP4", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_nvfp4_f16.h", .symbol = "kSpvMoeMmDownNvfp4F16", .define = "-DQTYPE_NVFP4", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_q2_0_f16.h", .symbol = "kSpvMoeMmGateUpQ2_0F16", .define = "-DQTYPE_Q2_0", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_q2_0_f16.h", .symbol = "kSpvMoeMmDownQ2_0F16", .define = "-DQTYPE_Q2_0", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_bf16_f16.h", .symbol = "kSpvMoeMmGateUpBf16F16", .define = "-DQTYPE_BF16", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_bf16_f16.h", .symbol = "kSpvMoeMmDownBf16F16", .define = "-DQTYPE_BF16", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_iq2_s_f16.h", .symbol = "kSpvMoeMmGateUpIq2SF16", .define = "-DQTYPE_IQ2_S", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_iq2_s_f16.h", .symbol = "kSpvMoeMmDownIq2SF16", .define = "-DQTYPE_IQ2_S", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_iq4_xs_f16.h", .symbol = "kSpvMoeMmGateUpIq4XsF16", .define = "-DQTYPE_IQ4_XS", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_iq4_xs_f16.h", .symbol = "kSpvMoeMmDownIq4XsF16", .define = "-DQTYPE_IQ4_XS", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_gate_up_f32_f16.h", .symbol = "kSpvMoeMmGateUpF32F16", .define = "-DQTYPE_F32", .define2 = "-DMOE_MM_GATE_UP", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_down_f32_f16.h", .symbol = "kSpvMoeMmDownF32F16", .define = "-DQTYPE_F32", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
     .{ .file = "native/vulkan/shaders/rel_attention.comp", .header = "spv_rel_attention.h", .symbol = "kSpvRelAttention" },
     .{ .file = "native/vulkan/shaders/rel_attention.comp", .header = "spv_rel_attention_kv16.h", .symbol = "kSpvRelAttentionKv16", .define = "-DKV16" },
     .{ .file = "native/vulkan/shaders/rel_attention_dec.comp", .header = "spv_rel_attention_dec.h", .symbol = "kSpvRelAttentionDec" },
@@ -301,6 +325,7 @@ fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteF
         });
         if (s.define) |d| run.addArg(d);
         if (s.define2) |d| run.addArg(d);
+        if (s.define3) |d| run.addArg(d);
         // Shared include (quant_decode.glsl): a change must rebuild its users.
         run.addFileInput(b.path("native/vulkan/shaders/quant_decode.glsl"));
         run.addArg("-o");

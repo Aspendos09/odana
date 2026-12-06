@@ -1,5 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#if defined(MOE_MM_F16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 // MoE prompt path, step 2 (ARCHITECTURE 5.3.8): tiled FP32 GEMM of each
 // expert's weights with that expert's entries (moe_sort.comp). One source,
 // built per weight type (QTYPE_*, quant_decode.glsl) and per stage:
@@ -23,7 +26,8 @@
 // (gate_up: the normed token rows from x_first; down: H), Grid, Order and
 // Offsets (moe_sort), Scale (float [experts], or ignored).
 //
-// Extending: an FP16 or int8 (DP4A) inner loop for --fast, measured.
+// Extending: --fast uses -DMOE_MM_F16 (packed f16vec2 in uint LDS with
+// v_dot2_f32_f16 FP32 accumulation, 8.3 KB LDS) with Wave32 subgroup control.
 layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
@@ -52,8 +56,19 @@ const uint kBN = 64u;  // entries per tile (moe_sort kTile)
 const uint kBK = 32u;  // input values per step
 const uint kThreads = 128u;
 
+#if defined(MOE_MM_F16)
+shared uint shW[kBK / 2u][kBM + 1u];
+shared uint shX[kBK / 2u][kBN + 1u];
+
+float Dot2Acc(uint a, uint b, float acc) {
+  f16vec2 x = unpackFloat2x16(a);
+  f16vec2 y = unpackFloat2x16(b);
+  return fma(float(x.y), float(y.y), fma(float(x.x), float(y.x), acc));
+}
+#else
 shared float shW[kBK][kBM + 1u];
 shared float shX[kBK][kBN + 1u];
+#endif
 
 /// The expert whose tiles contain global tile `tile` (tile < last offset).
 uint ExpertOfTile(uint tile) {
@@ -134,23 +149,51 @@ void main() {
       } else {
         for (uint k = 0u; k < 8u; ++k) v[k] = 0.0;
       }
+#if defined(MOE_MM_F16)
+      for (uint k = 0u; k < 4u; ++k) {
+        shW[w_group[it] * 4u + k][w_local[it]] =
+            packHalf2x16(vec2(v[2u * k], v[2u * k + 1u]));
+      }
+#else
       for (uint k = 0u; k < 8u; ++k) shW[w_group[it] * 8u + k][w_local[it]] = v[k];
+#endif
     }
     for (uint it = 0u; it < 4u; ++it) {
       uint idx = tid + it * kThreads;
       uint m = idx / 8u;
       uint part = idx % 8u;
       vec4 xv = x_valid[it] ? X4[x_row4[it] + k_base / 4u] : vec4(0.0);
+#if defined(MOE_MM_F16)
+      shX[part * 2u + 0u][m] = packHalf2x16(xv.xy);
+      shX[part * 2u + 1u][m] = packHalf2x16(xv.zw);
+#else
       shX[part * 4u + 0u][m] = xv.x;
       shX[part * 4u + 1u][m] = xv.y;
       shX[part * 4u + 2u][m] = xv.z;
       shX[part * 4u + 3u][m] = xv.w;
+#endif
     }
     barrier();
+#if defined(MOE_MM_F16)
+    for (uint k = 0u; k < kBK / 2u; ++k) {
+      uint b0 = shX[k][tx];
+      uint b1 = shX[k][tx + 16u];
+      uint b2 = shX[k][tx + 32u];
+      uint b3 = shX[k][tx + 48u];
+      for (uint i = 0u; i < 8u; ++i) {
+        uint a = shW[k][ty + i * 8u];
+        acc[i].x = Dot2Acc(a, b0, acc[i].x);
+        acc[i].y = Dot2Acc(a, b1, acc[i].y);
+        acc[i].z = Dot2Acc(a, b2, acc[i].z);
+        acc[i].w = Dot2Acc(a, b3, acc[i].w);
+      }
+    }
+#else
     for (uint k = 0u; k < kBK; ++k) {
       vec4 b = vec4(shX[k][tx], shX[k][tx + 16u], shX[k][tx + 32u], shX[k][tx + 48u]);
       for (uint i = 0u; i < 8u; ++i) acc[i] += shW[k][ty + i * 8u] * b;
     }
+#endif
     barrier();
   }
 

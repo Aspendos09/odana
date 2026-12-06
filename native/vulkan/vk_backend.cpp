@@ -630,6 +630,8 @@ VkBackend::~VkBackend() {
     for (VkPipelineObj& p : p_moe_down_) p.Reset();
     for (VkPipelineObj& p : p_moe_mm_gate_up_) p.Reset();
     for (VkPipelineObj& p : p_moe_mm_down_) p.Reset();
+    for (VkPipelineObj& p : p_moe_mm_gate_up_f16_) p.Reset();
+    for (VkPipelineObj& p : p_moe_mm_down_f16_) p.Reset();
     p_moe_sort_.Reset();
     p_moe_combine_.Reset();
     p_moe_route_.Reset();
@@ -1519,9 +1521,9 @@ bool VkBackend::CreatePipelines() {
       kSpvMoeMmDownIq2Xxs, kSpvMoeMmDownIq2Xs, kSpvMoeMmDownIq1S, kSpvMoeMmDownIq3Xxs, kSpvMoeMmDownIq3S, kSpvMoeMmDownNvfp4, kSpvMoeMmDownQ2_0, kSpvMoeMmDownBf16, kSpvMoeMmDownIq2S, kSpvMoeMmDownIq4Xs, kSpvMoeMmDownF32};
   for (size_t i = 0; i < kIqTypes; ++i) {
     auto gate = CreateComputePipeline("moe_mm_gate_up", moe_mm_gate_spv[i], 7,
-                                      sizeof(MoeMmPC), 0);
+                                      sizeof(MoeMmPC), MmqSubgroupSize());
     auto down = CreateComputePipeline("moe_mm_down", moe_mm_down_spv[i], 7,
-                                      sizeof(MoeMmPC), 0);
+                                      sizeof(MoeMmPC), MmqSubgroupSize());
     if (!gate || !down) return false;
     p_moe_mm_gate_up_[i] = std::move(*gate);
     p_moe_mm_down_[i] = std::move(*down);
@@ -1609,6 +1611,30 @@ bool VkBackend::CreatePipelines() {
         break;
       }
       *s.slot = std::move(*pipe);
+    }
+  }
+  if (has_fp16_) {
+    const std::array<std::span<const uint32_t>, kIqTypes> moe_mm_gate_f16_spv = {
+        kSpvMoeMmGateUpIq2XxsF16, kSpvMoeMmGateUpIq2XsF16, kSpvMoeMmGateUpIq1SF16,
+        kSpvMoeMmGateUpIq3XxsF16, kSpvMoeMmGateUpIq3SF16,  kSpvMoeMmGateUpNvfp4F16,
+        kSpvMoeMmGateUpQ2_0F16,   kSpvMoeMmGateUpBf16F16,  kSpvMoeMmGateUpIq2SF16,
+        kSpvMoeMmGateUpIq4XsF16,  kSpvMoeMmGateUpF32F16};
+    const std::array<std::span<const uint32_t>, kIqTypes> moe_mm_down_f16_spv = {
+        kSpvMoeMmDownIq2XxsF16, kSpvMoeMmDownIq2XsF16, kSpvMoeMmDownIq1SF16,
+        kSpvMoeMmDownIq3XxsF16, kSpvMoeMmDownIq3SF16,  kSpvMoeMmDownNvfp4F16,
+        kSpvMoeMmDownQ2_0F16,   kSpvMoeMmDownBf16F16,  kSpvMoeMmDownIq2SF16,
+        kSpvMoeMmDownIq4XsF16,  kSpvMoeMmDownF32F16};
+    for (size_t i = 0; i < kIqTypes; ++i) {
+      auto gate = CreateComputePipeline("moe_mm_gate_up_f16", moe_mm_gate_f16_spv[i],
+                                        7, sizeof(MoeMmPC), MmqSubgroupSize());
+      auto down = CreateComputePipeline("moe_mm_down_f16", moe_mm_down_f16_spv[i],
+                                        7, sizeof(MoeMmPC), MmqSubgroupSize());
+      if (!gate || !down) {
+        has_fp16_ = false;
+        break;
+      }
+      p_moe_mm_gate_up_f16_[i] = std::move(*gate);
+      p_moe_mm_down_f16_[i] = std::move(*down);
     }
   }
   return true;
@@ -2754,6 +2780,7 @@ void VkBackend::MoePrompt(const InputBinding& in, int64_t n,
     DispatchSimple(p_moe_sort_, bufs, std::as_bytes(std::span{&pc, 1}), stamp,
                    1, 1, 1);
   }
+  const bool use_fp16 = fast_math_ && has_fp16_;
   {
     const std::array<VkBuffer, 7> bufs = {
         weights_[gate_up.index].buf.handle(), in.buffer, h_buf,
@@ -2762,9 +2789,11 @@ void VkBackend::MoePrompt(const InputBinding& in, int64_t n,
                      uint32_t(used),         gate_up_scale.rows != 0 ? 1u : 0u,
                      in.x_first,             uint32_t(shape.experts),
                      shape.situ_beta,        shape.situ_linear_beta};
-    DispatchSimple(p_moe_mm_gate_up_[size_t(gate_slot)], bufs,
-                   std::as_bytes(std::span{&pc, 1}),
-                   MoeStamp("moe_mm_gate_up", gate_up, shape, n),
+    const VkPipelineObj& p = use_fp16 ? p_moe_mm_gate_up_f16_[size_t(gate_slot)]
+                                      : p_moe_mm_gate_up_[size_t(gate_slot)];
+    const char* name = use_fp16 ? "moe_mm_gate_up_f16" : "moe_mm_gate_up";
+    DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}),
+                   MoeStamp(name, gate_up, shape, n),
                    uint32_t((shape.ff + kMoeTileRows / 2 - 1) /
                             (kMoeTileRows / 2)),
                    tiles, 1);
@@ -2775,9 +2804,11 @@ void VkBackend::MoePrompt(const InputBinding& in, int64_t n,
         order_buf, offsets_buf, wts_buf};
     const MoeMmPC pc{uint32_t(rows), uint32_t(shape.ff), uint32_t(used), 0u,
                      0u, uint32_t(shape.experts), 0.0f, 0.0f};
-    DispatchSimple(p_moe_mm_down_[size_t(down_slot)], bufs,
-                   std::as_bytes(std::span{&pc, 1}),
-                   MoeStamp("moe_mm_down", down, shape, n),
+    const VkPipelineObj& p = use_fp16 ? p_moe_mm_down_f16_[size_t(down_slot)]
+                                      : p_moe_mm_down_[size_t(down_slot)];
+    const char* name = use_fp16 ? "moe_mm_down_f16" : "moe_mm_down";
+    DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}),
+                   MoeStamp(name, down, shape, n),
                    uint32_t((rows + kMoeTileRows - 1) / kMoeTileRows), tiles,
                    1);
   }

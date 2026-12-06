@@ -830,32 +830,35 @@ Kaynak: `src/models/inkling2.cpp`, `inkling2-loop.cpp`, `src/llama-graph.cpp` (`
   llama.cpp b12628 (llama-server, `temperature 0`) ile birebir aynı ("Berlin. ... Italy is Rome. ... Spain is
   Madrid. ... the UK is London."); seçilen tokenlerin logprob farkı en çok 0,025 (llama.cpp Q8_1 aktivasyonla
   hesaplıyor). Uzman başına `.scale`'in çıkışı çarptığı ([U] idi) böylece uçtan uca doğrulandı.
-- **`--fast` (FP16 KV, DP4A/Q8_1):** kısa promptta KL(exact‖fast) ortalama 5e-4, en çok 6,3e-3; 3 527 tokenlik
-  promptta (sonraki 17 adım) Q8_0 MMQ öncesi ortalama 0,004, en çok 0,019 (açgözlü tokenler exact ile aynı). Q8_0 MMQ
-  eklendikten sonra kısa prompt ("The capital of France...") aynı 25 açgözlü tokeni üretir; 3 527 tokenlik promptta
-  adım 0 (tüm prompt) KL(exact‖fast) `0,00011`, adım 1 KL `0,00732` (eski `0,01292`'den düşük), ancak `exact` adım
-  1'de iki token 0,0935 logit farkıyla başa baş olduğundan (`220`: 28,658 vs `150212`: 28,565) Q8_1 nicemlemesi
-  adım 1 seçimini çeviriyor. Yeni decode dikkatinin payı küçük: eski çekirdekle fast arasında KL ortalama 3,4e-4
-  (fast'ın exact'tan uzaklığı FP16 KV ve Q8_1 aktivasyonlardan).
+- **`--fast` (FP16 KV, DP4A/Q8_1, `moe_mm_*_f16`):** kısa promptta KL(exact‖fast) ortalama 5e-4, en çok 6,3e-3; 3 527
+  tokenlik promptta (sonraki 17 adım) Q8_0 MMQ öncesi ortalama 0,004, en çok 0,019 (açgözlü tokenler exact ile aynı).
+  Q8_0 MMQ ve `v_dot2_f32_f16` MoE GEMM eklendikten sonra kısa prompt ("The capital of France...") yine aynı 25
+  açgözlü tokeni üretir; 3 527 tokenlik promptta adım 0 KL(exact‖fast) **`0,00005`**, adım 1 KL `0,01044`, ancak
+  `exact` adım 1'de iki token 0,0935 logit farkıyla başa baş olduğundan (`220`: 28,658 vs `150212`: 28,565) Q8_1
+  nicemlemesi adım 1 seçimini çeviriyor. (Not: FP16 biriktiricili ilk `moe_mm` denemesi taşma/sapma nedeniyle adım
+  0'da KL `0,119` vermişti; FP32 biriktirmeli `Dot2Acc` ile giderildi.) Yeni decode dikkatinin payı küçük: eski
+  çekirdekle fast arasında KL ortalama 3,4e-4 (fast'ın exact'tan uzaklığı FP16 KV ve Q8_1 aktivasyonlardan).
 - **Minik model fast yolu ölçemez:** rastgele 16 uygulamalı model 1e-3 göreli ağırlık gürültüsünü logitlerde ~%50'ye
   büyütüyor (top-k seçim değişimi + uygulama başına > 1 kazanç; `scratch/tiny_inkling_sensitivity.py`); seçim sabit
   tutulsa bile 1e-4 → %3. Fast çekirdekler bu yüzden tek tek test ediliyor.
 
 | Inkling IQ2_XXS, `--fast` | odana | llama.cpp b12628 (fa1) |
 |---|---:|---:|
-| pp512 | 107 → 278 → **494** (MoE GEMM + Q8_0 MMQ) | 418 |
-| tg128 | 42,7 → **46,1** (decode dikkati; Q8_0 MMQ sonrası 43,8) | 42,2 |
-| pp512 @ d1024 | 104 → 265 → **462** | 209 |
-| tg128 @ d1024 | 18,0 → **44,4** (42,3) | 40,3 |
+| pp512 | 107 → 278 → 494 → **641** (+`moe_mm_*_f16` Wave32) | 418 |
+| tg128 | 42,7 → **46,1** (decode dikkati; tarayıcı açıkken 27,0) | 42,2 |
+| pp512 @ d1024 | 104 → 265 → 462 → **562** (±11,7, tarayıcı açık) | 209 |
+| tg128 @ d1024 | 18,0 → **44,4** (tarayıcı açıkken 26,4) | 40,3 |
 | pp512 @ d8192 | 98,6 (MoE GEMM öncesi) | 69,7 |
 | tg128 @ d8192 | **43,0** | 23,7 |
 
-- **Profil (pp512, Q8_0 MMQ sonrası, GPU etkin 563,9 ms):** `linear_q8_0` payı %52,5'ten (598,6 ms) `mul_mmq_q8_0`
-  ile **%9,3'e** (52,5 ms; 8,7–12,4 TFLOPS) düştü; toplam `pp512` 277 → **493,7 t/s**. Kalan: `moe_mm_gate_up`
-  %40,0 (225,8 ms, 5,59 TFLOPS) + `moe_mm_down` %20,7 (117,0 ms, 5,39 TFLOPS) = **%60,7**, `linear_f32` (64 sütun)
-  %8,0, `rel_attention_kv16` %6,1.
-- **Kalan (sırayla):** MoE GEMM'in DP4A/FP16 iç döngüsü (%60,7), decode MoE matvec'i (bant genişliğinin ~%25'i: 8
-  uzmanın satırları 90-130 GB/s), 48 uygulama × ~40 küçük dağıtımın gecikmesi.
+- **Profil (pp512, `moe_mm_*_f16` + Wave32 sonrası, GPU etkin 415,3 ms):** `moe_mm_gate_up_f16` 225,8 → **117,9 ms**
+  (`10,70 TFLOPS`, %28,4), `moe_mm_down_f16` 117,0 → **60,3 ms** (`10,46 TFLOPS`, %14,5) = toplam **%42,9**; toplam
+  `pp512` 493,7 → **641,3 t/s** (llama.cpp 418'in **+%53** üstü; `pp512 @ d1024` 562,1 t/s, 2,69×). Kalan: `linear_f32`
+  (2304×64, %11,2 + 64×4608, %3,8 + 128×2304, %1,9 = **%16,9**), `rel_attention_kv16` (%8,2), `mul_mmq_q8_0`
+  (%12,8 toplam), `short_conv` (%5,9), `mul_mmq_q6k` (%4,9).
+- **Kalan (sırayla):** MoE GEMM'de dekuant + `Dot2Acc` iyileştirmesi (%42,9), 64 sütunlu F32 döngü denetleyici
+  `linear_f32` (%16,9), decode MoE matvec'i (bant genişliğinin ~%25'i: 8 uzmanın satırları 90-130 GB/s), 48 uygulama
+  × ~40 küçük dağıtımın gecikmesi.
 
 ## 14. RDNA2 (GFX10.3) Vulkan donanım optimizasyonu: NEGATIVE_RESULTS.md değerlendirmesi ve mimari kaynaklar (2026-12-06)
 

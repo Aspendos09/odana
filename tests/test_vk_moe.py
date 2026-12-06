@@ -51,6 +51,9 @@ NORM_EPS = 1e-20
 # values and the situ nonlinearity. Measured on the RX 6700 XT (2026-12-06):
 # 2.2e-7 .. 3.5e-7 over the five cases; the gate is ~10x that.
 TOLERANCE = 3e-6
+# --fast runs the v_dot2_f32_f16 inner loop in moe_mm.comp (packed f16vec2
+# weights/activations accumulated in FP32).
+FAST_TOLERANCE = 2e-3
 SEED = 11
 F32 = 0
 
@@ -104,13 +107,17 @@ def selection_margin(x, router, bias) -> float:
     return min(gaps)
 
 
-@pytest.mark.parametrize("tokens", [TOKENS, PROMPT_TOKENS], ids=["decode", "prompt"])
+@pytest.mark.parametrize(
+    "tokens,fast",
+    [(TOKENS, False), (PROMPT_TOKENS, False), (PROMPT_TOKENS, True)],
+    ids=["decode", "prompt", "prompt-fast"],
+)
 @pytest.mark.parametrize(
     "gate_type,down_type,extras",
     CASES,
     ids=[f"{g}-{d}-{'scaled' if e else 'plain'}" for g, d, e in CASES],
 )
-def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, extras, tokens):
+def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, extras, tokens, fast):
     rng = np.random.default_rng(SEED + gate_type * 64 + down_type)
     router = (rng.standard_normal((EXPERTS, DIM)) * 0.05).astype(np.float32)
     bias = (rng.standard_normal(EXPERTS) * 0.1).astype(np.float32)
@@ -160,10 +167,13 @@ def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, e
     import os
     import subprocess
 
+    flags = ["--vulkan", "--moe"] + (["--fast"] if fast else [])
+    run_env = {**os.environ, **env}
+    if fast and _device() != "gpu":
+        run_env["ODANA_VK_FORCE_FP16"] = "1"
     result = subprocess.run(
-        [*command, convert(w_path), convert(x_path), str(tokens), convert(y_path),
-         "--vulkan", "--moe"],
-        capture_output=True, text=True, timeout=120, env={**os.environ, **env},
+        [*command, convert(w_path), convert(x_path), str(tokens), convert(y_path), *flags],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, env=run_env,
     )
     log = result.stdout + result.stderr
     assert result.returncode == 0, log
@@ -171,4 +181,5 @@ def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, e
         assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
     y = np.fromfile(y_path, dtype="<f4").reshape(tokens, DIM)
     error = np.abs(y - expected).max() / np.abs(expected).max()
-    assert error < TOLERANCE, f"relative error {error:.3g}"
+    tol = FAST_TOLERANCE if fast else TOLERANCE
+    assert error < tol, f"relative error {error:.3g}"

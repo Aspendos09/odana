@@ -655,6 +655,8 @@ class VkBackend final : public backend::Backend {
   // GEMM per stage, slot sum (ARCHITECTURE 5.3.8).
   std::array<VkPipelineObj, kIqTypes> p_moe_mm_gate_up_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_mm_down_{};
+  std::array<VkPipelineObj, kIqTypes> p_moe_mm_gate_up_f16_{};
+  std::array<VkPipelineObj, kIqTypes> p_moe_mm_down_f16_{};
   VkPipelineObj p_moe_sort_{};
   VkPipelineObj p_moe_combine_{};
   // MoeFfn scratch, grown to the largest n seen: router logits [n x
