@@ -128,7 +128,6 @@ def analyze(path: str) -> None:
 
     print(f"=== {path} ===")
     if "TraceProcessInfo" in by_name:
-        proc = by_name["TraceProcessInfo"][0][3].split(b"\0", 1)
         print("Process:", by_name["TraceProcessInfo"][0][3].decode("utf-8", "ignore"))
     if "SystemInfo" in by_name:
         si = json.loads(by_name["SystemInfo"][0][3].split(b"\0", 1)[0])
@@ -188,7 +187,6 @@ def analyze(path: str) -> None:
             )
 
         l0_req = ctrs[9][2]
-        l2_req = ctrs[18][2]
         l2_miss = ctrs[20][2]
         active = sum(1 for v in l0_req if v > 0)
         print(f"\nActive samples (L0_req > 0): {active}/{n_samples} ({100*active/n_samples:.1f}%)")
