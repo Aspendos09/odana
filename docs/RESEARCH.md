@@ -824,6 +824,35 @@ Kaynak: `src/models/inkling2.cpp`, `inkling2-loop.cpp`, `src/llama-graph.cpp` (`
   `g = ctrl_down·[rms(x); rms(m)]` (eps 1e-6, 4608 → 64), `x ← x − tanh(forget·g)·x + tanh(gain·g)·m`.
 - **Çıkış:** `mix(blocks, cur, output_res_query)`, `output_norm`, `output` (IQ4_XS), `30·tanh(z/30)`, ilk 200 058.
 
+### 13.2 Gerçek dosyada ilk sonuçlar ve hız (RX 6700 XT, 2026-12-06) [D]
+
+- **Doğruluk (exact):** "The capital of France is Paris. The capital of Germany is" promptunda 25 açgözlü token
+  llama.cpp b12628 (llama-server, `temperature 0`) ile birebir aynı ("Berlin. ... Italy is Rome. ... Spain is
+  Madrid. ... the UK is London."); seçilen tokenlerin logprob farkı en çok 0,025 (llama.cpp Q8_1 aktivasyonla
+  hesaplıyor). Uzman başına `.scale`'in çıkışı çarptığı ([U] idi) böylece uçtan uca doğrulandı.
+- **`--fast` (FP16 KV, DP4A/Q8_1):** kısa promptta KL(exact‖fast) ortalama 5e-4, en çok 6,3e-3; 3 527 tokenlik
+  promptta (sonraki 17 adım) ortalama 0,004, en çok 0,019; açgözlü tokenler her iki promptta exact ile aynı. Yeni
+  decode dikkatinin payı küçük: eski çekirdekle fast arasında KL ortalama 3,4e-4 (fast'ın exact'tan uzaklığı FP16 KV
+  ve Q8_1 aktivasyonlardan). Ortalama 0,01 eşiğinin altında; tek adımda 0,019 var, izlenecek.
+- **Minik model fast yolu ölçemez:** rastgele 16 uygulamalı model 1e-3 göreli ağırlık gürültüsünü logitlerde ~%50'ye
+  büyütüyor (top-k seçim değişimi + uygulama başına > 1 kazanç; `scratch/tiny_inkling_sensitivity.py`); seçim sabit
+  tutulsa bile 1e-4 → %3. Fast çekirdekler bu yüzden tek tek test ediliyor.
+
+| Inkling IQ2_XXS, `--fast` | odana | llama.cpp b12628 (fa1) |
+|---|---:|---:|
+| pp512 | 107 → **278** (MoE GEMM) | 418 |
+| tg128 | 42,7 → **46,1** (decode dikkati) | 42,2 |
+| pp512 @ d1024 | 104 → **265** | 209 |
+| tg128 @ d1024 | 18,0 → **44,4** | 40,3 |
+| pp512 @ d8192 | 98,6 (MoE GEMM öncesi) | 69,7 |
+| tg128 @ d8192 | **43,0** | 23,7 |
+
+- **Profil (MoE GEMM öncesi, pp512):** `moe_gate_up` %48 + `moe_down` %24 (token başına matvec, 0,9 TFLOPS),
+  `linear_q8_0` %20 (Q8_0'ın GEMM yolu yok; 1 TFLOPS), gerisi küçük. tg128 @ d1024: eski `rel_attention_kv16` %54
+  (decode'da yalnız 24 iş grubu, anahtar başına seri `subgroupAdd`).
+- **Kalan (sırayla):** Q8_0 MMQ (prompt'un ~%20'si), MoE GEMM'in DP4A/FP16 iç döngüsü, decode MoE matvec'i (bant
+  genişliğinin ~%25'i: 8 uzmanın satırları 90-130 GB/s), 48 uygulama × ~40 küçük dağıtımın gecikmesi.
+
 ## 14. RDNA2 (GFX10.3) Vulkan donanım optimizasyonu: NEGATIVE_RESULTS.md değerlendirmesi ve mimari kaynaklar (2026-12-06)
 
 Bu bölüm, `docs/NEGATIVE_RESULTS.md`'deki 13 yamalı + 14 yamasız negatif denemeyi AMD RDNA2 (RX 6700 XT / Navi 22 /

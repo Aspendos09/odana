@@ -337,6 +337,23 @@ class VkBackend final : public backend::Backend {
   void EnsureStaging(VkDeviceSize size);
   void EnsureScratchNorm(VkDeviceSize bytes);
   void EnsureAttnScratch(VkDeviceSize bytes);
+  // MoeFfn for n >= kMoeGemmMinTokens: moe_sort, moe_mm gate_up and down,
+  // moe_combine (ARCHITECTURE 5.3.8). Ids and weights are routed already.
+  void MoePrompt(const InputBinding& in, int64_t n,
+                 const backend::Weight& gate_up,
+                 const backend::Weight& gate_up_scale,
+                 const backend::Weight& down,
+                 const backend::Weight& down_scale,
+                 const backend::MoeShape& shape, backend::Output mode,
+                 backend::Rows out, int gate_slot, int down_slot);
+  // RelAttention for one token on FP16 ring caches: rel_attention_dec over
+  // key slices, then attention_reduce_sink (ARCHITECTURE 5.3.8).
+  void RelAttentionDecode(backend::Tensor q, backend::Tensor r,
+                          backend::Tensor sinks, backend::Tensor keys,
+                          backend::Tensor values,
+                          const backend::Weight& rel_bias,
+                          const backend::RelAttentionShape& shape,
+                          int32_t first_position, backend::Tensor out);
   void EnsureGateScratch(VkDeviceSize bytes);
   void EnsureQ8Scratch(VkDeviceSize bytes);
   void EnsureQ8Shadow(VkDeviceSize bytes);
@@ -619,6 +636,8 @@ class VkBackend final : public backend::Backend {
   // The other Inkling 2 Mini operations (ARCHITECTURE 5.3.8 step 3).
   VkPipelineObj p_rel_attention_{};
   VkPipelineObj p_rel_attention_kv16_{};
+  VkPipelineObj p_rel_attention_dec_{};      // split-KV decode, FP16 ring
+  VkPipelineObj p_attention_reduce_sink_{};  // reduce plus a zero-logit sink
   VkPipelineObj p_clip_qkv_{};
   VkPipelineObj p_clip_qkv_kv16_{};
   VkPipelineObj p_depth_mix_{};
@@ -631,10 +650,20 @@ class VkBackend final : public backend::Backend {
   backend::Tensor ctrl_pair_{}, ctrl_gate_{}, ctrl_gain_{}, ctrl_forget_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_gate_up_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_down_{};
+  // Prompt path (n >= kMoeGemmMinTokens): entries grouped by expert, tiled
+  // GEMM per stage, slot sum (ARCHITECTURE 5.3.8).
+  std::array<VkPipelineObj, kIqTypes> p_moe_mm_gate_up_{};
+  std::array<VkPipelineObj, kIqTypes> p_moe_mm_down_{};
+  VkPipelineObj p_moe_sort_{};
+  VkPipelineObj p_moe_combine_{};
   // MoeFfn scratch, grown to the largest n seen: router logits [n x
   // experts], ids and weights [n x used], expert activations
   // [n * used x ff].
   backend::Tensor moe_logits_{}, moe_ids_{}, moe_weights_{}, moe_h_{};
+  // Prompt path: expert offsets and tile offsets (2 x (experts + 1)
+  // uints), entries grouped by expert (n x used uints), and each
+  // entry's down output before the slot sum (n x used x dim).
+  backend::Tensor moe_offsets_{}, moe_order_{}, moe_d_{};
   VkBufferAlloc iq_grid_{};
 
   VkBufferAlloc staging_{};

@@ -1,0 +1,186 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// MoE prompt path, step 2 (ARCHITECTURE 5.3.8): tiled FP32 GEMM of each
+// expert's weights with that expert's entries (moe_sort.comp). One source,
+// built per weight type (QTYPE_*, quant_decode.glsl) and per stage:
+//
+// MOE_MM_GATE_UP: expert weight [2 * ff rows x cols] (gate rows, then up
+//   rows). A tile is 32 gate rows r and their up rows r + ff (64 weight rows)
+//   x 64 entries; it writes H[i][r] = situ(g * s, u * s) for entry i (s: the
+//   expert's scale when has_scale), the layout moe_iq.comp's down stage and
+//   MOE_MM_DOWN read. X row of entry i: token i / used.
+// MOE_MM_DOWN: expert weight [rows x ff]. A tile is 64 rows x 64 entries; it
+//   writes D[i][r] = W_e[r] . H[i] (no weights or scales: moe_combine.comp
+//   applies them and sums the slots in a fixed order).
+//
+// Workgroup (row tile, global tile): the global tile index is mapped to an
+// expert by a binary search of the tile offsets; indices past the last tile
+// return (the host dispatches an upper bound, entries / 64 + experts).
+// Tile: BM = 64 rows, BN = 64 entries, BK = 32; 128 threads, 8 x 4 results
+// each (as mul_mm_q6k.comp); weights decoded to FP32 in shared memory once
+// per tile, so an expert's weights are read once per 64 entries.
+// Inputs: W (all experts, expert e at e * rows_per_expert * row bytes), X
+// (gate_up: the normed token rows from x_first; down: H), Grid, Order and
+// Offsets (moe_sort), Scale (float [experts], or ignored).
+//
+// Extending: an FP16 or int8 (DP4A) inner loop for --fast, measured.
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { vec4 X4[]; };
+layout(set = 0, binding = 2) writeonly buffer BufY { float Y[]; };
+layout(set = 0, binding = 3) readonly buffer BufGrid { uint G[]; };
+layout(set = 0, binding = 4) readonly buffer BufOrder { uint Order[]; };
+layout(set = 0, binding = 5) readonly buffer BufOffsets { uint Offsets[]; };
+layout(set = 0, binding = 6) readonly buffer BufScale { float Scale[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;         // gate_up: ff (output rows per expert); down: model dim
+  uint cols;         // input values per row (multiple of kBK)
+  uint used;         // selected experts per token
+  uint has_scale;    // Scale[] holds per-expert weight scales (gate_up)
+  uint x_first;      // gate_up: first X row (token 0)
+  uint experts;
+  float beta;         // situ gate softcap
+  float linear_beta;  // situ up softcap (<= 0: none)
+} pc;
+
+#include "quant_decode.glsl"
+
+const uint kBM = 64u;  // weight rows per tile
+const uint kBN = 64u;  // entries per tile (moe_sort kTile)
+const uint kBK = 32u;  // input values per step
+const uint kThreads = 128u;
+
+shared float shW[kBK][kBM + 1u];
+shared float shX[kBK][kBN + 1u];
+
+/// The expert whose tiles contain global tile `tile` (tile < last offset).
+uint ExpertOfTile(uint tile) {
+  uint lo = 0u;
+  uint hi = pc.experts;  // Offsets[experts + 1 + e] <= tile < ... [e + 1]
+  while (hi - lo > 1u) {
+    uint mid = (lo + hi) / 2u;
+    if (Offsets[pc.experts + 1u + mid] <= tile) lo = mid; else hi = mid;
+  }
+  return lo;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint tile = gl_WorkGroupID.y;
+  if (tile >= Offsets[2u * pc.experts + 1u]) return;  // uniform per workgroup
+  uint e = ExpertOfTile(tile);
+  uint first = Offsets[e] + (tile - Offsets[pc.experts + 1u + e]) * kBN;
+  uint count = min(kBN, Offsets[e + 1u] - first);
+  uint row_bytes = (pc.cols / kBlockValues) * kBlockBytes;
+  uint cols4 = pc.cols / 4u;
+
+#if defined(MOE_MM_GATE_UP)
+  uint r_base = gl_WorkGroupID.x * (kBM / 2u);
+  uint expert_base = e * 2u * pc.rows * row_bytes;
+#else
+  uint r_base = gl_WorkGroupID.x * kBM;
+  uint expert_base = e * pc.rows * row_bytes;
+#endif
+
+  // Weight rows this thread decodes (2 of the 64 x 4 groups per step).
+  uint w_row_byte[2];
+  bool w_valid[2];
+  uint w_local[2];
+  uint w_group[2];
+  for (uint it = 0u; it < 2u; ++it) {
+    uint idx = tid + it * kThreads;
+    uint j = idx / 4u;
+    w_local[it] = j;
+    w_group[it] = idx % 4u;
+#if defined(MOE_MM_GATE_UP)
+    uint r = r_base + (j % (kBM / 2u));
+    uint weight_row = j < kBM / 2u ? r : r + pc.rows;
+#else
+    uint r = r_base + j;
+    uint weight_row = r;
+#endif
+    w_valid[it] = r < pc.rows;
+    w_row_byte[it] = expert_base + (w_valid[it] ? weight_row : 0u) * row_bytes;
+  }
+  // Input rows this thread loads (4 of the 64 x 8 vec4 per step).
+  uint x_row4[4];
+  bool x_valid[4];
+  for (uint it = 0u; it < 4u; ++it) {
+    uint idx = tid + it * kThreads;
+    uint m = idx / 8u;
+    x_valid[it] = m < count;
+    uint entry = x_valid[it] ? Order[first + m] : 0u;
+#if defined(MOE_MM_GATE_UP)
+    uint x_row = pc.x_first + entry / pc.used;
+#else
+    uint x_row = entry;
+#endif
+    x_row4[it] = x_row * cols4 + (idx % 8u);
+  }
+
+  uint ty = tid / 16u;
+  uint tx = tid % 16u;
+  vec4 acc[8];
+  for (uint i = 0u; i < 8u; ++i) acc[i] = vec4(0.0);
+
+  for (uint k_base = 0u; k_base < pc.cols; k_base += kBK) {
+    for (uint it = 0u; it < 2u; ++it) {
+      float v[8];
+      uint g = k_base / 8u + w_group[it];
+      if (w_valid[it]) {
+        Decode8(w_row_byte[it] + (g / kGroupsPerBlock) * kBlockBytes, g % kGroupsPerBlock, v);
+      } else {
+        for (uint k = 0u; k < 8u; ++k) v[k] = 0.0;
+      }
+      for (uint k = 0u; k < 8u; ++k) shW[w_group[it] * 8u + k][w_local[it]] = v[k];
+    }
+    for (uint it = 0u; it < 4u; ++it) {
+      uint idx = tid + it * kThreads;
+      uint m = idx / 8u;
+      uint part = idx % 8u;
+      vec4 xv = x_valid[it] ? X4[x_row4[it] + k_base / 4u] : vec4(0.0);
+      shX[part * 4u + 0u][m] = xv.x;
+      shX[part * 4u + 1u][m] = xv.y;
+      shX[part * 4u + 2u][m] = xv.z;
+      shX[part * 4u + 3u][m] = xv.w;
+    }
+    barrier();
+    for (uint k = 0u; k < kBK; ++k) {
+      vec4 b = vec4(shX[k][tx], shX[k][tx + 16u], shX[k][tx + 32u], shX[k][tx + 48u]);
+      for (uint i = 0u; i < 8u; ++i) acc[i] += shW[k][ty + i * 8u] * b;
+    }
+    barrier();
+  }
+
+#if defined(MOE_MM_GATE_UP)
+  // Rows ty + 8 i (i < 4) are gate rows; rows ty + 8 i + 32 their up rows.
+  float s = pc.has_scale != 0u ? Scale[e] : 1.0;
+  for (uint i = 0u; i < 4u; ++i) {
+    uint r = r_base + ty + i * 8u;
+    if (r >= pc.rows) continue;
+    for (uint c = 0u; c < 4u; ++c) {
+      uint m = tx + c * 16u;
+      if (m >= count) continue;
+      float g = acc[i][c] * s;
+      float u = acc[i + 4u][c] * s;
+      float act = pc.beta * tanh(g / pc.beta) * (1.0 / (1.0 + exp(-g)));
+      float up = pc.linear_beta > 0.0 ? pc.linear_beta * tanh(u / pc.linear_beta) : u;
+      Y[Order[first + m] * pc.rows + r] = act * up;
+    }
+  }
+#elif defined(MOE_MM_DOWN)
+  for (uint i = 0u; i < 8u; ++i) {
+    uint r = r_base + ty + i * 8u;
+    if (r >= pc.rows) continue;
+    for (uint c = 0u; c < 4u; ++c) {
+      uint m = tx + c * 16u;
+      if (m >= count) continue;
+      Y[Order[first + m] * pc.rows + r] = acc[i][c];
+    }
+  }
+#else
+#error "define MOE_MM_GATE_UP or MOE_MM_DOWN"
+#endif
+}

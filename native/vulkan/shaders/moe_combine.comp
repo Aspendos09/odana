@@ -1,0 +1,39 @@
+#version 450
+// MoE prompt path, step 3 (ARCHITECTURE 5.3.8): the weighted sum of each
+// token's expert outputs, slots in order 0 .. used - 1 (deterministic):
+//   Y[y_first + t][r] (+)= sum_slot Weights[t][slot] * Scale[e] * D[t * used + slot][r]
+// with e = Ids[t][slot] and Scale ignored unless has_scale.
+// Inputs: D (moe_mm MOE_MM_DOWN), Ids / Weights (moe_route), Scale.
+// One invocation per (output row r, token t).
+//
+// Extending: fusing this into the down GEMM needs a fixed slot order there.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer BufD { float D[]; };
+layout(set = 0, binding = 1) buffer BufY { float Y[]; };
+layout(set = 0, binding = 2) readonly buffer BufIds { uint Ids[]; };
+layout(set = 0, binding = 3) readonly buffer BufWeights { float Weights[]; };
+layout(set = 0, binding = 4) readonly buffer BufScale { float Scale[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;  // model dim
+  uint used;
+  uint has_scale;
+  uint y_first;
+  uint add;   // add to Y instead of overwriting
+} pc;
+
+void main() {
+  uint r = gl_GlobalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (r >= pc.rows) return;
+  float total = 0.0;
+  for (uint slot = 0u; slot < pc.used; ++slot) {
+    uint i = t * pc.used + slot;
+    float w = Weights[i];
+    if (pc.has_scale != 0u) w *= Scale[Ids[i]];
+    total += w * D[i * pc.rows + r];
+  }
+  uint yi = (pc.y_first + t) * pc.rows + r;
+  Y[yi] = pc.add != 0u ? Y[yi] + total : total;
+}

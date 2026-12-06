@@ -1272,8 +1272,23 @@ alır (IQ türlerinin ızgara satırı 8 değer). Dağıtım ve itme sabitleri `
    `r + 1152`'yi aynı anda okur, `situ`'yu uygular (uzman ölçeği `scale[e]` çarpılır) → `h [n, 8, 1152]`.
 4. `moe_down_<tür>`: bir dalga bir çıkış satırı, 8 uzmanın `w_e·scale_e·down_e[row]·h_e` toplamı (indirgeme kerneli
    gerekmez); çıkış `kAdd` ile artığa da yazılabilir.
-Bu decode biçimi (token başına uzman satırlarını yeniden okur). Prompt'ta uzman başına tokenleri gruplayan GEMM
-sonra, ölçülerek.
+Bu decode biçimi (token başına uzman satırlarını yeniden okur). **Prompt yolu** (`n ≥ kMoeGemmMinTokens` = 8):
+5. `moe_sort.comp` (tek iş grubu): `(token, yuva)` girdilerini uzmana göre gruplar; uzman ve 64'lük karo
+   ofsetleri + sıralı girdi listesi.
+6. `moe_mm_<tür>` (`moe_mm.comp`, `MOE_MM_GATE_UP` / `MOE_MM_DOWN`): iş grubu (satır karosu, genel karo); genel karo
+   ikili aramayla uzmana eşlenir. 64 satır × 64 girdi × 32 sütun FP32 karo; ağırlıklar `Decode8` ile paylaşılan
+   belleğe bir kez çözülür, yani uzmanın ağırlığı 64 girdide bir okunur (decode biçiminde her tokende). gate_up
+   evresi 32 gate + 32 up satırını aynı karoda tutup situ'yu uygular; down evresi girdi başına ham satır yazar.
+7. `moe_combine.comp`: token başına yuvaları 0..7 sırasıyla `w·scale·D` toplar (deterministik; atomik sıra sonucu
+   etkilemez).
+
+```mermaid
+flowchart LR
+    R["moe_route<br/>ids, weights"] --> S["moe_sort<br/>uzmana göre girdiler"]
+    S --> G["moe_mm gate_up<br/>H = situ(g, u)"]
+    G --> D["moe_mm down<br/>D[girdi]"]
+    D --> C["moe_combine<br/>Σ yuva w·scale·D"]
+```
 
 **3. Inkling'e özgü işlemler** (`Feature::kInkling`, model `Supports` ile ister; CPU arka ucu desteklemez, test
 gerçek GPU'da): `RmsNormRows` (gömme normu), `DepthMix` (blokların normlu durumları üzerinde sorgu başına softmax
@@ -1284,6 +1299,13 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
 - **KV önbelleği:** 48 katman uygulamasının her biri ayrı önbellek. 40 kayan yuva **halka tampon**: pencere 1024 +
   en büyük toplu iş satırı, konum `p` satır `p mod R`'de; 8 global yuva tam bağlam. `--fast`'ta FP16. 32K bağlamda
   global KV 8 × 32 KB/token ≈ 1 GB (FP16), kayan halkalar ~40 MB.
+- **Decode dikkati (`--fast`, n = 1):** `rel_attention_dec.comp` + `attention_reduce` (`-DWITH_SINK`). Qwen'in
+  `attention_dec_f16`'sının türevi: iş grubu = KV başı × anahtar dilimi (`DecodeSplits`), grubun 3 sorgu başı her
+  K/V okumasını paylaşır; anahtar başına 4 şerit, her biri 16 bias teriminin 4'ünü toplar; halka adresleme; sink
+  logiti puandan bir kez çıkarılır, sıfır logitli sink anahtarı birleştirmede (m = 0, l = 1 başlangıcı) eklenir.
+  Eski çekirdek (baş başına tek iş grubu, anahtarlar seri) exact yolda ve `ODANA_VK_ATTN=serial` ile kalır.
+  Test: `tests/test_vk_rel_attention.py` (`odana_kernel_check --rel-attention`: konum başına ClipQKV + RelAttention,
+  halka sarılması, extent dışı mesafeler, τ > 1, çok dilim).
 - **Çıkış:** `output` yalnız son tokenin satırı için koşar; argmax ilk 200 058 logit üzerinde (dolgu satırları
   sıfırdır ve negatif logitleri yenebilirdi).
 

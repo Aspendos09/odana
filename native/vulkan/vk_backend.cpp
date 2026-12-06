@@ -218,6 +218,55 @@ struct RelAttentionPC {
   uint32_t n_rel;
 };
 
+// rel_attention_dec.comp push constants.
+struct RelAttentionDecPC {
+  uint32_t heads;
+  uint32_t group;
+  uint32_t kv_cols;
+  uint32_t first_pos;
+  uint32_t num_splits;
+  float scale;
+  uint32_t ring_rows;
+  uint32_t window;
+  uint32_t extent;
+};
+// rel_attention_dec: relative-bias dims per head (4 per key lane).
+constexpr int64_t kRelDecNRel = 16;
+
+// moe_mm.comp push constants.
+struct MoeMmPC {
+  uint32_t rows;
+  uint32_t cols;
+  uint32_t used;
+  uint32_t has_scale;
+  uint32_t x_first;
+  uint32_t experts;
+  float beta;
+  float linear_beta;
+};
+// moe_sort.comp push constants.
+struct MoeSortPC {
+  uint32_t entries;
+  uint32_t experts;
+};
+// moe_combine.comp push constants.
+struct MoeCombinePC {
+  uint32_t rows;
+  uint32_t used;
+  uint32_t has_scale;
+  uint32_t y_first;
+  uint32_t add;
+};
+// MoE prompt path from this many tokens on: below it the per-token
+// matvecs (moe_iq) read fewer weight bytes than one 64-entry tile per
+// touched expert. Tuned on the RX 6700 XT (RESEARCH 13.2).
+constexpr int64_t kMoeGemmMinTokens = 8;
+// moe_mm tile: weight rows x entries (moe_sort kTile).
+constexpr int64_t kMoeTileRows = 64;
+constexpr int64_t kMoeTileEntries = 64;
+// moe_combine workgroup width.
+constexpr int64_t kMoeCombineThreads = 64;
+
 struct ClipQkvPC {
   uint32_t heads;
   uint32_t kv_heads;
@@ -577,9 +626,15 @@ VkBackend::~VkBackend() {
     for (VkPipelineObj& p : p_linear_iq_) p.Reset();
     for (VkPipelineObj& p : p_moe_gate_up_) p.Reset();
     for (VkPipelineObj& p : p_moe_down_) p.Reset();
+    for (VkPipelineObj& p : p_moe_mm_gate_up_) p.Reset();
+    for (VkPipelineObj& p : p_moe_mm_down_) p.Reset();
+    p_moe_sort_.Reset();
+    p_moe_combine_.Reset();
     p_moe_route_.Reset();
     p_rel_attention_.Reset();
     p_rel_attention_kv16_.Reset();
+    p_rel_attention_dec_.Reset();
+    p_attention_reduce_sink_.Reset();
     p_clip_qkv_.Reset();
     p_clip_qkv_kv16_.Reset();
     p_depth_mix_.Reset();
@@ -1380,7 +1435,7 @@ bool VkBackend::CreatePipelines() {
     uint32_t push_bytes;
     uint32_t subgroup_size = 0;  // 0: driver's choice
   };
-  const std::array<Spec, 28> specs = {{
+  const std::array<Spec, 29> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -1405,6 +1460,8 @@ bool VkBackend::CreatePipelines() {
        sizeof(AttentionSplitPC)},
       {"attention_reduce", &p_attention_reduce_, kSpvAttentionReduce, 2,
        sizeof(AttentionReducePC)},
+      {"attention_reduce_sink", &p_attention_reduce_sink_,
+       kSpvAttentionReduceSink, 2, sizeof(AttentionReducePC)},
       {"argmax", &p_argmax_, kSpvArgmax, 2, sizeof(ArgmaxPC)},
       {"linear_q5k", &p_linear_q5k_, kSpvLinearQ5k, 3, sizeof(LinearPC)},
       {"mul_mm_q5k", &p_mul_mm_q5k_, kSpvMulMmQ5k, 3, sizeof(MulMmPC)},
@@ -1453,6 +1510,26 @@ bool VkBackend::CreatePipelines() {
     p_moe_gate_up_[i] = std::move(*gate);
     p_moe_down_[i] = std::move(*down);
   }
+  const std::array<std::span<const uint32_t>, kIqTypes> moe_mm_gate_spv = {
+      kSpvMoeMmGateUpIq2Xxs, kSpvMoeMmGateUpIq2Xs, kSpvMoeMmGateUpIq1S, kSpvMoeMmGateUpIq3Xxs, kSpvMoeMmGateUpIq3S, kSpvMoeMmGateUpNvfp4, kSpvMoeMmGateUpQ2_0, kSpvMoeMmGateUpBf16, kSpvMoeMmGateUpIq2S, kSpvMoeMmGateUpIq4Xs, kSpvMoeMmGateUpF32};
+  const std::array<std::span<const uint32_t>, kIqTypes> moe_mm_down_spv = {
+      kSpvMoeMmDownIq2Xxs, kSpvMoeMmDownIq2Xs, kSpvMoeMmDownIq1S, kSpvMoeMmDownIq3Xxs, kSpvMoeMmDownIq3S, kSpvMoeMmDownNvfp4, kSpvMoeMmDownQ2_0, kSpvMoeMmDownBf16, kSpvMoeMmDownIq2S, kSpvMoeMmDownIq4Xs, kSpvMoeMmDownF32};
+  for (size_t i = 0; i < kIqTypes; ++i) {
+    auto gate = CreateComputePipeline("moe_mm_gate_up", moe_mm_gate_spv[i], 7,
+                                      sizeof(MoeMmPC), 0);
+    auto down = CreateComputePipeline("moe_mm_down", moe_mm_down_spv[i], 7,
+                                      sizeof(MoeMmPC), 0);
+    if (!gate || !down) return false;
+    p_moe_mm_gate_up_[i] = std::move(*gate);
+    p_moe_mm_down_[i] = std::move(*down);
+  }
+  auto sort = CreateComputePipeline("moe_sort", kSpvMoeSort, 3,
+                                    sizeof(MoeSortPC), 0);
+  auto combine = CreateComputePipeline("moe_combine", kSpvMoeCombine, 5,
+                                       sizeof(MoeCombinePC), 0);
+  if (!sort || !combine) return false;
+  p_moe_sort_ = std::move(*sort);
+  p_moe_combine_ = std::move(*combine);
   const std::array<Spec, 9> inkling_specs = {{
       {"rel_attention", &p_rel_attention_, kSpvRelAttention, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
       {"rel_attention_kv16", &p_rel_attention_kv16_, kSpvRelAttentionKv16, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
@@ -1503,7 +1580,7 @@ bool VkBackend::CreatePipelines() {
     }
   }
   if (has_fp16_) {
-    const std::array<Spec, 6> f16_specs = {{
+    const std::array<Spec, 7> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
@@ -1516,6 +1593,8 @@ bool VkBackend::CreatePipelines() {
          sizeof(AttentionDecPC), kMmqSubgroupSize},
         {"attention_dec_f16_d256", &p_attention_dec_f16_d256_,
          kSpvAttentionDecF16D256, 4, sizeof(AttentionDecPC), kMmqSubgroupSize},
+        {"rel_attention_dec", &p_rel_attention_dec_, kSpvRelAttentionDec, 7,
+         sizeof(RelAttentionDecPC), kMmqSubgroupSize},
     }};
     for (const Spec& s : f16_specs) {
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
@@ -2361,6 +2440,16 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
                              const backend::RelAttentionShape& shape,
                              int32_t first_position, backend::Tensor out) {
   const bool half = tensors_[keys.id].half_kv;
+  // ODANA_VK_ATTN=serial keeps rel_attention (A/B and tests), as for Qwen.
+  const char* serial = std::getenv("ODANA_VK_ATTN");
+  if (half && n == 1 && shape.n_rel == kRelDecNRel &&
+      shape.heads / shape.kv_heads <= kDecMaxGroup &&
+      p_rel_attention_dec_.handle() != VK_NULL_HANDLE &&
+      !(serial && std::strcmp(serial, "serial") == 0)) {
+    RelAttentionDecode(q, r, sinks, keys, values, rel_bias, shape,
+                       first_position, out);
+    return;
+  }
   const VkPipelineObj& p = half ? p_rel_attention_kv16_ : p_rel_attention_;
   const std::array<VkBuffer, 7> bufs = {
       tensors_[q.id].buf.handle(),     tensors_[keys.id].buf.handle(),
@@ -2391,6 +2480,55 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
                 (half ? 2.0 : 4.0);
   DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}), stamp,
                  uint32_t(shape.heads), uint32_t(n), 1);
+  ++tensors_[out.id].version;
+}
+
+void VkBackend::RelAttentionDecode(backend::Tensor q, backend::Tensor r,
+                                   backend::Tensor sinks, backend::Tensor keys,
+                                   backend::Tensor values,
+                                   const backend::Weight& rel_bias,
+                                   const backend::RelAttentionShape& shape,
+                                   int32_t first_position, backend::Tensor out) {
+  const int64_t last = int64_t(first_position) + 1;
+  const int64_t span =
+      shape.window > 0 && shape.window < last ? shape.window : last;
+  const uint32_t splits = DecodeSplits(span, shape.kv_heads);
+  const uint32_t head4 = uint32_t(kInklingHeadDim / 4);
+  EnsureAttnScratch(VkDeviceSize(shape.heads) * splits * (head4 + 1u) * 16u);
+  const std::array<VkBuffer, 7> bufs = {
+      tensors_[q.id].buf.handle(),      tensors_[keys.id].buf.handle(),
+      tensors_[values.id].buf.handle(), attn_scratch_.handle(),
+      tensors_[r.id].buf.handle(),      weights_[rel_bias.index].buf.handle(),
+      tensors_[sinks.id].buf.handle()};
+  const RelAttentionDecPC pc{uint32_t(shape.heads),
+                             uint32_t(shape.heads / shape.kv_heads),
+                             uint32_t(shape.kv_heads * kInklingHeadDim),
+                             uint32_t(first_position),
+                             splits,
+                             shape.scale,
+                             uint32_t(keys.rows),
+                             uint32_t(shape.window),
+                             uint32_t(shape.extent)};
+  Stamp stamp{};
+  stamp.kernel = "rel_attention_dec";
+  stamp.kind = ProfileKind::kAttention;
+  stamp.rows = shape.heads;
+  stamp.cols = span;
+  stamp.n = 1;
+  stamp.flops = 4.0 * double(shape.heads * kInklingHeadDim) * double(span);
+  stamp.bytes = double(2 * shape.kv_heads * kInklingHeadDim) * double(span) * 2.0;
+  // One workgroup per KV head and key slice.
+  DispatchSimple(p_rel_attention_dec_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 stamp, uint32_t(shape.kv_heads), splits, 1);
+  const std::array<VkBuffer, 2> red_bufs = {attn_scratch_.handle(),
+                                            tensors_[out.id].buf.handle()};
+  const AttentionReducePC rpc{uint32_t(shape.heads), uint32_t(kInklingHeadDim),
+                              splits};
+  DispatchSimple(p_attention_reduce_sink_, red_bufs,
+                 std::as_bytes(std::span{&rpc, 1}),
+                 RowsStamp("attention_reduce", ProfileKind::kAttention, 1,
+                           int64_t(splits) * shape.heads * kInklingHeadDim),
+                 uint32_t(shape.heads), 1, 1);
   ++tensors_[out.id].version;
 }
 
@@ -2531,6 +2669,13 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
   const auto scale_buf = [&](const backend::Weight& s) {
     return s.rows != 0 ? weights_[s.index].buf.handle() : wts_buf;
   };
+  if (n >= kMoeGemmMinTokens) {
+    MoePrompt(in, n, gate_up, gate_up_scale, down, down_scale, shape, mode,
+              out, gate_slot, down_slot);
+    ++tensors_[moe_h_.id].version;
+    ++tensors_[out.tensor.id].version;
+    return;
+  }
   {
     const std::array<VkBuffer, 7> bufs = {
         weights_[gate_up.index].buf.handle(), in.buffer, h_buf,
@@ -2559,6 +2704,82 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
   }
   ++tensors_[moe_h_.id].version;
   ++tensors_[out.tensor.id].version;
+}
+
+void VkBackend::MoePrompt(const InputBinding& in, int64_t n,
+                          const backend::Weight& gate_up,
+                          const backend::Weight& gate_up_scale,
+                          const backend::Weight& down,
+                          const backend::Weight& down_scale,
+                          const backend::MoeShape& shape, backend::Output mode,
+                          backend::Rows out, int gate_slot, int down_slot) {
+  const int64_t used = shape.used;
+  const int64_t entries = n * used;
+  const int64_t rows = down.rows / shape.experts;
+  EnsureScratch(moe_offsets_, 1, 2 * (shape.experts + 1));
+  EnsureScratch(moe_order_, 1, entries);
+  EnsureScratch(moe_d_, entries, rows);
+  const VkBuffer ids_buf = tensors_[moe_ids_.id].buf.handle();
+  const VkBuffer wts_buf = tensors_[moe_weights_.id].buf.handle();
+  const VkBuffer h_buf = tensors_[moe_h_.id].buf.handle();
+  const VkBuffer d_buf = tensors_[moe_d_.id].buf.handle();
+  const VkBuffer offsets_buf = tensors_[moe_offsets_.id].buf.handle();
+  const VkBuffer order_buf = tensors_[moe_order_.id].buf.handle();
+  const auto scale_buf = [&](const backend::Weight& s) {
+    return s.rows != 0 ? weights_[s.index].buf.handle() : wts_buf;
+  };
+  // Upper bound of the tiles: every expert's last tile may be partial.
+  const uint32_t tiles = uint32_t(
+      (entries + kMoeTileEntries - 1) / kMoeTileEntries + shape.experts);
+  {
+    const std::array<VkBuffer, 3> bufs = {ids_buf, offsets_buf, order_buf};
+    const MoeSortPC pc{uint32_t(entries), uint32_t(shape.experts)};
+    Stamp stamp{};
+    stamp.kernel = "moe_sort";
+    DispatchSimple(p_moe_sort_, bufs, std::as_bytes(std::span{&pc, 1}), stamp,
+                   1, 1, 1);
+  }
+  {
+    const std::array<VkBuffer, 7> bufs = {
+        weights_[gate_up.index].buf.handle(), in.buffer, h_buf,
+        iq_grid_.handle(), order_buf, offsets_buf, scale_buf(gate_up_scale)};
+    const MoeMmPC pc{uint32_t(shape.ff),     uint32_t(gate_up.cols),
+                     uint32_t(used),         gate_up_scale.rows != 0 ? 1u : 0u,
+                     in.x_first,             uint32_t(shape.experts),
+                     shape.situ_beta,        shape.situ_linear_beta};
+    DispatchSimple(p_moe_mm_gate_up_[size_t(gate_slot)], bufs,
+                   std::as_bytes(std::span{&pc, 1}),
+                   MoeStamp("moe_mm_gate_up", gate_up, shape, n),
+                   uint32_t((shape.ff + kMoeTileRows / 2 - 1) /
+                            (kMoeTileRows / 2)),
+                   tiles, 1);
+  }
+  {
+    const std::array<VkBuffer, 7> bufs = {
+        weights_[down.index].buf.handle(), h_buf, d_buf, iq_grid_.handle(),
+        order_buf, offsets_buf, wts_buf};
+    const MoeMmPC pc{uint32_t(rows), uint32_t(shape.ff), uint32_t(used), 0u,
+                     0u, uint32_t(shape.experts), 0.0f, 0.0f};
+    DispatchSimple(p_moe_mm_down_[size_t(down_slot)], bufs,
+                   std::as_bytes(std::span{&pc, 1}),
+                   MoeStamp("moe_mm_down", down, shape, n),
+                   uint32_t((rows + kMoeTileRows - 1) / kMoeTileRows), tiles,
+                   1);
+  }
+  {
+    const std::array<VkBuffer, 5> bufs = {
+        d_buf, tensors_[out.tensor.id].buf.handle(), ids_buf, wts_buf,
+        scale_buf(down_scale)};
+    const MoeCombinePC pc{uint32_t(rows), uint32_t(used),
+                          down_scale.rows != 0 ? 1u : 0u, uint32_t(out.first),
+                          mode == backend::Output::kAdd ? 1u : 0u};
+    DispatchSimple(p_moe_combine_, bufs, std::as_bytes(std::span{&pc, 1}),
+                   RowsStamp("moe_combine", ProfileKind::kOther, n, rows),
+                   uint32_t((rows + kMoeCombineThreads - 1) /
+                            kMoeCombineThreads),
+                   uint32_t(n), 1);
+  }
+  ++tensors_[moe_d_.id].version;
 }
 
 void VkBackend::Linear(const backend::Weight& w, backend::Rows x, int64_t n,

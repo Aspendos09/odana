@@ -11,7 +11,11 @@ sigmoid(g) * 25 tanh(u / 25); y = sum w_e * down_e situ * down scale_e.
 Where it runs: like tests/test_vk_quant_types.py (real GPU through the Windows
 build by default, Lavapipe with ODANA_TEST_DEVICE=lavapipe).
 
-Extending: prompt-sized inputs (grouped GEMM) get a case with TOKENS >= 4.
+Token counts: TOKENS (3, the per-token matvec path) and PROMPT_TOKENS (200:
+the prompt path, tokens grouped by expert into 64-entry tiles, ~100 entries
+per expert so experts span several tiles).
+
+Extending: a new path threshold gets a token count on each side of it.
 """
 
 import numpy as np
@@ -38,6 +42,7 @@ USED = 8
 DIM = 512
 FF = 256
 TOKENS = 3
+PROMPT_TOKENS = 200
 WEIGHTS_SCALE = 8.0
 SITU_BETA = 4.0
 SITU_LINEAR_BETA = 25.0
@@ -99,12 +104,13 @@ def selection_margin(x, router, bias) -> float:
     return min(gaps)
 
 
+@pytest.mark.parametrize("tokens", [TOKENS, PROMPT_TOKENS], ids=["decode", "prompt"])
 @pytest.mark.parametrize(
     "gate_type,down_type,extras",
     CASES,
     ids=[f"{g}-{d}-{'scaled' if e else 'plain'}" for g, d, e in CASES],
 )
-def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, extras):
+def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, extras, tokens):
     rng = np.random.default_rng(SEED + gate_type * 64 + down_type)
     router = (rng.standard_normal((EXPERTS, DIM)) * 0.05).astype(np.float32)
     bias = (rng.standard_normal(EXPERTS) * 0.1).astype(np.float32)
@@ -112,7 +118,7 @@ def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, e
     down_scale = rng.uniform(0.5, 1.5, EXPERTS).astype(np.float32)
     gate_raw = quantized(rng, gate_type, EXPERTS * 2 * FF * DIM)
     down_raw = quantized(rng, down_type, EXPERTS * DIM * FF)
-    x = rng.standard_normal((TOKENS, DIM)).astype(np.float32)
+    x = rng.standard_normal((tokens, DIM)).astype(np.float32)
 
     g = gb.GgufBytes()
     g.kv("general.architecture", gb.STRING, "kernel_check")
@@ -148,14 +154,14 @@ def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, e
         x64, router.astype(np.float64), bias.astype(np.float64), gate_up,
         gu_scale.astype(np.float64), down, down_scale.astype(np.float64),
     )
-    assert selection_margin(x64, router.astype(np.float64), bias) > 1e-4
+    assert selection_margin(x64, router.astype(np.float64), bias) > 1e-5
 
     command, convert, env = checker
     import os
     import subprocess
 
     result = subprocess.run(
-        [*command, convert(w_path), convert(x_path), str(TOKENS), convert(y_path),
+        [*command, convert(w_path), convert(x_path), str(tokens), convert(y_path),
          "--vulkan", "--moe"],
         capture_output=True, text=True, timeout=120, env={**os.environ, **env},
     )
@@ -163,6 +169,6 @@ def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, e
     assert result.returncode == 0, log
     if _device() == "gpu":
         assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
-    y = np.fromfile(y_path, dtype="<f4").reshape(TOKENS, DIM)
+    y = np.fromfile(y_path, dtype="<f4").reshape(tokens, DIM)
     error = np.abs(y - expected).max() / np.abs(expected).max()
     assert error < TOLERANCE, f"relative error {error:.3g}"

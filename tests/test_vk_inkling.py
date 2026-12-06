@@ -14,8 +14,14 @@ Where it runs: the real GPU through the Windows build by default (WSL sees no
 hardware Vulkan), Lavapipe with ODANA_TEST_DEVICE=lavapipe (see
 tests/test_vk_quant_types.py).
 
-Extending: the --fast path (FP16 KV) gets a case with its own tolerance once
-measured.
+Not checked here: the --fast path. This random model amplifies small errors
+(1e-3 relative weight noise moves the logits by ~50%: top-k flips and a gain
+above 1 per layer application, scratch/tiny_inkling_sensitivity.py), so FP16 /
+Q8_1 rounding alone exceeds any useful gate. The fast kernels are checked one
+by one (tests/test_vk_rel_attention.py) and the whole fast path on the real
+model by KL against the exact path (RESEARCH 13.2).
+
+Extending: a well-conditioned tiny model would allow a whole-model --fast case.
 """
 
 import os

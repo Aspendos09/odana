@@ -1,6 +1,8 @@
 #version 450
 // Flash-Decoding pass 2: merges num_splits partial (acc, m, denom) chunks via
 // exact online log-sum-exp rescaling. Zero barriers, zero shared memory.
+// Built twice: plain, and with -DWITH_SINK (rel_attention_dec, Inkling): one
+// more key with logit 0 and no value joins the softmax (m = 0, l = 1 to start).
 layout(local_size_x = 32) in;
 
 // Each lane owns the 4-dim groups lane + 32 * c (c < kSlots), so one wave
@@ -29,8 +31,13 @@ void main() {
 
   vec4 acc[kSlots];
   for (uint c = 0u; c < kSlots; ++c) acc[c] = vec4(0.0);
+#ifdef WITH_SINK
+  float m = 0.0;
+  float denom = 1.0;
+#else
   float m = -3.4e38;
   float denom = 0.0;
+#endif
 
   for (uint s = 0u; s < pc.num_splits; ++s) {
     uint slot = base0 + s * stride;

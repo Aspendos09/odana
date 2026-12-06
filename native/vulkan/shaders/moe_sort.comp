@@ -1,0 +1,59 @@
+#version 450
+// MoE prompt path, step 1 (ARCHITECTURE 5.3.8): groups the (token, slot)
+// entries of a prompt chunk by expert, so each expert's weights are read once
+// per 64-entry tile instead of once per token.
+//
+// One workgroup. Entry i = t * used + slot selects expert Ids[i].
+// Outputs:
+//   Offsets[e]               first position of expert e's entries in Order
+//                            (e = 0 .. experts; Offsets[experts] = entries)
+//   Offsets[experts + 1 + e] first tile of expert e (tiles of kTile entries;
+//                            the last value is the number of tiles)
+//   Order[pos]               entry index i, grouped by expert
+// Within an expert the order follows atomics (not deterministic), which does
+// not matter: every entry's result is computed alone (moe_mm), and slots are
+// summed in a fixed order afterwards (moe_combine).
+//
+// Extending: more experts than kMaxExperts need a larger shared table.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufIds { uint Ids[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOffsets { uint Offsets[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOrder { uint Order[]; };
+
+layout(push_constant) uniform PC {
+  uint entries;  // tokens * used
+  uint experts;
+} pc;
+
+const uint kMaxExperts = 128u;
+const uint kTile = 64u;  // entries per moe_mm tile
+
+shared uint s_count[kMaxExperts];
+shared uint s_first[kMaxExperts];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  for (uint e = tid; e < pc.experts; e += 256u) s_count[e] = 0u;
+  barrier();
+  for (uint i = tid; i < pc.entries; i += 256u) atomicAdd(s_count[Ids[i]], 1u);
+  barrier();
+  if (tid == 0u) {
+    uint at = 0u;
+    uint tile = 0u;
+    for (uint e = 0u; e < pc.experts; ++e) {
+      Offsets[e] = at;
+      Offsets[pc.experts + 1u + e] = tile;
+      s_first[e] = at;
+      at += s_count[e];
+      tile += (s_count[e] + kTile - 1u) / kTile;
+    }
+    Offsets[pc.experts] = at;
+    Offsets[2u * pc.experts + 1u] = tile;
+  }
+  barrier();
+  for (uint i = tid; i < pc.entries; i += 256u) {
+    uint pos = atomicAdd(s_first[Ids[i]], 1u);
+    Order[pos] = i;
+  }
+}

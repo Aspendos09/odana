@@ -1,0 +1,233 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// Split-KV decode attention with Inkling's relative bias and sink, --fast, one
+// token (ARCHITECTURE 5.3.8). attention_dec_f16.comp's two-pass slice kernel
+// with three changes:
+//  - keys live in a ring: position j at row j % ring_rows; a sliding layer
+//    sees positions last - window + 1 .. last, a full layer 0 .. last;
+//  - the score of key j for head h is q.k / sqrt(128) + B[h, d] - t_h with
+//    d = last - j, B[h, d] = sum_i rel_bias[d, i] r[h, i] for d < extent and
+//    0 beyond (RESEARCH 13.1); the 4 lanes of a key each add 4 of the 16 bias
+//    terms before the clustered sum; t_h (Sinks) is subtracted once;
+//  - the zero-logit sink key is added by attention_reduce (WITH_SINK build).
+// Inputs: Q FP32 [heads * 128] (clipped, tau applied); K, V FP16 ring caches
+// [ring_rows][kv_cols]; R FP32 [heads * n_rel]; RelBias FP32 [extent][n_rel];
+// Sinks FP32 [heads]. Output: per (query head, slice) the partial
+// (sum p * v, m, l) in attention_reduce's layout, m in log2 units.
+// Workgroup = one KV head x one key slice; its `group` query heads share every
+// K and V read.
+// Extending: n_rel other than 16 needs another lane split of the bias terms;
+// the host routes such shapes (and FP32 caches) to rel_attention.comp.
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uvec4 K128[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uvec4 V128[]; };
+layout(set = 0, binding = 3) writeonly buffer BufPart { vec4 Part4[]; };
+layout(set = 0, binding = 4) readonly buffer BufR { vec4 R4[]; };
+layout(set = 0, binding = 5) readonly buffer BufRelBias { vec4 RelBias4[]; };
+layout(set = 0, binding = 6) readonly buffer BufSinks { float Sinks[]; };
+
+layout(push_constant) uniform PC {
+  uint heads;
+  uint group;      // query heads per KV head, <= kMaxGroup
+  uint kv_cols;    // KV row width in halves
+  uint first_pos;  // position of the token
+  uint num_splits;
+  float scale;     // 1 / sqrt(head_dim)
+  uint ring_rows;  // cache rows (position j at row j % ring_rows)
+  uint window;     // sliding window in positions (0 = full attention)
+  uint extent;     // relative-bias distances 0 .. extent - 1
+} pc;
+
+const uint kThreads = 128u;
+const uint kD = 128u;
+const uint kDP = kD / 2u;          // dim pairs (uints) per row
+const uint kHead4 = kD / 4u;       // vec4s per head
+const uint kNRel = 16u;            // relative-bias dims per head
+const uint kMaxGroup = 4u;
+const uint kMaxSlice = 1024u;      // keys per slice (LDS bound)
+const uint kLanesPerKey = 4u;                         // 32 dims each
+const uint kKeysPerRound = kThreads / kLanesPerKey;   // 32
+const uint kWordsPerLane = kDP / kLanesPerKey;        // 16 (4 uvec4)
+const uint kChunksPerRow = kDP / 4u;                  // uvec4s per V row (16)
+const uint kRowSlots = kThreads / kChunksPerRow;      // V rows per round (8)
+const float kLog2E = 1.4426950408889634;
+const float kNegInf = -1.0 / 0.0;
+
+shared float shS[kMaxGroup * kMaxSlice];  // scores, then p, then slot sums
+const uint kMaxSubgroups = kThreads / 4u;
+shared float shRed[kMaxGroup * kMaxSubgroups];
+
+// acc + a.x * b.x + a.y * b.y, FP16 products, FP32 sum (v_dot2_f32_f16).
+float Dot2Acc(uint a, uint b, float acc) {
+  f16vec2 x = unpackFloat2x16(a);
+  f16vec2 y = unpackFloat2x16(b);
+  return fma(float(x.y), float(y.y), fma(float(x.x), float(y.x), acc));
+}
+
+// Workgroup-wide max (is_max) or sum of v for query head g.
+float GroupReduce(float v, uint g, bool is_max) {
+  float r = is_max ? subgroupMax(v) : subgroupAdd(v);
+  uint wave = gl_LocalInvocationID.x / gl_SubgroupSize;
+  uint waves = kThreads / gl_SubgroupSize;
+  if (gl_SubgroupInvocationID == 0u) shRed[g * kMaxSubgroups + wave] = r;
+  barrier();
+  float total = shRed[g * kMaxSubgroups];
+  for (uint w = 1u; w < waves; ++w) {
+    float x = shRed[g * kMaxSubgroups + w];
+    total = is_max ? max(total, x) : total + x;
+  }
+  barrier();
+  return total;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint kvh = gl_WorkGroupID.x;
+  uint s = gl_WorkGroupID.y;
+  uint group = pc.group;
+
+  uint last = pc.first_pos;
+  uint first = (pc.window > 0u && last + 1u > pc.window) ? last + 1u - pc.window : 0u;
+  uint total = last + 1u - first;
+  uint chunk = (total + pc.num_splits - 1u) / pc.num_splits;
+  uint j_start = min(s * chunk, total);
+  uint j_end = min(j_start + chunk, total);
+  uint count = j_end - j_start;
+
+  // Pass 1: Q slice of this lane for each query head (FP16 pairs, scale and
+  // log2 e folded in), the lane's 4 of the 16 r values (log2 e folded in),
+  // and the head's sink logit.
+  uint lane = tid % kLanesPerKey;
+  uint key_in_round = tid / kLanesPerKey;
+  float qscale = pc.scale * kLog2E;
+  uint q[kMaxGroup][kWordsPerLane];
+  vec4 r[kMaxGroup];
+  float sink[kMaxGroup];
+  [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+    uint h = kvh * group + min(g, group - 1u);
+    [[unroll]] for (uint w = 0u; w < kWordsPerLane / 2u; ++w) {
+      vec4 v = Q4[h * kHead4 + lane * (kWordsPerLane / 2u) + w] * qscale;
+      q[g][2u * w] = packHalf2x16(v.xy);
+      q[g][2u * w + 1u] = packHalf2x16(v.zw);
+    }
+    r[g] = R4[h * (kNRel / 4u) + lane] * kLog2E;
+    sink[g] = Sinks[h] * kLog2E;
+  }
+  uint row4 = pc.kv_cols / 8u;
+  uint head4 = kvh * (kDP / 4u) + lane * (kWordsPerLane / 4u);
+  // Two rounds per iteration: 8 uvec4 loads in flight per lane.
+  for (uint j0 = 0u; j0 < count; j0 += 2u * kKeysPerRound) {
+    uvec4 k[2][kWordsPerLane / 4u];
+    vec4 bias[2];
+    [[unroll]] for (uint rr = 0u; rr < 2u; ++rr) {
+      uint pos = first + j_start + min(j0 + rr * kKeysPerRound + key_in_round, count - 1u);
+      uint row = pos % pc.ring_rows;
+      [[unroll]] for (uint c = 0u; c < kWordsPerLane / 4u; ++c) {
+        k[rr][c] = K128[row * row4 + head4 + c];
+      }
+      uint d = last - pos;
+      bias[rr] = d < pc.extent ? RelBias4[d * (kNRel / 4u) + lane] : vec4(0.0);
+    }
+    [[unroll]] for (uint rr = 0u; rr < 2u; ++rr) {
+      uint j = j0 + rr * kKeysPerRound + key_in_round;
+      [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+        if (g >= group) break;
+        float acc = dot(bias[rr], r[g]);
+        [[unroll]] for (uint c = 0u; c < kWordsPerLane / 4u; ++c) {
+          acc = Dot2Acc(q[g][4u * c], k[rr][c].x, acc);
+          acc = Dot2Acc(q[g][4u * c + 1u], k[rr][c].y, acc);
+          acc = Dot2Acc(q[g][4u * c + 2u], k[rr][c].z, acc);
+          acc = Dot2Acc(q[g][4u * c + 3u], k[rr][c].w, acc);
+        }
+        acc = subgroupClusteredAdd(acc, kLanesPerKey);
+        if (lane == 0u && j < count) shS[g * kMaxSlice + j] = acc - sink[g];
+      }
+    }
+  }
+  barrier();
+
+  // Softmax over the slice, per query head.
+  float m[kMaxGroup];
+  float l[kMaxGroup];
+  [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+    m[g] = kNegInf;
+    l[g] = 0.0;
+    if (g >= group) continue;
+    float mx = kNegInf;
+    for (uint j = tid; j < count; j += kThreads) mx = max(mx, shS[g * kMaxSlice + j]);
+    m[g] = GroupReduce(mx, g, true);
+    float sum = 0.0;
+    for (uint j = tid; j < count; j += kThreads) {
+      float p = exp2(shS[g * kMaxSlice + j] - m[g]);
+      shS[g * kMaxSlice + j] = p;
+      sum += p;
+    }
+    l[g] = GroupReduce(sum, g, false);
+  }
+
+  // Pass 2: sum p * v. Thread: row slot tid / 16 (8 rows per round), chunk
+  // tid % 16 = one uvec4 of the V row (8 dims); two rounds in flight.
+  uint chunk_id = tid % kChunksPerRow;
+  uint slot = tid / kChunksPerRow;
+  uint vrow4 = pc.kv_cols / 8u;
+  uint vhead4 = kvh * kChunksPerRow + chunk_id;
+  vec4 acc_lo[kMaxGroup];
+  vec4 acc_hi[kMaxGroup];
+  [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+    acc_lo[g] = vec4(0.0);
+    acc_hi[g] = vec4(0.0);
+  }
+  for (uint j0 = slot; j0 < count; j0 += 2u * kRowSlots) {
+    uint ja = j0;
+    uint jb = j0 + kRowSlots;
+    uint row_a = (first + j_start + ja) % pc.ring_rows;
+    uint row_b = (first + j_start + min(jb, count - 1u)) % pc.ring_rows;
+    uvec4 va = V128[row_a * vrow4 + vhead4];
+    uvec4 vb = V128[row_b * vrow4 + vhead4];
+    vec4 a_lo = vec4(unpackHalf2x16(va.x), unpackHalf2x16(va.y));
+    vec4 a_hi = vec4(unpackHalf2x16(va.z), unpackHalf2x16(va.w));
+    vec4 b_lo = vec4(unpackHalf2x16(vb.x), unpackHalf2x16(vb.y));
+    vec4 b_hi = vec4(unpackHalf2x16(vb.z), unpackHalf2x16(vb.w));
+    [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+      if (g >= group) break;
+      float pa = shS[g * kMaxSlice + ja];
+      float pb = jb < count ? shS[g * kMaxSlice + jb] : 0.0;
+      acc_lo[g] += pa * a_lo + pb * b_lo;
+      acc_hi[g] += pa * a_hi + pb * b_hi;
+    }
+  }
+  barrier();  // all p reads done: shS becomes the slot-sum buffer
+  [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+    if (g >= group) break;
+    uint b = (g * kRowSlots + slot) * kD + chunk_id * 8u;
+    shS[b] = acc_lo[g].x;
+    shS[b + 1u] = acc_lo[g].y;
+    shS[b + 2u] = acc_lo[g].z;
+    shS[b + 3u] = acc_lo[g].w;
+    shS[b + 4u] = acc_hi[g].x;
+    shS[b + 5u] = acc_hi[g].y;
+    shS[b + 6u] = acc_hi[g].z;
+    shS[b + 7u] = acc_hi[g].w;
+  }
+  barrier();
+  if (tid < kHead4) {
+    uint stride = kHead4 + 1u;
+    [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+      if (g >= group) break;
+      vec4 sum = vec4(0.0);
+      for (uint sl = 0u; sl < kRowSlots; ++sl) {
+        uint b = (g * kRowSlots + sl) * kD + 4u * tid;
+        sum += vec4(shS[b], shS[b + 1u], shS[b + 2u], shS[b + 3u]);
+      }
+      uint h = kvh * group + g;
+      uint base = (h * pc.num_splits + s) * stride;
+      Part4[base + tid] = sum;
+      if (tid == 0u) Part4[base + kHead4] = vec4(m[g], count > 0u ? l[g] : 0.0, 0.0, 0.0);
+    }
+  }
+}
