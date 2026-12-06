@@ -1105,7 +1105,12 @@ tavan ~131 t/s, %80 çıtası ~105 t/s. Eski çekirdek (`attention_split_f16`) h
   satır, iki tur önden yüklenir; 8 satır yuvasının toplamı LDS'de (artık boş olan skor tamponunda) birleşir. Geçiş 1
   de iki anahtar turunu önden yükler. İlk sürüm (şerit başına 4 bayt, önden yüklemesiz) eski çekirdekten yavaştı
   (192 GB/s): bant genişliği sınırlı çekirdekte uçuştaki bellek isteği sayısı belirleyici.
-- **Çıktı:** eski biçimde kısmi sonuç `(Σp·v, m, l)` bölme başına; `attention_reduce` değişmeden birleştirir.
+- **Çıktı:** eski biçimde kısmi sonuç `(Σp·v, m, l)` bölme başına; `attention_reduce` birleştirir.
+- **`attention_reduce` iki geçiş:** önce her iş parçacığı `tid, tid + 32, …` bölmelerinin `(m, l)`'sini aynı anda okur,
+  iş grubu `M = max m` alır; sonra ağırlıklar `w = 2^(m − M)` paylaşımlı bellekten okunur ve `Σp·v` yükleri 8 bölmelik
+  gruplar hâlinde birbirini beklemeden uçar. Eski çevrimiçi döngü bölme başına iki bağımlı bellek turu bekliyordu
+  (RESEARCH 21: 16 bölmede çağrı başına 6,7 → 2,6 µs; Inkling decode 53,54 → 54,29 tok/s). Subgroup işlemi yok:
+  Lavapipe'ın subgroup'ları 32'den dar.
 - **Bölme sayısı:** GPU'yu doldurmak için `kv_heads × bölme ≈ 320` iş grubu, dilim ≥ 64 anahtar, dilim ≤ 1024 (LDS):
   `bölme = max(⌈konum / 1024⌉, min(⌈konum / 64⌉, ⌈320 / kv_heads⌉))`.
 - **Durum (RESEARCH 11.11):** d16384'te 347 GB/s (okuma tavanının **%91**'i), d8192'de 335 (%88), d1024'te 216 (%57:

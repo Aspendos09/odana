@@ -1,15 +1,35 @@
 #version 450
-// Flash-Decoding pass 2: merges num_splits partial (acc, m, denom) chunks via
-// exact online log-sum-exp rescaling. Zero barriers, zero shared memory.
-// Built twice: plain, and with -DWITH_SINK (rel_attention_dec, Inkling): one
-// more key with logit 0 and no value joins the softmax (m = 0, l = 1 to start).
+#extension GL_EXT_control_flow_attributes : require
+// Flash-Decoding pass 2: merges num_splits partial (acc, m, denom) chunks of
+// one (query head h, token t) into acc_total / denom_total, m in log2 units:
+//   M = max_s m_s,  w_s = exp2(m_s - M) (0 for an empty chunk, denom 0),
+//   out = sum_s w_s acc_s / sum_s w_s denom_s.
+// Input Part4[((t * heads + h) * num_splits + s) * (head4 + 1) + i]: acc
+// vec4s i < head4, then (m, denom, -, -). Output Out4[(t * heads + h) *
+// head4 + i]. Built twice: plain, and with -DWITH_SINK (rel_attention_dec,
+// Inkling): one more key with logit 0 and no value joins the softmax
+// (M starts at 0, adds exp2(-M) to the denominator).
+//
+// Why two passes over the splits instead of one online rescaling loop: the
+// online loop made each split wait on its (m, denom) load before its acc
+// loads, two dependent memory round trips per split (RESEARCH 21: 0.37 us
+// per split, 6.7 us for 16 splits). Here each thread loads the (m, denom) of
+// splits tid, tid + 32, ... at once, the workgroup takes the max, and the acc
+// loads of all splits are independent of each other.
+// Cross-thread exchange goes through shared memory, not subgroup operations:
+// software devices (Lavapipe) run subgroups narrower than 32 threads.
+//
+// Extending: head_dim above 32 * 4 * kSlots needs more slots.
 layout(local_size_x = 32) in;
 
-// Each lane owns the 4-dim groups lane + 32 * c (c < kSlots), so one wave
-// covers head_dim up to 32 * 4 * kSlots = 256 (Qwen3.5); smaller heads leave
-// the upper slots idle (a wave-uniform branch).
+// Each thread owns the 4-dim groups tid + 32 * c (c < kSlots), so one
+// workgroup covers head_dim up to 32 * 4 * kSlots = 256 (Qwen3.5); smaller
+// heads leave the upper slots idle (a uniform branch).
 const uint kSlots = 2u;
-const uint kWave = 32u;
+const uint kWave = 32u;  // local_size_x: splits per (m, denom) round
+const uint kBatch = 8u;  // acc loads in flight per thread and slot
+// Finite "minus infinity": the driver may assume no infinities (fast math).
+const float kNegInf = -3.4e38;
 
 layout(set = 0, binding = 0) readonly buffer BufPart { vec4 Part4[]; };
 layout(set = 0, binding = 1) writeonly buffer BufOut { vec4 Out4[]; };
@@ -20,40 +40,86 @@ layout(push_constant) uniform PC {
   uint num_splits;
 } pc;
 
+shared float s_x[kWave];  // per-thread values: maxima, weights, denominators
+
+/// (m, denom) of split s, or (kNegInf, 0) past the last split or for an
+/// empty chunk (denom 0: its m is meaningless).
+vec2 SplitStats(uint base0, uint stride, uint head4, uint s) {
+  if (s >= pc.num_splits) return vec2(kNegInf, 0.0);
+  vec2 md = Part4[base0 + s * stride + head4].xy;
+  return md.y > 0.0 ? md : vec2(kNegInf, 0.0);
+}
+
+/// Max (is_max) or sum of v over the workgroup, returned to every thread.
+float WorkgroupReduce(float v, uint tid, bool is_max) {
+  s_x[tid] = v;
+  barrier();
+  float r = s_x[0];
+  for (uint i = 1u; i < kWave; ++i) r = is_max ? max(r, s_x[i]) : r + s_x[i];
+  barrier();
+  return r;
+}
+
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint h = gl_WorkGroupID.x;
   uint t = gl_WorkGroupID.y;
   uint head4 = pc.head_dim >> 2u;
-
   uint stride = head4 + 1u;
   uint base0 = (t * pc.heads + h) * pc.num_splits * stride;
 
+  // Pass 1: the max over all splits (the sink's logit 0 included).
+#ifdef WITH_SINK
+  float lane_max = 0.0;
+#else
+  float lane_max = kNegInf;
+#endif
+  for (uint s0 = 0u; s0 < pc.num_splits; s0 += kWave) {
+    lane_max = max(lane_max, SplitStats(base0, stride, head4, s0 + tid).x);
+  }
+  float big_m = WorkgroupReduce(lane_max, tid, true);
+
+  // Pass 2: weights per round of kWave splits (one per thread) through
+  // shared memory; the acc loads of a round do not depend on each other.
   vec4 acc[kSlots];
   for (uint c = 0u; c < kSlots; ++c) acc[c] = vec4(0.0);
-#ifdef WITH_SINK
-  float m = 0.0;
-  float denom = 1.0;
-#else
-  float m = -3.4e38;
-  float denom = 0.0;
-#endif
-
-  for (uint s = 0u; s < pc.num_splits; ++s) {
-    uint slot = base0 + s * stride;
-    vec2 md = Part4[slot + head4].xy;
-    if (md.y > 0.0) {
-      float m_new = max(m, md.x);
-      float a = exp2(m - m_new);
-      float b = exp2(md.x - m_new);
-      denom = denom * a + md.y * b;
+  float lane_denom = 0.0;
+  for (uint s0 = 0u; s0 < pc.num_splits; s0 += kWave) {
+    vec2 md = SplitStats(base0, stride, head4, s0 + tid);
+    float w = md.y > 0.0 ? exp2(md.x - big_m) : 0.0;
+    lane_denom += w * md.y;
+    s_x[tid] = w;
+    barrier();
+    uint round_splits = min(kWave, pc.num_splits - s0);
+    uint k = 0u;
+    // kBatch splits per step: their loads are issued before any is used.
+    for (; k + kBatch <= round_splits; k += kBatch) {
       for (uint c = 0u; c < kSlots; ++c) {
         uint d4 = tid + kWave * c;
-        if (d4 < head4) acc[c] = acc[c] * a + Part4[slot + d4] * b;
+        if (d4 >= head4) continue;
+        vec4 v[kBatch];
+        [[unroll]] for (uint b = 0u; b < kBatch; ++b) {
+          v[b] = Part4[base0 + (s0 + k + b) * stride + d4];
+        }
+        [[unroll]] for (uint b = 0u; b < kBatch; ++b) {
+          acc[c] += v[b] * s_x[k + b];
+        }
       }
-      m = m_new;
     }
+    for (; k < round_splits; ++k) {
+      float wk = s_x[k];
+      uint slot = base0 + (s0 + k) * stride;
+      for (uint c = 0u; c < kSlots; ++c) {
+        uint d4 = tid + kWave * c;
+        if (d4 < head4) acc[c] += Part4[slot + d4] * wk;
+      }
+    }
+    barrier();  // all weights read before the next round overwrites them
   }
+  float denom = WorkgroupReduce(lane_denom, tid, false);
+#ifdef WITH_SINK
+  denom += exp2(-big_m);
+#endif
 
   uint qbase = (t * pc.heads + h) * head4;
   for (uint c = 0u; c < kSlots; ++c) {
