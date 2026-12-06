@@ -2923,7 +2923,7 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
     ++tensors_[out.tensor.id].version;
     return;
   }
-  if (UseMoeDec(gate_slot, down_slot, gate_up.cols, shape.ff)) {
+  if (UseMoeDec(gate_slot, down_slot, gate_up.cols, shape.ff, used)) {
     MoeDecode(in, n, gate_up, gate_up_scale, down, down_scale, shape, mode,
               out, gate_slot, down_slot);
     ++tensors_[moe_h_.id].version;
@@ -2961,8 +2961,11 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
 }
 
 bool VkBackend::UseMoeDec(int gate_slot, int down_slot, int64_t cols,
-                          int64_t ff) const {
+                          int64_t ff, int64_t used) const {
+  // moe_dec.comp's LDS activation copies (kActWords): 9 words per 32 values.
+  constexpr int64_t kGateActWords = 2304, kDownActWords = 4608;
   return fast_math_ && has_int_dot_ && cols % 32 == 0 && ff % 32 == 0 &&
+         cols / 32 * 9 <= kGateActWords && used * ff / 32 * 9 <= kDownActWords &&
          p_moe_dec_gate_up_[size_t(gate_slot)].handle() != VK_NULL_HANDLE &&
          p_moe_dec_down_[size_t(down_slot)].handle() != VK_NULL_HANDLE;
 }
@@ -2988,7 +2991,7 @@ void VkBackend::MoeDecode(const InputBinding& in, int64_t n,
   constexpr int64_t kQ8BlockBytes = 9 * sizeof(uint32_t);  // per 32 values
   EnsureQ8Scratch(VkDeviceSize(
       std::max(n * gate_up.cols, n * used * shape.ff) / 32 * kQ8BlockBytes));
-  constexpr uint32_t kGateRowsPerGroup = 16;  // moe_dec.comp: 4 waves x 4
+  constexpr uint32_t kGateRowsPerGroup = 32;  // moe_dec.comp: 8 waves x 4
   constexpr uint32_t kDownRowsPerGroup = 8;   // moe_dec.comp: 32 / 4 lanes
   {
     const VkBuffer xq = QuantizeInputQ8(in, gate_up.cols, n);

@@ -2,6 +2,7 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 // MoE expert matvecs for --fast decode with DP4A (ARCHITECTURE 5.3.9). One
 // source, built per weight type (QTYPE_*) and stage; the exact FP32 path is
 // moe_iq.comp, whose outputs these equal up to the Q8_1 input rounding.
@@ -12,7 +13,7 @@
 // int8 (SubDot, per type) and takes 8 dotPacked4x8EXT with the activation
 // words; a cluster of L lanes sums a row (subgroupClusteredAdd, fixed order).
 //
-// MOE_GATE_UP: L = 8, 4 rows per wave, 16 rows per workgroup; workgroup
+// MOE_GATE_UP: L = 8, 4 rows per wave, 32 rows per workgroup; workgroup
 //   (row block, slot, token t), expert e = Ids[t][slot]. A cluster computes
 //   gate row r and up row r + ff of expert e on Xq[t] (sharing the
 //   activation words), times Scale[e] when has_scale, and writes
@@ -33,7 +34,12 @@
 // Extending: a new weight type is a SubDot branch returning
 // sum_k w_k x_k for one 32-value sub-block, plus build entries; types with an
 // offset (value = q - c) use the Q8_1 sum field instead of extra dots.
-layout(local_size_x = 32, local_size_y = 4) in;
+#if defined(MOE_GATE_UP)
+#define WAVES 8  // 32 rows per workgroup: amortizes the LDS grid fill
+#else
+#define WAVES 4
+#endif
+layout(local_size_x = 32, local_size_y = WAVES) in;
 
 layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
 layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
@@ -60,7 +66,7 @@ layout(push_constant) uniform PC {
 const uint kSubValues = 32u;   // values per Q8_1 block and per lane step
 const uint kQ8Words = 9u;      // words per Q8_1 block
 const uint kSubsPerBlock = kBlockValues / kSubValues;
-const uint kWaves = 4u;        // local_size_y
+const uint kWaves = WAVES;     // local_size_y
 const uint kByteOnes = 0x01010101u;
 
 #if defined(MOE_GATE_UP)
@@ -69,6 +75,10 @@ const uint kLanes = 8u;        // lanes per row
 const uint kLanes = 4u;
 #endif
 const uint kRowsPerWave = 32u / kLanes;
+// Sub-blocks per loop step: their independent loads are issued together, so
+// each lane keeps ~3x more bytes in flight (latency * bandwidth needs
+// ~0.5 MB in flight GPU-wide; one sub-block per step left ~0.3 MB).
+const uint kUnroll = 3u;
 
 /// One Q8_1 block of the activation: scale d, d * sum q, and the 32 int8.
 struct Act {
@@ -77,37 +87,124 @@ struct Act {
   uint q[8];
 };
 
+// The workgroup's activation rows (gate_up: X[t]; down: H[t][0 .. used))
+// copied to LDS once: each block is read by every row of the workgroup.
+// Sizes: gate_up cols <= 8192, down used * ff <= 16384 (UseMoeDec checks).
+#if defined(MOE_GATE_UP)
+const uint kActWords = 2304u;
+#else
+const uint kActWords = 4608u;
+#endif
+shared uint s_act[kActWords];
+
+/// Copies count words of Xq from word first to LDS (all threads; barrier).
+void FillAct(uint first, uint count) {
+  uint index = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+  for (uint i = index; i < count; i += 32u * kWaves) s_act[i] = Xq[first + i];
+  barrier();
+}
+
+/// Activation block number block (0 = the first block FillAct copied) of the activation.
 Act LoadAct(uint block) {
   Act a;
   uint at = block * kQ8Words;
-  vec2 ds = unpackHalf2x16(Xq[at]);
+  vec2 ds = unpackHalf2x16(s_act[at]);
   a.d = ds.x;
   a.s = ds.y;
-  for (uint k = 0u; k < 8u; ++k) a.q[k] = Xq[at + 1u + k];
+  for (uint k = 0u; k < 8u; ++k) a.q[k] = s_act[at + 1u + k];
   return a;
 }
 
+/// The 8 bytes at a 2-byte aligned offset as two words: 3 word loads and a
+/// funnel shift. (w << 1) << (31 - sh) is w << (32 - sh), and 0 for sh = 0,
+/// without a shift by 32 (undefined) or a branch.
+uvec2 U64At(uint offset) {
+  uint i = offset >> 2u;
+  uint sh = (offset & 3u) * 8u;
+  uint w0 = W[i], w1 = W[i + 1u], w2 = W[i + 2u];
+  return uvec2((w0 >> sh) | ((w1 << 1u) << (31u - sh)), (w1 >> sh) | ((w2 << 1u) << (31u - sh)));
+}
+
 int Dot4(uint w, uint x) { return dotPacked4x8EXT(int(w), int(x)); }
+
+// The type's grid table (G words kGridBase ..) copied to LDS once per
+// workgroup: grid rows are gathered at random per 8 values, which from
+// global memory (L0) cost more than the weight stream itself.
+#if defined(QTYPE_IQ2_XXS)
+#define HAS_GRID
+const uint kGridBase = kIq2xxsGrid;
+const uint kGridWords = 512u;
+#elif defined(QTYPE_IQ2_XS)
+#define HAS_GRID
+const uint kGridBase = kIq2xsGrid;
+const uint kGridWords = 1024u;
+#elif defined(QTYPE_IQ1_S)
+#define HAS_GRID
+const uint kGridBase = kIq1sGrid;
+const uint kGridWords = 4096u;
+#elif defined(QTYPE_IQ2_S)
+#define HAS_GRID
+const uint kGridBase = kIq2sGrid;
+const uint kGridWords = 2048u;
+#endif
+
+#if defined(HAS_GRID)
+shared uint s_grid[kGridWords];
+
+/// Copies the grid to LDS (all threads; ends with a barrier).
+void FillGrid() {
+  uint index = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+  for (uint i = index; i < kGridWords; i += 32u * kWaves) s_grid[i] = G[kGridBase + i];
+  barrier();
+}
+
+/// Word i of G (an absolute grid offset) from the LDS copy.
+uint GridWord(uint i) { return s_grid[i - kGridBase]; }
+#endif
 
 /// Byte mask for 4 sign bits: byte k = 0xff when bit k of s is set. The
 /// multiply moves bit k to bit 8k (shifts 0, 7, 14, 21 never collide).
 uint SignMask4(uint s) { return ((s * 0x204081u) & kByteOnes) * 0xffu; }
 
-/// Negates the bytes of v (each 1..127) selected by sign bits s (4 bits):
-/// -v = (v ^ 0xff) + 1 never carries out of a byte for v >= 1.
-uint ApplySigns4(uint v, uint s) {
-  uint m = SignMask4(s);
-  return (v ^ m) + (m & kByteOnes);
-}
-
 /// ksigns_iq2xs[i]: the 7 stored sign bits plus an even-parity 8th bit.
 uint Ksign7(uint i) { return i | ((uint(bitCount(i)) & 1u) << 7u); }
 
-/// Signed dot of one 8-byte grid row (words g0, g1) with 8 activation values
-/// starting at word x of the block, with 8 sign bits.
-int GridDot8(uint g0, uint g1, uint signs, uint x0, uint x1) {
-  return Dot4(ApplySigns4(g0, signs & 15u), x0) + Dot4(ApplySigns4(g1, signs >> 4u), x1);
+#if defined(QTYPE_IQ2_XXS) || defined(QTYPE_IQ2_XS) || defined(QTYPE_IQ2_S)
+// Sign byte masks for 8 sign bits, two words per entry, in LDS: IQ2_XXS and
+// IQ2_XS index it by the 7 stored bits (parity bit added here), IQ2_S by
+// its sign byte. Saves the mask arithmetic per 8 values.
+#define HAS_SIGNS
+#if defined(QTYPE_IQ2_S)
+const uint kSignEntries = 256u;
+#else
+const uint kSignEntries = 128u;
+#endif
+shared uvec2 s_signs[kSignEntries];
+
+void FillSigns() {
+  uint index = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+  for (uint i = index; i < kSignEntries; i += 32u * kWaves) {
+#if defined(QTYPE_IQ2_S)
+    uint bits = i;
+#else
+    uint bits = Ksign7(i);
+#endif
+    s_signs[i] = uvec2(SignMask4(bits & 15u), SignMask4(bits >> 4u));
+  }
+  barrier();
 }
+
+/// Negates the bytes of v (each 1..127) where mask m has 0xff:
+/// -v = (v ^ 0xff) + 1 never carries out of a byte for v >= 1.
+uint ApplyMask(uint v, uint m) { return (v ^ m) + (m & kByteOnes); }
+
+/// Signed dot of one 8-byte grid row (words g0, g1) with 8 activation
+/// values (words x0, x1), signs from s_signs entry sign_index.
+int GridDot8(uint g0, uint g1, uint sign_index, uint x0, uint x1) {
+  uvec2 m = s_signs[sign_index];
+  return Dot4(ApplyMask(g0, m.x), x0) + Dot4(ApplyMask(g1, m.y), x1);
+}
+#endif
 
 #if defined(QTYPE_NVFP4)
 // byte -> (int8 value of the low nibble) | (int8 value of the high nibble)
@@ -153,27 +250,26 @@ uint Spread2(uint b) { return (b | (b << 6u) | (b << 12u) | (b << 18u)) & 0x0303
 float SubDot(uint base, uint sub, Act x) {
 #if defined(QTYPE_IQ2_XXS)
   // 8 bytes per 32 values: 4 grid indices, then 4 x 7 sign bits + 4-bit scale.
-  uint at = base + 2u + 8u * sub;
-  uint q = U32At(at);
-  uint aux = U32At(at + 4u);
+  uvec2 qa = U64At(base + 2u + 8u * sub);
+  uint q = qa.x, aux = qa.y;
   int acc = 0;
   for (uint l = 0u; l < 4u; ++l) {
     uint row = kIq2xxsGrid + 2u * ((q >> (8u * l)) & 0xffu);
-    uint signs = Ksign7((aux >> (7u * l)) & 127u);
-    acc += GridDot8(G[row], G[row + 1u], signs, x.q[2u * l], x.q[2u * l + 1u]);
+    acc += GridDot8(GridWord(row), GridWord(row + 1u), (aux >> (7u * l)) & 127u,
+                    x.q[2u * l], x.q[2u * l + 1u]);
   }
   float db = HalfAt(base) * (0.5 + float(aux >> 28u)) * 0.25;
   return db * x.d * float(acc);
 #elif defined(QTYPE_IQ2_XS)
   // uint16 per 8 values (9-bit index | 7 sign bits); scale byte per 32
   // values: low nibble for values 0-15, high for 16-31.
-  uint at = base + 2u + 8u * sub;
-  uint w0 = U32At(at), w1 = U32At(at + 4u);
+  uvec2 ww = U64At(base + 2u + 8u * sub);
+  uint w0 = ww.x, w1 = ww.y;
   int acc[2] = int[2](0, 0);
   for (uint l = 0u; l < 4u; ++l) {
     uint q = ((l < 2u ? w0 : w1) >> (16u * (l & 1u))) & 0xffffu;
     uint row = kIq2xsGrid + 2u * (q & 511u);
-    acc[l >> 1u] += GridDot8(G[row], G[row + 1u], Ksign7(q >> 9u), x.q[2u * l], x.q[2u * l + 1u]);
+    acc[l >> 1u] += GridDot8(GridWord(row), GridWord(row + 1u), q >> 9u, x.q[2u * l], x.q[2u * l + 1u]);
   }
   uint sc = ByteAt(base + 66u + sub);
   float d = HalfAt(base) * 0.25 * x.d;
@@ -188,7 +284,7 @@ float SubDot(uint base, uint sub, Act x) {
   for (uint l = 0u; l < 4u; ++l) {
     uint index = ((qs >> (8u * l)) & 0xffu) | ((qh << (8u - 2u * l)) & 0x300u);
     uint row = kIq2sGrid + 2u * index;
-    acc[l >> 1u] += GridDot8(G[row], G[row + 1u], (sg >> (8u * l)) & 0xffu,
+    acc[l >> 1u] += GridDot8(GridWord(row), GridWord(row + 1u), (sg >> (8u * l)) & 0xffu,
                              x.q[2u * l], x.q[2u * l + 1u]);
   }
   uint sc = ByteAt(base + 74u + sub);
@@ -204,7 +300,7 @@ float SubDot(uint base, uint sub, Act x) {
   for (uint l = 0u; l < 4u; ++l) {
     uint index = ((qs >> (8u * l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
     uint row = kIq1sGrid + 2u * index;
-    acc += Dot4(G[row], x.q[2u * l]) + Dot4(G[row + 1u], x.q[2u * l + 1u]);
+    acc += Dot4(GridWord(row), x.q[2u * l]) + Dot4(GridWord(row + 1u), x.q[2u * l + 1u]);
   }
   float dl = HalfAt(base) * float(2u * ((qh >> 12u) & 7u) + 1u);
   float delta = (qh & 0x8000u) != 0u ? -kIq1sDelta : kIq1sDelta;
@@ -226,8 +322,8 @@ float SubDot(uint base, uint sub, Act x) {
 #elif defined(QTYPE_Q2_0)
   // 64-value blocks: fp16 d, then 2 bits per value from the low bits up;
   // value (q - 1) d, so sum = d (dx dot(q, xq) - s).
-  uint at = base + 2u + 8u * sub;
-  uint w[2] = uint[2](U32At(at), U32At(at + 4u));
+  uvec2 ww = U64At(base + 2u + 8u * sub);
+  uint w[2] = uint[2](ww.x, ww.y);
   int acc = 0;
   for (uint k = 0u; k < 8u; ++k) {
     uint b = (w[k >> 2u] >> (8u * (k & 3u))) & 0xffu;
@@ -240,13 +336,21 @@ float SubDot(uint base, uint sub, Act x) {
 }
 
 /// Partial dot of row `row_byte` (cols values) with activation row `act_row`
-/// over the sub-blocks lane, lane + kLanes, ...
+/// of the LDS copy over the sub-blocks lane, lane + kLanes, ...
 float RowPartial(uint row_byte, uint act_row, uint lane) {
   uint subs = pc.cols / kSubValues;
   float acc = 0.0;
-  for (uint sb = lane; sb < subs; sb += kLanes) {
-    uint base = row_byte + (sb / kSubsPerBlock) * kBlockBytes;
-    acc += SubDot(base, sb % kSubsPerBlock, LoadAct(act_row * subs + sb));
+  uint sb = lane;
+  for (; sb + (kUnroll - 1u) * kLanes < subs; sb += kUnroll * kLanes) {
+    [[unroll]] for (uint k = 0u; k < kUnroll; ++k) {
+      uint b = sb + k * kLanes;
+      acc += SubDot(row_byte + (b / kSubsPerBlock) * kBlockBytes, b % kSubsPerBlock,
+                    LoadAct(act_row * subs + b));
+    }
+  }
+  for (; sb < subs; sb += kLanes) {
+    acc += SubDot(row_byte + (sb / kSubsPerBlock) * kBlockBytes, sb % kSubsPerBlock,
+                  LoadAct(act_row * subs + sb));
   }
   return acc;
 }
@@ -259,13 +363,21 @@ void main() {
 #if defined(QTYPE_NVFP4)
   FillFp4Table();
 #endif
+#if defined(HAS_GRID)
+  FillGrid();
+#endif
+#if defined(HAS_SIGNS)
+  FillSigns();
+#endif
   uint tid = gl_LocalInvocationID.x;
   uint wave = gl_LocalInvocationID.y;
   uint lane = tid % kLanes;
   uint t = gl_WorkGroupID.z;
   uint row_bytes = (pc.cols / kBlockValues) * kBlockBytes;
+  uint subs = pc.cols / kSubValues;
 
 #if defined(MOE_GATE_UP)
+  FillAct(t * subs * kQ8Words, subs * kQ8Words);
   uint row = (gl_WorkGroupID.x * kWaves + wave) * kRowsPerWave + tid / kLanes;
   bool valid = row < pc.rows;
   uint slot = gl_WorkGroupID.y;
@@ -273,12 +385,23 @@ void main() {
   uint expert_base = e * 2u * pc.rows * row_bytes;
   float g = 0.0, u = 0.0;
   if (valid) {
-    uint subs = pc.cols / kSubValues;
-    for (uint sb = lane; sb < subs; sb += kLanes) {
+    uint gate_row = expert_base + row * row_bytes;
+    uint up_row = expert_base + (row + pc.rows) * row_bytes;
+    uint sb = lane;
+    for (; sb + (kUnroll - 1u) * kLanes < subs; sb += kUnroll * kLanes) {
+      [[unroll]] for (uint k = 0u; k < kUnroll; ++k) {
+        uint b = sb + k * kLanes;
+        uint off = (b / kSubsPerBlock) * kBlockBytes;
+        Act x = LoadAct(b);
+        g += SubDot(gate_row + off, b % kSubsPerBlock, x);
+        u += SubDot(up_row + off, b % kSubsPerBlock, x);
+      }
+    }
+    for (; sb < subs; sb += kLanes) {
       uint off = (sb / kSubsPerBlock) * kBlockBytes;
-      Act x = LoadAct(t * subs + sb);
-      g += SubDot(expert_base + row * row_bytes + off, sb % kSubsPerBlock, x);
-      u += SubDot(expert_base + (row + pc.rows) * row_bytes + off, sb % kSubsPerBlock, x);
+      Act x = LoadAct(sb);
+      g += SubDot(gate_row + off, sb % kSubsPerBlock, x);
+      u += SubDot(up_row + off, sb % kSubsPerBlock, x);
     }
   }
   g = subgroupClusteredAdd(g, kLanes);
@@ -293,6 +416,7 @@ void main() {
     Y[(t * pc.used + slot) * pc.rows + row] = act * up;
   }
 #elif defined(MOE_DOWN)
+  FillAct(t * pc.used * subs * kQ8Words, pc.used * subs * kQ8Words);
   uint local = tid / kLanes;
   uint row = gl_WorkGroupID.x * kRowsPerWave + local;
   bool valid = row < pc.rows;
@@ -302,7 +426,7 @@ void main() {
     float w = Weights[t * pc.used + slot];
     if (pc.has_scale != 0u) w *= Scale[e];
     float part = valid ? RowPartial(e * pc.rows * row_bytes + row * row_bytes,
-                                    t * pc.used + slot, lane)
+                                    slot, lane)
                        : 0.0;
     total += w * subgroupClusteredAdd(part, kLanes);
   }

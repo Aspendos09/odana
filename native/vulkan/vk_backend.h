@@ -335,7 +335,7 @@ class VkBackend final : public backend::Backend {
   /// --fast decode MoE through moe_dec.comp (DP4A, ARCHITECTURE 5.3.9) is
   /// available for these expert types and widths.
   [[nodiscard]] bool UseMoeDec(int gate_slot, int down_slot, int64_t cols,
-                               int64_t ff) const;
+                               int64_t ff, int64_t used) const;
   /// Steps 3-4 of MoeFfn for decode: X and H to Q8_1, moe_dec gate_up, down.
   void MoeDecode(const InputBinding& in, int64_t n,
                  const backend::Weight& gate_up,
