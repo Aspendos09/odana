@@ -34,6 +34,10 @@ constexpr std::string_view kToolCall = "<tool_call>";
 // End-of-turn specials of the supported chat formats (stop when generated).
 constexpr std::string_view kEndTokens[] = {"<|im_end|>", "<|endoftext|>"};
 
+// Replies are UTF-8; without the charset some clients (PowerShell, older
+// HTTP libraries) read them as Latin-1.
+constexpr std::string_view kJson = "application/json; charset=utf-8";
+
 Value Str(std::string s) {
   Value v;
   v.kind = Kind::kString;
@@ -233,7 +237,7 @@ ChatApi::ChatApi(engine::Engine& engine, std::string model_id,
 
 void ChatApi::Handle(const http::Request& request, http::Responder& out) {
   if (request.path == "/health") {
-    out.Send(200, "application/json", R"({"status": "ok"})");
+    out.Send(200, kJson, R"({"status": "ok"})");
   } else if (request.path == "/v1/models" || request.path == "/models") {
     const Value models = Obj(
         {{"object", Str("list")},
@@ -241,16 +245,16 @@ void ChatApi::Handle(const http::Request& request, http::Responder& out) {
                             {"object", Str("model")},
                             {"created", Int(UnixTime())},
                             {"owned_by", Str("odana")}})})}});
-    out.Send(200, "application/json", json::Dump(models));
+    out.Send(200, kJson, json::Dump(models));
   } else if (request.path == "/v1/chat/completions" ||
              request.path == "/chat/completions") {
     if (request.method != "POST") {
-      out.Send(405, "application/json", ErrorBody("use POST", "invalid_request_error"));
+      out.Send(405, kJson, ErrorBody("use POST", "invalid_request_error"));
       return;
     }
     Chat(request.body, out);
   } else {
-    out.Send(404, "application/json",
+    out.Send(404, kJson,
              ErrorBody("no route " + request.path, "invalid_request_error"));
   }
 }
@@ -276,7 +280,7 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt) {
 
 void ChatApi::Chat(const std::string& body, http::Responder& out) {
   const auto bad = [&](const std::string& why) {
-    out.Send(400, "application/json", ErrorBody(why, "invalid_request_error"));
+    out.Send(400, kJson, ErrorBody(why, "invalid_request_error"));
   };
   std::string error;
   std::optional<Value> req = json::Parse(body, &error);
@@ -317,7 +321,7 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   };
 
   if (!Prefill(prompt)) {
-    out.Send(500, "application/json", ErrorBody("forward failed", "server_error"));
+    out.Send(500, kJson, ErrorBody("forward failed", "server_error"));
     return;
   }
   if (opt.stream) {
@@ -401,7 +405,7 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
                                    {"message", std::move(message)},
                                    {"finish_reason", Str(finish)}})})},
              {"usage", usage}});
-    out.Send(200, "application/json", json::Dump(reply));
+    out.Send(200, kJson, json::Dump(reply));
     return;
   }
 

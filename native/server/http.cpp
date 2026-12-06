@@ -117,7 +117,9 @@ void Responder::Send(int status, std::string_view content_type,
 void Responder::BeginStream() {
   std::string head = "HTTP/1.1 200 OK\r\n";
   head += kCommonHeaders;
-  head += "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n";
+  head +=
+      "Content-Type: text/event-stream; charset=utf-8\r\n"
+      "Cache-Control: no-cache\r\n\r\n";
   Write(head);
 }
 
