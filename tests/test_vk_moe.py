@@ -15,6 +15,10 @@ Token counts: TOKENS (3, the per-token matvec path) and PROMPT_TOKENS (200:
 the prompt path, tokens grouped by expert into 64-entry tiles, ~100 entries
 per expert so experts span several tiles).
 
+decode-loop: the profiling harness mode (`--decode-loop R`, ARCHITECTURE
+5.3.9) runs each token as its own one-token MoeFfn, R times; its output must
+equal the same reference and the tool must report the calls it made.
+
 Extending: a new path threshold gets a token count on each side of it.
 """
 
@@ -65,6 +69,7 @@ FAST_DECODE_TOLERANCE = 1e-5
 FAST_DECODE_OFFSET_TOLERANCE = 2e-3
 Q8_BLOCK = 32
 SEED = 11
+LOOP_REPEATS = 2  # --decode-loop repetitions in the harness case
 F32 = 0
 
 # (gate_up type, down type, with scales and selection bias)
@@ -140,16 +145,24 @@ def selection_margin(x, router, bias) -> float:
 
 
 @pytest.mark.parametrize(
-    "tokens,fast",
-    [(TOKENS, False), (TOKENS, True), (PROMPT_TOKENS, False), (PROMPT_TOKENS, True)],
-    ids=["decode", "decode-fast", "prompt", "prompt-fast"],
+    "tokens,fast,loop",
+    [
+        (TOKENS, False, 0),
+        (TOKENS, True, 0),
+        (TOKENS, True, LOOP_REPEATS),
+        (PROMPT_TOKENS, False, 0),
+        (PROMPT_TOKENS, True, 0),
+    ],
+    ids=["decode", "decode-fast", "decode-loop", "prompt", "prompt-fast"],
 )
 @pytest.mark.parametrize(
     "gate_type,down_type,extras",
     CASES,
     ids=[f"{g}-{d}-{'scaled' if e else 'plain'}" for g, d, e in CASES],
 )
-def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, extras, tokens, fast):
+def test_vulkan_moe_matches_reference(
+    checker, tmp_path, gate_type, down_type, extras, tokens, fast, loop
+):
     rng = np.random.default_rng(SEED + gate_type * 64 + down_type)
     router = (rng.standard_normal((EXPERTS, DIM)) * 0.05).astype(np.float32)
     bias = (rng.standard_normal(EXPERTS) * 0.1).astype(np.float32)
@@ -200,6 +213,8 @@ def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, e
     import subprocess
 
     flags = ["--vulkan", "--moe"] + (["--fast"] if fast else [])
+    if loop:
+        flags += ["--decode-loop", str(LOOP_REPEATS)]
     run_env = {**os.environ, **env}
     if fast and _device() != "gpu":
         run_env["ODANA_VK_FORCE_FP16"] = "1"
@@ -209,6 +224,8 @@ def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, e
     )
     log = result.stdout + result.stderr
     assert result.returncode == 0, log
+    if loop:
+        assert f"decode-loop: {LOOP_REPEATS * tokens} calls" in log, log
     if _device() == "gpu":
         assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
     y = np.fromfile(y_path, dtype="<f4").reshape(tokens, DIM)

@@ -1195,3 +1195,40 @@ L2 miss, Infinity Cache (96 MB) isabetlerini de içerir; bu yüzden DRAM trafiğ
   - Minidump: `C:\Windows\Minidump\120626-24390-01.dmp`. Sürücü doğrulanmadı; dump'ı okumak yönetici yetkisi istiyor.
   - Önlem: `rgp_capture.ps1` artık hedef çıkınca 5 s içinde "Dumping" görmezse paneli hemen durduruyor.
   - Yakalama yalnızca hedefin yaşam süresi içinde tetiklenmeli.
+
+## 20. MoE decode profili: yalıtılmış düzenek ve gerçek decode (RGP, 2026-12-06) [D]
+
+**Düzenek:**
+- `odana_kernel_check --moe --decode-loop R [--profile]`: her satır kendi tek-token `MoeFfn` çağrısı, R tekrar.
+  Her çağrıdan sonra satır geri okunur (decode gibi bir submit + bekleme). Komutların hepsi tek bir dev tamponda
+  kalınca RGP yakalaması süreci kilitledi.
+- `scratch/moe_harness_gguf.py`: Inkling boyutlarında katman (128 uzman, top 8, 2304/1152, rastgele geçerli bloklar).
+  Toplam 0,27–0,41 GB; 96 MB Infinity Cache'i aşar.
+- `rgp_capture.ps1` artık `-Process`, `-InstrTrace` ve bekçi (`-TimeoutS`: önce panel, sonra hedef durdurulur) içeriyor.
+
+**Ölçümler (RX 6700 XT, `--fast`, `moe_dec` LDS sürümü `785e50d`):**
+
+| Ölçüm | Değer |
+|---|---|
+| `--profile` (zaman damgalı), çağrı başına | IQ2_XXS gate_up 58 µs, Q2_0 down 40 µs, IQ1_S gate_up 68 µs, NVFP4 down 65 µs; tüm çağrı ~116 µs |
+| RGP, IQ2_XXS + Q2_0 düzeneği, damgasız | çağrı başına GPU meşgul ~81 µs; meşgulken L2 miss ≈ 279 GB/s (tavanın %76'sı) |
+| Çağrı başına L2 miss | 22,6 MB; beklenen ağırlık + router baytı 18,1 MB → ~%25 fazla okuma |
+| Gerçek Inkling decode (2000 token, d≈7,4K, `--kv-q8`) | 47,6 tok/s; L2 miss 141 GB/s; token başına ~3,2 GB; GPU %86 meşgul; token başına bir ~2 ms boşluk |
+
+**Sonuçlar:**
+- **`--profile` MoE sürelerini ~%40 şişiriyor.** Çağrı başına ~116 µs gösteriyor, RGP'de damgasız gerçek meşgul
+  süre ~81 µs. Dispatch başına damga ve bariyer, küçük ve çok dispatch'li decode'da baskın. Çekirdek verimi bu
+  yüzden RGP'deki meşgul zaman ve bayt sayısıyla okunmalı, `--profile`'ın GB/s sütunuyla değil.
+- **`moe_dec` meşgulken bant genişliğinin ~%76'sında.** Kalan pay iki yerde:
+  - %25 fazla okuma (kaynağı henüz ayrılmadı: satır sınırlarındaki 128 B çizgiler, router F32, iş grubu başına
+    aktivasyon kopyaları);
+  - dispatch arası rampa ve kuyruk.
+- **Inkling decode'un taban baytı ~2,8 GB/token** (hesap ve ölçüm uyumlu). Dağılımı:
+  - uzmanlar ~0,92 GB;
+  - yoğun Q8_0/Q6_K ~1,06 GB;
+  - lm_head 0,25 GB;
+  - F32 döngü kontrolcüleri ~0,28 GB;
+  - KV ~0,22 GB.
+
+  366 GB/s'de tavan ≈ 131 tok/s; şu an 47,6 (%36). Uzmanlar baytın yalnız ~%33'ü; tavana yaklaşmak için MoE dışı
+  çekirdekler (`linear_q8_0`, `depth_mix`, `linear_f32`) ve token arası boşluk da ele alınmalı.

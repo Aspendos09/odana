@@ -3,7 +3,8 @@
 // 5.3.8).
 //
 // Usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast]
-//                           [--embed | --moe | --rel-attention]
+//                           [--embed | --moe [--decode-loop R] [--profile]
+//                            | --rel-attention]
 //   W.gguf  weights by name (cols = ne[0], rows = the other dims multiplied)
 //   X.bin   N x cols float32 input rows, row-major (little-endian)
 //   Y.bin   written, float32:
@@ -15,6 +16,12 @@
 //              dim rows, ff cols), optional "down_s"; N x dim. Fixed shape
 //              constants: kMoeUsed experts per token, kMoeWeightsScale,
 //              kSituBeta, kSituLinearBeta (Inkling 2 Mini's values).
+//              With --decode-loop R (profiling harness, ARCHITECTURE 5.3.9)
+//              each row is its own one-token MoeFfn, as decode runs it, and
+//              the N calls repeat R times, each followed by a row read
+//              (a submit and wait, as decode); Y holds the last repetition and
+//              "decode-loop: R*N calls" is printed. --profile (Vulkan) then
+//              prints the per-kernel GPU times per call.
 //     --rel-attention  ClipQKV then RelAttention for one token at each
 //              position 0 .. N - 1 (the decode path), on caches of
 //              "rel.ring" rows (u32 key; sliding window "rel.window", 0 =
@@ -156,6 +163,41 @@ std::vector<float> RunMoe(backend::Backend& be, const gguf::File& file,
   return ReadRows(be, yt, n);
 }
 
+/// MoeFfn of each row on its own (the decode path), the n calls repeated
+/// `repeats` times; the rows of the last repetition. Inputs are uploaded
+/// once, so the loop holds only MoE dispatches (for timers and RGP).
+std::vector<float> RunMoeDecodeLoop(backend::Backend& be,
+                                    const gguf::File& file,
+                                    const std::vector<float>& x, int64_t n,
+                                    int64_t repeats) {
+  const backend::Weight router = Optional(file, "router"_str);
+  const backend::Weight down = Optional(file, "down"_str);
+  const backend::MoeShape shape{router.rows, kMoeUsed,         down.cols,
+                                kMoeWeightsScale, kSituBeta, kSituLinearBeta};
+  const int64_t dim = router.cols;
+  std::vector<backend::Tensor> rows;
+  for (int64_t r = 0; r < n; ++r) {
+    const std::vector<float> row(x.begin() + r * dim, x.begin() + (r + 1) * dim);
+    rows.push_back(UploadRows(be, row, 1, dim));
+  }
+  const backend::Tensor yt = be.Allocate(n, dim);
+  std::vector<float> readback(static_cast<size_t>(dim));
+  for (int64_t rep = 0; rep < repeats; ++rep) {
+    for (int64_t r = 0; r < n; ++r) {
+      be.MoeFfn(rows[size_t(r)], 1, backend::Norm::None(), router,
+                Optional(file, "probs_b"_str), Optional(file, "gate_up"_str),
+                Optional(file, "gate_up_s"_str), down,
+                Optional(file, "down_s"_str), shape,
+                backend::Output::kOverwrite, {yt, r});
+      // One submit and wait per call, as decode reads its logits back: keeps
+      // command buffers small (an RGP capture of one huge buffer hung).
+      be.Read(yt, r, {readback.data(), uint64_t(dim)});
+    }
+  }
+  std::printf("decode-loop: %lld calls\n", static_cast<long long>(repeats * n));
+  return ReadRows(be, yt, n);
+}
+
 /// u32 metadata value of key, or 0 when absent.
 int64_t KeyInt(const gguf::File& file, Str key) {
   double value = 0;
@@ -223,14 +265,16 @@ std::vector<float> RunRelAttention(backend::Backend& be, const gguf::File& file,
 
 /// Runs the chosen operation on a backend.
 std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
-                       const std::vector<float>& x, int64_t n, int64_t batch) {
+                       const std::vector<float>& x, int64_t n, int64_t batch,
+                       int64_t loop) {
   bool found = true;
   const backend::Weight w = odana::models::FindWeight(file, "w"_str, found);
   switch (op) {
     case Op::kEmbed:
       return RunEmbed(be, w, n);
     case Op::kMoe:
-      return RunMoe(be, file, x, n);
+      return loop > 0 ? RunMoeDecodeLoop(be, file, x, n, loop)
+                      : RunMoe(be, file, x, n);
     case Op::kRelAttention:
       return RunRelAttention(be, file, x, n, batch);
     case Op::kLinear:
@@ -255,15 +299,19 @@ int main(int argc, char** argv) {
   if (argc < 5) {
     return Fail(
         "usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast] "
-        "[--embed | --moe | --rel-attention]");
+        "[--embed | --moe [--decode-loop R] [--profile] | --rel-attention]");
   }
-  bool use_vulkan = false, fast = false;
-  int64_t batch = 1;
+  bool use_vulkan = false, fast = false, profile = false;
+  int64_t batch = 1, loop = 0;
   Op op = Op::kLinear;
   for (int i = 5; i < argc; ++i) {
     if (std::strcmp(argv[i], "--embed") == 0) op = Op::kEmbed;
     if (std::strcmp(argv[i], "--moe") == 0) op = Op::kMoe;
     if (std::strcmp(argv[i], "--rel-attention") == 0) op = Op::kRelAttention;
+    if (std::strcmp(argv[i], "--decode-loop") == 0 && i + 1 < argc) {
+      loop = std::max<int64_t>(1, std::atoll(argv[++i]));
+    }
+    profile = profile || std::strcmp(argv[i], "--profile") == 0;
     if (std::strcmp(argv[i], "--batch") == 0 && i + 1 < argc) {
       batch = std::max<int64_t>(1, std::atoll(argv[++i]));
     }
@@ -306,7 +354,9 @@ int main(int argc, char** argv) {
     if (std::string err = vk.Init(file, tensor_data, fast); !err.empty()) {
       return Fail("Vulkan: " + err);
     }
-    y = Run(vk, op, file, x, n, batch);
+    if (profile) vk.EnableProfiling(true);
+    y = Run(vk, op, file, x, n, batch, loop);
+    if (profile) vk.PrintProfile(int(loop > 0 ? loop * n : 1));
     device = vk.device_name();
 #else
     return Fail("built without Vulkan");
@@ -314,7 +364,7 @@ int main(int argc, char** argv) {
   } else {
     static backend::CpuBackend cpu;
     cpu.Attach(file, tensor_data, odana::Heap());
-    y = Run(cpu, op, file, x, n, batch);
+    y = Run(cpu, op, file, x, n, batch, loop);
   }
   FILE* out = std::fopen(argv[4], "wb");
   if (out == nullptr) return Fail("cannot write Y.bin");
