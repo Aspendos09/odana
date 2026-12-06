@@ -124,7 +124,56 @@ void LoadQ(uint kvh, uint t0) {
 // Loads dims chunk * 128 .. + 127 of keys k0..k0+31 of KV head kvh into
 // SH_K. Positions past `last` read row `last` instead (no branch, never
 // uninitialized cache memory): those keys are masked in the softmax, so their
-// p is 0. All global reads are uvec4 (4 dim pairs).
+// p is 0. All global reads are uvec4.
+#ifdef KV8
+void LoadK(uint kvh, uint k0, uint last, uint chunk) {
+  uint tid = gl_LocalInvocationID.x;
+  uint kv_blocks = pc.kv_cols / 128u;
+  uint blk_head = kvh * kChunks + chunk;
+  uint g_slot = tid & 7u;      // 8 threads per key (16 dims = 1 uvec4 each)
+  uint sb = g_slot >> 1u;      // sub-block 0..3 (32 dims each)
+  uint j_base = tid >> 3u;     // 16 keys per iteration
+  [[unroll]] for (uint it = 0u; it < 2u; ++it) {
+    uint j = it * 16u + j_base;
+    uint pos = min(k0 + j, last);
+    uint b_base = (pos * kv_blocks + blk_head) * 9u;
+    float sc = uintBitsToFloat(K128[b_base][sb]);
+    uvec4 w = K128[b_base + 1u + g_slot];
+    uint dst = j * kKStride + g_slot * 8u;
+    [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+      vec4 f = unpackSnorm4x8(w[e]) * sc;
+      SH_K[dst + 2u * e] = packHalf2x16(f.xy);
+      SH_K[dst + 2u * e + 1u] = packHalf2x16(f.zw);
+    }
+  }
+}
+
+void LoadV(uint kvh, uint k0, uint last, uint chunk) {
+  uint tid = gl_LocalInvocationID.x;
+  uint kv_blocks = pc.kv_cols / 128u;
+  uint blk_head = kvh * kChunks + chunk;
+  uint jp = tid >> 3u;         // 0..15 key pairs
+  uint g_slot = tid & 7u;      // 0..7 (16 dims each)
+  uint sb = g_slot >> 1u;
+  uint pos_a = min(k0 + PairFirst(jp), last);
+  uint pos_b = min(k0 + PairSecond(jp), last);
+  uint ba = (pos_a * kv_blocks + blk_head) * 9u;
+  uint bb = (pos_b * kv_blocks + blk_head) * 9u;
+  float sca = uintBitsToFloat(V128[ba][sb]);
+  float scb = uintBitsToFloat(V128[bb][sb]);
+  uvec4 wa = V128[ba + 1u + g_slot];
+  uvec4 wb = V128[bb + 1u + g_slot];
+  uint d0 = 16u * g_slot;
+  [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+    vec4 fa = unpackSnorm4x8(wa[e]) * sca;
+    vec4 fb = unpackSnorm4x8(wb[e]) * scb;
+    SH_VT[(d0 + 4u * e + 0u) * kVtStride + jp] = packHalf2x16(vec2(fa.x, fb.x));
+    SH_VT[(d0 + 4u * e + 1u) * kVtStride + jp] = packHalf2x16(vec2(fa.y, fb.y));
+    SH_VT[(d0 + 4u * e + 2u) * kVtStride + jp] = packHalf2x16(vec2(fa.z, fb.z));
+    SH_VT[(d0 + 4u * e + 3u) * kVtStride + jp] = packHalf2x16(vec2(fa.w, fb.w));
+  }
+}
+#else
 void LoadK(uint kvh, uint k0, uint last, uint chunk) {
   uint tid = gl_LocalInvocationID.x;
   uint row4 = pc.kv_cols / 8u;      // uvec4s per KV row
@@ -167,6 +216,7 @@ void LoadV(uint kvh, uint k0, uint last, uint chunk) {
     }
   }
 }
+#endif
 
 void main() {
   uint tid = gl_LocalInvocationID.x;

@@ -1,5 +1,8 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef KV8
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
 // Inkling 2 Mini attention inputs (ARCHITECTURE 5.3.8 step 3; RESEARCH 13.1),
 // for token t at position p = first_pos + t:
 //   Q head (128 dims): x = q * q_clip[h]; x = qk_clip * x / max(|x|, qk_clip);
@@ -27,6 +30,9 @@ layout(set = 0, binding = 5) readonly buffer BufRClip { float RClip[]; };
 #ifdef KV16
 layout(set = 0, binding = 6) writeonly buffer BufKeys { uvec2 Keys16[]; };
 layout(set = 0, binding = 7) writeonly buffer BufVals { uvec2 Vals16[]; };
+#elif defined(KV8)
+layout(set = 0, binding = 6) writeonly buffer BufKeys { uint Keys32[]; };
+layout(set = 0, binding = 7) writeonly buffer BufVals { uint Vals32[]; };
 #else
 layout(set = 0, binding = 6) writeonly buffer BufKeys { vec4 Keys4[]; };
 layout(set = 0, binding = 7) writeonly buffer BufVals { vec4 Vals4[]; };
@@ -52,6 +58,21 @@ void StoreCache(bool keys, uint at, vec4 v) {
 #ifdef KV16
   uvec2 packed = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
   if (keys) Keys16[at] = packed; else Vals16[at] = packed;
+#elif defined(KV8)
+  uint blk = at >> 5u;
+  uint in_blk = at & 31u;
+  uint u_base = blk * 36u;
+  float lmax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+  float amax = subgroupClusteredMax(lmax, 8u);
+  if ((in_blk & 7u) == 0u) {
+    uint sb = in_blk >> 3u;
+    if (keys) Keys32[u_base + sb] = floatBitsToUint(amax);
+    else Vals32[u_base + sb] = floatBitsToUint(amax);
+  }
+  float inv = amax > 0.0 ? (1.0 / amax) : 0.0;
+  uint packed = packSnorm4x8(v * inv);
+  if (keys) Keys32[u_base + 4u + in_blk] = packed;
+  else Vals32[u_base + 4u + in_blk] = packed;
 #else
   if (keys) Keys4[at] = v; else Vals4[at] = v;
 #endif

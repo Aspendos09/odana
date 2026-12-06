@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
   if (argc < 2 || argv[1][0] == '-') {
     std::fprintf(stderr,
                  "usage: %s MODEL.gguf [--host H] [--port P] [--vulkan] "
-                 "[--fast] [--ctx N] [--alias NAME]\n",
+                 "[--fast] [--kv-q8] [--ctx N] [--alias NAME]\n",
                  argv[0]);
     return 2;
   }
@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--port") == 0) port = uint16_t(std::atoi(value().c_str()));
     else if (std::strcmp(argv[i], "--vulkan") == 0) use_vulkan = true;
     else if (std::strcmp(argv[i], "--fast") == 0) fast = true;
+    else if (std::strcmp(argv[i], "--kv-q8") == 0) SetEnv("ODANA_KV_Q8", "1");
     else if (std::strcmp(argv[i], "--ctx") == 0) SetEnv("ODANA_MAX_CONTEXT", value());
     else if (std::strcmp(argv[i], "--alias") == 0) alias = value();
     else {

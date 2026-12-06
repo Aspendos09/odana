@@ -118,6 +118,44 @@ void main() {
     r[g] = R4[h * (kNRel / 4u) + lane] * kLog2E;
     sink[g] = Sinks[h] * kLog2E;
   }
+#ifdef KV8
+  uint kv_blocks = pc.kv_cols / 128u;
+  uint blk_head = kvh;
+  // Two rounds per iteration: each lane handles one 32-dim sub-block (lane).
+  for (uint j0 = 0u; j0 < count; j0 += 2u * kKeysPerRound) {
+    uvec4 k0[2], k1[2];
+    float sc[2];
+    vec4 bias[2];
+    [[unroll]] for (uint rr = 0u; rr < 2u; ++rr) {
+      uint pos = first + j_start + min(j0 + rr * kKeysPerRound + key_in_round, count - 1u);
+      uint row = pos % pc.ring_rows;
+      uint b_base = (row * kv_blocks + blk_head) * 9u;
+      sc[rr] = uintBitsToFloat(K128[b_base][lane]);
+      k0[rr] = K128[b_base + 1u + 2u * lane];
+      k1[rr] = K128[b_base + 2u + 2u * lane];
+      uint d = last - pos;
+      bias[rr] = d < pc.extent ? RelBias4[d * (kNRel / 4u) + lane] : vec4(0.0);
+    }
+    [[unroll]] for (uint rr = 0u; rr < 2u; ++rr) {
+      uint j = j0 + rr * kKeysPerRound + key_in_round;
+      [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+        if (g >= group) break;
+        float acc = 0.0;
+        [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+          vec4 qv0 = vec4(unpackHalf2x16(q[g][2u * e]),
+                          unpackHalf2x16(q[g][2u * e + 1u]));
+          vec4 qv1 = vec4(unpackHalf2x16(q[g][8u + 2u * e]),
+                          unpackHalf2x16(q[g][8u + 2u * e + 1u]));
+          acc += dot(qv0, unpackSnorm4x8(k0[rr][e])) +
+                 dot(qv1, unpackSnorm4x8(k1[rr][e]));
+        }
+        acc = acc * sc[rr] + dot(bias[rr], r[g]);
+        acc = subgroupClusteredAdd(acc, kLanesPerKey);
+        if (lane == 0u && j < count) shS[g * kMaxSlice + j] = acc - sink[g];
+      }
+    }
+  }
+#else
   uint row4 = pc.kv_cols / 8u;
   uint head4 = kvh * (kDP / 4u) + lane * (kWordsPerLane / 4u);
   // Two rounds per iteration: 8 uvec4 loads in flight per lane.
@@ -149,6 +187,7 @@ void main() {
       }
     }
   }
+#endif
   barrier();
 
   // Softmax over the slice, per query head.
@@ -182,6 +221,34 @@ void main() {
     acc_lo[g] = vec4(0.0);
     acc_hi[g] = vec4(0.0);
   }
+#ifdef KV8
+  uint g_slot = chunk_id >> 1u;
+  uint half_u = chunk_id & 1u;
+  uint sb_v = g_slot >> 1u;
+  for (uint j0 = slot; j0 < count; j0 += 2u * kRowSlots) {
+    uint ja = j0;
+    uint jb = j0 + kRowSlots;
+    uint row_a = (first + j_start + ja) % pc.ring_rows;
+    uint row_b = (first + j_start + min(jb, count - 1u)) % pc.ring_rows;
+    uint ba = (row_a * kv_blocks + kvh) * 9u;
+    uint bb = (row_b * kv_blocks + kvh) * 9u;
+    float sca = uintBitsToFloat(V128[ba][sb_v]);
+    float scb = uintBitsToFloat(V128[bb][sb_v]);
+    uvec4 va = V128[ba + 1u + g_slot];
+    uvec4 vb = V128[bb + 1u + g_slot];
+    vec4 a_lo = unpackSnorm4x8(half_u == 0u ? va.x : va.z) * sca;
+    vec4 a_hi = unpackSnorm4x8(half_u == 0u ? va.y : va.w) * sca;
+    vec4 b_lo = unpackSnorm4x8(half_u == 0u ? vb.x : vb.z) * scb;
+    vec4 b_hi = unpackSnorm4x8(half_u == 0u ? vb.y : vb.w) * scb;
+    [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+      if (g >= group) break;
+      float pa = shS[g * kMaxSlice + ja];
+      float pb = jb < count ? shS[g * kMaxSlice + jb] : 0.0;
+      acc_lo[g] += pa * a_lo + pb * b_lo;
+      acc_hi[g] += pa * a_hi + pb * b_hi;
+    }
+  }
+#else
   for (uint j0 = slot; j0 < count; j0 += 2u * kRowSlots) {
     uint ja = j0;
     uint jb = j0 + kRowSlots;
@@ -201,6 +268,7 @@ void main() {
       acc_hi[g] += pa * a_hi + pb * b_hi;
     }
   }
+#endif
   barrier();  // all p reads done: shS becomes the slot-sum buffer
   [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
     if (g >= group) break;

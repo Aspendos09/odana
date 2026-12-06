@@ -45,11 +45,11 @@ F32 = 0
 # keys; fast: FP16 K, V and Q (11-bit mantissa, ~5e-4 relative each).
 # Measured on the RX 6700 XT (2026-12-06): exact 8.2e-7 (sliding), 1.1e-6
 # (full); fast 2.2e-3, 2.5e-3. A flipped bias sign fails both fast cases.
-TOLERANCE = {"exact": 1e-5, "fast": 4e-3}
+TOLERANCE = {"exact": 1e-5, "fast": 4e-3, "kv_q8": 2.5e-2}
 SEED = 3
 
 CASES = {
-    "sliding": dict(window=100, ring=104, extent=100),
+    "sliding": dict(window=100, ring=164, extent=100),
     "full": dict(window=0, ring=POSITIONS, extent=128),
 }
 
@@ -85,10 +85,13 @@ def reference(q, r, k, v, sinks, q_clip, r_clip, rel_bias, window) -> np.ndarray
     return out
 
 
-@pytest.mark.parametrize("mode", ["exact", "fast"])
+@pytest.mark.parametrize("batch", [1, 64], ids=["decode", "prefill"])
+@pytest.mark.parametrize("mode", ["exact", "fast", "kv_q8"])
 @pytest.mark.parametrize("case", list(CASES))
-def test_vulkan_rel_attention_decode_matches_reference(checker, tmp_path, case, mode):
+def test_vulkan_rel_attention_decode_matches_reference(checker, tmp_path, case, mode, batch):
     window, ring, extent = CASES[case]["window"], CASES[case]["ring"], CASES[case]["extent"]
+    if batch == 1 and case == "sliding":
+        ring = 104  # preserve wrap testing with tight sliding ring on decode
     rng = np.random.default_rng(SEED)
     # Norms around the clip thresholds, so some rows are clipped and some not.
     q = rng.standard_normal((POSITIONS, HEADS, HEAD_DIM)) * 2.0
@@ -120,7 +123,11 @@ def test_vulkan_rel_attention_decode_matches_reference(checker, tmp_path, case, 
     x_path.write_bytes(x.tobytes())
 
     command, convert, env = checker
-    flags = ["--vulkan", "--rel-attention"] + (["--fast"] if mode == "fast" else [])
+    flags = ["--vulkan", "--rel-attention", "--batch", str(batch)]
+    if mode in ("fast", "kv_q8"):
+        flags.append("--fast")
+    if mode == "kv_q8":
+        flags.append("--kv-q8")
     result = subprocess.run(
         [*command, convert(w_path), convert(x_path), str(POSITIONS), convert(y_path), *flags],
         capture_output=True, text=True, timeout=300, env={**os.environ, **env},

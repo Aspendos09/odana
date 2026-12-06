@@ -1,5 +1,8 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef KV8
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
 // Backend::HeadNormRopeQKV (ARCHITECTURE 5.3.6) in one dispatch: per token t,
 //   - workgroups [0, q_heads): head h of Q (row t, column q_offset + h *
 //     q_stride) -> RMSNorm with Gq -> NEOX RoPE on the first rope_dims dims
@@ -25,6 +28,9 @@ layout(set = 0, binding = 6) writeonly buffer BufQOut { float QOut[]; };
 #ifdef KV16
 layout(set = 0, binding = 7) writeonly buffer BufKeys { uint Keys16[]; };
 layout(set = 0, binding = 8) writeonly buffer BufVals { uvec2 Vals16[]; };
+#elif defined(KV8)
+layout(set = 0, binding = 7) writeonly buffer BufKeys { uint Keys32[]; };
+layout(set = 0, binding = 8) writeonly buffer BufVals { uint Vals32[]; };
 #else
 layout(set = 0, binding = 7) writeonly buffer BufKeys { float Keys[]; };
 layout(set = 0, binding = 8) writeonly buffer BufVals { vec4 Vals4[]; };
@@ -143,6 +149,22 @@ void main() {
       float b = KValue(base, inv, 2u * p + 1u, angle_base);
       Keys16[obase / 2u + p] = packHalf2x16(vec2(a, b));
     }
+#elif defined(KV8)
+    uint kv_blocks = kv_cols / 128u;
+    uint chunks = pc.head_dim / 128u;
+    for (uint c = 0u; c < chunks; ++c) {
+      uint d0 = c * 128u + tid * 4u;
+      vec4 v = vec4(KValue(base, inv, d0 + 0u, angle_base),
+                    KValue(base, inv, d0 + 1u, angle_base),
+                    KValue(base, inv, d0 + 2u, angle_base),
+                    KValue(base, inv, d0 + 3u, angle_base));
+      float lmax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+      float amax = subgroupClusteredMax(lmax, 8u);
+      uint u_base = (cache_row * kv_blocks + head * chunks + c) * 36u;
+      if ((tid & 7u) == 0u) Keys32[u_base + (tid >> 3u)] = floatBitsToUint(amax);
+      float kinv = amax > 0.0 ? (1.0 / amax) : 0.0;
+      Keys32[u_base + 4u + tid] = packSnorm4x8(v * kinv);
+    }
 #else
     for (uint d = tid; d < pc.head_dim; d += kWave) {
       Keys[obase + d] = KValue(base, inv, d, angle_base);
@@ -152,6 +174,19 @@ void main() {
     uint head = wg - pc.q_heads - pc.kv_heads;
     uint head4 = pc.head_dim / 4u;
     uint kv_cols4 = kv_cols / 4u;
+#ifdef KV8
+    uint kv_blocks = kv_cols / 128u;
+    uint chunks = pc.head_dim / 128u;
+    for (uint c = 0u; c < chunks; ++c) {
+      vec4 v = Vin4[t * kv_cols4 + head * head4 + c * 32u + tid];
+      float lmax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+      float amax = subgroupClusteredMax(lmax, 8u);
+      uint u_base = (cache_row * kv_blocks + head * chunks + c) * 36u;
+      if ((tid & 7u) == 0u) Vals32[u_base + (tid >> 3u)] = floatBitsToUint(amax);
+      float vinv = amax > 0.0 ? (1.0 / amax) : 0.0;
+      Vals32[u_base + 4u + tid] = packSnorm4x8(v * vinv);
+    }
+#else
     for (uint d4 = tid; d4 < head4; d4 += kWave) {
       vec4 v = Vin4[t * kv_cols4 + head * head4 + d4];
       uint dst = cache_row * kv_cols4 + head * head4 + d4;
@@ -161,5 +196,6 @@ void main() {
       Vals4[dst] = v;
 #endif
     }
+#endif
   }
 }

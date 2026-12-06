@@ -162,17 +162,22 @@ int64_t KeyInt(const gguf::File& file, Str key) {
   return odana::models::Number(file, key, &value) ? int64_t(value) : 0;
 }
 
-/// Floats [first, first + count) of row t of x (row width cols) uploaded
-/// into t_out (1 row).
-void UploadPart(backend::Backend& be, const std::vector<float>& x, int64_t cols,
-                int64_t t, int64_t first, int64_t count, backend::Tensor out) {
-  be.Upload(out, {const_cast<float*>(x.data() + t * cols + first),
-                  uint64_t(count)});
+/// Upload slice [first, first + count) across rows [pos, pos + m) of x.
+void UploadBatchPart(backend::Backend& be, const std::vector<float>& x,
+                     int64_t cols, int64_t pos, int64_t m, int64_t first,
+                     int64_t count, backend::Tensor out) {
+  std::vector<float> buf(size_t(m * count));
+  for (int64_t r = 0; r < m; ++r) {
+    std::memcpy(buf.data() + r * count, x.data() + (pos + r) * cols + first,
+                size_t(count) * sizeof(float));
+  }
+  be.Upload(out, {buf.data(), uint64_t(buf.size())});
 }
 
-/// ClipQKV + RelAttention per position (see the usage comment).
+/// ClipQKV + RelAttention in chunks of `batch` positions.
 std::vector<float> RunRelAttention(backend::Backend& be, const gguf::File& file,
-                                   const std::vector<float>& x, int64_t n) {
+                                   const std::vector<float>& x, int64_t n,
+                                   int64_t batch) {
   const backend::Weight q_clip = Optional(file, "q_clip"_str);
   const backend::Weight r_clip = Optional(file, "r_clip"_str);
   const backend::Weight rel_bias = Optional(file, "rel_bias"_str);
@@ -182,14 +187,14 @@ std::vector<float> RunRelAttention(backend::Backend& be, const gguf::File& file,
   const int64_t ring = KeyInt(file, "rel.ring"_str);
   const int64_t q_cols = heads * kRelHeadDim, kv_cols = kv_heads * kRelHeadDim;
   const int64_t cols = q_cols + heads * kRelDims + 2 * kv_cols + heads;
-  const backend::Tensor q = be.Allocate(1, q_cols);
-  const backend::Tensor r = be.Allocate(1, heads * kRelDims);
-  const backend::Tensor k = be.Allocate(1, kv_cols);
-  const backend::Tensor v = be.Allocate(1, kv_cols);
-  const backend::Tensor sinks = be.Allocate(1, heads);
+  const backend::Tensor q = be.Allocate(batch, q_cols);
+  const backend::Tensor r = be.Allocate(batch, heads * kRelDims);
+  const backend::Tensor k = be.Allocate(batch, kv_cols);
+  const backend::Tensor v = be.Allocate(batch, kv_cols);
+  const backend::Tensor sinks = be.Allocate(batch, heads);
   const backend::Tensor keys = be.AllocateKv(ring, kv_cols);
   const backend::Tensor values = be.AllocateKv(ring, kv_cols);
-  const backend::Tensor out = be.Allocate(1, q_cols);
+  const backend::Tensor out = be.Allocate(batch, q_cols);
   const backend::ClipShape clip{heads,   kv_heads,     kRelDims,
                                 kRelQkClip, kRelRClip, kRelEps,
                                 window == 0, kRelLogAlpha, kRelLogFloor};
@@ -197,24 +202,28 @@ std::vector<float> RunRelAttention(backend::Backend& be, const gguf::File& file,
       heads,          kv_heads, kRelDims, rel_bias.rows, window,
       float(1.0 / 11.313708498984761)};  // 1 / sqrt(128)
   std::vector<float> y(size_t(n * q_cols));
-  for (int64_t t = 0; t < n; ++t) {
+  for (int64_t pos = 0; pos < n; pos += batch) {
+    const int64_t m = std::min(batch, n - pos);
     int64_t at = 0;
-    UploadPart(be, x, cols, t, at, q_cols, q);
-    UploadPart(be, x, cols, t, at += q_cols, heads * kRelDims, r);
-    UploadPart(be, x, cols, t, at += heads * kRelDims, kv_cols, k);
-    UploadPart(be, x, cols, t, at += kv_cols, kv_cols, v);
-    UploadPart(be, x, cols, t, at += kv_cols, heads, sinks);
-    be.ClipQKV(q, r, k, v, 1, q_clip, r_clip, clip, int32_t(t), keys, values);
-    be.RelAttention(q, r, sinks, 1, keys, values, rel_bias, shape, int32_t(t),
+    UploadBatchPart(be, x, cols, pos, m, at, q_cols, q);
+    UploadBatchPart(be, x, cols, pos, m, at += q_cols, heads * kRelDims, r);
+    UploadBatchPart(be, x, cols, pos, m, at += heads * kRelDims, kv_cols, k);
+    UploadBatchPart(be, x, cols, pos, m, at += kv_cols, kv_cols, v);
+    UploadBatchPart(be, x, cols, pos, m, at += kv_cols, heads, sinks);
+    be.ClipQKV(q, r, k, v, m, q_clip, r_clip, clip, int32_t(pos), keys,
+               values);
+    be.RelAttention(q, r, sinks, m, keys, values, rel_bias, shape, int32_t(pos),
                     out);
-    be.Read(out, 0, {y.data() + t * q_cols, uint64_t(q_cols)});
+    for (int64_t t = 0; t < m; ++t) {
+      be.Read(out, t, {y.data() + (pos + t) * q_cols, uint64_t(q_cols)});
+    }
   }
   return y;
 }
 
 /// Runs the chosen operation on a backend.
 std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
-                       const std::vector<float>& x, int64_t n) {
+                       const std::vector<float>& x, int64_t n, int64_t batch) {
   bool found = true;
   const backend::Weight w = odana::models::FindWeight(file, "w"_str, found);
   switch (op) {
@@ -223,7 +232,7 @@ std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
     case Op::kMoe:
       return RunMoe(be, file, x, n);
     case Op::kRelAttention:
-      return RunRelAttention(be, file, x, n);
+      return RunRelAttention(be, file, x, n, batch);
     case Op::kLinear:
       break;
   }
@@ -249,11 +258,22 @@ int main(int argc, char** argv) {
         "[--embed | --moe | --rel-attention]");
   }
   bool use_vulkan = false, fast = false;
+  int64_t batch = 1;
   Op op = Op::kLinear;
   for (int i = 5; i < argc; ++i) {
     if (std::strcmp(argv[i], "--embed") == 0) op = Op::kEmbed;
     if (std::strcmp(argv[i], "--moe") == 0) op = Op::kMoe;
     if (std::strcmp(argv[i], "--rel-attention") == 0) op = Op::kRelAttention;
+    if (std::strcmp(argv[i], "--batch") == 0 && i + 1 < argc) {
+      batch = std::max<int64_t>(1, std::atoll(argv[++i]));
+    }
+    if (std::strcmp(argv[i], "--kv-q8") == 0) {
+#ifdef _WIN32
+      _putenv_s("ODANA_KV_Q8", "1");
+#else
+      setenv("ODANA_KV_Q8", "1", 1);
+#endif
+    }
     use_vulkan = use_vulkan || std::strcmp(argv[i], "--vulkan") == 0;
     fast = fast || std::strcmp(argv[i], "--fast") == 0;
   }
@@ -286,7 +306,7 @@ int main(int argc, char** argv) {
     if (std::string err = vk.Init(file, tensor_data, fast); !err.empty()) {
       return Fail("Vulkan: " + err);
     }
-    y = Run(vk, op, file, x, n);
+    y = Run(vk, op, file, x, n, batch);
     device = vk.device_name();
 #else
     return Fail("built without Vulkan");
@@ -294,7 +314,7 @@ int main(int argc, char** argv) {
   } else {
     static backend::CpuBackend cpu;
     cpu.Attach(file, tensor_data, odana::Heap());
-    y = Run(cpu, op, file, x, n);
+    y = Run(cpu, op, file, x, n, batch);
   }
   FILE* out = std::fopen(argv[4], "wb");
   if (out == nullptr) return Fail("cannot write Y.bin");

@@ -297,13 +297,13 @@ class VkBackend final : public backend::Backend {
 
  private:
   struct TensorRecord {
+    enum class KvFormat : uint8_t { kF32, kF16, kQ8 };
     int64_t rows = 0;
     int64_t cols = 0;
     VkBufferAlloc buf{};
     uint64_t version = 0;
-    // Rows hold packed FP16 K or V (written by qk_norm_rope_kv16 in --fast);
-    // Attention picks its FP16 kernels only for such caches.
-    bool half_kv = false;
+    // Rows hold FP32, packed FP16, or Q8_0 blocks (144 B per 128 dims).
+    KvFormat kv_fmt = KvFormat::kF32;
   };
 
   struct WeightRecord {
@@ -415,7 +415,7 @@ class VkBackend final : public backend::Backend {
   /// Causal attention of n query rows starting at first_position.
   [[nodiscard]] static Stamp AttentionStamp(
       const char* kernel, const backend::AttentionShape& shape, int64_t n,
-      int32_t first_position, int64_t kv_cols, bool half_kv);
+      int32_t first_position, int64_t kv_cols, double kv_bytes_per_elem);
 
   void BeginCmd();
   void Barrier();
@@ -498,11 +498,19 @@ class VkBackend final : public backend::Backend {
   /// and ODANA_VK_ATTN is not "serial".
   bool UseDecodeAttention(const backend::AttentionShape& shape,
                           int64_t n) const;
-  /// Records attention_fa_f16 over bufs = {Q, K, V, out} (one workgroup per
-  /// KV head and 64 / group query tokens) and a barrier.
+  /// Records attention_fa_{f16,kv8} over bufs = {Q, K, V, out}.
   void DispatchFlashAttention(std::span<const VkBuffer> bufs,
                               const backend::AttentionShape& shape, int64_t n,
-                              int32_t first_position, int64_t kv_cols);
+                              int32_t first_position, int64_t kv_cols,
+                              TensorRecord::KvFormat kv_fmt);
+  /// Inkling FlashAttention-2 prompt path (rel_attention_fa_{f16,kv8}).
+  void DispatchRelFlashAttention(backend::Tensor q, backend::Tensor r,
+                                 backend::Tensor sinks, int64_t n,
+                                 backend::Tensor keys, backend::Tensor values,
+                                 const backend::Weight& rel_bias,
+                                 const backend::RelAttentionShape& shape,
+                                 int32_t first_position, backend::Tensor out,
+                                 TensorRecord::KvFormat kv_fmt);
   /// Binds p with bufs and push constants pc, dispatches (gx, gy, gz) under a
   /// profile stamp, then a barrier; the Qwen3.5 operations' common tail.
   void DispatchSimple(const VkPipelineObj& p, std::span<const VkBuffer> bufs,
@@ -532,6 +540,7 @@ class VkBackend final : public backend::Backend {
   std::string device_name_;
   bool rebar_active_ = false;
   bool fast_math_ = false;
+  bool kv_q8_ = false;  // ODANA_KV_Q8=1 (or --kv-q8) with fast_math_
   bool has_int_dot_ = false;
   bool has_fp16_ = false;
   uint32_t subgroup_size_ = 0;
@@ -554,7 +563,8 @@ class VkBackend final : public backend::Backend {
   int64_t tensor_bytes_ = 0;  // sum of Allocate / AllocateKv buffer sizes
   /// A tensor of bytes device bytes holding rows x cols values.
   [[nodiscard]] backend::Tensor AllocateBytes(int64_t rows, int64_t cols,
-                                              VkDeviceSize bytes, bool half_kv);
+                                              VkDeviceSize bytes,
+                                              TensorRecord::KvFormat kv_fmt);
   uint32_t barriers_since_submit_ = 0;
   // ODANA_VK_SUBMIT_EVERY; 0 (default) = one submit per Flush. Early submit
   // measured no clear gain on 9B decode (RESEARCH 11.14), so it is opt-in.
@@ -611,10 +621,15 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_attention_{};
   VkPipelineObj p_attention_split_{};
   VkPipelineObj p_attention_f16_{};
+  VkPipelineObj p_attention_kv8_{};
   VkPipelineObj p_attention_fa_f16_{};   // FlashAttention prompt (5.3.4)
   VkPipelineObj p_attention_fa_f16_d256_{};  // same, head_dim 256 (Qwen3.5)
+  VkPipelineObj p_attention_fa_kv8_{};
+  VkPipelineObj p_attention_fa_kv8_d256_{};
   VkPipelineObj p_attention_dec_f16_{};  // split-KV decode (5.3.5)
   VkPipelineObj p_attention_dec_f16_d256_{};  // the same for head_dim 256
+  VkPipelineObj p_attention_dec_kv8_{};
+  VkPipelineObj p_attention_dec_kv8_d256_{};
   VkPipelineObj p_attention_split_f16_{};
   VkPipelineObj p_attention_reduce_{};
   VkPipelineObj p_argmax_{};
@@ -627,6 +642,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_head_norm_rope_{};
   VkPipelineObj p_head_norm_rope_kv_{};    // FP32 cache (exact)
   VkPipelineObj p_head_norm_rope_kv16_{};  // FP16 cache (--fast)
+  VkPipelineObj p_head_norm_rope_kv8_{};   // Q8_0 cache (--fast --kv-q8)
   VkPipelineObj p_sigmoid_gate_{};
   VkPipelineObj p_causal_conv_silu_{};
   VkPipelineObj p_gated_delta_net_{};
@@ -641,10 +657,15 @@ class VkBackend final : public backend::Backend {
   // The other Inkling 2 Mini operations (ARCHITECTURE 5.3.8 step 3).
   VkPipelineObj p_rel_attention_{};
   VkPipelineObj p_rel_attention_kv16_{};
+  VkPipelineObj p_rel_attention_kv8_{};
+  VkPipelineObj p_rel_attention_fa_f16_{};
+  VkPipelineObj p_rel_attention_fa_kv8_{};
   VkPipelineObj p_rel_attention_dec_{};      // split-KV decode, FP16 ring
+  VkPipelineObj p_rel_attention_dec_kv8_{};  // split-KV decode, Q8_0 ring
   VkPipelineObj p_attention_reduce_sink_{};  // reduce plus a zero-logit sink
   VkPipelineObj p_clip_qkv_{};
   VkPipelineObj p_clip_qkv_kv16_{};
+  VkPipelineObj p_clip_qkv_kv8_{};
   VkPipelineObj p_depth_mix_{};
   VkPipelineObj p_short_conv_{};
   VkPipelineObj p_norm_pair_{};

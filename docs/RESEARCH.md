@@ -1052,3 +1052,34 @@ eklemek amacıyla iki değişiklik yapıldı:
 |---|---:|---:|---|
 | Qwen3.5-9B (`18 370` önek, soyulmuş `<think>`) | `22,880 s` | **`0,507 s`** (`2.` tur), **`0,497 s`** (`3.` sticky dal) | **45–46× daha hızlı TTFT** (`"Goodbye friend take care."`, `"42"`) |
 | Inkling-2-Mini IQ2_XXS (`5 405` önek, tool çağrısı) | `15,073 s` (`get_weather({"city":"Ankara"})`, 0 sızıntı) | **`2,050 s`** (`fresh` baştan çalıştırma: `15,253 s`) | **7,4× daha hızlı TTFT**; `checkpoint` ile temiz `fresh` çıktı **birebir aynı** |
+
+## 17. Q8_0 KV (`--kv-q8`) ve `rel_attention_fa`: 128K Inkling & Qwen3.5 uzun bağlam (2026-12-06)
+
+12 GB kartta Inkling-2-Mini'yi 128K bağlama (`--ctx 131072`) sığdırmak ve uzun promptta `rel_attention_kv16`
+darboğazını (%46,6 paylaşım @ `d8192`) kaldırmak için:
+1. **`rel_attention_fa.comp` (`-DKV16`, `-DKV8`):** Inkling için `kRows=32`, `group=3` (`bq=10`, 30 etkin satır),
+   halka kayan pencere, `shR`/`shSink` ve `Dot2Acc` (`v_dot2_f32_f16`) kullanan FlashAttention-2 prompt çekirdeği.
+2. **Q8_0 KV (`KvFormat::kQ8`, `--kv-q8` / `ODANA_KV_Q8=1`):** 128 boyutluk blok başına 9 `uvec4` (`uvec4[0]` = 4 FP32
+   alt-blok ölçeği, `uvec4[1..8]` = `packSnorm4x8`, **1,125 B/öğe**, %44 KV VRAM tasarrufu) — `clip_qkv`,
+   `head_norm_rope_kv`, `attention{,_fa,_dec}` ve `rel_attention{,_fa,_dec}` içinde desteklendi.
+
+**Birim testler (`tests/test_vk_rel_attention.py`, `tests/test_vulkan_qwen35.py`):**
+- `rel_attention` 12/12 geçti (`sliding`/`full` × `exact`/`fast`/`kv_q8` × `decode`/`prefill`), `KV8` Qwen3.5 `d128`/`d256`
+  (`attention_fa_kv8` + `attention_dec_kv8` ≤ `3e-2` ve `1,125 B/öğe` tahsis) geçti.
+
+**RX 6700 XT gerçek GPU sonuçları:**
+- **Açgözlü doğruluk (`--kv-q8` vs `--fast`):** Inkling-2-Mini (25 token) ve Qwen3.5-9B (32 token) çıktıları **birebir aynı**.
+- **Ölçekli kıyas (`--bench --depth 8192`):**
+
+| Model / Kip | `pp512 @ d0` | `tg128 @ d0` | `pp512 @ d8192` | `tg128 @ d8192` | Dikkat çekirdeği @ `d8192` |
+|---|---:|---:|---:|---:|---|
+| Inkling `--fast` (eski `rel_attention_kv16`) | `695,6` | `44,8` | `470,9` | `41,7` | `rel_attention_kv16` (%46,6 süre) |
+| Inkling `--fast` (`rel_attention_fa_f16`) | **`723,16`** | `43,59` | **`730,69`** (**+%55**) | `40,56` | `rel_attention_fa_f16` (`6,94 TFLOPS`, %8,3) |
+| Inkling `--fast --kv-q8` | `718,96` | `43,55` | **`724,74`** | `40,18` | `rel_attention_fa_kv8` (`7,05 TFLOPS`, %8,2) |
+| Qwen3.5-9B `--fast` (FP16 KV) | `969,40` | `57,69` | `835,31` | **`54,43`** | `attention_fa_f16` (`98,3 ms`, `5,77 TFLOPS`) |
+| Qwen3.5-9B `--fast --kv-q8` | **`974,08`** | **`57,95`** | **`851,49`** | `53,43` | `attention_fa_kv8` (`86,7 ms`, `6,54 TFLOPS`) |
+
+- **128K (`odana_server.exe --vulkan --fast --kv-q8 --ctx 131072`) gerçek çalışma:**
+  - **Inkling-2-Mini IQ2_XXS:** FP16 KV ile sığmadığı 12 GB RX 6700 XT'de **128K bağlamla açıldı**; `36 072` token prompt
+    TTFT **`118,88 s` (`303,1 t/s`) → `72,52 s` (`497,4 t/s`, +%64)**, `~67K` istekte `total-TTFT` üzerinden `~27,6 t/s` decode.
+  - **Qwen3.5-9B Q4_K_M:** 128K ile açıldı; `~102 350` token promptta **`TTFT = 207,25 s` (~494 t/s)**, 64 token üretim **`~27,4 t/s`**.

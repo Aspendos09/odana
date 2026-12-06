@@ -29,6 +29,9 @@ layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
 #ifdef KV16
 layout(set = 0, binding = 1) readonly buffer BufK { uvec2 K16[]; };
 layout(set = 0, binding = 2) readonly buffer BufV { uvec2 V16[]; };
+#elif defined(KV8)
+layout(set = 0, binding = 1) readonly buffer BufK { uint K32[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V32[]; };
 #else
 layout(set = 0, binding = 1) readonly buffer BufK { vec4 K4[]; };
 layout(set = 0, binding = 2) readonly buffer BufV { vec4 V4[]; };
@@ -57,6 +60,11 @@ vec4 LoadK(uint at) {
 #ifdef KV16
   uvec2 p = K16[at];
   return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+#elif defined(KV8)
+  uint u_base = (at >> 5u) * 36u;
+  uint in_blk = at & 31u;
+  float sc = uintBitsToFloat(K32[u_base + (in_blk >> 3u)]);
+  return unpackSnorm4x8(K32[u_base + 4u + in_blk]) * sc;
 #else
   return K4[at];
 #endif
@@ -66,6 +74,11 @@ vec4 LoadV(uint at) {
 #ifdef KV16
   uvec2 p = V16[at];
   return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+#elif defined(KV8)
+  uint u_base = (at >> 5u) * 36u;
+  uint in_blk = at & 31u;
+  float sc = uintBitsToFloat(V32[u_base + (in_blk >> 3u)]);
+  return unpackSnorm4x8(V32[u_base + 4u + in_blk]) * sc;
 #else
   return V4[at];
 #endif

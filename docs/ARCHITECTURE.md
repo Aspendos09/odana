@@ -749,7 +749,7 @@ flowchart LR
   konumla kesilir; DeltaNet/conv durumu geri alınamadığı için mesaj sınırlarında alınan anlık görüntülerden en yakını
   yüklenir, gerisi yeniden işlenir.
 - **Bellek:** 9B + 128K bağlamda KV yalnız 8 dikkat katmanında (Qwen3.5); FP16 KV ≈ 8 × 2 × 4 × 256 × 2 B ×
-  131 072 ≈ 4,3 GB, model 5,7 GB: 12 GB'a sığar. Q8_0 KV ileride.
+  131 072 ≈ 4,3 GB, model 5,7 GB: 12 GB'a sığar. `--kv-q8` (`ODANA_KV_Q8=1`) ile Q8_0 KV ≈ 2,42 GB (`1,125 B/öğe`).
 
 **İlk sürüm (2026-12-06): `odana_server` yürütülebiliri.**
 
@@ -1037,14 +1037,14 @@ tavanının (25,6 TFLOPS, RESEARCH 11.9) %6'sı. Hedef: tavanın en az %80'i (~2
   - **64K (`65536`) — 12 GB GPU varsayılanı** (`kMaxContextVulkanFast`, RX 6700 XT): Qwen3.5-9B (5,3 + 2,1 = 7,4 GB;
     64K'da decode 42,6 t/s) ve Inkling-2-Mini (7,9 + 2,1 = 10,0 GB; 8 global yuva × 32 KB/token) rahat sığar.
   - **128K (`131072`, `--ctx 131072`) — büyük depo kodlama basamağı:** Qwen3.5-4B (~2,6 + 4,0 = ~6,6 GB) ve Qwen3.5-9B
-    (~5,3 + 4,3 = ~9,6 GB) 12 GB'a bugün sığar. Inkling-2-Mini FP16 KV ile 7,9 + 4,3 = 12,2 GB olduğu için 12 GB
-    kartta OOM'dan kaçınmak adına varsayılan `65536` korunur; Inkling'in 128K hedefi **Q8_0 KV** (~2,1 GB KV → ~10,0 GB
-    toplam) ile açılacaktır.
+    (~5,3 + 4,3 = ~9,6 GB FP16 KV; **`~8,5 GB` Q8_0 KV**) 12 GB'a sığar. Inkling-2-Mini FP16 KV ile 7,9 + 4,3 = 12,2 GB
+    olduğu için varsayılan `65536` korunur; **`--kv-q8` (`ODANA_KV_Q8=1`) ile 128K (~2,56 GB KV → ~11,1 GB toplam)** 12 GB RX 6700 XT'de doğrulanmıştır.
 - `odana_vk --bench` için `--depth N` (varsayılan 1024): `pp512 @ dN`, `tg128 @ dN`; kodlama ajanı eğrileri için hedef
   ölçüm derinlikleri `1024`, `8192`, `32768`, `65536` ve `131072`.
-- Decode dikkati (`attention_split*`, `rel_attention_dec`) uzun bağlamda bant genişliği sınırlıdır (hibrit/kayan modellerde
-  yalnız global katmanların KV'si bağlamla büyür: 64K'da ~2,1 GB, 128K'da ~4,3 GB); bölme sayısı ve Q8_0 KV ayrı adımda
-  ele alınır (%80 okuma tavanı hedefi).
+- **Q8_0 KV önbelleği (`KvFormat::kQ8`, `--kv-q8`):** `cols % 128 == 0` için 128 boyutluk her blok **9 `uvec4` (144 B =
+  1,125 B/öğe)**: `uvec4[0]` 4 alt-blok FP32 ölçeği, `uvec4[1..8]` 32 adet `packSnorm4x8` 8-bit kelime içerir; `cli`,
+  `odana_server` ve `kernel_check` üzerinde `--kv-q8` ile etkinleşir (`StateBytes`/`SaveState`/`RestoreState` aynı tampon
+  boyutunu doğrudan taşır).
 
 **FlashAttention-2 (yalnız `--fast`, FP16 KV, `head_dim = 128`; diğer durumlar eski çekirdeğe gider):**
 
@@ -1320,15 +1320,14 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
 `rel_bias·R`'den hesaplanır), `LoopControl` (`[rms(x); rms(m)]` → rank 64 → `tanh` kapıları), `Softcap`.
 - **KV önbelleği:** 48 katman uygulamasının her biri ayrı önbellek. 40 kayan yuva **halka tampon**: pencere 1024 +
   en büyük toplu iş satırı, konum `p` satır `p mod R`'de; 8 global yuva tam bağlam. `--fast`'ta FP16: 64K varsayılanında
-  global KV 8 × 32 KB/token ≈ 2,1 GB (toplam ~10,0 GB, 12 GB'a sığar), kayan halkalar ~40 MB; 128K hedefi (~4,3 GB
-  FP16 KV) 12 GB kartta Q8_0 KV (~2,1 GB) gerektirir.
-- **Decode dikkati (`--fast`, n = 1):** `rel_attention_dec.comp` + `attention_reduce` (`-DWITH_SINK`). Qwen'in
-  `attention_dec_f16`'sının türevi: iş grubu = KV başı × anahtar dilimi (`DecodeSplits`), grubun 3 sorgu başı her
-  K/V okumasını paylaşır; anahtar başına 4 şerit, her biri 16 bias teriminin 4'ünü toplar; halka adresleme; sink
-  logiti puandan bir kez çıkarılır, sıfır logitli sink anahtarı birleştirmede (m = 0, l = 1 başlangıcı) eklenir.
-  Eski çekirdek (baş başına tek iş grubu, anahtarlar seri) exact yolda ve `ODANA_VK_ATTN=serial` ile kalır.
-  Test: `tests/test_vk_rel_attention.py` (`odana_kernel_check --rel-attention`: konum başına ClipQKV + RelAttention,
-  halka sarılması, extent dışı mesafeler, τ > 1, çok dilim).
+  global KV ~2,1 GB (toplam ~10,0 GB, 12 GB'a sığar); **`--kv-q8`** (`144 B / 128 boyut`) ile 128K küresel + kayan KV
+  ~2,56 GB'a iner (~11,1 GB toplam ile 12 GB'a sığar).
+- **Prompt dikkati (`--fast`, `n > 1`):** `rel_attention_fa.comp` (`-DKV16` / `-DKV8`): `attention_fa_f16`'nın Inkling
+  türevi (`kRows = 32`, `group = 3 → bq = 10` token/iş grubu, 30 etkin satır; FP16 paketli `shR` + `shSink`, sıfır
+  logitli sink başlangıcı `m = 0, l = 1`, kayan pencere halka adresleme ve `d < extent` bağıl bias).
+- **Decode dikkati (`--fast`, `n = 1`):** `rel_attention_dec.comp` (`-DKV16` / `-DKV8`) + `attention_reduce` (`-DWITH_SINK`).
+  Eski seri çekirdek (`rel_attention.comp`, exact/FP16/KV8) exact yolda ve `ODANA_VK_ATTN=serial` ile kalır.
+  Test: `tests/test_vk_rel_attention.py` (`odana_kernel_check --rel-attention [--batch 64] [--kv-q8]`).
 - **Çıkış:** `output` yalnız son tokenin satırı için koşar; argmax ilk 200 058 logit üzerinde (dolgu satırları
   sıfırdır ve negatif logitleri yenebilirdi).
 

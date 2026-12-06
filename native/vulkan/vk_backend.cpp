@@ -218,6 +218,19 @@ struct RelAttentionPC {
   uint32_t n_rel;
 };
 
+// rel_attention_fa.comp push constants.
+struct RelAttentionFaPC {
+  uint32_t heads;
+  uint32_t group;
+  uint32_t kv_cols;
+  uint32_t first_pos;
+  uint32_t n;
+  float scale;
+  uint32_t ring_rows;
+  uint32_t window;
+  uint32_t extent;
+};
+
 // rel_attention_dec.comp push constants.
 struct RelAttentionDecPC {
   uint32_t heads;
@@ -637,10 +650,15 @@ VkBackend::~VkBackend() {
     p_moe_route_.Reset();
     p_rel_attention_.Reset();
     p_rel_attention_kv16_.Reset();
+    p_rel_attention_kv8_.Reset();
+    p_rel_attention_fa_f16_.Reset();
+    p_rel_attention_fa_kv8_.Reset();
     p_rel_attention_dec_.Reset();
+    p_rel_attention_dec_kv8_.Reset();
     p_attention_reduce_sink_.Reset();
     p_clip_qkv_.Reset();
     p_clip_qkv_kv16_.Reset();
+    p_clip_qkv_kv8_.Reset();
     p_depth_mix_.Reset();
     p_short_conv_.Reset();
     p_norm_pair_.Reset();
@@ -670,10 +688,15 @@ VkBackend::~VkBackend() {
     p_attention_.Reset();
     p_attention_split_.Reset();
     p_attention_f16_.Reset();
+    p_attention_kv8_.Reset();
     p_attention_fa_f16_.Reset();
     p_attention_fa_f16_d256_.Reset();
+    p_attention_fa_kv8_.Reset();
+    p_attention_fa_kv8_d256_.Reset();
     p_attention_dec_f16_.Reset();
     p_attention_dec_f16_d256_.Reset();
+    p_attention_dec_kv8_.Reset();
+    p_attention_dec_kv8_d256_.Reset();
     p_attention_split_f16_.Reset();
     p_attention_reduce_.Reset();
     p_argmax_.Reset();
@@ -685,6 +708,7 @@ VkBackend::~VkBackend() {
     p_head_norm_rope_.Reset();
     p_head_norm_rope_kv_.Reset();
     p_head_norm_rope_kv16_.Reset();
+    p_head_norm_rope_kv8_.Reset();
     p_sigmoid_gate_.Reset();
     p_causal_conv_silu_.Reset();
     p_gated_delta_net_.Reset();
@@ -858,6 +882,8 @@ bool VkBackend::CreateDevice() {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
   const char* fast_env = std::getenv("ODANA_VK_FAST");
   if (fast_env && std::strcmp(fast_env, "1") == 0) fast_math_ = true;
+  const char* kv_q8_env = std::getenv("ODANA_KV_Q8");
+  kv_q8_ = fast_math_ && kv_q8_env && std::strcmp(kv_q8_env, "1") == 0;
   if (fast_math_ && (ext_int_dot || ext_fp16)) {
     VkPhysicalDeviceFeatures2 feats2{};
     feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -1440,7 +1466,7 @@ bool VkBackend::CreatePipelines() {
     uint32_t push_bytes;
     uint32_t subgroup_size = 0;  // 0: driver's choice
   };
-  const std::array<Spec, 29> specs = {{
+  const std::array<Spec, 31> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -1461,6 +1487,8 @@ bool VkBackend::CreatePipelines() {
        sizeof(AttentionSplitPC)},
       {"attention_f16", &p_attention_f16_, kSpvAttentionF16, 4,
        sizeof(AttentionPC)},
+      {"attention_kv8", &p_attention_kv8_, kSpvAttentionKv8, 4,
+       sizeof(AttentionPC)},
       {"attention_split_f16", &p_attention_split_f16_, kSpvAttentionSplitF16, 4,
        sizeof(AttentionSplitPC)},
       {"attention_reduce", &p_attention_reduce_, kSpvAttentionReduce, 2,
@@ -1477,6 +1505,8 @@ bool VkBackend::CreatePipelines() {
        sizeof(HeadNormRopeKvPC)},
       {"head_norm_rope_kv16", &p_head_norm_rope_kv16_, kSpvHeadNormRopeKv16, 9,
        sizeof(HeadNormRopeKvPC)},
+      {"head_norm_rope_kv8", &p_head_norm_rope_kv8_, kSpvHeadNormRopeKv8, 9,
+       sizeof(HeadNormRopeKvPC), kMmqSubgroupSize},
       {"sigmoid_gate", &p_sigmoid_gate_, kSpvSigmoidGate, 3,
        sizeof(SigmoidGatePC)},
       {"causal_conv_silu", &p_causal_conv_silu_, kSpvCausalConvSilu, 4,
@@ -1535,11 +1565,13 @@ bool VkBackend::CreatePipelines() {
   if (!sort || !combine) return false;
   p_moe_sort_ = std::move(*sort);
   p_moe_combine_ = std::move(*combine);
-  const std::array<Spec, 9> inkling_specs = {{
+  const std::array<Spec, 11> inkling_specs = {{
       {"rel_attention", &p_rel_attention_, kSpvRelAttention, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
       {"rel_attention_kv16", &p_rel_attention_kv16_, kSpvRelAttentionKv16, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
+      {"rel_attention_kv8", &p_rel_attention_kv8_, kSpvRelAttentionKv8, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
       {"clip_qkv", &p_clip_qkv_, kSpvClipQkv, 8, sizeof(ClipQkvPC), kMmqSubgroupSize},
       {"clip_qkv_kv16", &p_clip_qkv_kv16_, kSpvClipQkvKv16, 8, sizeof(ClipQkvPC), kMmqSubgroupSize},
+      {"clip_qkv_kv8", &p_clip_qkv_kv8_, kSpvClipQkvKv8, 8, sizeof(ClipQkvPC), kMmqSubgroupSize},
       {"depth_mix", &p_depth_mix_, kSpvDepthMix, 4, sizeof(DepthMixPC), 0},
       {"short_conv", &p_short_conv_, kSpvShortConv, 6, sizeof(ShortConvPC), 0},
       {"norm_pair", &p_norm_pair_, kSpvNormPair, 3, sizeof(NormPairPC), 0},
@@ -1587,7 +1619,7 @@ bool VkBackend::CreatePipelines() {
     }
   }
   if (has_fp16_) {
-    const std::array<Spec, 7> f16_specs = {{
+    const std::array<Spec, 14> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
@@ -1596,12 +1628,26 @@ bool VkBackend::CreatePipelines() {
          sizeof(AttentionFaPC), kMmqSubgroupSize},
         {"attention_fa_f16_d256", &p_attention_fa_f16_d256_,
          kSpvAttentionFaF16D256, 4, sizeof(AttentionFaPC), kMmqSubgroupSize},
+        {"attention_fa_kv8", &p_attention_fa_kv8_, kSpvAttentionFaKv8, 4,
+         sizeof(AttentionFaPC), kMmqSubgroupSize},
+        {"attention_fa_kv8_d256", &p_attention_fa_kv8_d256_,
+         kSpvAttentionFaKv8D256, 4, sizeof(AttentionFaPC), kMmqSubgroupSize},
         {"attention_dec_f16", &p_attention_dec_f16_, kSpvAttentionDecF16, 4,
          sizeof(AttentionDecPC), kMmqSubgroupSize},
         {"attention_dec_f16_d256", &p_attention_dec_f16_d256_,
          kSpvAttentionDecF16D256, 4, sizeof(AttentionDecPC), kMmqSubgroupSize},
+        {"attention_dec_kv8", &p_attention_dec_kv8_, kSpvAttentionDecKv8, 4,
+         sizeof(AttentionDecPC), kMmqSubgroupSize},
+        {"attention_dec_kv8_d256", &p_attention_dec_kv8_d256_,
+         kSpvAttentionDecKv8D256, 4, sizeof(AttentionDecPC), kMmqSubgroupSize},
+        {"rel_attention_fa_f16", &p_rel_attention_fa_f16_,
+         kSpvRelAttentionFaF16, 7, sizeof(RelAttentionFaPC), kMmqSubgroupSize},
+        {"rel_attention_fa_kv8", &p_rel_attention_fa_kv8_,
+         kSpvRelAttentionFaKv8, 7, sizeof(RelAttentionFaPC), kMmqSubgroupSize},
         {"rel_attention_dec", &p_rel_attention_dec_, kSpvRelAttentionDec, 7,
          sizeof(RelAttentionDecPC), kMmqSubgroupSize},
+        {"rel_attention_dec_kv8", &p_rel_attention_dec_kv8_,
+         kSpvRelAttentionDecKv8, 7, sizeof(RelAttentionDecPC), kMmqSubgroupSize},
     }};
     for (const Spec& s : f16_specs) {
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
@@ -1705,7 +1751,6 @@ void VkBackend::ResetProfile() { profile_.clear(); }
 namespace {
 
 constexpr double kBytesPerFloat = 4;
-constexpr double kBytesPerHalf = 2;
 
 /// Name of a ProfileKind for reports.
 const char* KindName(int kind) {
@@ -1755,18 +1800,17 @@ VkBackend::Stamp VkBackend::QkvStamp(const char* kernel,
   return with_v ? SumStamps(s, MatmulStamp("", wv, n)) : s;
 }
 
-VkBackend::Stamp VkBackend::AttentionStamp(const char* kernel,
-                                           const backend::AttentionShape& shape,
-                                           int64_t n, int32_t first_position,
-                                           int64_t kv_cols, bool half_kv) {
+VkBackend::Stamp VkBackend::AttentionStamp(
+    const char* kernel, const backend::AttentionShape& shape, int64_t n,
+    int32_t first_position, int64_t kv_cols, double kv_bytes_per_elem) {
   // Query row r attends to first_position + r + 1 positions: QK and PV are
   // 2 FLOPs per multiply-add each. K and V are read at least once.
   const double pairs =
       double(n) * double(first_position) + double(n) * double(n + 1) / 2.0;
   const double flops =
       4.0 * double(shape.heads) * double(shape.head_dim) * pairs;
-  const double kv_bytes = 2.0 * double(first_position + n) * double(kv_cols) *
-                          (half_kv ? kBytesPerHalf : kBytesPerFloat);
+  const double kv_bytes =
+      2.0 * double(first_position + n) * double(kv_cols) * kv_bytes_per_elem;
   const double qo_bytes =
       2.0 * double(n) * double(shape.heads * shape.head_dim) * kBytesPerFloat;
   return {kernel, ProfileKind::kAttention, shape.heads, shape.head_dim, n,
@@ -2018,25 +2062,32 @@ VkDescriptorSet VkBackend::BindBuffers(const VkPipelineObj& p,
 
 backend::Tensor VkBackend::Allocate(int64_t rows, int64_t cols) {
   return AllocateBytes(rows, cols, VkDeviceSize(rows * cols) * sizeof(float),
-                       false);
+                       TensorRecord::KvFormat::kF32);
 }
 
 backend::Tensor VkBackend::AllocateKv(int64_t rows, int64_t cols) {
   if (!fast_math_) return Allocate(rows, cols);
+  if (kv_q8_ && cols % 128 == 0) {
+    constexpr VkDeviceSize kBytesPerQ8Block = 144;  // 9 uvec4s per 128 dims
+    return AllocateBytes(rows, cols,
+                         VkDeviceSize(rows * (cols / 128)) * kBytesPerQ8Block,
+                         TensorRecord::KvFormat::kQ8);
+  }
   constexpr VkDeviceSize kBytesPerHalf = 2;
   return AllocateBytes(rows, cols, VkDeviceSize(rows * cols) * kBytesPerHalf,
-                       true);
+                       TensorRecord::KvFormat::kF16);
 }
 
 backend::Tensor VkBackend::AllocateBytes(int64_t rows, int64_t cols,
-                                         VkDeviceSize bytes, bool half_kv) {
+                                         VkDeviceSize bytes,
+                                         TensorRecord::KvFormat kv_fmt) {
   const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   auto buf =
       CreateBuffer(bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
   if (!buf) return {};
-  tensors_.push_back({rows, cols, std::move(*buf), 0, half_kv});
+  tensors_.push_back({rows, cols, std::move(*buf), 0, kv_fmt});
   tensor_bytes_ += int64_t(bytes);
   return {uint32_t(tensors_.size() - 1), rows, cols};
 }
@@ -2070,7 +2121,7 @@ void VkBackend::Read(backend::Tensor t, int64_t row, Span<float> out) {
 
 int64_t VkBackend::TensorBytes(backend::Tensor t) const {
   if (t.id == 0 || t.id >= tensors_.size()) return 0;
-  return t.size() * int64_t(tensors_[t.id].half_kv ? 2 : 4);
+  return int64_t(tensors_[t.id].buf.size());
 }
 
 bool VkBackend::ReadBytes(backend::Tensor t, Span<uint8_t> out) {
@@ -2489,8 +2540,17 @@ void VkBackend::ClipQKV(backend::Tensor q, backend::Tensor r, backend::Tensor k,
                         const backend::ClipShape& shape,
                         int32_t first_position, backend::Tensor keys,
                         backend::Tensor values) {
-  const bool half = tensors_[keys.id].half_kv;
-  const VkPipelineObj& p = half ? p_clip_qkv_kv16_ : p_clip_qkv_;
+  const auto kv_fmt = tensors_[keys.id].kv_fmt;
+  const VkPipelineObj& p = kv_fmt == TensorRecord::KvFormat::kQ8
+                               ? p_clip_qkv_kv8_
+                               : (kv_fmt == TensorRecord::KvFormat::kF16
+                                      ? p_clip_qkv_kv16_
+                                      : p_clip_qkv_);
+  const char* kname = kv_fmt == TensorRecord::KvFormat::kQ8
+                          ? "clip_qkv_kv8"
+                          : (kv_fmt == TensorRecord::KvFormat::kF16
+                                 ? "clip_qkv_kv16"
+                                 : "clip_qkv");
   const std::array<VkBuffer, 8> bufs = {
       tensors_[q.id].buf.handle(),          tensors_[r.id].buf.handle(),
       tensors_[k.id].buf.handle(),          tensors_[v.id].buf.handle(),
@@ -2504,8 +2564,8 @@ void VkBackend::ClipQKV(backend::Tensor q, backend::Tensor r, backend::Tensor k,
                      shape.scale_floor};
   const int64_t slots = 2 * shape.heads + 2 * shape.kv_heads;
   DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}),
-                 RowsStamp(half ? "clip_qkv_kv16" : "clip_qkv",
-                           ProfileKind::kNorm, n, slots * kInklingHeadDim),
+                 RowsStamp(kname, ProfileKind::kNorm, n,
+                           slots * kInklingHeadDim),
                  uint32_t(slots), uint32_t(n), 1);
   ++tensors_[q.id].version;
   ++tensors_[r.id].version;
@@ -2519,25 +2579,37 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
                              const backend::Weight& rel_bias,
                              const backend::RelAttentionShape& shape,
                              int32_t first_position, backend::Tensor out) {
-  const bool half = tensors_[keys.id].half_kv;
+  const auto kv_fmt = tensors_[keys.id].kv_fmt;
+  const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
   // ODANA_VK_ATTN=serial keeps rel_attention (A/B and tests), as for Qwen.
   const char* serial = std::getenv("ODANA_VK_ATTN");
-  if (half && n == 1 && shape.n_rel == kRelDecNRel &&
-      shape.heads / shape.kv_heads <= kDecMaxGroup &&
-      p_rel_attention_dec_.handle() != VK_NULL_HANDLE &&
-      !(serial && std::strcmp(serial, "serial") == 0)) {
+  const bool force_serial = serial && std::strcmp(serial, "serial") == 0;
+  if (kv_fmt != TensorRecord::KvFormat::kF32 && n == 1 &&
+      shape.n_rel == kRelDecNRel && group <= kDecMaxGroup && !force_serial &&
+      p_rel_attention_dec_.handle() != VK_NULL_HANDLE) {
     RelAttentionDecode(q, r, sinks, keys, values, rel_bias, shape,
                        first_position, out);
     return;
   }
-  const VkPipelineObj& p = half ? p_rel_attention_kv16_ : p_rel_attention_;
+  if (kv_fmt != TensorRecord::KvFormat::kF32 && n > 1 &&
+      shape.n_rel == kRelDecNRel && group <= kFaRows && !force_serial &&
+      p_rel_attention_fa_f16_.handle() != VK_NULL_HANDLE) {
+    DispatchRelFlashAttention(q, r, sinks, n, keys, values, rel_bias, shape,
+                              first_position, out, kv_fmt);
+    return;
+  }
+  const VkPipelineObj& p = kv_fmt == TensorRecord::KvFormat::kQ8
+                               ? p_rel_attention_kv8_
+                               : (kv_fmt == TensorRecord::KvFormat::kF16
+                                      ? p_rel_attention_kv16_
+                                      : p_rel_attention_);
   const std::array<VkBuffer, 7> bufs = {
       tensors_[q.id].buf.handle(),     tensors_[keys.id].buf.handle(),
       tensors_[values.id].buf.handle(), tensors_[out.id].buf.handle(),
       tensors_[r.id].buf.handle(),     weights_[rel_bias.index].buf.handle(),
       tensors_[sinks.id].buf.handle()};
   const RelAttentionPC pc{uint32_t(shape.heads),
-                          uint32_t(shape.heads / shape.kv_heads),
+                          group,
                           uint32_t(shape.kv_heads * kInklingHeadDim),
                           uint32_t(first_position),
                           shape.scale,
@@ -2549,17 +2621,69 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
   const int64_t last = first_position + n;
   const int64_t span =
       shape.window > 0 && shape.window < last ? shape.window : last;
+  const double bytes_per_elem = kv_fmt == TensorRecord::KvFormat::kQ8
+                                    ? 1.125
+                                    : (kv_fmt == TensorRecord::KvFormat::kF16
+                                           ? 2.0
+                                           : 4.0);
   Stamp stamp{};
-  stamp.kernel = half ? "rel_attention_kv16" : "rel_attention";
+  stamp.kernel = kv_fmt == TensorRecord::KvFormat::kQ8
+                     ? "rel_attention_kv8"
+                     : (kv_fmt == TensorRecord::KvFormat::kF16
+                            ? "rel_attention_kv16"
+                            : "rel_attention");
+  stamp.kind = ProfileKind::kAttention;
+  stamp.rows = shape.heads;
+  stamp.cols = span;
+  stamp.n = n;
+  stamp.flops = 4.0 * double(shape.heads * kInklingHeadDim) * double(span * n);
+  stamp.bytes =
+      double(2 * shape.kv_heads * kInklingHeadDim) * double(span) *
+      bytes_per_elem;
+  DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}), stamp,
+                 uint32_t(shape.heads), uint32_t(n), 1);
+  ++tensors_[out.id].version;
+}
+
+void VkBackend::DispatchRelFlashAttention(
+    backend::Tensor q, backend::Tensor r, backend::Tensor sinks, int64_t n,
+    backend::Tensor keys, backend::Tensor values,
+    const backend::Weight& rel_bias, const backend::RelAttentionShape& shape,
+    int32_t first_position, backend::Tensor out,
+    TensorRecord::KvFormat kv_fmt) {
+  const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
+  const uint32_t bq = kFaRows / group;
+  const bool is_q8 = kv_fmt == TensorRecord::KvFormat::kQ8;
+  const VkPipelineObj& p =
+      is_q8 ? p_rel_attention_fa_kv8_ : p_rel_attention_fa_f16_;
+  const std::array<VkBuffer, 7> bufs = {
+      tensors_[q.id].buf.handle(),      tensors_[keys.id].buf.handle(),
+      tensors_[values.id].buf.handle(), tensors_[out.id].buf.handle(),
+      tensors_[r.id].buf.handle(),      weights_[rel_bias.index].buf.handle(),
+      tensors_[sinks.id].buf.handle()};
+  const RelAttentionFaPC pc{uint32_t(shape.heads),
+                            group,
+                            uint32_t(shape.kv_heads * kInklingHeadDim),
+                            uint32_t(first_position),
+                            uint32_t(n),
+                            shape.scale,
+                            uint32_t(keys.rows),
+                            uint32_t(shape.window),
+                            uint32_t(shape.extent)};
+  const int64_t last = first_position + n;
+  const int64_t span =
+      shape.window > 0 && shape.window < last ? shape.window : last;
+  Stamp stamp{};
+  stamp.kernel = is_q8 ? "rel_attention_fa_kv8" : "rel_attention_fa_f16";
   stamp.kind = ProfileKind::kAttention;
   stamp.rows = shape.heads;
   stamp.cols = span;
   stamp.n = n;
   stamp.flops = 4.0 * double(shape.heads * kInklingHeadDim) * double(span * n);
   stamp.bytes = double(2 * shape.kv_heads * kInklingHeadDim) * double(span) *
-                (half ? 2.0 : 4.0);
+                (is_q8 ? 1.125 : 2.0);
   DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}), stamp,
-                 uint32_t(shape.heads), uint32_t(n), 1);
+                 uint32_t(shape.kv_heads), uint32_t((n + bq - 1) / bq), 1);
   ++tensors_[out.id].version;
 }
 
@@ -2569,6 +2693,7 @@ void VkBackend::RelAttentionDecode(backend::Tensor q, backend::Tensor r,
                                    const backend::Weight& rel_bias,
                                    const backend::RelAttentionShape& shape,
                                    int32_t first_position, backend::Tensor out) {
+  const bool is_q8 = tensors_[keys.id].kv_fmt == TensorRecord::KvFormat::kQ8;
   const int64_t last = int64_t(first_position) + 1;
   const int64_t span =
       shape.window > 0 && shape.window < last ? shape.window : last;
@@ -2590,16 +2715,18 @@ void VkBackend::RelAttentionDecode(backend::Tensor q, backend::Tensor r,
                              uint32_t(shape.window),
                              uint32_t(shape.extent)};
   Stamp stamp{};
-  stamp.kernel = "rel_attention_dec";
+  stamp.kernel = is_q8 ? "rel_attention_dec_kv8" : "rel_attention_dec";
   stamp.kind = ProfileKind::kAttention;
   stamp.rows = shape.heads;
   stamp.cols = span;
   stamp.n = 1;
   stamp.flops = 4.0 * double(shape.heads * kInklingHeadDim) * double(span);
-  stamp.bytes = double(2 * shape.kv_heads * kInklingHeadDim) * double(span) * 2.0;
+  stamp.bytes = double(2 * shape.kv_heads * kInklingHeadDim) * double(span) *
+                (is_q8 ? 1.125 : 2.0);
   // One workgroup per KV head and key slice.
-  DispatchSimple(p_rel_attention_dec_, bufs, std::as_bytes(std::span{&pc, 1}),
-                 stamp, uint32_t(shape.kv_heads), splits, 1);
+  DispatchSimple(is_q8 ? p_rel_attention_dec_kv8_ : p_rel_attention_dec_, bufs,
+                 std::as_bytes(std::span{&pc, 1}), stamp,
+                 uint32_t(shape.kv_heads), splits, 1);
   const std::array<VkBuffer, 2> red_bufs = {attn_scratch_.handle(),
                                             tensors_[out.id].buf.handle()};
   const AttentionReducePC rpc{uint32_t(shape.heads), uint32_t(kInklingHeadDim),
@@ -3187,8 +3314,8 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
   g_vk.vkCmdDispatch(cmd_, q_heads + 2u * kv_heads, uint32_t(n), 1);
   StampEnd();
   Barrier();
-  tensors_[keys.id].half_kv = true;  // qk_norm_rope_kv16 wrote FP16 K and V
-  tensors_[values.id].half_kv = true;
+  tensors_[keys.id].kv_fmt = TensorRecord::KvFormat::kF16;  // qk_norm_rope_kv16 wrote FP16 K and V
+  tensors_[values.id].kv_fmt = TensorRecord::KvFormat::kF16;
   ++tensors_[q.id].version;
   ++tensors_[keys.id].version;
   ++tensors_[values.id].version;
@@ -3201,13 +3328,15 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
   const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
   const uint32_t head_wgs = uint32_t(shape.heads);
   const int64_t total_kv = int64_t(first_position) + n;
-  // FP16 kernels only for caches written as FP16 (qk_norm_rope_kv16); Qwen3.5
-  // keeps FP32 KV in --fast (ARCHITECTURE 5.3.6).
-  const bool half_kv = tensors_[keys.id].half_kv;
-  const bool dec = half_kv && UseDecodeAttention(shape, n);
+  const auto kv_fmt = tensors_[keys.id].kv_fmt;
+  const bool compressed_kv = kv_fmt != TensorRecord::KvFormat::kF32;
+  const bool is_q8 = kv_fmt == TensorRecord::KvFormat::kQ8;
+  const double kv_bytes_per_elem =
+      is_q8 ? 1.125 : (kv_fmt == TensorRecord::KvFormat::kF16 ? 2.0 : 4.0);
+  const bool dec = compressed_kv && UseDecodeAttention(shape, n);
   const uint32_t splits =
       dec ? DecodeSplits(total_kv, shape.kv_heads)
-      : (n == 1 && total_kv >= 24)
+      : (!is_q8 && n == 1 && total_kv >= 24)
           ? std::min<uint32_t>(32u, uint32_t((total_kv + 11) / 12))
           : 1u;
   if (splits > 1u || dec) {
@@ -3219,10 +3348,13 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
     const std::array<VkBuffer, 4> split_bufs = {
         tensors_[q.id].buf.handle(), tensors_[keys.id].buf.handle(),
         tensors_[values.id].buf.handle(), attn_scratch_.handle()};
+    const bool wide = shape.head_dim == kFaHeadDimWide;
     const VkPipelineObj& p_split =
-        dec ? (shape.head_dim == kFaHeadDimWide ? p_attention_dec_f16_d256_
-                                                : p_attention_dec_f16_)
-            : (half_kv ? p_attention_split_f16_ : p_attention_split_);
+        dec ? (is_q8 ? (wide ? p_attention_dec_kv8_d256_
+                             : p_attention_dec_kv8_)
+                     : (wide ? p_attention_dec_f16_d256_
+                             : p_attention_dec_f16_))
+            : (compressed_kv ? p_attention_split_f16_ : p_attention_split_);
     const VkDescriptorSet split_set = BindBuffers(p_split, split_bufs);
     g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                            p_split.handle());
@@ -3248,10 +3380,11 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc),
                               &spc);
     }
-    StampBegin(AttentionStamp(
-        dec ? "attention_dec_f16"
-            : (half_kv ? "attention_split_f16" : "attention_split"),
-        shape, n, first_position, keys.cols, half_kv));
+    const char* skernel =
+        dec ? (is_q8 ? "attention_dec_kv8" : "attention_dec_f16")
+            : (compressed_kv ? "attention_split_f16" : "attention_split");
+    StampBegin(AttentionStamp(skernel, shape, n, first_position, keys.cols,
+                              kv_bytes_per_elem));
     if (dec) {
       // One workgroup per KV head and key slice.
       g_vk.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads), splits, 1);
@@ -3286,12 +3419,19 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
   const std::array<VkBuffer, 4> bufs = {
       tensors_[q.id].buf.handle(), tensors_[keys.id].buf.handle(),
       tensors_[values.id].buf.handle(), tensors_[out.id].buf.handle()};
-  if (half_kv && UseFlashAttention(shape, n)) {
-    DispatchFlashAttention(bufs, shape, n, first_position, keys.cols);
+  if (compressed_kv && UseFlashAttention(shape, n)) {
+    DispatchFlashAttention(bufs, shape, n, first_position, keys.cols, kv_fmt);
     ++tensors_[out.id].version;
     return;
   }
-  const VkPipelineObj& p_attn = half_kv ? p_attention_f16_ : p_attention_;
+  const VkPipelineObj& p_attn =
+      is_q8 ? p_attention_kv8_
+            : (kv_fmt == TensorRecord::KvFormat::kF16 ? p_attention_f16_
+                                                      : p_attention_);
+  const char* akernel =
+      is_q8 ? "attention_kv8"
+            : (kv_fmt == TensorRecord::KvFormat::kF16 ? "attention_f16"
+                                                      : "attention");
   const VkDescriptorSet set = BindBuffers(p_attn, bufs);
   g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p_attn.handle());
   g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -3301,8 +3441,8 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                        uint32_t(first_position), shape.scale};
   g_vk.vkCmdPushConstants(cmd_, p_attn.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  StampBegin(AttentionStamp(half_kv ? "attention_f16" : "attention", shape, n,
-                            first_position, keys.cols, half_kv));
+  StampBegin(AttentionStamp(akernel, shape, n, first_position, keys.cols,
+                            kv_bytes_per_elem));
   g_vk.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), 1);
   StampEnd();
   Barrier();
@@ -3333,11 +3473,15 @@ bool VkBackend::UseDecodeAttention(const backend::AttentionShape& shape,
 void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,
                                        const backend::AttentionShape& shape,
                                        int64_t n, int32_t first_position,
-                                       int64_t kv_cols) {
+                                       int64_t kv_cols,
+                                       TensorRecord::KvFormat kv_fmt) {
   const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
   const uint32_t tokens_per_group = kFaRows / group;
   const bool wide = shape.head_dim == kFaHeadDimWide;
-  const VkPipelineObj& p = wide ? p_attention_fa_f16_d256_ : p_attention_fa_f16_;
+  const bool is_q8 = kv_fmt == TensorRecord::KvFormat::kQ8;
+  const VkPipelineObj& p =
+      is_q8 ? (wide ? p_attention_fa_kv8_d256_ : p_attention_fa_kv8_)
+            : (wide ? p_attention_fa_f16_d256_ : p_attention_fa_f16_);
   const VkDescriptorSet set = BindBuffers(p, bufs);
   g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
   g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
@@ -3347,8 +3491,9 @@ void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,
                          uint32_t(n),           shape.scale};
   g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  StampBegin(AttentionStamp("attention_fa_f16", shape, n, first_position,
-                            kv_cols, true));
+  StampBegin(AttentionStamp(is_q8 ? "attention_fa_kv8" : "attention_fa_f16",
+                            shape, n, first_position, kv_cols,
+                            is_q8 ? 1.125 : 2.0));
   g_vk.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads),
                      uint32_t((n + tokens_per_group - 1) / tokens_per_group),
                      1);
@@ -3578,8 +3723,20 @@ void VkBackend::HeadNormRopeQKV(backend::Heads q, backend::Norm q_norm,
                                 int32_t first_position) {
   // The cache rows must be the ones Attention reads: k_out and v_out start at
   // first_position (the kernel addresses the cache by position).
-  const bool half = fast_math_;
-  const VkPipelineObj& p = half ? p_head_norm_rope_kv16_ : p_head_norm_rope_kv_;
+  const TensorRecord::KvFormat kv_fmt =
+      !fast_math_ ? TensorRecord::KvFormat::kF32
+      : (kv_q8_ && head_dim % 128 == 0) ? TensorRecord::KvFormat::kQ8
+                                        : TensorRecord::KvFormat::kF16;
+  const VkPipelineObj& p =
+      kv_fmt == TensorRecord::KvFormat::kQ8
+          ? p_head_norm_rope_kv8_
+          : (kv_fmt == TensorRecord::KvFormat::kF16 ? p_head_norm_rope_kv16_
+                                                    : p_head_norm_rope_kv_);
+  const char* hname =
+      kv_fmt == TensorRecord::KvFormat::kQ8
+          ? "head_norm_rope_kv8"
+          : (kv_fmt == TensorRecord::KvFormat::kF16 ? "head_norm_rope_kv16"
+                                                    : "head_norm_rope_kv");
   const std::array<VkBuffer, 9> bufs = {
       tensors_[q.tensor.id].buf.handle(),
       weights_[q_norm.weight.index].buf.handle(),
@@ -3601,12 +3758,11 @@ void VkBackend::HeadNormRopeQKV(backend::Heads q, backend::Norm q_norm,
                             q_norm.eps,              k_norm.eps};
   (void)first_position;  // == k_out.first == v_out.first (the cache rows)
   DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}),
-                 RowsStamp(half ? "head_norm_rope_kv16" : "head_norm_rope_kv",
-                           ProfileKind::kNorm, n,
+                 RowsStamp(hname, ProfileKind::kNorm, n,
                            q_out.tensor.cols + 2 * k_out.tensor.cols),
                  q_heads + 2u * kv_heads, uint32_t(n), 1);
-  tensors_[k_out.tensor.id].half_kv = half;
-  tensors_[v_out.tensor.id].half_kv = half;
+  tensors_[k_out.tensor.id].kv_fmt = kv_fmt;
+  tensors_[v_out.tensor.id].kv_fmt = kv_fmt;
   ++tensors_[q_out.tensor.id].version;
   ++tensors_[k_out.tensor.id].version;
   ++tensors_[v_out.tensor.id].version;

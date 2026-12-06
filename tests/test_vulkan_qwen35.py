@@ -261,6 +261,41 @@ def test_vulkan_fast_flash_attention_matches_serial(vk_build, tiny_model, monkey
     assert relative_error(got, want) <= FA_TOLERANCE
 
 
+def test_vulkan_kv_q8_matches_serial_fp16(vk_build, tiny_model, monkeypatch):
+    """--fast --kv-q8 routes through head_norm_rope_kv8, attention_fa_kv8, and
+    attention_dec_kv8 and stays close to serial FP16 KV on both d128 and d256."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
+    monkeypatch.setenv("ODANA_VK_NO_INT_DOT", "1")
+
+    def run_all(attn_mode: str, kv_q8: str) -> tuple[np.ndarray, set[str]]:
+        if attn_mode:
+            monkeypatch.setenv("ODANA_VK_ATTN", attn_mode)
+        else:
+            monkeypatch.delenv("ODANA_VK_ATTN", raising=False)
+        monkeypatch.setenv("ODANA_KV_Q8", kv_q8)
+        lib, error = load(vk_build["lib"], tiny_model)
+        assert not error, error
+        lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+        lib.odana_profile_enable(1)
+        first = (ctypes.c_int32 * FA_SPLIT)(*PROMPT[:FA_SPLIT])
+        rest = PROMPT[FA_SPLIT:]
+        second = (ctypes.c_int32 * len(rest))(*rest)
+        tok = lib.odana_model_forward(first, FA_SPLIT, 0)
+        tok = lib.odana_model_forward(second, len(rest), FA_SPLIT)
+        rows = [logits(lib)]
+        for step in range(DECODE_STEPS):
+            tok = lib.odana_model_step(tok, len(PROMPT) + step)
+            rows.append(logits(lib))
+        return np.stack(rows), profiled_kernels(lib)
+
+    want, _ = run_all("serial", "0")
+    got, kernels = run_all("", "1")
+    assert {"head_norm_rope_kv8", "attention_fa_kv8", "attention_dec_kv8"} <= kernels, kernels
+    assert relative_error(got, want) <= 3e-2
+
+
 @pytest.mark.parametrize("fast", [False, True], ids=["exact", "fast"])
 def test_vulkan_early_submit_keeps_logits_bit_identical(
     vk_build, tiny_model, monkeypatch, fast
@@ -297,19 +332,19 @@ KV_SMALL_CONTEXT, KV_LARGE_CONTEXT = 256, 1280
 FP32_BYTES, FP16_BYTES = 4, 2
 
 
-@pytest.mark.parametrize("fast", [False, True], ids=["exact", "fast"])
+@pytest.mark.parametrize("kv_mode", ["exact", "fast", "kv_q8"])
 def test_vulkan_kv_cache_is_sized_in_its_format(
-    vk_build, tiny_model, head_dim, monkeypatch, fast
+    vk_build, tiny_model, head_dim, monkeypatch, kv_mode
 ):
     """The KV cache is allocated in the backend's cache format (Backend::AllocateKv,
     ARCHITECTURE 5.3.6): per position and attention layer, K and V take kv_cols
-    FP16 values in --fast and FP32 in exact; the RoPE table stays FP32. 128K
-    contexts fit a 12 GB card only this way."""
+    FP16 values in --fast, 144/128 B in --kv-q8, and FP32 in exact; RoPE table stays FP32."""
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
-    if fast:
+    if kv_mode in ("fast", "kv_q8"):
         monkeypatch.setenv("ODANA_VK_FAST", "1")
     else:
         monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+    monkeypatch.setenv("ODANA_KV_Q8", "1" if kv_mode == "kv_q8" else "0")
 
     def tensor_bytes(context: int) -> int:
         monkeypatch.setenv("ODANA_MAX_CONTEXT", str(context))
@@ -324,9 +359,9 @@ def test_vulkan_kv_cache_is_sized_in_its_format(
         tiny_qwen35.is_full_attention(i) for i in range(tiny_qwen35.LAYERS)
     )
     kv_cols = tiny_qwen35.KV_HEADS * head_dim
-    kv_value_bytes = FP16_BYTES if fast else FP32_BYTES
-    want = positions * (
+    kv_value_bytes = 1.125 if kv_mode == "kv_q8" else (FP16_BYTES if kv_mode == "fast" else FP32_BYTES)
+    want = int(round(positions * (
         attention_layers * 2 * kv_cols * kv_value_bytes
         + tiny_qwen35.ROPE_DIMS * FP32_BYTES
-    )
+    )))
     assert grown == want

@@ -1,0 +1,342 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+// FlashAttention-2 for Inkling 2 Mini prompt (ARCHITECTURE 5.3.8; RESEARCH 13.1).
+// attention_fa_f16.comp (HEAD_DIM=128) adapted for Inkling's relative bias,
+// zero-logit sink, sliding-window / full ring KV cache, and non-power-of-two GQA
+// (group = 3 -> bq = 32 / 3 = 10 tokens per workgroup, 30 active rows).
+// KV16 builds read an FP16 ring cache; KV8 builds read the Q8_0 KV block
+// layout (9 uvec4s = 144 B per 128 dims).
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uvec4 K128[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uvec4 V128[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+layout(set = 0, binding = 4) readonly buffer BufR { vec4 R4[]; };
+layout(set = 0, binding = 5) readonly buffer BufRelBias { vec4 RelBias4[]; };
+layout(set = 0, binding = 6) readonly buffer BufSinks { float Sinks[]; };
+
+layout(push_constant) uniform PC {
+  uint heads;
+  uint group;      // query heads per KV head, <= kRows
+  uint kv_cols;    // kv_heads * 128
+  uint first_pos;  // position of query token 0
+  uint n;          // chunk tokens
+  float scale;     // 1 / sqrt(128)
+  uint ring_rows;  // cache rows (position j at row j % ring_rows)
+  uint window;     // sliding window in positions (0 = full attention)
+  uint extent;     // relative-bias distances 0 .. extent - 1
+} pc;
+
+const uint kThreads = 128u;
+const uint kD = 128u;
+const uint kDP = kD / 2u;         // 64 dim pairs per head
+const uint kNRel = 16u;
+const uint kRows = 32u;
+const uint kBk = 32u;
+const uint kKeyPairs = kBk / 2u;  // 16
+const uint kRowGroups = 16u;      // rg = tid / 8
+const uint kLanesPerRow = 8u;     // kg = tid % 8
+const uint kRowsPerThread = kRows / kRowGroups;  // 2
+const uint kKeysPerThread = 4u;
+const uint kDimsPerThread = kD / kLanesPerRow;   // 16
+const uint kQStride = kDP + 4u;        // 68
+const uint kKStride = kDP + 4u;        // 68
+const uint kVtStride = kKeyPairs + 4u; // 20
+const uint kPStride = kKeyPairs + 4u;  // 20
+const float kLog2E = 1.4426950408889634;
+const float kNegInf = -1.0 / 0.0;
+
+shared uint shQ[kRows * kQStride];   // 8,704 B
+shared uint shP[kRows * kPStride];   // 2,560 B
+shared uint shK[kBk * kKStride];     // 8,704 B
+shared uint shVt[kD * kVtStride];    // 10,240 B
+shared uvec4 shR[kRows * 2u];        // 1,024 B (R * kLog2E packed as FP16 pairs)
+shared float shSink[kRows];          // 128 B (Sink * kLog2E) -> total 31,360 B < 32 KB
+
+float Dot2Acc(uint a, uint b, float acc) {
+  f16vec2 x = unpackFloat2x16(a);
+  f16vec2 y = unpackFloat2x16(b);
+  return fma(float(x.y), float(y.y), fma(float(x.x), float(y.x), acc));
+}
+
+uint PairFirst(uint jp) { return jp < 8u ? jp : jp + 8u; }
+uint PairSecond(uint jp) { return PairFirst(jp) + 8u; }
+
+void LoadQ(uint kvh, uint t0, uint bq) {
+  uint tid = gl_LocalInvocationID.x;
+  uint active_rows = bq * pc.group;
+  float qscale = pc.scale * kLog2E;
+  const uint vec4s_per_row = kD / 4u;
+  for (uint idx = tid; idx < kRows * vec4s_per_row; idx += kThreads) {
+    uint r = idx / vec4s_per_row;
+    uint c4 = idx % vec4s_per_row;
+    uint t = t0 + r / pc.group;
+    uint h = kvh * pc.group + r % pc.group;
+    bool live = r < active_rows && t < pc.n;
+    vec4 q = live ? Q4[(t * pc.heads + h) * vec4s_per_row + c4] * qscale
+                  : vec4(0.0);
+    shQ[r * kQStride + 2u * c4] = packHalf2x16(q.xy);
+    shQ[r * kQStride + 2u * c4 + 1u] = packHalf2x16(q.zw);
+  }
+  for (uint idx = tid; idx < kRows * 2u; idx += kThreads) {
+    uint r = idx >> 1u;
+    uint half_idx = idx & 1u;
+    uint t = t0 + r / pc.group;
+    uint h = kvh * pc.group + r % pc.group;
+    bool live = r < active_rows && t < pc.n;
+    vec4 a = live ? R4[(t * pc.heads + h) * (kNRel / 4u) + 2u * half_idx] * kLog2E : vec4(0.0);
+    vec4 b = live ? R4[(t * pc.heads + h) * (kNRel / 4u) + 2u * half_idx + 1u] * kLog2E : vec4(0.0);
+    shR[idx] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw),
+                     packHalf2x16(b.xy), packHalf2x16(b.zw));
+  }
+  if (tid < kRows) {
+    uint t = t0 + tid / pc.group;
+    uint h = kvh * pc.group + tid % pc.group;
+    shSink[tid] = (tid < active_rows && t < pc.n)
+                      ? Sinks[t * pc.heads + h] * kLog2E
+                      : 0.0;
+  }
+}
+
+#ifdef KV8
+// Q8_0 KV block: 9 uvec4s per 128 dims (uvec4[0] = 4 f32 scales, uvec4[1..8] =
+// 32 packed int8 words).
+void LoadK(uint kvh, uint k0, uint last) {
+  uint tid = gl_LocalInvocationID.x;
+  uint kv_blocks = pc.kv_cols / 128u;
+  uint g_slot = tid & 7u;      // 8 threads per key (16 dims = 1 uvec4 each)
+  uint sb = g_slot >> 1u;      // sub-block 0..3 (32 dims each)
+  uint j_base = tid >> 3u;     // 16 keys per iteration
+  [[unroll]] for (uint it = 0u; it < 2u; ++it) {
+    uint j = it * 16u + j_base;
+    uint row = min(k0 + j, last) % pc.ring_rows;
+    uint b_base = (row * kv_blocks + kvh) * 9u;
+    float sc = uintBitsToFloat(K128[b_base][sb]);
+    uvec4 w = K128[b_base + 1u + g_slot];
+    uint dst = j * kKStride + g_slot * 8u;
+    [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+      vec4 f = unpackSnorm4x8(w[e]) * sc;
+      shK[dst + 2u * e] = packHalf2x16(f.xy);
+      shK[dst + 2u * e + 1u] = packHalf2x16(f.zw);
+    }
+  }
+}
+
+void LoadV(uint kvh, uint k0, uint last) {
+  uint tid = gl_LocalInvocationID.x;
+  uint kv_blocks = pc.kv_cols / 128u;
+  uint jp = tid >> 3u;         // 0..15 key pairs
+  uint g_slot = tid & 7u;      // 0..7 (16 dims each)
+  uint sb = g_slot >> 1u;
+  uint row_a = min(k0 + PairFirst(jp), last) % pc.ring_rows;
+  uint row_b = min(k0 + PairSecond(jp), last) % pc.ring_rows;
+  uint ba = (row_a * kv_blocks + kvh) * 9u;
+  uint bb = (row_b * kv_blocks + kvh) * 9u;
+  float sca = uintBitsToFloat(V128[ba][sb]);
+  float scb = uintBitsToFloat(V128[bb][sb]);
+  uvec4 wa = V128[ba + 1u + g_slot];
+  uvec4 wb = V128[bb + 1u + g_slot];
+  uint d0 = 16u * g_slot;
+  [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+    vec4 fa = unpackSnorm4x8(wa[e]) * sca;
+    vec4 fb = unpackSnorm4x8(wb[e]) * scb;
+    shVt[(d0 + 4u * e + 0u) * kVtStride + jp] = packHalf2x16(vec2(fa.x, fb.x));
+    shVt[(d0 + 4u * e + 1u) * kVtStride + jp] = packHalf2x16(vec2(fa.y, fb.y));
+    shVt[(d0 + 4u * e + 2u) * kVtStride + jp] = packHalf2x16(vec2(fa.z, fb.z));
+    shVt[(d0 + 4u * e + 3u) * kVtStride + jp] = packHalf2x16(vec2(fa.w, fb.w));
+  }
+}
+#else  // KV16
+void LoadK(uint kvh, uint k0, uint last) {
+  uint tid = gl_LocalInvocationID.x;
+  uint row4 = pc.kv_cols / 8u;
+  const uint vecs = kDP / 4u;  // 16 uvec4s per key
+  uint head4 = kvh * vecs;
+  [[unroll]] for (uint it = 0u; it < (kBk * vecs) / kThreads; ++it) {
+    uint idx = it * kThreads + tid;
+    uint j = idx / vecs;
+    uint c = idx % vecs;
+    uint row = min(k0 + j, last) % pc.ring_rows;
+    uvec4 w = K128[row * row4 + head4 + c];
+    uint b = j * kKStride + 4u * c;
+    shK[b] = w.x;
+    shK[b + 1u] = w.y;
+    shK[b + 2u] = w.z;
+    shK[b + 3u] = w.w;
+  }
+}
+
+void LoadV(uint kvh, uint k0, uint last) {
+  uint tid = gl_LocalInvocationID.x;
+  uint row4 = pc.kv_cols / 8u;
+  const uint vecs = kDP / 4u;  // 16
+  uint head4 = kvh * vecs;
+  [[unroll]] for (uint it = 0u; it < (kKeyPairs * vecs) / kThreads; ++it) {
+    uint idx = it * kThreads + tid;
+    uint jp = idx / vecs;
+    uint c = idx % vecs;
+    uint row_a = min(k0 + PairFirst(jp), last) % pc.ring_rows;
+    uint row_b = min(k0 + PairSecond(jp), last) % pc.ring_rows;
+    uvec4 wa = V128[row_a * row4 + head4 + c];
+    uvec4 wb = V128[row_b * row4 + head4 + c];
+    uint d0 = 8u * c;
+    [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+      uint a = wa[e];
+      uint b2 = wb[e];
+      shVt[(d0 + 2u * e) * kVtStride + jp] = (a & 0xffffu) | (b2 << 16u);
+      shVt[(d0 + 2u * e + 1u) * kVtStride + jp] = (a >> 16u) | (b2 & 0xffff0000u);
+    }
+  }
+}
+#endif
+
+float BiasScore(uint r, uint d) {
+  uvec4 rlo = shR[r * 2u];
+  uvec4 rhi = shR[r * 2u + 1u];
+  vec4 b0 = RelBias4[d * 4u + 0u];
+  vec4 b1 = RelBias4[d * 4u + 1u];
+  vec4 b2 = RelBias4[d * 4u + 2u];
+  vec4 b3 = RelBias4[d * 4u + 3u];
+  return dot(b0, vec4(unpackHalf2x16(rlo.x), unpackHalf2x16(rlo.y))) +
+         dot(b1, vec4(unpackHalf2x16(rlo.z), unpackHalf2x16(rlo.w))) +
+         dot(b2, vec4(unpackHalf2x16(rhi.x), unpackHalf2x16(rhi.y))) +
+         dot(b3, vec4(unpackHalf2x16(rhi.z), unpackHalf2x16(rhi.w)));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint kvh = gl_WorkGroupID.x;
+  uint bq = kRows / pc.group;
+  uint active_rows = bq * pc.group;
+  uint t0 = gl_WorkGroupID.y * bq;
+  uint rg = tid / kLanesPerRow;
+  uint kg = tid % kLanesPerRow;
+
+  uint t_last = min(pc.n, t0 + bq) - 1u;
+  uint last = pc.first_pos + t_last;
+  uint k_first = (pc.window > 0u && pc.first_pos + t0 + 1u > pc.window)
+                     ? (pc.first_pos + t0 + 1u - pc.window)
+                     : 0u;
+
+  LoadQ(kvh, t0, bq);
+
+  float m[kRowsPerThread];
+  float l[kRowsPerThread];
+  float o[kRowsPerThread][kDimsPerThread];
+  uint qpos[kRowsPerThread];
+  bool valid[kRowsPerThread];
+  [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+    uint r = i * kRowGroups + rg;
+    uint t = t0 + r / pc.group;
+    valid[i] = (r < active_rows) && (t < pc.n);
+    qpos[i] = valid[i] ? (pc.first_pos + t) : 0u;
+    // Zero-logit sink starts every row with max 0.0 and denom 1.0 (zero value).
+    m[i] = 0.0;
+    l[i] = 1.0;
+    [[unroll]] for (uint dd = 0u; dd < kDimsPerThread; ++dd) o[i][dd] = 0.0;
+  }
+
+  for (uint k0 = k_first; k0 <= last; k0 += kBk) {
+    LoadK(kvh, k0, last);
+    LoadV(kvh, k0, last);
+    barrier();
+
+    float s[kRowsPerThread][kKeysPerThread];
+    [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+      [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) s[i][jj] = 0.0;
+    }
+    for (uint dp = 0u; dp < kDP; dp += 4u) {
+      uvec4 q[kRowsPerThread];
+      uvec4 k[kKeysPerThread];
+      [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+        uint b = (i * kRowGroups + rg) * kQStride + dp;
+        q[i] = uvec4(shQ[b], shQ[b + 1u], shQ[b + 2u], shQ[b + 3u]);
+      }
+      [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        uint b = (kg + 8u * jj) * kKStride + dp;
+        k[jj] = uvec4(shK[b], shK[b + 1u], shK[b + 2u], shK[b + 3u]);
+      }
+      [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+        [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+          float acc = s[i][jj];
+          acc = Dot2Acc(q[i].x, k[jj].x, acc);
+          acc = Dot2Acc(q[i].y, k[jj].y, acc);
+          acc = Dot2Acc(q[i].z, k[jj].z, acc);
+          acc = Dot2Acc(q[i].w, k[jj].w, acc);
+          s[i][jj] = acc;
+        }
+      }
+    }
+
+    // Add relative bias + sink shift, mask causal/window, and online softmax.
+    [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+      uint r = i * kRowGroups + rg;
+      float row_max = kNegInf;
+      [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        uint pos = k0 + kg + 8u * jj;
+        bool live_k = valid[i] && pos <= qpos[i] &&
+                      (pc.window == 0u || (qpos[i] - pos) < pc.window);
+        if (live_k) {
+          uint d = qpos[i] - pos;
+          if (d < pc.extent) s[i][jj] += BiasScore(r, d);
+          s[i][jj] -= shSink[r];
+        } else {
+          s[i][jj] = kNegInf;
+        }
+        row_max = max(row_max, s[i][jj]);
+      }
+      row_max = subgroupClusteredMax(row_max, kLanesPerRow);
+      float m_new = max(m[i], row_max);
+      float alpha = exp2(m[i] - m_new);
+      float p[kKeysPerThread];
+      float row_sum = 0.0;
+      [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        p[jj] = (s[i][jj] != kNegInf) ? exp2(s[i][jj] - m_new) : 0.0;
+        row_sum += p[jj];
+      }
+      row_sum = subgroupClusteredAdd(row_sum, kLanesPerRow);
+      l[i] = l[i] * alpha + row_sum;
+      m[i] = m_new;
+      [[unroll]] for (uint dd = 0u; dd < kDimsPerThread; ++dd) o[i][dd] *= alpha;
+      shP[r * kPStride + kg] = packHalf2x16(vec2(p[0], p[1]));
+      shP[r * kPStride + kg + 8u] = packHalf2x16(vec2(p[2], p[3]));
+    }
+    barrier();
+
+    for (uint jp = 0u; jp < kKeyPairs; jp += 4u) {
+      uvec4 pr[kRowsPerThread];
+      [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+        uint b = (i * kRowGroups + rg) * kPStride + jp;
+        pr[i] = uvec4(shP[b], shP[b + 1u], shP[b + 2u], shP[b + 3u]);
+      }
+      [[unroll]] for (uint dd = 0u; dd < kDimsPerThread; ++dd) {
+        uint b = (dd * kLanesPerRow + kg) * kVtStride + jp;
+        uvec4 v = uvec4(shVt[b], shVt[b + 1u], shVt[b + 2u], shVt[b + 3u]);
+        [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+          float acc = o[i][dd];
+          acc = Dot2Acc(pr[i].x, v.x, acc);
+          acc = Dot2Acc(pr[i].y, v.y, acc);
+          acc = Dot2Acc(pr[i].z, v.z, acc);
+          acc = Dot2Acc(pr[i].w, v.w, acc);
+          o[i][dd] = acc;
+        }
+      }
+    }
+    barrier();
+  }
+
+  [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+    if (!valid[i]) continue;
+    uint r = i * kRowGroups + rg;
+    uint t = t0 + r / pc.group;
+    uint h = kvh * pc.group + r % pc.group;
+    uint base = (t * pc.heads + h) * kD;
+    float inv_l = 1.0 / l[i];
+    [[unroll]] for (uint dd = 0u; dd < kDimsPerThread; ++dd) {
+      Out[base + dd * kLanesPerRow + kg] = o[i][dd] * inv_l;
+    }
+  }
+}

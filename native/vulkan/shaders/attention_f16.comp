@@ -4,8 +4,13 @@
 layout(local_size_x = 32) in;
 
 layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
+#ifdef KV8
+layout(set = 0, binding = 1) readonly buffer BufK { uint K32[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V32[]; };
+#else
 layout(set = 0, binding = 1) readonly buffer BufK { uvec2 K16[]; };
 layout(set = 0, binding = 2) readonly buffer BufV { uvec2 V16[]; };
+#endif
 layout(set = 0, binding = 3) writeonly buffer BufOut { vec4 Out4[]; };
 
 layout(push_constant) uniform PC {
@@ -27,8 +32,28 @@ const uint kWave = 32u;
 shared float s_part[32];
 shared float s_score;
 
-vec4 Unpack4(uvec2 p) {
+vec4 UnpackK(uint at) {
+#ifdef KV8
+  uint u_base = (at >> 5u) * 36u;
+  uint in_blk = at & 31u;
+  return unpackSnorm4x8(K32[u_base + 4u + in_blk]) *
+         uintBitsToFloat(K32[u_base + (in_blk >> 3u)]);
+#else
+  uvec2 p = K16[at];
   return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+#endif
+}
+
+vec4 UnpackV(uint at) {
+#ifdef KV8
+  uint u_base = (at >> 5u) * 36u;
+  uint in_blk = at & 31u;
+  return unpackSnorm4x8(V32[u_base + 4u + in_blk]) *
+         uintBitsToFloat(V32[u_base + (in_blk >> 3u)]);
+#else
+  uvec2 p = V16[at];
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+#endif
 }
 
 void main() {
@@ -59,7 +84,7 @@ void main() {
       uint kbase = j * kv_cols4 + kv_head_off;
       float dot_part = 0.0;
       for (uint c = 0u; c < kSlots; ++c) {
-        if (in_head[c]) dot_part += dot(q_reg[c], Unpack4(K16[kbase + tid + kWave * c]));
+        if (in_head[c]) dot_part += dot(q_reg[c], UnpackK(kbase + tid + kWave * c));
       }
       float score = subgroupAdd(dot_part) * scale_log2;
       float m_new = max(m, score);
@@ -68,7 +93,7 @@ void main() {
       denom = denom * alpha + w;
       m = m_new;
       for (uint c = 0u; c < kSlots; ++c) {
-        if (in_head[c]) acc[c] = acc[c] * alpha + w * Unpack4(V16[kbase + tid + kWave * c]);
+        if (in_head[c]) acc[c] = acc[c] * alpha + w * UnpackV(kbase + tid + kWave * c);
       }
     }
   } else {
@@ -76,7 +101,7 @@ void main() {
       uint kbase = j * kv_cols4 + kv_head_off;
       float dot_part = 0.0;
       for (uint c = 0u; c < kSlots; ++c) {
-        if (in_head[c]) dot_part += dot(q_reg[c], Unpack4(K16[kbase + tid + kWave * c]));
+        if (in_head[c]) dot_part += dot(q_reg[c], UnpackK(kbase + tid + kWave * c));
       }
       float sg = subgroupAdd(dot_part) * scale_log2;
       if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = sg;
@@ -94,7 +119,7 @@ void main() {
       denom = denom * alpha + w;
       m = m_new;
       for (uint c = 0u; c < kSlots; ++c) {
-        if (in_head[c]) acc[c] = acc[c] * alpha + w * Unpack4(V16[kbase + tid + kWave * c]);
+        if (in_head[c]) acc[c] = acc[c] * alpha + w * UnpackV(kbase + tid + kWave * c);
       }
     }
   }
