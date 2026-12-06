@@ -105,7 +105,11 @@ def build_vulkan(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     glslang = find_glslang()
     vk_inc = _ensure_vk_inc(out)
     _zig_build("vulkan", out, [f"-Dglslang={glslang}", f"-Dvk-inc={vk_inc}"])
-    return {"lib": out / "libodana_vk.so", "cli": out / "odana_vk"}
+    return {
+        "lib": out / "libodana_vk.so",
+        "cli": out / "odana_vk",
+        "kernel_check": out / "odana_kernel_check",
+    }
 
 
 def build_vulkan_win(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
@@ -113,7 +117,11 @@ def build_vulkan_win(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     glslang = find_glslang()
     vk_inc = _ensure_vk_inc(out)
     _zig_build("vulkan-win", out, [f"-Dglslang={glslang}", f"-Dvk-inc={vk_inc}"])
-    return {"cli": out / "odana_vk.exe", "server": out / "odana_server.exe"}
+    return {
+        "cli": out / "odana_vk.exe",
+        "server": out / "odana_server.exe",
+        "kernel_check": out / "odana_kernel_check.exe",
+    }
 
 
 def inline_text(path: Path) -> str:

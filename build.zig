@@ -167,6 +167,14 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/linear_q5k_dp4a.comp", .header = "spv_linear_q5k_dp4a.h", .symbol = "kSpvLinearQ5kDp4a" },
     .{ .file = "native/vulkan/shaders/mul_mmq_q5k.comp", .header = "spv_mul_mmq_q5k.h", .symbol = "kSpvMulMmqQ5k" },
     .{ .file = "native/vulkan/shaders/linear_q8_0.comp", .header = "spv_linear_q8_0.h", .symbol = "kSpvLinearQ8_0" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq2_xxs.h", .symbol = "kSpvLinearIq2Xxs", .define = "-DQTYPE_IQ2_XXS" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq2_xs.h", .symbol = "kSpvLinearIq2Xs", .define = "-DQTYPE_IQ2_XS" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq1_s.h", .symbol = "kSpvLinearIq1S", .define = "-DQTYPE_IQ1_S" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq3_xxs.h", .symbol = "kSpvLinearIq3Xxs", .define = "-DQTYPE_IQ3_XXS" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq3_s.h", .symbol = "kSpvLinearIq3S", .define = "-DQTYPE_IQ3_S" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_nvfp4.h", .symbol = "kSpvLinearNvfp4", .define = "-DQTYPE_NVFP4" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_q2_0.h", .symbol = "kSpvLinearQ2_0", .define = "-DQTYPE_Q2_0" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_bf16.h", .symbol = "kSpvLinearBf16", .define = "-DQTYPE_BF16" },
     .{ .file = "native/vulkan/shaders/head_norm_rope.comp", .header = "spv_head_norm_rope.h", .symbol = "kSpvHeadNormRope" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv.h", .symbol = "kSpvHeadNormRopeKv" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv16.h", .symbol = "kSpvHeadNormRopeKv16", .define = "-DKV16" },
@@ -401,6 +409,26 @@ pub fn build(b: *std.Build) void {
     });
     installFlat(b, vulkan_step, vk_cli, "odana_vk");
 
+    // One-kernel check tool for tests (ARCHITECTURE 5.3.8), Linux + Windows.
+    const vk_check_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    vk_check_mod.addIncludePath(b.path("core"));
+    vk_check_mod.addIncludePath(b.path("native"));
+    vk_check_mod.addIncludePath(shader_dir);
+    if (vk_inc_opt) |inc| vk_check_mod.addIncludePath(.{ .cwd_relative = inc });
+    vk_check_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
+    vk_check_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/kernel_check.cpp" }, .flags = native_vk_flags });
+    vk_check_mod.linkSystemLibrary("dl", .{});
+    const vk_check = b.addExecutable(.{
+        .name = "odana_kernel_check",
+        .root_module = vk_check_mod,
+    });
+    installFlat(b, vulkan_step, vk_check, "odana_kernel_check");
+
     const win_cli_mod = b.createModule(.{
         .target = win_target,
         .optimize = .ReleaseFast,
@@ -421,6 +449,25 @@ pub fn build(b: *std.Build) void {
     // UTF-8 argv and paths on Windows (native/windows/odana.manifest).
     win_cli.win32_manifest = b.path("native/windows/odana.manifest");
     installFlat(b, vulkan_win_step, win_cli, "odana_vk.exe");
+
+    const win_check_mod = b.createModule(.{
+        .target = win_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    win_check_mod.addIncludePath(b.path("core"));
+    win_check_mod.addIncludePath(b.path("native"));
+    win_check_mod.addIncludePath(shader_dir);
+    if (vk_inc_opt) |inc| win_check_mod.addIncludePath(.{ .cwd_relative = inc });
+    win_check_mod.addCSourceFiles(.{ .files = core_sources, .flags = win_vk_flags });
+    win_check_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/kernel_check.cpp" }, .flags = win_vk_flags });
+    const win_check = b.addExecutable(.{
+        .name = "odana_kernel_check",
+        .root_module = win_check_mod,
+    });
+    win_check.win32_manifest = b.path("native/windows/odana.manifest");
+    installFlat(b, vulkan_win_step, win_check, "odana_kernel_check.exe");
 
     const win_server_mod = b.createModule(.{
         .target = win_target,

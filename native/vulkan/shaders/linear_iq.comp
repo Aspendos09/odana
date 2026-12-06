@@ -1,0 +1,233 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Matvec for Inkling 2 Mini's weight types, exact FP32 (ARCHITECTURE 5.3.8):
+// Y[t][row] (+)= W[row] . X[t]. One source, one SPIR-V per type, chosen by
+// QTYPE_IQ2_XXS, QTYPE_IQ2_XS, QTYPE_IQ1_S, QTYPE_IQ3_XXS, QTYPE_IQ3_S,
+// QTYPE_NVFP4, QTYPE_Q2_0 or QTYPE_BF16.
+//
+// Dispatch and push constants equal linear_q4k (4 rows per workgroup, one
+// wave32 per row, token t = workgroup z), so the backend picks only the
+// pipeline. Each lane takes 8-value groups of the row (an i-quant grid row is
+// 8 values; IQ3's two 4-value rows make one group) and Decode8 turns a group
+// into floats with llama.cpp ggml-quants.c dequantize_row_* formulas.
+// Blocks are 18..110 bytes, so most are not 4-byte aligned: bytes and words
+// are shifted out of the 32-bit buffer words.
+//
+// Inputs: W (packed blocks, rows x row bytes), X (float, tokens x cols),
+// Grid (core/quants/iq_grids.h tables concatenated, offsets below).
+// Leaves to others: the input norm (the backend norms X first), DP4A/MMQ
+// versions (later, measured).
+//
+// Extending: a new type is a block size pair and a Decode8 branch here, a
+// build entry and a pipeline in vk_backend.cpp.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+layout(set = 0, binding = 3) readonly buffer BufGrid { uint G[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint x_first;
+  uint y_first;
+  uint add;
+} pc;
+
+// Word offsets of the tables in Grid (sizes: iq_grids.h; 2 words per 8-byte
+// row, 1 per 4-byte row). Must match VkBackend's upload order.
+const uint kIq2xxsGrid = 0u;     // 256 rows x 2 words
+const uint kIq2xsGrid = 512u;    // 512 rows x 2 words
+const uint kIq1sGrid = 1536u;    // 2048 rows x 2 words
+const uint kIq3xxsGrid = 5632u;  // 256 rows x 1 word
+const uint kIq3sGrid = 5888u;    // 512 rows x 1 word
+const uint kKsigns = 6400u;      // 128 bytes = 32 words
+
+#if defined(QTYPE_IQ2_XXS)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 66u;
+#elif defined(QTYPE_IQ2_XS)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 74u;
+#elif defined(QTYPE_IQ1_S)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 50u;
+#elif defined(QTYPE_IQ3_XXS)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 98u;
+#elif defined(QTYPE_IQ3_S)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 110u;
+#elif defined(QTYPE_NVFP4)
+const uint kBlockValues = 64u;
+const uint kBlockBytes = 36u;
+#elif defined(QTYPE_Q2_0)
+const uint kBlockValues = 64u;
+const uint kBlockBytes = 18u;
+#elif defined(QTYPE_BF16)
+const uint kBlockValues = 8u;  // no blocks: one 8-value group = 16 bytes
+const uint kBlockBytes = 16u;
+#else
+#error "define one QTYPE_*"
+#endif
+const uint kGroupsPerBlock = kBlockValues / 8u;
+const float kIq1sDelta = 0.125;  // IQ1S_DELTA (ggml-common.h)
+
+uint ByteAt(uint offset) { return (W[offset >> 2u] >> ((offset & 3u) * 8u)) & 0xffu; }
+
+/// Little-endian uint16 at an even byte offset (never straddles a word).
+uint U16At(uint offset) { return (W[offset >> 2u] >> ((offset & 3u) * 8u)) & 0xffffu; }
+
+/// Little-endian uint32 at any byte offset.
+uint U32At(uint offset) {
+  uint shift = (offset & 3u) * 8u;
+  uint lo = W[offset >> 2u];
+  if (shift == 0u) return lo;
+  return (lo >> shift) | (W[(offset >> 2u) + 1u] << (32u - shift));
+}
+
+float HalfAt(uint offset) { return unpackHalf2x16(U16At(offset)).x; }
+
+/// Byte k (0..7) of an 8-byte grid row starting at word w.
+uint GridByte8(uint w, uint k) { return (G[w + (k >> 2u)] >> ((k & 3u) * 8u)) & 0xffu; }
+
+/// Byte k (0..3) of a 4-byte grid row at word w.
+uint GridByte4(uint w, uint k) { return (G[w] >> (k * 8u)) & 0xffu; }
+
+/// ksigns_iq2xs[i]: 8 sign bits for 7 stored bits (bit k set = value k negative).
+uint Ksigns(uint i) { return (G[kKsigns + (i >> 2u)] >> ((i & 3u) * 8u)) & 0xffu; }
+
+float Sign(uint bits, uint k) { return ((bits >> k) & 1u) != 0u ? -1.0 : 1.0; }
+
+/// Values 8 * j .. 8 * j + 7 of the block at byte `base`.
+void Decode8(uint base, uint j, out float v[8]) {
+#if defined(QTYPE_IQ2_XXS)
+  // qs: 8 groups of 32 values, each 2 x uint32: 4 grid indices | 4 x 7 sign
+  // bits + 4-bit scale (dequantize_row_iq2_xxs).
+  uint ib32 = j >> 2u, l = j & 3u;
+  uint at = base + 2u + 8u * ib32;
+  uint aux = U32At(at + 4u);
+  float db = HalfAt(base) * (0.5 + float(aux >> 28u)) * 0.25;
+  uint row = kIq2xxsGrid + 2u * ByteAt(at + l);
+  uint signs = Ksigns((aux >> (7u * l)) & 127u);
+  for (uint k = 0u; k < 8u; ++k) v[k] = db * float(GridByte8(row, k)) * Sign(signs, k);
+#elif defined(QTYPE_IQ2_XS)
+  // qs: uint16 per group (9-bit grid index | 7 sign bits); scales: one byte
+  // per 32 values, low nibble for groups 0-1, high for 2-3.
+  uint ib32 = j >> 2u, l = j & 3u;
+  uint q = U16At(base + 2u + 2u * j);
+  uint sc = (ByteAt(base + 66u + ib32) >> (4u * (l >> 1u))) & 15u;
+  float db = HalfAt(base) * (0.5 + float(sc)) * 0.25;
+  uint row = kIq2xsGrid + 2u * (q & 511u);
+  uint signs = Ksigns(q >> 9u);
+  for (uint k = 0u; k < 8u; ++k) v[k] = db * float(GridByte8(row, k)) * Sign(signs, k);
+#elif defined(QTYPE_IQ1_S)
+  // qs: one byte per group (low 8 index bits); qh: uint16 per 32 values with
+  // 3 high index bits per group, 3-bit scale (bits 12-14), delta sign (15).
+  uint ib = j >> 2u, l = j & 3u;
+  uint qh = U16At(base + 34u + 2u * ib);
+  float dl = HalfAt(base) * float(2u * ((qh >> 12u) & 7u) + 1u);
+  float delta = (qh & 0x8000u) != 0u ? -kIq1sDelta : kIq1sDelta;
+  uint index = ByteAt(base + 2u + j) | (((qh >> (3u * l)) & 7u) << 8u);
+  uint row = kIq1sGrid + 2u * index;
+  for (uint k = 0u; k < 8u; ++k) {
+    int g = int(GridByte8(row, k) << 24u) >> 24;  // int8 -1/0/+1
+    v[k] = dl * (float(g) + delta);
+  }
+#elif defined(QTYPE_IQ3_XXS)
+  // qs: 2 grid indices (4 values each) per group; then per 32 values a uint32
+  // of 4 x 7 sign bits + 4-bit scale.
+  uint ib32 = j >> 2u, l = j & 3u;
+  uint aux = U32At(base + 66u + 4u * ib32);
+  float db = HalfAt(base) * (0.5 + float(aux >> 28u)) * 0.5;
+  uint signs = Ksigns((aux >> (7u * l)) & 127u);
+  uint row1 = kIq3xxsGrid + ByteAt(base + 2u + 2u * j);
+  uint row2 = kIq3xxsGrid + ByteAt(base + 3u + 2u * j);
+  for (uint k = 0u; k < 4u; ++k) {
+    v[k] = db * float(GridByte4(row1, k)) * Sign(signs, k);
+    v[k + 4u] = db * float(GridByte4(row2, k)) * Sign(signs, k + 4u);
+  }
+#elif defined(QTYPE_IQ3_S)
+  // qs: 2 low index bytes per group; qh: one byte per 32 values (bit 2l and
+  // 2l+1 are the 9th bits); signs: one byte per group; scales: nibble per 32.
+  uint ib32 = j >> 2u, l = j & 3u;
+  uint qh = ByteAt(base + 66u + ib32);
+  uint sc = (ByteAt(base + 106u + (ib32 >> 1u)) >> (4u * (ib32 & 1u))) & 15u;
+  float db = HalfAt(base) * float(1u + 2u * sc);
+  uint signs = ByteAt(base + 74u + j);
+  uint row1 = kIq3sGrid + (ByteAt(base + 2u + 2u * j) | ((qh << (8u - 2u * l)) & 256u));
+  uint row2 = kIq3sGrid + (ByteAt(base + 3u + 2u * j) | ((qh << (7u - 2u * l)) & 256u));
+  for (uint k = 0u; k < 4u; ++k) {
+    v[k] = db * float(GridByte4(row1, k)) * Sign(signs, k);
+    v[k + 4u] = db * float(GridByte4(row2, k)) * Sign(signs, k + 4u);
+  }
+#elif defined(QTYPE_NVFP4)
+  // 4 UE4M3 scale bytes (one per 16 values), then 8 bytes per 16 values:
+  // low nibbles are values 0-7, high nibbles 8-15 (dequantize_row_nvfp4).
+  const float kValues[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+                                      0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+  uint s = j >> 1u, high = j & 1u;
+  uint e = ByteAt(base + s);
+  float d = 0.0;
+  if (e != 0u && e != 0x7fu) {  // ggml_ue4m3_to_fp32, with its 0.5 factor
+    uint ex = (e >> 3u) & 15u;
+    float man = float(e & 7u);
+    d = (ex == 0u ? ldexp(man, -9) : ldexp(1.0 + man / 8.0, int(ex) - 7)) * 0.5;
+  }
+  for (uint k = 0u; k < 8u; ++k) {
+    uint q = (ByteAt(base + 4u + 8u * s + k) >> (4u * high)) & 15u;
+    v[k] = kValues[q] * d;
+  }
+#elif defined(QTYPE_Q2_0)
+  // fp16 d, then 2 bits per value from the low bits up: value (q - 1) * d.
+  float d = HalfAt(base);
+  uint bits = U16At(base + 2u + 2u * j);
+  for (uint k = 0u; k < 8u; ++k) v[k] = float(int((bits >> (2u * k)) & 3u) - 1) * d;
+#elif defined(QTYPE_BF16)
+  // 8 bf16 values = 4 aligned words (rows are a multiple of 8 values).
+  for (uint k = 0u; k < 4u; ++k) {
+    uint w = W[(base >> 2u) + k];
+    v[2u * k] = uintBitsToFloat(w << 16u);
+    v[2u * k + 1u] = uintBitsToFloat(w & 0xffff0000u);
+  }
+#endif
+}
+
+shared float s_acc[4][32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4u + ry;
+  uint t = gl_WorkGroupID.z;
+  uint groups = pc.cols / 8u;
+  uint xrow = (pc.x_first + t) * pc.cols;
+
+  float acc = 0.0;
+  if (row < pc.rows) {
+    uint row_base = row * (pc.cols / kBlockValues) * kBlockBytes;
+    for (uint g = tid; g < groups; g += 32u) {
+      float v[8];
+      Decode8(row_base + (g / kGroupsPerBlock) * kBlockBytes, g % kGroupsPerBlock, v);
+      uint x_at = xrow + 8u * g;
+      for (uint k = 0u; k < 8u; ++k) acc += v[k] * X[x_at + k];
+    }
+  }
+
+  float total;
+  if (gl_SubgroupSize == 32u) {
+    total = subgroupAdd(acc);
+  } else {
+    s_acc[ry][tid] = acc;
+    barrier();
+    total = 0.0;
+    if (tid == 0u) {
+      for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+    }
+  }
+  if (tid == 0u && row < pc.rows) {
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+  }
+}

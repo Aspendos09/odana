@@ -1,0 +1,195 @@
+"""Vulkan matvec for Inkling 2 Mini's weight types equals W . X (ARCHITECTURE 5.3.8).
+
+What it checks: for each ggml type the Inkling file uses beyond the Qwen set
+(IQ2_XXS, IQ2_XS, IQ1_S, IQ3_XXS, IQ3_S, NVFP4, Q2_0, BF16), a GGUF holding one
+random but valid weight `w` (ROWS x COLS) and a random input X (TOKENS rows)
+go through `odana_kernel_check`, which runs the backend's Linear. The result
+must equal float64 W . X, where W is dequantized by gguf-py (Q2_0, which
+gguf-py does not know, by a numpy copy of ggml-quants.c dequantize_row_q2_0).
+
+Where it runs: on the real GPU through the Windows build and WSL interop
+(ODANA_TEST_DEVICE=gpu, the default when cmd.exe exists; the owner's choice
+of 2026-12-06: kernel checks should not load the CPU), else on Lavapipe
+(ODANA_TEST_DEVICE=lavapipe).
+
+Extending: a new type is one entry in BLOCKS (block bytes generator) and, if
+gguf-py lacks it, a dequantizer next to dequantize_q2_0.
+"""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+from gguf.quants import dequantize
+
+from tests import gguf_builder as gb
+
+ROWS = 64
+COLS = 512  # two 256-value super-blocks per row
+TOKENS = 3  # matvec path (n < 4), one token per workgroup z
+# max |vulkan - reference| / max |reference|: FP32 sums of 512 products in a
+# different order than float64. Measured on the RX 6700 XT (2026-12-06):
+# 1.1e-7 .. 2.1e-7 over the eight types; the gate is ~10x that.
+TOLERANCE = 2e-6
+SOFTWARE_DEVICES = ("llvmpipe", "lavapipe", "swiftshader")
+RUN_TIMEOUT_S = 120
+SEED = 7
+
+# ggml type ids (ggml.h; gguf-py 0.19 lacks Q2_0).
+IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, BF16, NVFP4, Q2_0 = 16, 17, 18, 19, 21, 30, 40, 42
+TYPE_NAMES = {
+    IQ2_XXS: "iq2_xxs",
+    IQ2_XS: "iq2_xs",
+    IQ1_S: "iq1_s",
+    IQ3_XXS: "iq3_xxs",
+    IQ3_S: "iq3_s",
+    NVFP4: "nvfp4",
+    Q2_0: "q2_0",
+    BF16: "bf16",
+}
+# Super-block scale d: small positive fp16 so values stay O(1).
+SCALE_LOW, SCALE_HIGH = 0.002, 0.02
+# NVFP4 UE4M3 scale bytes around 2^-4 .. 2^0 (exponent field 3..7), avoiding
+# 0x7F (decoded as 0) and huge values.
+UE4M3_LOW, UE4M3_HIGH = 0x18, 0x3F
+
+
+def _half(rng, n: int) -> np.ndarray:
+    """n fp16 scales as bytes (n x 2)."""
+    d = rng.uniform(SCALE_LOW, SCALE_HIGH, size=n).astype(np.float16)
+    return d.view(np.uint8).reshape(n, 2)
+
+
+def _blocks_with_d(block_bytes: int):
+    """Generator: fp16 d followed by random bytes (every bit pattern is valid)."""
+
+    def make(rng, n_blocks: int) -> np.ndarray:
+        rest = rng.integers(0, 256, size=(n_blocks, block_bytes - 2), dtype=np.uint8)
+        return np.concatenate([_half(rng, n_blocks), rest], axis=1)
+
+    return make
+
+
+def _nvfp4(rng, n_blocks: int) -> np.ndarray:
+    scales = rng.integers(UE4M3_LOW, UE4M3_HIGH + 1, size=(n_blocks, 4), dtype=np.uint8)
+    qs = rng.integers(0, 256, size=(n_blocks, 32), dtype=np.uint8)
+    return np.concatenate([scales, qs], axis=1)
+
+
+def _bf16(rng, n_values: int) -> np.ndarray:
+    values = rng.standard_normal(n_values).astype(np.float32)
+    return (values.view(np.uint32) >> 16).astype(np.uint16).view(np.uint8)
+
+
+# type -> (values per block, bytes per block, generator)
+BLOCKS = {
+    IQ2_XXS: (256, 66, _blocks_with_d(66)),
+    IQ2_XS: (256, 74, _blocks_with_d(74)),
+    IQ1_S: (256, 50, _blocks_with_d(50)),
+    IQ3_XXS: (256, 98, _blocks_with_d(98)),
+    IQ3_S: (256, 110, _blocks_with_d(110)),
+    NVFP4: (64, 36, _nvfp4),
+    Q2_0: (64, 18, _blocks_with_d(18)),
+}
+
+
+def dequantize_q2_0(raw: np.ndarray) -> np.ndarray:
+    """ggml-quants.c dequantize_row_q2_0: value j = ((qs[j/4] >> 2(j%4)) & 3) - 1, times d."""
+    blocks = raw.reshape(-1, 18)
+    d = blocks[:, :2].copy().view(np.float16).astype(np.float32)
+    qs = blocks[:, 2:]
+    codes = (qs[:, :, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3
+    return ((codes.reshape(-1, 64).astype(np.float32) - 1) * d).reshape(-1)
+
+
+def weight_bytes(rng, qtype: int) -> bytes:
+    if qtype == BF16:
+        return _bf16(rng, ROWS * COLS).tobytes()
+    per_block, _, make = BLOCKS[qtype]
+    return make(rng, ROWS * COLS // per_block).tobytes()
+
+
+def reference_weight(qtype: int, raw: bytes) -> np.ndarray:
+    data = np.frombuffer(raw, dtype=np.uint8)
+    if qtype == Q2_0:
+        values = dequantize_q2_0(data)
+    else:
+        row_bytes = data.size // ROWS
+        values = dequantize(data.reshape(ROWS, row_bytes), qtype)
+    return np.asarray(values, dtype=np.float64).reshape(ROWS, COLS)
+
+
+def write_weight_gguf(path: Path, qtype: int, raw: bytes) -> None:
+    g = gb.GgufBytes()
+    g.kv("general.architecture", gb.STRING, "kernel_check")
+    g.tensor(b"w", [COLS, ROWS], qtype, 0)
+    path.write_bytes(g.build(data=raw))
+
+
+def _has_interop() -> bool:
+    return shutil.which("cmd.exe") is not None and shutil.which("wslpath") is not None
+
+
+def _device() -> str:
+    return os.environ.get("ODANA_TEST_DEVICE", "gpu" if _has_interop() else "lavapipe")
+
+
+def _windows_path(path: Path) -> str:
+    return subprocess.run(
+        ["wslpath", "-w", str(path)], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+@pytest.fixture(scope="module")
+def checker(tmp_path_factory):
+    """(command prefix, path converter, extra env) for odana_kernel_check."""
+    from tools import build
+
+    out = tmp_path_factory.mktemp("kcheck")
+    try:
+        if _device() == "gpu":
+            exe = build.build_vulkan_win(out)["kernel_check"]
+            return [str(exe)], _windows_path, {}
+        exe = build.build_vulkan(out)["kernel_check"]
+        return [str(exe)], str, {"ODANA_VK_DEVICE": "cpu"}
+    except (build.ZigNotFoundError, build.GlslangNotFoundError) as error:
+        pytest.skip(f"toolchain missing: {error}")
+
+
+def run_check(checker, tmp_path: Path, qtype: int, raw: bytes, x: np.ndarray):
+    """Runs the tool; returns (y or None, stdout + stderr)."""
+    command, convert, env = checker
+    w_path, x_path, y_path = tmp_path / "w.gguf", tmp_path / "x.bin", tmp_path / "y.bin"
+    write_weight_gguf(w_path, qtype, raw)
+    x_path.write_bytes(x.astype("<f4").tobytes())
+    result = subprocess.run(
+        [*command, convert(w_path), convert(x_path), str(TOKENS), convert(y_path),
+         "--vulkan"],
+        capture_output=True,
+        text=True,
+        timeout=RUN_TIMEOUT_S,
+        env={**os.environ, **env},
+    )
+    log = result.stdout + result.stderr
+    if result.returncode != 0:
+        return None, log
+    return np.fromfile(y_path, dtype="<f4").reshape(TOKENS, ROWS), log
+
+
+@pytest.mark.parametrize("qtype", list(TYPE_NAMES), ids=list(TYPE_NAMES.values()))
+def test_vulkan_linear_matches_dequantized_product(checker, tmp_path, qtype):
+    rng = np.random.default_rng(SEED + qtype)
+    raw = weight_bytes(rng, qtype)
+    x = rng.standard_normal((TOKENS, COLS)).astype(np.float32)
+    expected = x.astype(np.float64) @ reference_weight(qtype, raw).T
+
+    y, log = run_check(checker, tmp_path, qtype, raw, x)
+
+    assert y is not None, log
+    if _device() == "gpu":
+        assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
+    error = np.abs(y - expected).max() / np.abs(expected).max()
+    assert error < TOLERANCE, f"{TYPE_NAMES[qtype]}: relative error {error:.3g}"

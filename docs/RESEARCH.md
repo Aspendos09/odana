@@ -663,6 +663,11 @@ Devam (2026-12-07, aynı makine, ARCHITECTURE 5.3.6 "Bariyer bütçesi"):
   | tg128 @ d1024 | **59,5** | 58,7 |
   | pp512 @ d16384 | **730** (321'den) | 577 (fa0) |
   | tg128 @ d16384 | **53,4** (46,2'den) | 52,15 (fa1) |
+  | pp512 @ d32256 | **570,6** | 86,6 (fa1; fa0 ölçülmedi) |
+  | tg128 @ d32256 | **49,3** | 46,1 (fa1) |
+
+  d32256 satırları KV önbelleği backend biçiminde ayrıldıktan sonra (`f306f29`) alındı. llama.cpp'nin fa1 prompt
+  dikkati 32K'da çok yavaş; adil kıyas için fa0 da ölçülmeli. [D]
 
   Greedy metin: "Water boils..." promptunda 40 token llama.cpp ile aynı; "Roman Empire" promptunda 17. token'da
   ayrılıyor ("ended with" / "was followed by"). FP32 önbellekli exact yol, seri FP16 çekirdek ve FA aynı seçimi
@@ -730,10 +735,13 @@ uzman `gate_up` IQ2_XXS / IQ2_XS / IQ1_S / IQ3_S; uzman `down` **NVFP4 (40)** ve
 **Yeni ggml türleri** (`ggml.h`: MXFP4 39, NVFP4 40, Q1_0 41, Q2_0 42, F8_E4M3 43):
 - `NVFP4`: 64 değerlik blok = 4 × UE4M3 ölçek baytı (16 değerlik alt blok başına) + 32 bayt E2M1 nibble (36 bayt).
   Alt blok `s`, bayt `j`: `y[16s+j] = kv[q & 15]·d_s`, `y[16s+j+8] = kv[q >> 4]·d_s`;
-  `kv = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}` ("doubled" E2M1). `ggml_ue4m3_to_fp32` okunmadı; ölçeğin yarım
-  çarpanının orada olup olmadığı doğrulanmalı [U].
-- `Q2_0`: 64 değerlik blok = fp16 `d` + 16 bayt (2 bit/değer, düşük bitten başlayarak); değer `(q − 1)·d`, seviyeler
-  {−1, 0, +1, +2}. Bonsai'nin türüyle aynı: iki model aynı çekirdeği paylaşır.
+  `kv = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}` ("doubled" E2M1). `ggml_ue4m3_to_fp32` (`ggml-impl.h`):
+  0 ve 0x7F → 0; üs 0 → `man·2⁻⁹`, değilse `(1 + man/8)·2^(üs−7)`; sonuç **× 0,5** (kv'nin iki katlı olmasını
+  dengeler). gguf-py 0.19'un `NVFP4.ue4m3_to_fp32`'si aynı. [D] (llama.cpp master, 2026-12-06)
+- `Q2_0`: 64 değerlik blok = fp16 `d` + 16 bayt; değer j `qs[j/4] >> 2·(j%4)` bitlerinde, `(q − 1)·d`, seviyeler
+  {−1, 0, +1, +2} (`dequantize_row_q2_0`). Bonsai'nin türüyle aynı: iki model aynı çekirdeği paylaşır. [D]
+- Vulkan'da sekiz türün matvec'i (`linear_iq.comp`) gerçek GPU'da gguf-py dekuantına karşı 1,1e-7…2,1e-7 göreli
+  hatayla eşleşiyor (`tests/test_vk_quant_types.py`, 2026-12-06). [D]
 
 **Katman** (`build_layer`):
 1. Girdiler: `attn_res_query` (katman > 0; global katmanda 3, kayan katmanda 1 sorgu) ile derinlik karışımı

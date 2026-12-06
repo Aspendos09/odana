@@ -403,6 +403,12 @@ class VkBackend final : public backend::Backend {
                       backend::Output mode, backend::Rows y, bool with_barrier,
                       VkBuffer q8_buf = VK_NULL_HANDLE,
                       VkBuffer dst_override = VK_NULL_HANDLE);
+  /// Float-input matvec of an Inkling weight type (linear_iq.comp; slot from
+  /// IqSlot): dst rows y_first .. y_first + n - 1 (+)= W x, one token per
+  /// workgroup z, any n.
+  void DispatchLinearIq(const backend::Weight& w, size_t slot, InputBinding in,
+                        int64_t n, backend::Output mode, VkBuffer dst,
+                        uint32_t y_first, bool with_barrier);
   void DispatchMulMm(const backend::Weight& w, InputBinding in, int64_t n,
                      backend::Output mode, VkBuffer dst_buf, uint32_t y_first,
                      bool with_barrier, VkBuffer q8_buf = VK_NULL_HANDLE);
@@ -554,6 +560,12 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_causal_conv_silu_{};
   VkPipelineObj p_gated_delta_net_{};
   VkPipelineObj p_gated_rms_norm_{};
+  // Inkling 2 Mini weight types (linear_iq.comp, ARCHITECTURE 5.3.8): one
+  // matvec pipeline per type, slot from IqSlot(); the i-quant grids they read
+  // (core/quants/iq_grids.h, binding 3).
+  static constexpr size_t kIqTypes = 8;
+  std::array<VkPipelineObj, kIqTypes> p_linear_iq_{};
+  VkBufferAlloc iq_grid_{};
 
   VkBufferAlloc staging_{};
   VkBufferAlloc norm_scratch_{};

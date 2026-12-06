@@ -1233,6 +1233,41 @@ sequenceDiagram
 - **Test:** `ODANA_VK_SUBMIT_EVERY=1` (her bariyerde gönderim) ile `=0` (kapalı) bit düzeyinde aynı logitleri verir
   (minik Qwen3.5, exact ve `--fast`, head_dim 128 ve 256).
 
+### 5.3.8 Inkling 2 Mini Vulkan'da: yeni ağırlık türleri, MoE, döngü (taslak, 2026-12-06)
+
+Sahibinin kararı (2026-12-06): Bonsai'den önce Inkling; CPU yalnız asgari, çekirdekler **gerçek GPU'da** denenir.
+Model ayrıntısı RESEARCH bölüm 13, özet bölüm 2.4. Sıra:
+
+```mermaid
+flowchart LR
+    T["1. Ağırlık türleri<br/>linear_iq.comp × 8 tür"] --> M["2. MoE matvec<br/>(seçilen 8 uzman)"]
+    M --> O["3. Inkling'e özgü işlemler<br/>göreli bias + sink, L2 kırpma, situ, derinlik karışımı"]
+    O --> G["4. core/models/inkling2<br/>döngülü grafik, minik model + oracle"]
+    G --> R["5. Gerçek dosya: llama.cpp ile<br/>açgözlü token + hız"]
+```
+
+**1. Ağırlık türleri.** IQ2_XXS, IQ2_XS, IQ1_S, IQ3_XXS, IQ3_S (256 değerlik süper blok), NVFP4 (64), Q2_0 (64;
+Bonsai ile ortak), BF16. Tek kaynak `linear_iq.comp`, her tür `-DQTYPE_<TÜR>` ile ayrı SPIR-V. Bloğu açan
+`Decode8(blok, grup)` işlevleri `quant_decode.glsl`'de toplanır: bir dalga bir satır, her şerit 8'lik değer grupları
+alır (IQ türlerinin ızgara satırı 8 değer). Dağıtım ve itme sabitleri `linear_q4k` ile aynı (`LinearPC`), yani
+`Linear`/`LinearMany` türe göre yalnız boru hattı seçer. İlk sürüm exact (X float32); DP4A ve MMQ sonra, ölçümle.
+- **Izgara tabloları** (iq2xxs 256×8, iq2xs 512×8, iq1s 2048×8, iq3xxs 256×4, iq3s 512×4 değer, ksigns 128 bayt)
+  bir depolama tamponunda (bağ 3), `Init`'te bir kez yüklenir. Kaynak `core/quants/iq_grids.h`;
+  `tools/gen_iq_grids.py` bunu gguf-py'nin tablolarından üretir (MIT; llama.cpp `ggml-common.h` ile aynı).
+  Neden tampon: büyük sabit diziler AMD derleyicisinde scratch belleğe düşebiliyor; tablo en çok 16 KB, L1/L2'de
+  kalır. Ölçümde yavaş çıkarsa llama.cpp gibi iş grubu başında LDS'e kopyalanır.
+- **Test: `odana_kernel_check`** (yeni küçük araç, `native/kernel_check.cpp`). Girdi: içinde `w` tensörü olan bir GGUF
+  ve n × cols float32 `X`. Çıktı: n × rows `Y = W·X`. Linux sürümü CPU ya da Lavapipe ile, Windows sürümü gerçek GPU ile
+  koşar. `tests/test_vk_quant_types.py` her tür için rastgele ama geçerli bloklar üretir (ölçekler sınırlı).
+  Beklenen değer gguf-py `dequantize` (Q2_0 için ggml-quants.c'den yazılmış numpy) ile float64 `W·X`'tir, tolerans
+  göreli 1e-5. Testler WSL interop varsa Windows exe ile gerçek GPU'da koşar (`ODANA_TEST_DEVICE=gpu`, varsayılan),
+  yoksa Lavapipe'ta (`=lavapipe`). Bu, bölüm 8.0'daki "pytest GPU'suz" kuralına sahibinin istediği istisna: çekirdek
+  testleri küçük ve deterministik, CPU'yu kilitlemiyor.
+
+**2. MoE.** Uzman ağırlıkları 3B tensör `[uzman][satır][sütun]`. Decode'da token başına 8 uzman seçilir; `MoeLinear`
+seçilen uzman kimliklerini bir tampondan okur (CPU'ya dönüş yok), iş grubu `(satır bloğu, seçim yuvası, token)`.
+Ayrıntı o adımda bu bölüme eklenir.
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.
