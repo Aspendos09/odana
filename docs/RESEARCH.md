@@ -1140,3 +1140,58 @@ darboğazını (%46,6 paylaşım @ `d8192`) kaldırmak için:
   - `llama-bench` `-d 32768 -r 1` `>180 s` içinde tamamlanmadığı için durduruldu.
 
 
+
+## 19. RGP yakalamalı ölçümler: faz doğrulama, bant genişliği ve GPU boşluğu (2026-12-06) [D]
+
+**Yöntem:**
+- İkili dosya: `main` `ad20dd7` (`E:\odana_tmp\rgp_main\odana_vk.exe`), RX 6700 XT.
+- Yakalama: `scratch/rgp_capture.ps1` ile `RadeonDeveloperPanelCLI` (`dispatch:1:2500`, gecikme, `--rgp-counter-collection`, SQTT `high`).
+- Ayrıştırma (GUI açılmadı):
+  - `scratch/rgp_analyze.py`: SPM önbellek sayaçları, bant genişliği, VGPR.
+  - `scratch/rgp_period.py` (yeni). Üç şey ölçer:
+    - L2-miss serisinin otokorelasyon periyodu: decode'da bu periyot `1 / (tok/s)` olur.
+    - 50 µs'den uzun GPU boşlukları.
+    - Yakalamanın koşudaki yeri: `ClockCalibration` parçasında, gövdenin 8. baytından başlayarak önce CPU QPC (10 MHz), sonra GPU damgası (100 MHz) gelir. Bu damgalar betiğin yazdığı `X.rgp.qpc.txt` ile eşleştirilir.
+- SPM penceresi yakalama başına yalnızca 50–375 ms sürer (örnek tamponuyla sınırlı).
+
+**Faz tuzağı:**
+- `--bench --depth N`, her tekrardan önce derinliği yeniden doldurur. Bu yüzden `tg128 @ d8192` evresinin yaklaşık %80'i aslında prefill'dir.
+- Inkling bench'inde `pp@d8192` ve `tg@d8192` için alınan iki yakalamanın ikisi de prefill'e düştü:
+  - L2 isabeti %93; L2 miss 49,5 ve 52,0 GB/s;
+  - token periyodu yok.
+- Derinlikte decode'u yakalamak için üretim kipi kullanıldı: 28K karakterlik İngilizce prompt (Qwen'de 6 201, Inkling'de 7 441 token), ardından `--raw` ile 2 000 token. Faz, periyot ve QPC konumuyla doğrulandı.
+
+| Yakalama | tok/s (o koşu) | Periyot | L2 miss | 384 GB/s'nin | GB/token | GPU boşluğu |
+|---|---|---|---|---|---|---|
+| Qwen3.5-9B decode, `--kv-q8`, d≈6,2K | 56,71 | 17,6 ms | 298,1 GB/s | %78 | 5,26 | %4,1 (her token bir boşluk, en uzun 1,8 ms) |
+| Qwen3.5-9B decode, FP16 KV, d≈6,2K | 56,34 | 17,6 ms | 303,5 GB/s | %79 | 5,34 | %3,9 |
+| Inkling decode, `--kv-q8`, d≈7,4K | 42,20 | 25,4 ms | 120,7 GB/s | %31 | ~3,07 | %7,0 (token başına ~1,9 ms) |
+| Inkling decode, FP16 KV, d≈7,4K | 28,89 (yakalama bozdu) | – | 88,9 GB/s | – | – | %8,0 |
+| Inkling prefill (bench, 2 yakalama) | pp ~752–763 | – | 49,5 / 52,0 GB/s | %13 | – | %1,5 |
+
+L2 miss, Infinity Cache (96 MB) isabetlerini de içerir; bu yüzden DRAM trafiği için üst sınırdır. Qwen'de token başına 5,26 GB, dosya boyutuna (5,68 GB) uyuyor: ağırlıklar her tokende akıtılıyor.
+
+**Sonuçlar:**
+- **Qwen3.5-9B decode, teorik DRAM tavanının %78'inde.** Hedef %80. Kalan pay:
+  - Her tokende ~0,7 ms GPU boşluğu var (%4), muhtemelen örnekleme okuma ve submit kaynaklı. Sonraki tokenin komutlarını önceden kaydedip argmax'ı GPU'da zincirlemek yaklaşık +%4 getirebilir.
+  - 6K derinlikte FP16 ile Q8 KV, SPM'de ayırt edilemiyor. 18.1'deki `attention_dec_kv8` Pass 2 farkı bu düzeyde görünmüyor.
+  - Bugünkü bench (yakalamasız) odana'yı llama.cpp'nin önüne koyuyor, ama kıyas eşli değil:
+    - odana: `tg128 @ d0` 60,08 / 60,49; `tg128 @ d8192` 56,56 / 56,89.
+    - llama.cpp (18.1'den): 59,06 ve 55,91.
+    - Önde olduğunu söylemek için aynı oturumda eşli koşu gerekir.
+- **Inkling decode bant genişliğiyle sınırlı değil:**
+  - Tavanın yalnızca %31'i kullanılıyor.
+  - L0 istek hızı 4,1 TB/s, L0 isabeti %86,7: darboğaz IQ2_XXS ızgara aramaları ve ALU.
+  - `--profile` dağılımı (d≈7,4K, 64 token): `moe_gate_up` %25,5 (65 GB/s) + `moe_down` %13,9 (82 GB/s) = %39.
+  - Sonraki hedef, bu iki IQ2_XXS decode çekirdeği: ızgarayı LDS'e almak, iş grubu başına daha çok satır, uzmanları paralel işlemek.
+  - Token başına ~1,9 ms GPU boşluğu da var (%7).
+- **Inkling'de FP16 ile Q8 KV, 7–9K derinlikte aynı hızda (yakalamasız):**
+  - 600 token: 42,80 / 42,83 tok/s; 2 000 token: FP16 42,65, Q8 42,20.
+  - FP16 yakalama koşusundaki 28,89 tok/s yakalamanın yarattığı bir bozulma. O pencerede aynı iş (L0 istek sayısı aynı) %46 daha uzun sürdü.
+  - Genel ders: tok/s her zaman yakalamasız ölçülmeli. Q8 yakalamalarında bozulma ~%7 ile sınırlı kaldı.
+- **RGP riski:**
+  - llama.cpp `llama-bench` için panel açıktı; yakalama hiç başlamadı (%0) ve hedef süreç çıktı.
+  - ~80 s sonra, 20:07:24'te `0x133 DPC_WATCHDOG_VIOLATION` (arg1 = 1) mavi ekranı ve yeniden başlatma geldi.
+  - Minidump: `C:\Windows\Minidump\120626-24390-01.dmp`. Sürücü doğrulanmadı; dump'ı okumak yönetici yetkisi istiyor.
+  - Önlem: `rgp_capture.ps1` artık hedef çıkınca 5 s içinde "Dumping" görmezse paneli hemen durduruyor.
+  - Yakalama yalnızca hedefin yaşam süresi içinde tetiklenmeli.
