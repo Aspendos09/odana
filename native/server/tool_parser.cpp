@@ -181,4 +181,98 @@ json::Value ParseQwen35Reply(std::string_view text, const json::Value& tools,
   return message;
 }
 
+json::Value ParseInkling2Reply(std::string_view text, const json::Value& tools,
+                               bool thinking) {
+  (void)tools;
+  constexpr std::string_view kMsgModel = "<|message_model|>";
+  constexpr std::string_view kContentThink = "<|content_thinking|>";
+  constexpr std::string_view kContentText = "<|content_text|>";
+  constexpr std::string_view kContentTool = "<|content_invoke_tool_json|>";
+  constexpr std::string_view kEndMsg = "<|end_message|>";
+  constexpr std::string_view kEndSampling = "<|content_model_end_sampling|>";
+
+  if (const size_t stop = text.find(kEndSampling); stop != std::string_view::npos) {
+    text = text.substr(0, stop);
+  }
+
+  std::string reasoning;
+  std::string content;
+  Value calls;
+  calls.kind = Kind::kArray;
+
+  size_t pos = 0;
+  SkipSpace(text, pos);
+  if (pos < text.size() && text.substr(pos, kMsgModel.size()) != kMsgModel) {
+    content = std::string(text.substr(pos));
+    pos = text.size();
+  }
+  while (pos < text.size()) {
+    SkipSpace(text, pos);
+    if (pos >= text.size()) break;
+    if (text.substr(pos, kMsgModel.size()) != kMsgModel) {
+      content.append(text.substr(pos));
+      break;
+    }
+    pos += kMsgModel.size();
+    const size_t ctag = text.find("<|content_", pos);
+    if (ctag == std::string_view::npos) break;  // partial header while streaming
+    std::string_view hdr = text.substr(pos, ctag - pos);
+    const std::string_view rest = text.substr(ctag);
+    const auto take_body = [&](std::string_view tag, bool* complete) {
+      const size_t body_start = ctag + tag.size();
+      const size_t end = text.find(kEndMsg, body_start);
+      if (end == std::string_view::npos) {
+        *complete = false;
+        pos = text.size();
+        return text.substr(body_start);
+      }
+      *complete = true;
+      pos = end + kEndMsg.size();
+      return text.substr(body_start, end - body_start);
+    };
+    bool complete = false;
+    if (text::StartsWith(rest, kContentThink)) {
+      reasoning.append(take_body(kContentThink, &complete));
+    } else if (text::StartsWith(rest, kContentText)) {
+      content.append(take_body(kContentText, &complete));
+    } else if (text::StartsWith(rest, kContentTool)) {
+      std::string_view payload = take_body(kContentTool, &complete);
+      if (complete) {
+        std::string ignored;
+        auto parsed = json::Parse(payload, &ignored);
+        if (parsed && parsed->IsObject()) {
+          const Value* name = parsed->Find("name");
+          const Value* args = parsed->Find("args");
+          std::string fn_name = (name && name->IsString()) ? name->text : std::string(hdr);
+          Value empty_obj;
+          empty_obj.kind = Kind::kObject;
+          const Value& args_val = (args && args->IsObject()) ? *args : empty_obj;
+          Value function;
+          function.kind = Kind::kObject;
+          function.members.emplace_back("name", String(std::move(fn_name)));
+          function.members.emplace_back("arguments", String(json::Dump(args_val)));
+          Value call;
+          call.kind = Kind::kObject;
+          call.members.emplace_back("type", String("function"));
+          call.members.emplace_back("function", std::move(function));
+          calls.items.push_back(std::move(call));
+        }
+      }
+    } else {
+      break;
+    }
+  }
+
+  Value message;
+  message.kind = Kind::kObject;
+  if (thinking || !reasoning.empty()) {
+    message.members.emplace_back("reasoning_content", String(text::Trim(reasoning)));
+  }
+  message.members.emplace_back("content", String(text::Trim(content)));
+  if (!calls.items.empty()) {
+    message.members.emplace_back("tool_calls", std::move(calls));
+  }
+  return message;
+}
+
 }  // namespace odana::server

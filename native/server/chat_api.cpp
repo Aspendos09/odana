@@ -31,8 +31,11 @@ constexpr int64_t kNoLimit = INT64_MAX;
 // Reply markers whose partial prefix must not be streamed yet.
 constexpr std::string_view kThinkEnd = "</think>";
 constexpr std::string_view kToolCall = "<tool_call>";
-// End-of-turn specials of the supported chat formats (stop when generated).
-constexpr std::string_view kEndTokens[] = {"<|im_end|>", "<|endoftext|>"};
+// End-of-turn specials per architecture (stop when generated).
+constexpr std::string_view kQwenEndTokens[] = {"<|im_end|>", "<|endoftext|>"};
+constexpr std::string_view kInklingEndTokens[] = {
+    "<|content_model_end_sampling|>"};
+constexpr size_t kMaxRollingCheckpoints = 3;
 
 // Replies are UTF-8; without the charset some clients (PowerShell, older
 // HTTP libraries) read them as Latin-1.
@@ -226,12 +229,22 @@ class DeltaTracker {
 
 ChatApi::ChatApi(engine::Engine& engine, std::string model_id,
                  int64_t max_context)
-    : engine_(engine), model_id_(std::move(model_id)), max_context_(max_context) {
+    : engine_(engine),
+      model_id_(std::move(model_id)),
+      max_context_(max_context),
+      is_inkling_(engine.architecture() == "inkling2_loop") {
   const engine::Tokenizer& tok = engine_.tokenizer();
   if (tok.eos() >= 0) stop_ids_.push_back(tok.eos());
-  for (std::string_view special : kEndTokens) {
-    const std::vector<int32_t> ids = tok.Encode(special);
-    if (ids.size() == 1) stop_ids_.push_back(ids[0]);
+  const auto add_stops = [&](std::span<const std::string_view> specials) {
+    for (std::string_view special : specials) {
+      const std::vector<int32_t> ids = tok.Encode(special);
+      if (ids.size() == 1) stop_ids_.push_back(ids[0]);
+    }
+  };
+  if (is_inkling_) {
+    add_stops(kInklingEndTokens);
+  } else {
+    add_stops(kQwenEndTokens);
   }
 }
 
@@ -259,15 +272,58 @@ void ChatApi::Handle(const http::Request& request, http::Responder& out) {
   }
 }
 
-bool ChatApi::Prefill(const std::vector<int32_t>& prompt) {
-  // Reuse the consumed tokens when they are a strict prefix of the prompt
-  // (the next chat turn); DeltaNet states cannot be rewound, so anything
-  // else starts again at position 0 (which resets them).
+bool ChatApi::SaveCheckpoint(std::vector<int32_t> tokens, Checkpoint* out) {
+  const int64_t bytes = engine_.StateBytes();
+  if (bytes < 0) return false;
+  out->state.resize(size_t(bytes));
+  if (bytes > 0 && !engine_.SaveState(out->state)) {
+    out->tokens.clear();
+    out->state.clear();
+    return false;
+  }
+  out->tokens = std::move(tokens);
+  return true;
+}
+
+bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
+                      size_t sticky_prefix_tokens) {
   size_t start = 0;
-  if (consumed_.size() < prompt.size() &&
+  if (!consumed_.empty() && consumed_.size() < prompt.size() &&
       std::equal(consumed_.begin(), consumed_.end(), prompt.begin())) {
     start = consumed_.size();
+  } else {
+    const Checkpoint* best = nullptr;
+    const auto consider = [&](const Checkpoint& cp) {
+      if (cp.tokens.empty() || cp.tokens.size() >= prompt.size()) return;
+      if (best && cp.tokens.size() <= best->tokens.size()) return;
+      if (std::equal(cp.tokens.begin(), cp.tokens.end(), prompt.begin())) {
+        best = &cp;
+      }
+    };
+    consider(sticky_cp_);
+    for (const Checkpoint& cp : rolling_cps_) consider(cp);
+    if (best && engine_.RestoreState(best->state, int32_t(best->tokens.size()))) {
+      start = best->tokens.size();
+    }
   }
+
+  if (sticky_prefix_tokens > start && sticky_prefix_tokens < prompt.size() &&
+      (sticky_cp_.tokens.size() != sticky_prefix_tokens ||
+       !std::equal(sticky_cp_.tokens.begin(), sticky_cp_.tokens.end(),
+                   prompt.begin()))) {
+    const std::span<const int32_t> prefix(prompt.data() + start,
+                                          sticky_prefix_tokens - start);
+    if (engine_.Forward(prefix, int32_t(start)) < 0) {
+      consumed_.clear();
+      return false;
+    }
+    start = sticky_prefix_tokens;
+    SaveCheckpoint(
+        std::vector<int32_t>(prompt.begin(),
+                             prompt.begin() + ptrdiff_t(sticky_prefix_tokens)),
+        &sticky_cp_);
+  }
+
   const std::span<const int32_t> rest(prompt.data() + start,
                                       prompt.size() - start);
   if (engine_.Forward(rest, int32_t(start)) < 0) {
@@ -275,6 +331,25 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt) {
     return false;
   }
   consumed_ = prompt;
+
+  // Save/update rolling pre-generation checkpoint (unless already cached at
+  // this exact token sequence).
+  bool have_rolling = false;
+  for (const Checkpoint& cp : rolling_cps_) {
+    if (cp.tokens == prompt) {
+      have_rolling = true;
+      break;
+    }
+  }
+  if (!have_rolling) {
+    Checkpoint cp;
+    if (SaveCheckpoint(prompt, &cp)) {
+      if (rolling_cps_.size() >= kMaxRollingCheckpoints) {
+        rolling_cps_.erase(rolling_cps_.begin());
+      }
+      rolling_cps_.push_back(std::move(cp));
+    }
+  }
   return true;
 }
 
@@ -288,15 +363,23 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   Options opt;
   if (std::string why = ReadOptions(*req, &opt); !why.empty()) return bad(why);
 
-  // Render with the template's own switch for thinking.
   Value render = *req;
-  render.members.emplace_back("enable_thinking", [&] {
-    Value b;
-    b.kind = Kind::kBool;
-    b.boolean = opt.thinking;
-    return b;
-  }());
-  std::optional<std::string> prompt_text = RenderQwen35(render, &error);
+  if (is_inkling_) {
+    if (!render.Find("reasoning_effort") && !opt.thinking) {
+      render.members.emplace_back("reasoning_effort", Str("none"));
+    }
+  } else {
+    render.members.emplace_back("enable_thinking", [&] {
+      Value b;
+      b.kind = Kind::kBool;
+      b.boolean = opt.thinking;
+      return b;
+    }());
+  }
+  size_t prefix_bytes = 0;
+  std::optional<std::string> prompt_text =
+      is_inkling_ ? RenderInkling2(render, &error, &prefix_bytes)
+                  : RenderQwen35(render, &error, &prefix_bytes);
   if (!prompt_text) return bad(error);
   const std::vector<int32_t> prompt = engine_.tokenizer().Encode(*prompt_text);
   if (prompt.empty()) return bad("empty prompt");
@@ -304,6 +387,16 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
     return bad("prompt of " + std::to_string(prompt.size()) +
                " tokens does not fit the context of " +
                std::to_string(max_context_));
+  }
+  size_t sticky_prefix_tokens = 0;
+  if (prefix_bytes > 0 && prefix_bytes <= prompt_text->size()) {
+    const std::vector<int32_t> pfx = engine_.tokenizer().Encode(
+        std::string_view(*prompt_text).substr(0, prefix_bytes));
+    while (sticky_prefix_tokens < pfx.size() &&
+           sticky_prefix_tokens < prompt.size() &&
+           pfx[sticky_prefix_tokens] == prompt[sticky_prefix_tokens]) {
+      ++sticky_prefix_tokens;
+    }
   }
   const int64_t budget =
       std::min(opt.max_tokens, max_context_ - int64_t(prompt.size()));
@@ -320,7 +413,7 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
                                       {"finish_reason", std::move(finish)}})})}});
   };
 
-  if (!Prefill(prompt)) {
+  if (!Prefill(prompt, sticky_prefix_tokens)) {
     out.Send(500, kJson, ErrorBody("forward failed", "server_error"));
     return;
   }
@@ -337,8 +430,19 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   std::string raw;  // the reply's bytes as generated
   int64_t generated = 0;
   std::string finish = "length";
-  std::vector<std::string_view> markers = {kThinkEnd, kToolCall};
+  std::vector<std::string_view> markers;
+  if (is_inkling_) {
+    markers = {"<|message_model|>", "<|content_thinking|>",
+               "<|content_text|>", "<|content_invoke_tool_json|>",
+               "<|end_message|>", "<|content_model_end_sampling|>"};
+  } else {
+    markers = {kThinkEnd, kToolCall};
+  }
   for (const std::string& s : opt.stop) markers.push_back(s);
+  const auto parse_reply = [&](std::string_view text) {
+    return is_inkling_ ? ParseInkling2Reply(text, opt.tools, opt.thinking)
+                       : ParseQwen35Reply(text, opt.tools, opt.thinking);
+  };
   const auto logits = [&] { return engine_.Logits(); };
   while (generated < budget) {
     const int32_t token = sampler.Sample(logits(), opt.sampling);
@@ -362,11 +466,12 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
     if (opt.stream && out.alive()) {
       std::string_view visible(raw.data(), text::CompleteUtf8Prefix(raw));
       visible.remove_suffix(PartialMarkerTail(visible, markers));
-      if (const size_t at = visible.find(kToolCall); at != std::string::npos) {
-        visible = visible.substr(0, at);
+      if (!is_inkling_) {
+        if (const size_t at = visible.find(kToolCall); at != std::string::npos) {
+          visible = visible.substr(0, at);
+        }
       }
-      const Value partial = ParseQwen35Reply(
-          text::ReplaceInvalidUtf8(visible), opt.tools, opt.thinking);
+      const Value partial = parse_reply(text::ReplaceInvalidUtf8(visible));
       Value delta = tracker.Next(partial);
       if (!delta.members.empty()) out.Event(json::Dump(chunk(std::move(delta), Null())));
     }
@@ -378,8 +483,7 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
     consumed_.push_back(token);
   }
 
-  Value message =
-      ParseQwen35Reply(text::ReplaceInvalidUtf8(raw), opt.tools, opt.thinking);
+  Value message = parse_reply(text::ReplaceInvalidUtf8(raw));
   if (const Value* calls = message.Find("tool_calls"); calls && calls->IsArray()) {
     finish = "tool_calls";
   }

@@ -26,6 +26,7 @@ import jinja2.sandbox
 import pytest
 
 TEMPLATE = Path(__file__).parent / "golden/qwen35_chat_template.jinja"
+INKLING_TEMPLATE = Path(__file__).parent / "golden/inkling2_chat_template.jinja"
 # Output buffer for one rendered prompt (bytes); the cases are a few KB.
 RENDER_CAPACITY = 1 << 20
 
@@ -127,7 +128,18 @@ ERROR_CASES = {
 }
 
 
-def reference_render(request: dict) -> str:
+class _GenerationExtension(jinja2.ext.Extension):
+    """Minimal {% generation %}...{% endgeneration %} tag from transformers."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.Scope(body, lineno=lineno)
+
+
+def reference_render(request: dict, template: Path = TEMPLATE) -> str:
     """The template rendered as Hugging Face transformers renders it."""
 
     def raise_exception(message):
@@ -138,7 +150,8 @@ def reference_render(request: dict) -> str:
                           sort_keys=sort_keys)
 
     env = jinja2.sandbox.ImmutableSandboxedEnvironment(
-        trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols])
+        trim_blocks=True, lstrip_blocks=True,
+        extensions=[jinja2.ext.loopcontrols, _GenerationExtension])
     env.filters["tojson"] = tojson
     env.globals["raise_exception"] = raise_exception
     messages = json.loads(json.dumps(request["messages"]))
@@ -153,7 +166,9 @@ def reference_render(request: dict) -> str:
         variables["tools"] = request["tools"]
     if "enable_thinking" in request:
         variables["enable_thinking"] = request["enable_thinking"]
-    return env.from_string(TEMPLATE.read_text(encoding="utf-8")).render(**variables)
+    if "reasoning_effort" in request:
+        variables["reasoning_effort"] = request["reasoning_effort"]
+    return env.from_string(template.read_text(encoding="utf-8")).render(**variables)
 
 
 @pytest.fixture(scope="module")
@@ -166,17 +181,19 @@ def lib(tmp_path_factory):
     except build.ZigNotFoundError as error:
         pytest.skip(f"Zig not found: {error}")
     library = ctypes.CDLL(str(paths["lib"]))
-    library.odana_chat_render.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_double]
-    library.odana_chat_render.restype = ctypes.c_double
+    for fn in (library.odana_chat_render, library.odana_chat_render_inkling2):
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_double]
+        fn.restype = ctypes.c_double
     library.odana_chat_error.argtypes = [ctypes.c_char_p, ctypes.c_double]
     library.odana_chat_error.restype = ctypes.c_double
     return library
 
 
-def render(lib, request: dict) -> tuple[str | None, str]:
+def render(lib, request: dict, fn=None) -> tuple[str | None, str]:
     """(rendered prompt or None on error, error text) from the C++ template."""
     out = ctypes.create_string_buffer(RENDER_CAPACITY)
-    size = lib.odana_chat_render(json.dumps(request).encode(), out, RENDER_CAPACITY)
+    target = fn or lib.odana_chat_render
+    size = target(json.dumps(request).encode(), out, RENDER_CAPACITY)
     if size < 0:
         err = ctypes.create_string_buffer(4096)
         n = int(lib.odana_chat_error(err, 4096))
@@ -208,3 +225,45 @@ def test_malformed_request_is_an_error(lib):
     out = ctypes.create_string_buffer(64)
     assert lib.odana_chat_render(b"{\"messages\": [", out, 64) < 0
     assert lib.odana_chat_render(b"{}", out, 64) < 0
+
+
+INKLING_CASES = {
+    "plain": CASES["plain"],
+    "effort_none": {**CASES["plain"], "reasoning_effort": "none"},
+    "effort_medium": {**CASES["plain"], "reasoning_effort": "medium"},
+    "effort_numeric": {**CASES["plain"], "reasoning_effort": 0.4},
+    "tools": CASES["tools"],
+    "tools_no_system": CASES["tools_no_system"],
+    "tool_loop": CASES["tool_loop"],
+    "reasoning_history": {
+        "messages": [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "old answer", "reasoning_content": "old thoughts"},
+            {"role": "user", "content": "second"},
+        ],
+    },
+    "content_parts": CASES["content_parts"],
+    "escapes": CASES["escapes"],
+}
+
+INKLING_ERROR_CASES = {
+    "unknown_effort": {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "ultra"},
+    "bad_effort_range": {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 1.0},
+    "unknown_role": {"messages": [{"role": "developer", "content": "hi"}]},
+}
+
+
+@pytest.mark.parametrize("name", list(INKLING_CASES))
+def test_inkling2_template_matches_jinja(lib, name):
+    got, error = render(lib, INKLING_CASES[name], fn=lib.odana_chat_render_inkling2)
+    assert error == ""
+    assert got == reference_render(INKLING_CASES[name], template=INKLING_TEMPLATE)
+
+
+@pytest.mark.parametrize("name", list(INKLING_ERROR_CASES))
+def test_inkling2_template_rejects_what_jinja_rejects(lib, name):
+    with pytest.raises(jinja2.exceptions.TemplateError) as expected:
+        reference_render(INKLING_ERROR_CASES[name], template=INKLING_TEMPLATE)
+    got, error = render(lib, INKLING_ERROR_CASES[name], fn=lib.odana_chat_render_inkling2)
+    assert got is None
+    assert error == str(expected.value)

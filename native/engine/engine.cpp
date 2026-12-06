@@ -156,6 +156,7 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     max_batch = std::max(1, std::min(max_batch, std::atoi(env)));
   }
   const Str arch = Architecture(file_);
+  architecture_.assign(arch.data, arch.size);
   models::InitStatus init = models::InitStatus::kOk;
   if (models::SameText(arch, "qwen35"_str)) {
     if (const auto* bad = models::UnusableQwen35Override(overrides_.view())) {

@@ -32,18 +32,20 @@ PARSE_CAPACITY = 1 << 20
 
 @pytest.fixture(scope="module")
 def lib(_chat_lib):  # noqa: F811
-    """libodana.so with odana_chat_parse's argument types set."""
-    _chat_lib.odana_chat_parse.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32,
-                                           ctypes.c_char_p, ctypes.c_double]
-    _chat_lib.odana_chat_parse.restype = ctypes.c_double
+    """libodana.so with odana_chat_parse and odana_chat_parse_inkling2 set."""
+    for fn in (_chat_lib.odana_chat_parse, _chat_lib.odana_chat_parse_inkling2):
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32,
+                       ctypes.c_char_p, ctypes.c_double]
+        fn.restype = ctypes.c_double
     return _chat_lib
 
 
-def parse(lib, text: str, tools=None, thinking: bool = False) -> dict:
+def parse(lib, text: str, tools=None, thinking: bool = False, fn=None) -> dict:
     """The parsed message, with each call's arguments decoded to an object."""
     out = ctypes.create_string_buffer(PARSE_CAPACITY)
     tools_json = json.dumps(tools or []).encode()
-    size = lib.odana_chat_parse(text.encode(), tools_json, int(thinking), out, PARSE_CAPACITY)
+    target = fn or lib.odana_chat_parse
+    size = target(text.encode(), tools_json, int(thinking), out, PARSE_CAPACITY)
     assert 0 <= size <= PARSE_CAPACITY
     message = json.loads(out.raw[: int(size)].decode())
     for call in message.get("tool_calls", []):
@@ -121,3 +123,53 @@ def test_round_trip_through_the_template(lib):
     reply = reply.removesuffix("<|im_end|>\n")
     got = parse(lib, reply, tools=[EDIT_TOOL])
     assert got == {"content": "ok", "tool_calls": calls(("edit_file", arguments))}
+
+
+def test_inkling2_thinking_content_and_tool_calls(lib):
+    text = (
+        "<|message_model|><|content_thinking|>Let me check.<|end_message|>"
+        "<|message_model|><|content_text|>Running edit.<|end_message|>"
+        '<|message_model|>edit_file<|content_invoke_tool_json|>{"name":"edit_file","args":{"new":"y","old":"x","path":"a.py"}}<|end_message|>'
+    )
+    got = parse(lib, text, tools=[EDIT_TOOL], thinking=True, fn=lib.odana_chat_parse_inkling2)
+    assert got == {
+        "reasoning_content": "Let me check.",
+        "content": "Running edit.",
+        "tool_calls": calls(("edit_file", {"new": "y", "old": "x", "path": "a.py"})),
+    }
+
+
+def test_inkling2_streaming_partial_tool_call_does_not_leak(lib):
+    partial = (
+        "<|message_model|><|content_thinking|>Thinking<|end_message|>"
+        "<|message_model|>edit_file<|content_invoke_tool_json|>{\"name\":\"edit"
+    )
+    got = parse(lib, partial, thinking=True, fn=lib.odana_chat_parse_inkling2)
+    assert got == {"reasoning_content": "Thinking", "content": ""}
+
+
+def test_inkling2_round_trip_through_the_template(lib):
+    from tests.test_server_chat import INKLING_TEMPLATE, reference_render
+
+    arguments = {"path": "src/x.py", "old": "a\nb", "new": "", "options": {"k": [1, "z"]}}
+    request = {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": "ok",
+                "reasoning_content": "thought",
+                "tool_calls": [{"type": "function", "function": {"name": "edit_file", "arguments": json.dumps(arguments)}}],
+            },
+        ],
+        "tools": [EDIT_TOOL],
+    }
+    rendered = reference_render(request, template=INKLING_TEMPLATE)
+    tail = rendered.split("Thinking effort level: 0.9<|end_message|>", 1)[1]
+    reply = tail.split("<|message_user|><|content_text|>q<|end_message|>", 1)[1]
+    got = parse(lib, reply, tools=[EDIT_TOOL], thinking=True, fn=lib.odana_chat_parse_inkling2)
+    assert got == {
+        "reasoning_content": "thought",
+        "content": "ok",
+        "tool_calls": calls(("edit_file", arguments)),
+    }

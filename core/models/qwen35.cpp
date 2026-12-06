@@ -310,6 +310,54 @@ void Qwen35::ResetStates() {
   }
 }
 
+template <class Fn>
+bool Qwen35::VisitStateTensors(Fn&& fn) const {
+  for (const Layer& l : layers_) {
+    if (l.full_attention) continue;
+    if (!fn(l.conv_state) || !fn(l.state)) return false;
+  }
+  return true;
+}
+
+int64_t Qwen35::StateBytes() const {
+  int64_t total = 0;
+  VisitStateTensors([&](backend::Tensor t) {
+    total += backend_->TensorBytes(t);
+    return true;
+  });
+  return total;
+}
+
+bool Qwen35::SaveState(Span<uint8_t> dst) {
+  uint64_t off = 0;
+  const bool ok = VisitStateTensors([&](backend::Tensor t) {
+    const uint64_t bytes = uint64_t(backend_->TensorBytes(t));
+    if (off + bytes > dst.size || !backend_->ReadBytes(t, dst.Sub(off, bytes))) {
+      return false;
+    }
+    off += bytes;
+    return true;
+  });
+  return ok && off == dst.size;
+}
+
+bool Qwen35::RestoreState(Span<const uint8_t> src, int32_t position) {
+  if (position < 0 || position > max_context_) return false;
+  uint64_t off = 0;
+  const bool ok = VisitStateTensors([&](backend::Tensor t) {
+    const uint64_t bytes = uint64_t(backend_->TensorBytes(t));
+    if (off + bytes > src.size ||
+        !backend_->UploadBytes(t, src.Sub(off, bytes))) {
+      return false;
+    }
+    off += bytes;
+    return true;
+  });
+  if (!ok || off != src.size) return false;
+  next_position_ = position;
+  return true;
+}
+
 void Qwen35::GatedAttention(const Layer& l, int64_t n, int32_t first_position) {
   backend::Backend& b = *backend_;
   const int64_t d = config_.head_dim;

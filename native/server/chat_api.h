@@ -37,15 +37,25 @@ class ChatApi {
 
  private:
   struct Options;  // the request's generation settings (chat_api.cpp)
+  struct Checkpoint {
+    std::vector<int32_t> tokens;
+    std::vector<uint8_t> state;
+  };
 
   void Chat(const std::string& body, http::Responder& out);
-  /// Feeds prompt tokens, reusing the consumed prefix; false on failure.
-  bool Prefill(const std::vector<int32_t>& prompt);
+  /// Feeds prompt tokens, reusing the consumed prefix or a saved state
+  /// checkpoint; saves a sticky checkpoint at sticky_prefix_tokens (when > 0)
+  /// and a rolling checkpoint at prompt.size().
+  bool Prefill(const std::vector<int32_t>& prompt, size_t sticky_prefix_tokens);
+  bool SaveCheckpoint(std::vector<int32_t> tokens, Checkpoint* out);
 
   engine::Engine& engine_;
   std::string model_id_;
   int64_t max_context_;
+  bool is_inkling_ = false;
   std::vector<int32_t> consumed_;  // tokens whose effect the model holds
+  Checkpoint sticky_cp_;           // system+tools prefix checkpoint
+  std::vector<Checkpoint> rolling_cps_;  // recent pre-generation checkpoints
   std::vector<int32_t> stop_ids_;  // EOS and end-of-turn specials
   uint64_t request_count_ = 0;
 };

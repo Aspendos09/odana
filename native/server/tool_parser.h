@@ -27,4 +27,10 @@ namespace odana::server {
 json::Value ParseQwen35Reply(std::string_view text, const json::Value& tools,
                              bool thinking);
 
+/// The assistant message for an Inkling-2-Mini reply
+/// (<|message_model|><|content_thinking|>/<|content_text|>/
+/// <|content_invoke_tool_json|>...<|end_message|>).
+json::Value ParseInkling2Reply(std::string_view text, const json::Value& tools,
+                               bool thinking);
+
 }  // namespace odana::server

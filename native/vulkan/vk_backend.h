@@ -197,6 +197,10 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] int64_t tensor_bytes() const { return tensor_bytes_; }
   void Upload(backend::Tensor t, Span<const float> values) override;
   void Read(backend::Tensor t, int64_t row, Span<float> out) override;
+  [[nodiscard]] int64_t TensorBytes(backend::Tensor t) const override;
+  [[nodiscard]] bool ReadBytes(backend::Tensor t, Span<uint8_t> out) override;
+  [[nodiscard]] bool UploadBytes(backend::Tensor t,
+                                 Span<const uint8_t> src) override;
   [[nodiscard]] int32_t Argmax(backend::Tensor t, int64_t row) override;
 
   void Embed(const backend::Weight& w, Span<const int32_t> tokens,

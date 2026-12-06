@@ -260,3 +260,43 @@ def test_unsupported_field_is_an_error(server):
     status, body = _post(server + "/v1/chat/completions", _request(n=2))
     assert status == 400
     assert "n" in json.loads(body)["error"]["message"]
+
+
+def test_checkpoint_restore_with_stripped_thinking_matches_fresh_run(server, reference):
+    """Multi-turn thinking chat strips <think> on older assistant turns; checkpoints
+    must restore DeltaNet states and produce identical output to a fresh run."""
+    sys_msg = {"role": "system", "content": "You are a helpful coding assistant."}
+    turn1 = _request(
+        messages=[sys_msg, {"role": "user", "content": "First question"}],
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    status, body1 = _post(server + "/v1/chat/completions", turn1)
+    assert status == 200, body1
+    ans1 = json.loads(body1)["choices"][0]["message"]
+
+    # Turn 2: adds user message -> RenderQwen35 strips <think> from ans1, breaking
+    # the strict prefix of consumed_, triggering sticky/rolling checkpoint restore.
+    turn2 = _request(
+        messages=[
+            sys_msg,
+            {"role": "user", "content": "First question"},
+            {"role": "assistant", "content": ans1.get("content") or "ok",
+             "reasoning_content": ans1.get("reasoning_content") or ""},
+            {"role": "user", "content": "Follow up question"},
+        ],
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    status, body2 = _post(server + "/v1/chat/completions", turn2)
+    assert status == 200, body2
+    ref2, *_ = reference(turn2)
+    assert _message_fields(json.loads(body2)["choices"][0]["message"]) == _message_fields(ref2)
+
+    # Turn 3: alters trailing message while sharing sys_msg -> sticky checkpoint restore.
+    turn3 = _request(
+        messages=[sys_msg, {"role": "user", "content": "Different branch question"}],
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    status, body3 = _post(server + "/v1/chat/completions", turn3)
+    assert status == 200, body3
+    ref3, *_ = reference(turn3)
+    assert _message_fields(json.loads(body3)["choices"][0]["message"]) == _message_fields(ref3)

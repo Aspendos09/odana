@@ -11,6 +11,7 @@
 
 #include "server/chat_template.h"
 
+#include <algorithm>
 #include <string_view>
 
 #include "server/text.h"
@@ -245,7 +246,8 @@ bool RenderMessages(const Value& messages, size_t last_query, std::string& out,
 }  // namespace
 
 std::optional<std::string> RenderQwen35(const json::Value& request,
-                                        std::string* error) {
+                                        std::string* error,
+                                        size_t* prefix_bytes) {
   const Value* messages = request.Find("messages");
   if (!messages || !messages->IsArray()) {
     *error = "request has no messages array";
@@ -257,8 +259,10 @@ std::optional<std::string> RenderQwen35(const json::Value& request,
   }
   std::string out;
   size_t last_query = 0;
-  if (!RenderSystem(*messages, request.Find("tools"), out, error) ||
-      !LastQueryIndex(*messages, last_query, error) ||
+  if (!RenderSystem(*messages, request.Find("tools"), out, error))
+    return std::nullopt;
+  if (prefix_bytes) *prefix_bytes = out.size();
+  if (!LastQueryIndex(*messages, last_query, error) ||
       !RenderMessages(*messages, last_query, out, error))
     return std::nullopt;
   const Value* add = request.Find("add_generation_prompt");
@@ -268,6 +272,290 @@ std::optional<std::string> RenderQwen35(const json::Value& request,
     out += std::string(kImStart) + "assistant\n";
     out += open_think ? "<think>\n" : "<think>\n\n</think>\n\n";
   }
+  return out;
+}
+
+namespace {
+
+bool IsTruthyString(const Value* v) {
+  return v && v->IsString() && !v->text.empty();
+}
+
+Value MakeStr(std::string s) {
+  Value v;
+  v.kind = Kind::kString;
+  v.text = std::move(s);
+  return v;
+}
+
+Value EmptyObj() {
+  Value v;
+  v.kind = Kind::kObject;
+  return v;
+}
+
+bool EmitInklingThinkingEffort(const Value& request, std::string& out,
+                               std::string* error) {
+  const Value* eff = Member(request, "reasoning_effort");
+  double num = 0.9;
+  if (eff && !eff->IsNull()) {
+    if (eff->IsString()) {
+      std::string key = Trim(eff->text);
+      if (key == "none") num = 0.0;
+      else if (key == "minimal") num = 0.1;
+      else if (key == "low") num = 0.2;
+      else if (key == "medium") num = 0.7;
+      else if (key == "high") num = 0.9;
+      else if (key == "xhigh" || key == "max") num = 0.99;
+      else {
+        *error = "Unknown reasoning_effort: " + eff->text;
+        return false;
+      }
+    } else if (eff->kind == Kind::kNumber) {
+      num = eff->number;
+    } else {
+      *error = "reasoning_effort must be a string or number";
+      return false;
+    }
+  }
+  if (num < 0.0 || num > 0.99) {
+    *error = "reasoning_effort must be in [0.0, 0.99]";
+    return false;
+  }
+  out += "<|message_system|><|content_text|>Thinking effort level: ";
+  out += (num == 0.0) ? "0" : json::PythonFloatRepr(num);
+  out += "<|end_message|>";
+  return true;
+}
+
+bool RenderInklingTools(const Value* tools, std::string& out,
+                        std::string* error) {
+  if (!tools || tools->IsNull() || !tools->IsArray() || tools->items.empty())
+    return true;
+  Value specs;
+  specs.kind = Kind::kArray;
+  for (const Value& tool : tools->items) {
+    if (!tool.IsObject()) {
+      *error = "tool entry must be an object";
+      return false;
+    }
+    const Value* fn = Member(tool, "function");
+    if (!fn) fn = &tool;
+    const Value* name = Member(*fn, "name");
+    if (!name || !name->IsString()) {
+      *error = "tool has no name";
+      return false;
+    }
+    const Value* desc = Member(*fn, "description");
+    const Value* params = Member(*fn, "parameters");
+    const Value* type = Member(tool, "type");
+    Value spec = EmptyObj();
+    spec.members.emplace_back(
+        "description",
+        IsTruthyString(desc) ? *desc : MakeStr(""));
+    spec.members.emplace_back("name", *name);
+    spec.members.emplace_back(
+        "parameters",
+        (params && !params->IsNull()) ? *params : EmptyObj());
+    spec.members.emplace_back(
+        "type",
+        (type && type->IsString() && !type->text.empty()) ? *type
+                                                          : MakeStr("function"));
+    specs.items.push_back(std::move(spec));
+  }
+  out += "<|message_system|>tool_declare<|content_xml|>";
+  out += json::DumpCompact(specs, /*sort_keys=*/true);
+  out += "<|end_message|>";
+  return true;
+}
+
+std::string InklingRoleToken(std::string_view role) {
+  if (role == "user") return "<|message_user|>";
+  if (role == "assistant") return "<|message_model|>";
+  if (role == "system") return "<|message_system|>";
+  if (role == "tool") return "<|message_tool|>";
+  return "";
+}
+
+std::string LookupToolNameForCallId(const Value& messages,
+                                    std::string_view call_id) {
+  std::string result;
+  for (const Value& prev : messages.items) {
+    const Value* role = Member(prev, "role");
+    const Value* tcs = Member(prev, "tool_calls");
+    if (!role || !role->IsString() || role->text != "assistant" || !tcs ||
+        !tcs->IsArray()) {
+      continue;
+    }
+    for (const Value& tc : tcs->items) {
+      const Value* id = Member(tc, "id");
+      const Value* fn = Member(tc, "function");
+      const Value* name = fn ? Member(*fn, "name") : nullptr;
+      if (id && id->IsString() && id->text == call_id && name &&
+          name->IsString()) {
+        result += name->text;
+      }
+    }
+  }
+  return result;
+}
+
+}  // namespace
+
+std::optional<std::string> RenderInkling2(const json::Value& request,
+                                          std::string* error,
+                                          size_t* prefix_bytes) {
+  const Value* messages = request.Find("messages");
+  if (!messages || !messages->IsArray()) {
+    *error = "request has no messages array";
+    return std::nullopt;
+  }
+  std::string out;
+  if (!RenderInklingTools(request.Find("tools"), out, error))
+    return std::nullopt;
+
+  bool effort_emitted = false;
+  bool prefix_marked = false;
+  for (const Value& message : messages->items) {
+    if (!message.IsObject()) {
+      *error = "message must be an object";
+      return std::nullopt;
+    }
+    const Value* role_v = Member(message, "role");
+    if (!role_v || !role_v->IsString()) {
+      *error = "Unknown message role";
+      return std::nullopt;
+    }
+    const std::string& role = role_v->text;
+    std::string rtok = InklingRoleToken(role);
+    if (rtok.empty()) {
+      *error = "Unknown message role: " + role;
+      return std::nullopt;
+    }
+    if (!effort_emitted && role != "system") {
+      if (!EmitInklingThinkingEffort(request, out, error)) return std::nullopt;
+      effort_emitted = true;
+      if (prefix_bytes && !prefix_marked) {
+        *prefix_bytes = out.size();
+        prefix_marked = true;
+      }
+    }
+    const Value* msg_name = Member(message, "name");
+    if (role == "tool") {
+      if (IsTruthyString(msg_name)) {
+        rtok += msg_name->text;
+      } else {
+        const Value* tcid = Member(message, "tool_call_id");
+        if (IsTruthyString(tcid)) {
+          rtok += LookupToolNameForCallId(*messages, tcid->text);
+        }
+      }
+    } else if (role == "assistant" && IsTruthyString(msg_name)) {
+      rtok += msg_name->text;
+    }
+
+    const Value* rc = Member(message, "reasoning_content");
+    const Value* tcs = Member(message, "tool_calls");
+    bool has_reasoning = (role == "assistant" && IsTruthyString(rc));
+    bool has_tcs = (role == "assistant" && tcs && tcs->IsArray() && !tcs->items.empty());
+
+    if (has_reasoning) {
+      out += rtok + "<|content_thinking|>" + rc->text + "<|end_message|>";
+    }
+
+    const Value* content = Member(message, "content");
+    if (content && content->IsString()) {
+      if (!content->text.empty() ||
+          !(role == "assistant" && (has_tcs || has_reasoning))) {
+        out += rtok + "<|content_text|>" + content->text + "<|end_message|>";
+      }
+    } else if (content && content->IsArray() && !content->items.empty()) {
+      for (const Value& part : content->items) {
+        if (part.IsString()) {
+          out += rtok + "<|content_text|>" + part.text + "<|end_message|>";
+          continue;
+        }
+        if (!part.IsObject()) {
+          *error = "Unexpected content part";
+          return std::nullopt;
+        }
+        const Value* type = Member(part, "type");
+        if (!type || (type->IsString() &&
+                      (type->text == "text" || type->text == "input_text"))) {
+          const Value* tp = Member(part, "text");
+          out += rtok + "<|content_text|>" +
+                 (tp && tp->IsString() ? tp->text : std::string()) +
+                 "<|end_message|>";
+        } else if (type->IsString() &&
+                   (type->text == "image" || type->text == "input_image" ||
+                    type->text == "image_url")) {
+          *error = "images and video are not supported";
+          return std::nullopt;
+        } else if (type->IsString() &&
+                   (type->text == "audio" || type->text == "input_audio" ||
+                    type->text == "audio_url")) {
+          *error = "Inkling 2 does not accept audio input";
+          return std::nullopt;
+        } else {
+          *error = "Unsupported content part type";
+          return std::nullopt;
+        }
+      }
+    } else if (!content || content->IsNull()) {
+      if (!(role == "assistant" && (has_tcs || has_reasoning))) {
+        // Template skips empty/null content when assistant has tool_calls or
+        // reasoning_content; non-assistant null content also produces nothing.
+      }
+    }
+
+    if (has_tcs) {
+      for (const Value& tc : tcs->items) {
+        const Value* fn = Member(tc, "function");
+        const Value* fn_name = fn ? Member(*fn, "name") : nullptr;
+        if (!fn_name || !fn_name->IsString()) {
+          *error = "tool call function name must be a string";
+          return std::nullopt;
+        }
+        if (IsTruthyString(msg_name) && msg_name->text != fn_name->text) {
+          *error = "assistant name " + msg_name->text +
+                   " does not match its tool call " + fn_name->text;
+          return std::nullopt;
+        }
+        const Value* args = Member(*fn, "arguments");
+        std::optional<Value> parsed;
+        Value empty_obj = EmptyObj();
+        if (!args || args->IsNull() ||
+            (args->IsString() && args->text.empty())) {
+          args = &empty_obj;
+        } else if (args->IsString()) {
+          std::string parse_err;
+          parsed = json::Parse(args->text, &parse_err);
+          if (!parsed) {
+            *error = "tool call arguments are not JSON: " + parse_err;
+            return std::nullopt;
+          }
+          args = &*parsed;
+        }
+        if (!args->IsObject()) {
+          *error = "tool call arguments must be an object";
+          return std::nullopt;
+        }
+        out += "<|message_model|>" + fn_name->text +
+               "<|content_invoke_tool_json|>";
+        out += "{\"name\":" + json::DumpCompact(*fn_name) + ",\"args\":";
+        out += json::DumpCompact(*args, /*sort_keys=*/true);
+        out += "}<|end_message|>";
+      }
+    }
+    if (role == "assistant") {
+      out += "<|content_model_end_sampling|>";
+    }
+  }
+
+  if (!effort_emitted) {
+    if (!EmitInklingThinkingEffort(request, out, error)) return std::nullopt;
+  }
+  if (prefix_bytes && !prefix_marked) *prefix_bytes = out.size();
   return out;
 }
 

@@ -40,6 +40,18 @@ class Model {
   /// Positions the model can hold (the smaller of the engine's limit and the
   /// trained context); Forward refuses positions at or past it.
   [[nodiscard]] virtual int64_t max_context() const = 0;
+  /// Bytes needed to snapshot recurrent/ring state (excluding full KV caches).
+  [[nodiscard]] virtual int64_t StateBytes() const { return 0; }
+  /// Copies recurrent/ring state into `dst` (dst.size == StateBytes()).
+  [[nodiscard]] virtual bool SaveState(Span<uint8_t> dst) {
+    return dst.empty();
+  }
+  /// Restores recurrent/ring state from `src` and sets next position.
+  [[nodiscard]] virtual bool RestoreState(Span<const uint8_t> src,
+                                          int32_t position) {
+    (void)position;
+    return src.empty();
+  }
   /// Forward of one token.
   [[nodiscard]] int32_t Step(int32_t token, int32_t position) {
     return Forward({&token, 1}, position);

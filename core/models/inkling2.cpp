@@ -264,6 +264,7 @@ InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
     // every position.
     const int64_t rows = sliding ? c.window + batch : int64_t(max_context_);
     Slot& slot = slots_[uint64_t(s)];
+    slot.sliding = sliding;
     slot.keys = cache(rows, kv_cols);
     slot.values = cache(rows, kv_cols);
     slot.k_state = tensor(c.conv - 1, kv_cols);
@@ -287,6 +288,57 @@ void Inkling2::ResetStates() {
       backend_->Upload(t, zeros_.Sub(0, uint64_t(t.size())));
     }
   }
+}
+
+template <class Fn>
+bool Inkling2::VisitStateTensors(Fn&& fn) const {
+  for (const Slot& s : slots_) {
+    if (!fn(s.k_state) || !fn(s.v_state) || !fn(s.attn_state) ||
+        !fn(s.ffn_state)) {
+      return false;
+    }
+    if (s.sliding && (!fn(s.keys) || !fn(s.values))) return false;
+  }
+  return true;
+}
+
+int64_t Inkling2::StateBytes() const {
+  int64_t total = 0;
+  VisitStateTensors([&](backend::Tensor t) {
+    total += backend_->TensorBytes(t);
+    return true;
+  });
+  return total;
+}
+
+bool Inkling2::SaveState(Span<uint8_t> dst) {
+  uint64_t off = 0;
+  const bool ok = VisitStateTensors([&](backend::Tensor t) {
+    const uint64_t bytes = uint64_t(backend_->TensorBytes(t));
+    if (off + bytes > dst.size || !backend_->ReadBytes(t, dst.Sub(off, bytes))) {
+      return false;
+    }
+    off += bytes;
+    return true;
+  });
+  return ok && off == dst.size;
+}
+
+bool Inkling2::RestoreState(Span<const uint8_t> src, int32_t position) {
+  if (position < 0 || position > max_context_) return false;
+  uint64_t off = 0;
+  const bool ok = VisitStateTensors([&](backend::Tensor t) {
+    const uint64_t bytes = uint64_t(backend_->TensorBytes(t));
+    if (off + bytes > src.size ||
+        !backend_->UploadBytes(t, src.Sub(off, bytes))) {
+      return false;
+    }
+    off += bytes;
+    return true;
+  });
+  if (!ok || off != src.size) return false;
+  next_position_ = position;
+  return true;
 }
 
 void Inkling2::PushBlock(int64_t n) {

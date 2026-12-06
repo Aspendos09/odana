@@ -163,6 +163,22 @@ class Backend {
   virtual void Upload(Tensor t, Span<const float> values) = 0;
   /// Copies row `row` of t to the host (out.size == t.cols).
   virtual void Read(Tensor t, int64_t row, Span<float> out) = 0;
+  /// Raw backing bytes of t (state snapshots).
+  [[nodiscard]] virtual int64_t TensorBytes(Tensor t) const {
+    return t.size() * int64_t(sizeof(float));
+  }
+  /// Copies TensorBytes(t) raw bytes from t to host `out`.
+  [[nodiscard]] virtual bool ReadBytes(Tensor t, Span<uint8_t> out) {
+    (void)t;
+    (void)out;
+    return false;
+  }
+  /// Copies TensorBytes(t) raw bytes from host `src` into t.
+  [[nodiscard]] virtual bool UploadBytes(Tensor t, Span<const uint8_t> src) {
+    (void)t;
+    (void)src;
+    return false;
+  }
   /// Index of the largest value in row `row` of t (first one on ties).
   [[nodiscard]] virtual int32_t Argmax(Tensor t, int64_t row) = 0;
 

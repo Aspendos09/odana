@@ -127,6 +127,17 @@ class Engine {
   }
   /// Positions the loaded model can hold (see Model::max_context).
   [[nodiscard]] int64_t max_context() const { return model_->max_context(); }
+  [[nodiscard]] const std::string& architecture() const {
+    return architecture_;
+  }
+  [[nodiscard]] int64_t StateBytes() const { return model_->StateBytes(); }
+  [[nodiscard]] bool SaveState(std::span<uint8_t> dst) {
+    return model_->SaveState({dst.data(), dst.size()});
+  }
+  [[nodiscard]] bool RestoreState(std::span<const uint8_t> src,
+                                  int32_t position) {
+    return model_->RestoreState({src.data(), src.size()}, position);
+  }
   [[nodiscard]] const Tokenizer& tokenizer() const { return tokenizer_; }
 
  private:
@@ -146,6 +157,7 @@ class Engine {
   models::Inkling2 inkling2_;
   models::Model* model_ = &qwen3_;  // the one Load chose (non-owning)
   Tokenizer tokenizer_;
+  std::string architecture_;
   std::string backend_info_ = "cpu";
 };
 

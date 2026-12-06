@@ -104,6 +104,26 @@ void CpuBackend::Read(Tensor t, int64_t row, Span<float> out) {
   for (uint64_t i = 0; i < data.size; ++i) out[i] = data[i];
 }
 
+bool CpuBackend::ReadBytes(Tensor t, Span<uint8_t> out) {
+  if (t.id == 0 || t.id >= count_) return false;
+  const Span<float> data = tensors_[t.id];
+  const uint64_t bytes = data.size * sizeof(float);
+  if (out.size != bytes) return false;
+  const auto* src = reinterpret_cast<const uint8_t*>(data.data);
+  for (uint64_t i = 0; i < bytes; ++i) out[i] = src[i];
+  return true;
+}
+
+bool CpuBackend::UploadBytes(Tensor t, Span<const uint8_t> src) {
+  if (t.id == 0 || t.id >= count_) return false;
+  const Span<float> data = tensors_[t.id];
+  const uint64_t bytes = data.size * sizeof(float);
+  if (src.size != bytes) return false;
+  auto* dst = reinterpret_cast<uint8_t*>(data.data);
+  for (uint64_t i = 0; i < bytes; ++i) dst[i] = src[i];
+  return true;
+}
+
 int32_t CpuBackend::Argmax(Tensor t, int64_t row) {
   const Span<float> data = Row(t, row);
   uint64_t best = 0;

@@ -1031,3 +1031,24 @@ NVIDIA sayıları ölçüm koşulu belirsiz veya tahmin; yalnız yön verir:
 Sonuç [U]: odana 6700 XT'de 9B decode'da aynı sınıf NVIDIA kartların bildirilen llama.cpp sayılarının üstünde
 görünüyor; aynı GGUF ve bayraklarla NVIDIA'da llama-bench ölçümü olmadan kesin değil. Inkling için NVIDIA sayısı
 bulunamadı.
+
+## 16. Yerel kodlama sunucusu: Inkling-2 şablon/araç desteği ve çoklu tur checkpoint doğrulaması (2026-12-06)
+
+Kodlama ajanlarında uzun `system + tools` önekinin her turda baştan işlenmesini (ve geçmişten `<think>` blokları
+çıkarılınca önek eşleşmesinin bozulmasını) çözmek ile Inkling-2-Mini için yerel sohbet/araç çağrısı desteğini
+eklemek amacıyla iki değişiklik yapıldı:
+- **Inkling-2 şablon & ayrıştırıcı:** `tests/golden/inkling2_chat_template.jinja` içindeki model şablonuna bayt bayt
+  uyumlu `RenderInkling2` (`<|message_system|>`, `tool_declare`, `Thinking effort level:`, `<|message_model|>`,
+  `<|message_tool|>`, `<|content_model_end_sampling|>`) ve `ParseInkling2Reply` (`<|content_thinking|>`,
+  `<|content_text|>`, `<|content_invoke_tool_json|>`) yazıldı. Birim/HTTP testleri (`test_server_chat.py`,
+  `test_server_tool_parser.py`, `test_server_http.py`): **44/44** geçti.
+- **Durum kontrol noktaları (`sticky_cp_` + `rolling_cps_`):** `Backend::{TensorBytes, ReadBytes, UploadBytes}`
+  (`CpuBackend` ve Vulkan `VkBackend`) üzerinden `Qwen35` (DeltaNet `conv_state` + `state`) ve `Inkling2` (`k/v/attn/ffn_state`
+  + kayan pencere KV halkaları) için `StateBytes`/`SaveState`/`RestoreState` eklendi.
+
+**RX 6700 XT gerçek GPU doğrulaması (`odana_server.exe --vulkan --fast --ctx 65536`, `stream: true`, `temperature: 0`):**
+
+| Model / Senaryo | Soğuk 1. tur TTFT | Kontrol noktalı sonraki tur TTFT | Kazanç / Doğruluk |
+|---|---:|---:|---|
+| Qwen3.5-9B (`18 370` önek, soyulmuş `<think>`) | `22,880 s` | **`0,507 s`** (`2.` tur), **`0,497 s`** (`3.` sticky dal) | **45–46× daha hızlı TTFT** (`"Goodbye friend take care."`, `"42"`) |
+| Inkling-2-Mini IQ2_XXS (`5 405` önek, tool çağrısı) | `15,073 s` (`get_weather({"city":"Ankara"})`, 0 sızıntı) | **`2,050 s`** (`fresh` baştan çalıştırma: `15,253 s`) | **7,4× daha hızlı TTFT**; `checkpoint` ile temiz `fresh` çıktı **birebir aynı** |

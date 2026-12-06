@@ -6,6 +6,7 @@
 
 #include "server/json.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -299,7 +300,7 @@ void DumpString(const std::string& s, std::string& out) {
   out += '"';
 }
 
-void DumpValue(const Value& v, std::string& out) {
+void DumpValue(const Value& v, std::string& out, bool compact, bool sort_keys) {
   switch (v.kind) {
     case Kind::kNull: out += "null"; return;
     case Kind::kBool: out += v.boolean ? "true" : "false"; return;
@@ -310,21 +311,30 @@ void DumpValue(const Value& v, std::string& out) {
     case Kind::kArray:
       out += '[';
       for (size_t i = 0; i < v.items.size(); ++i) {
-        if (i) out += ", ";
-        DumpValue(v.items[i], out);
+        if (i) out += compact ? "," : ", ";
+        DumpValue(v.items[i], out, compact, sort_keys);
       }
       out += ']';
       return;
-    case Kind::kObject:
+    case Kind::kObject: {
+      std::vector<size_t> order(v.members.size());
+      for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+      if (sort_keys) {
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+          return v.members[a].first < v.members[b].first;
+        });
+      }
       out += '{';
-      for (size_t i = 0; i < v.members.size(); ++i) {
-        if (i) out += ", ";
-        DumpString(v.members[i].first, out);
-        out += ": ";
-        DumpValue(v.members[i].second, out);
+      for (size_t i = 0; i < order.size(); ++i) {
+        if (i) out += compact ? "," : ", ";
+        const auto& [key, val] = v.members[order[i]];
+        DumpString(key, out);
+        out += compact ? ":" : ": ";
+        DumpValue(val, out, compact, sort_keys);
       }
       out += '}';
       return;
+    }
   }
 }
 
@@ -362,7 +372,13 @@ std::optional<Value> Parse(std::string_view text, std::string* error) {
 
 std::string Dump(const Value& value) {
   std::string out;
-  DumpValue(value, out);
+  DumpValue(value, out, false, false);
+  return out;
+}
+
+std::string DumpCompact(const Value& value, bool sort_keys) {
+  std::string out;
+  DumpValue(value, out, true, sort_keys);
   return out;
 }
 

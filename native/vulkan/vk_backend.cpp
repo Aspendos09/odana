@@ -2068,6 +2068,45 @@ void VkBackend::Read(backend::Tensor t, int64_t row, Span<float> out) {
   std::memcpy(out.data, staging_.mapped().data(), size_t(bytes));
 }
 
+int64_t VkBackend::TensorBytes(backend::Tensor t) const {
+  if (t.id == 0 || t.id >= tensors_.size()) return 0;
+  return t.size() * int64_t(tensors_[t.id].half_kv ? 2 : 4);
+}
+
+bool VkBackend::ReadBytes(backend::Tensor t, Span<uint8_t> out) {
+  const int64_t expected = TensorBytes(t);
+  if (expected <= 0 || out.size != uint64_t(expected)) return false;
+  const VkDeviceSize bytes = VkDeviceSize(expected);
+  EnsureStaging(bytes);
+  if (staging_.size() < bytes) return false;
+  BeginCmd();
+  TransferBarrier();
+  const VkBufferCopy region{0, 0, bytes};
+  g_vk.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), staging_.handle(), 1,
+                       &region);
+  Flush();
+  std::memcpy(out.data, staging_.mapped().data(), size_t(bytes));
+  return true;
+}
+
+bool VkBackend::UploadBytes(backend::Tensor t, Span<const uint8_t> src) {
+  const int64_t expected = TensorBytes(t);
+  if (expected <= 0 || src.size != uint64_t(expected)) return false;
+  const VkDeviceSize bytes = VkDeviceSize(expected);
+  EnsureStaging(bytes);
+  if (staging_.size() < bytes) return false;
+  Flush();
+  std::memcpy(staging_.mapped().data(), src.data, size_t(bytes));
+  BeginCmd();
+  const VkBufferCopy region{0, 0, bytes};
+  g_vk.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[t.id].buf.handle(), 1,
+                       &region);
+  TransferBarrier();
+  Flush();
+  ++tensors_[t.id].version;
+  return true;
+}
+
 int32_t VkBackend::Argmax(backend::Tensor t, int64_t row) {
   BeginCmd();
   const std::array<VkBuffer, 2> bufs = {tensors_[t.id].buf.handle(),

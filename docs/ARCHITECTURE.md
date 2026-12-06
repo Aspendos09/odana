@@ -764,19 +764,22 @@ flowchart LR
   `chat_template_kwargs.enable_thinking` (varsayılan: şablonunki, açık). Anlamı sessizce bozulacak alanlar açık 400
   hatası verir: `n > 1`, `logprobs: true`, `response_format` (`text` dışı), sıfır olmayan `presence_penalty` /
   `frequency_penalty`. Diğer bilinmeyen alanlar (`user`, `parallel_tool_calls`, `tool_choice: auto` …) yok sayılır.
-- **Önek önbelleği (ilk adım):** modelde duran token dizisi (`cached`) yeni isteğin tam öneki ise yalnız fark
-  `Forward(fark, len(cached))`; değilse `Forward(hepsi, 0)` (konum 0 DeltaNet durumlarını sıfırlar). DeltaNet geri
-  sarılamadığı için kısmi eşleşme şimdilik baştan işlenir; mesaj sınırında anlık görüntü sonraki adım (bölüm 6).
-- **Durma:** EOS ya da `<|im_end|>` token'ı, `stop` metinleri (metin kesilir), `max_tokens` (`finish_reason:
-  length`), bağlam sonu. Araç çağrısı varsa `finish_reason: tool_calls`.
+- **Önek önbelleği ve durum kontrol noktaları (bölüm 6):** yalnızca sıkı önek eşleşmesini (`consumed_`) değil, eski
+  asistan `<think>` blokları soyulsa bile öneki koruyan GPU/CPU durum kopyalarını (`Backend::ReadBytes`/`UploadBytes`,
+  `Model::StateBytes`/`SaveState`/`RestoreState`) kullanır: sabit `system + tools` sınırında kalıcı `sticky_cp_` ve
+  yanıt öncesi son 3 konumda dönen `rolling_cps_`.
+- **Mimari seçimi (`Engine::architecture()`):** Qwen3.5 yanında `inkling2_loop` mimarisi (`RenderInkling2` /
+  `odana_chat_render_inkling2`, `<|message_system|>` / `<|content_invoke_tool_json|>` / `Thinking effort level:` ve
+  `ParseInkling2Reply` / `odana_chat_parse_inkling2`, `<|content_model_end_sampling|>` durdurucu) tam desteklenir.
+- **Durma:** EOS ya da mimariye göre `<|im_end|>` / `<|content_model_end_sampling|>` token'ları, `stop` metinleri
+  (metin kesilir), `max_tokens` (`finish_reason: length`), bağlam sonu. Araç çağrısı varsa `finish_reason: tool_calls`.
 - **Akış:** metin UTF-8 sınırında ve olası etiket/`stop` öneki tutularak ilerler; her adımda güvenli metin
-  `ParseQwen35Reply` ile ayrıştırılır, `reasoning_content` ve `content` önceki gönderilenin uzantısıysa fark yollanır.
-  `<tool_call>` görülünce içerik akışı durur; çağrılar sonda tek parçada (`index`, `id: call_N`). Son parça
-  `finish_reason`, istenirse `usage`, sonra `data: [DONE]`.
-- **Test (önce):** `tests/test_server_http.py`: tiny Qwen3.5 (bayt sözlüklü: `tiny_qwen35.write(byte_vocab=True)`)
-  ile Linux sunucusu CPU backend'de alt süreç; `/health`, `/v1/models`, açgözlü yanıt = C API ile aynı token'lar
-  (`odana_chat_render` + `odana_tokenize` + `forward/step`), akış parçalarının birleşimi = akışsız yanıt, `[DONE]`,
-  `max_tokens` → `length`, desteklenmeyen alan → 400, ikinci tur önek önbelleğiyle aynı sonuç.
+  mimariye göre `ParseQwen35Reply` veya `ParseInkling2Reply` ile ayrıştırılır, `reasoning_content` ve `content` önceki
+  gönderilenin uzantısıysa fark yollanır. Araç bloğu görülünce içerik akışı durur; çağrılar sonda tek parçada (`index`,
+  `id: call_N`). Son parça `finish_reason`, istenirse `usage`, sonra `data: [DONE]`.
+- **Testler:** `tests/test_server_chat.py` (Qwen3.5 + `tests/golden/inkling2_chat_template.jinja` Jinja2 bayt-bayt
+  eşleşmesi), `tests/test_server_tool_parser.py` ve `tests/test_server_http.py` (44/44; düşünme soyulmuş çoklu tur
+  checkpoint geri yükleme dahil).
 
 ## 5. Arka uçlar
 
@@ -1347,11 +1350,13 @@ WebGL2 de bu durumda çalıştığı için öncelik düşük. Karar ölçüm say
 Panel her turda bütün konuşmayı gönderir. Tam dikkat katmanlarında KV önbelleği öneki doğrudan yeniden kullanır.
 Tekrarlayan katmanlarda (DeltaNet, kısa konvolüsyon) ise durum geri alınamaz: öneki kullanmak için o noktadaki durumun
 bir kopyası gerekir.
-- `session`, her mesaj sınırında (sistem metni sonu, her araç çıktısı sonu) tekrarlayan durumun anlık görüntüsünü alır.
-  Qwen3.5-4B'de yaklaşık 50 MB; bellek sınırı içinde en yeni K tanesi tutulur.
-- Yeni istek geldiğinde en uzun ortak öneke ait anlık görüntüden devam edilir. Sonraki turlarda prompt işleme yalnız yeni
-  tokenlere iner. Bu, llama-server'daki `--ctx-checkpoints` ile aynı fikir; farkı, sınırların mesaj sınırına
-  hizalanması.
+- `Backend::{TensorBytes, ReadBytes, UploadBytes}` (`CpuBackend` + Vulkan `VkBackend`) ve
+  `Model::{StateBytes, SaveState, RestoreState}` (`Qwen35`: DeltaNet `conv_state` + `state`; `Inkling2`: tüm döngü
+  yuvalarındaki `k/v/attn/ffn_state` + kayan KV halkaları) uygulanmıştır. `ChatApi`, `system + tools` sınırında bir
+  `sticky_cp_` ve yanıt öncesi konumlarda en fazla 3 adet `rolling_cps_` tutar.
+- Yeni istek geldiğinde en uzun ortak öneke ait anlık görüntü geri yüklenir (`Engine::RestoreState`), yalnız yeni/değişen
+  son tokenler işlenir. Böylece OpenAI istemcileri eski `<think>` bloklarını mesaj geçmişinden çıkarsa bile önek
+  yeniden baştan işlenmez.
 - Yerelde sabit önek (sistem metni + araç tanımları) diske yazılıp açılışta yüklenebilir (H4).
 
 ## 7. Nicemleme biçimleri

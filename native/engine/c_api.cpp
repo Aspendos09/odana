@@ -169,6 +169,17 @@ double odana_chat_render(const char* request, uint8_t* out, double capacity) {
   return Copy(*prompt, out, capacity);
 }
 
+ODANA_EXPORT(odana_chat_render_inkling2)
+double odana_chat_render_inkling2(const char* request, uint8_t* out,
+                                  double capacity) {
+  g_chat_error.clear();
+  auto value = odana::server::json::Parse(request, &g_chat_error);
+  if (!value) return -1;
+  auto prompt = odana::server::RenderInkling2(*value, &g_chat_error);
+  if (!prompt) return -1;
+  return Copy(*prompt, out, capacity);
+}
+
 /// Parses a generated Qwen3.5 reply into an OpenAI assistant message (JSON
 /// text in out when capacity allows); tools_json is the request's tools
 /// array ("" or invalid = none), thinking != 0 when thinking was on.
@@ -179,6 +190,17 @@ double odana_chat_parse(const char* text, const char* tools_json,
   std::string ignored;
   auto tools = odana::server::json::Parse(tools_json ? tools_json : "", &ignored);
   const auto message = odana::server::ParseQwen35Reply(
+      text, tools ? *tools : odana::server::json::Value{}, thinking != 0);
+  return Copy(odana::server::json::Dump(message), out, capacity);
+}
+
+ODANA_EXPORT(odana_chat_parse_inkling2)
+double odana_chat_parse_inkling2(const char* text, const char* tools_json,
+                                 int32_t thinking, uint8_t* out,
+                                 double capacity) {
+  std::string ignored;
+  auto tools = odana::server::json::Parse(tools_json ? tools_json : "", &ignored);
+  const auto message = odana::server::ParseInkling2Reply(
       text, tools ? *tools : odana::server::json::Value{}, thinking != 0);
   return Copy(odana::server::json::Dump(message), out, capacity);
 }

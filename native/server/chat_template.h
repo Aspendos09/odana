@@ -25,8 +25,17 @@
 namespace odana::server {
 
 /// Qwen3.5's template (qwen35 GGUF chat_template). nullopt on error, with
-/// the reason in *error.
+/// the reason in *error. When prefix_bytes is non-null, sets it to the byte
+/// length of the static system+tools prefix.
 std::optional<std::string> RenderQwen35(const json::Value& request,
-                                        std::string* error);
+                                        std::string* error,
+                                        size_t* prefix_bytes = nullptr);
+
+/// Inkling-2-Mini's template (inkling2_loop GGUF chat_template). nullopt on
+/// error, with the reason in *error. When prefix_bytes is non-null, sets it to
+/// the byte length of the static tools+system+effort prefix.
+std::optional<std::string> RenderInkling2(const json::Value& request,
+                                          std::string* error,
+                                          size_t* prefix_bytes = nullptr);
 
 }  // namespace odana::server

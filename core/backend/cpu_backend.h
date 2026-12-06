@@ -30,6 +30,8 @@ class CpuBackend final : public Backend {
   [[nodiscard]] Tensor Allocate(int64_t rows, int64_t cols) override;
   void Upload(Tensor t, Span<const float> values) override;
   void Read(Tensor t, int64_t row, Span<float> out) override;
+  [[nodiscard]] bool ReadBytes(Tensor t, Span<uint8_t> out) override;
+  [[nodiscard]] bool UploadBytes(Tensor t, Span<const uint8_t> src) override;
   [[nodiscard]] int32_t Argmax(Tensor t, int64_t row) override;
   void Embed(const Weight& w, Span<const int32_t> tokens, Tensor out) override;
   void Linear(const Weight& w, Rows x, int64_t n, Norm norm, Output mode,

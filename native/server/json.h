@@ -55,6 +55,10 @@ std::optional<Value> Parse(std::string_view text, std::string* error);
 /// Python json.dumps(value, ensure_ascii=False) of value.
 std::string Dump(const Value& value);
 
+/// Compact JSON: separators=(",", ":"), optionally sorting object keys
+/// (as Jinja's `tojson(sort_keys=true, separators=(",", ":"))`).
+std::string DumpCompact(const Value& value, bool sort_keys = false);
+
 /// Python repr() of a float: shortest round-trip digits, fixed notation for
 /// decimal exponents -4..15 (always with a '.'), else d.ddde+XX.
 std::string PythonFloatRepr(double value);

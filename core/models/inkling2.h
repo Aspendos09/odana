@@ -79,6 +79,10 @@ class Inkling2 final : public Model {
     return config_.vocab_unpadded;
   }
   [[nodiscard]] int64_t max_context() const override { return max_context_; }
+  [[nodiscard]] int64_t StateBytes() const override;
+  [[nodiscard]] bool SaveState(Span<uint8_t> dst) override;
+  [[nodiscard]] bool RestoreState(Span<const uint8_t> src,
+                                  int32_t position) override;
 
  private:
   static constexpr int kControllers = 4;  // Q, K, V, FFN (llama.cpp order)
@@ -99,6 +103,7 @@ class Inkling2 final : public Model {
         ctrl_forget[kControllers];
   };
   struct Slot {  // one layer application: its caches and states
+    bool sliding;
     backend::Tensor keys, values;  // ring or full-context KV cache
     backend::Tensor k_state, v_state, attn_state, ffn_state;  // 3 x channels
   };
@@ -111,6 +116,8 @@ class Inkling2 final : public Model {
 
   [[nodiscard]] InitStatus FindWeights(const gguf::File& file);
   [[nodiscard]] InitStatus AllocateTensors(Allocator& allocator);
+  template <class Fn>
+  bool VisitStateTensors(Fn&& fn) const;
   void ResetStates();
   void Chunk(Span<const int32_t> tokens, int32_t first_position);
   /// One layer application on x_ (n rows); `messages` when pass > 0.

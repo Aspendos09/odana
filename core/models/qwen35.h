@@ -80,6 +80,10 @@ class Qwen35 final : public Model {
   [[nodiscard]] Span<const float> Logits() override;
   [[nodiscard]] int64_t vocab() const override { return output_.rows; }
   [[nodiscard]] int64_t max_context() const override { return max_context_; }
+  [[nodiscard]] int64_t StateBytes() const override;
+  [[nodiscard]] bool SaveState(Span<uint8_t> dst) override;
+  [[nodiscard]] bool RestoreState(Span<const uint8_t> src,
+                                  int32_t position) override;
 
  private:
   struct Layer {  // trivial, so the array comes from AllocateSpan
@@ -97,6 +101,8 @@ class Qwen35 final : public Model {
   [[nodiscard]] InitStatus FindWeights(const gguf::File& file);
   [[nodiscard]] InitStatus CheckShapes() const;
   [[nodiscard]] InitStatus AllocateTensors(Allocator& allocator);
+  template <class Fn>
+  bool VisitStateTensors(Fn&& fn) const;
   void ResetStates();
   void Chunk(Span<const int32_t> tokens, int32_t first_position);
   void GatedAttention(const Layer& l, int64_t n, int32_t first_position);
