@@ -355,6 +355,8 @@ constexpr uint32_t kMmqTokenTile = 32;  // mul_mmq_*: kBN
 constexpr int64_t kSuperBlockValues = 256;
 // Batches of at least this many tokens use a GEMM instead of a matvec.
 constexpr int64_t kGemmMinTokens = 4;
+// mul_mmq_q8_0 reads 4 blocks of 32 values per barrier.
+constexpr int64_t kMmqQ8_0ColStep = 128;
 // Subgroup size the MMQ GEMM asks for (wave32 on RDNA; ignored where the
 // device cannot set it).
 constexpr uint32_t kMmqSubgroupSize = 32;
@@ -653,6 +655,7 @@ VkBackend::~VkBackend() {
     p_mul_mm_q4k_f16_.Reset();
     p_mul_mmq_q4k_.Reset();
     p_mul_mmq_q6k_.Reset();
+    p_mul_mmq_q8_0_.Reset();
     p_mul_mm_q6k_.Reset();
     p_mul_mm_q6k_f16_.Reset();
     p_silu_mul_.Reset();
@@ -1552,7 +1555,7 @@ bool VkBackend::CreatePipelines() {
   if (!route) return false;
   p_moe_route_ = std::move(*route);
   if (has_int_dot_) {
-    const std::array<Spec, 8> dp4a_specs = {{
+    const std::array<Spec, 9> dp4a_specs = {{
         {"linear_q4k_dp4a", &p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3,
          sizeof(LinearPC)},
         {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3,
@@ -1560,6 +1563,8 @@ bool VkBackend::CreatePipelines() {
         {"mul_mmq_q4k", &p_mul_mmq_q4k_, kSpvMulMmqQ4k, 3, sizeof(MulMmPC),
          MmqSubgroupSize()},
         {"mul_mmq_q6k", &p_mul_mmq_q6k_, kSpvMulMmqQ6k, 3, sizeof(MulMmPC),
+         MmqSubgroupSize()},
+        {"mul_mmq_q8_0", &p_mul_mmq_q8_0_, kSpvMulMmqQ8_0, 3, sizeof(MulMmPC),
          MmqSubgroupSize()},
         {"gate_up_q4k_dp4a", &p_gate_up_q4k_dp4a_, kSpvGateUpQ4kDp4a, 6,
          sizeof(GateUpPC)},
@@ -2142,8 +2147,9 @@ uint32_t VkBackend::MmqSubgroupSize() const {
 }
 
 bool VkBackend::UseMmq(const backend::Weight& w, int64_t n) const {
-  return has_int_dot_ && n >= kGemmMinTokens &&
-         (w.cols % kSuperBlockValues == 0) &&
+  if (!has_int_dot_ || n < kGemmMinTokens) return false;
+  if (w.type == kGgmlQ8_0) return w.cols % kMmqQ8_0ColStep == 0;
+  return (w.cols % kSuperBlockValues == 0) &&
          (w.type == kGgmlQ4K || w.type == kGgmlQ5K || w.type == kGgmlQ6K);
 }
 
@@ -2156,7 +2162,9 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
   const bool mmq = (q8_buf != VK_NULL_HANDLE) && UseMmq(w, n);
   const bool q6 = (w.type == kGgmlQ6K);
   const bool q5 = (w.type == kGgmlQ5K);  // no FP16 tiles (5.3.6)
-  const VkPipelineObj& p = q5    ? (mmq ? p_mul_mmq_q5k_ : p_mul_mm_q5k_)
+  const bool q8 = (w.type == kGgmlQ8_0);  // MMQ only (DispatchLinear routes)
+  const VkPipelineObj& p = q8    ? p_mul_mmq_q8_0_
+                           : q5  ? (mmq ? p_mul_mmq_q5k_ : p_mul_mm_q5k_)
                            : mmq ? (q6 ? p_mul_mmq_q6k_ : p_mul_mmq_q4k_)
                            : has_fp16_
                                ? (q6 ? p_mul_mm_q6k_f16_ : p_mul_mm_q4k_f16_)
@@ -2177,7 +2185,8 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
                           sizeof(pc), &pc);
   const uint32_t gx = uint32_t((w.rows + row_tile - 1) / row_tile);
   const uint32_t gy = uint32_t((n + token_tile - 1) / token_tile);
-  const char* name = q5          ? (mmq ? "mul_mmq_q5k" : "mul_mm_q5k")
+  const char* name = q8          ? "mul_mmq_q8_0"
+                     : q5        ? (mmq ? "mul_mmq_q5k" : "mul_mm_q5k")
                      : mmq       ? (q6 ? "mul_mmq_q6k" : "mul_mmq_q4k")
                      : has_fp16_ ? (q6 ? "mul_mm_q6k_f16" : "mul_mm_q4k_f16")
                                  : (q6 ? "mul_mm_q6k" : "mul_mm_q4k");
@@ -2206,8 +2215,14 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }
-  // Q8_0 has no GEMM tiles (only the small alpha/beta projections use it,
-  // ARCHITECTURE 5.3.6): its prompts run as matvecs, one token per workgroup z.
+  // Q8_0 prompts: the int8 MMQ GEMM when the input is Q8_1 (--fast with
+  // DP4A, UsesQ8Input); otherwise matvecs, one token per workgroup z.
+  if (w.type == kGgmlQ8_0 && q8_buf != VK_NULL_HANDLE && UseMmq(w, n)) {
+    DispatchMulMm(w, in, n, mode, dst_buf, uint32_t(y.first), with_barrier,
+                  q8_buf);
+    if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
+    return;
+  }
   const bool k_quant = (w.type == kGgmlQ4K || w.type == kGgmlQ6K);
   if (n >= 4 && (k_quant || w.type == kGgmlQ5K)) {
     DispatchMulMm(w, in, n, mode, dst_buf, uint32_t(y.first), with_barrier,
@@ -2785,7 +2800,7 @@ void VkBackend::MoePrompt(const InputBinding& in, int64_t n,
 void VkBackend::Linear(const backend::Weight& w, backend::Rows x, int64_t n,
                        backend::Norm norm, backend::Output mode,
                        backend::Rows y) {
-  if (UsesQ8Input(w)) {
+  if (UsesQ8Input(w, n)) {
     // DP4A matvec (n < 4) and int8 MMQ GEMM (n >= 4) both read Q8_1.
     const VkBuffer q8_buf = PrepareInputQ8(x.tensor.id, x.first, n, norm);
     DispatchLinear(w, {q8_buf, 0u}, n, mode, y, true, q8_buf);
@@ -2795,7 +2810,9 @@ void VkBackend::Linear(const backend::Weight& w, backend::Rows x, int64_t n,
   DispatchLinear(w, in, n, mode, y, true);
 }
 
-bool VkBackend::UsesQ8Input(const backend::Weight& w) const {
+bool VkBackend::UsesQ8Input(const backend::Weight& w, int64_t n) const {
+  // Q8_0 reads Q8_1 only in its prompt GEMM: its matvec takes floats.
+  if (w.type == kGgmlQ8_0) return UseMmq(w, n);
   return has_int_dot_ && (w.cols % 256 == 0) &&
          (w.type == kGgmlQ4K || w.type == kGgmlQ5K || w.type == kGgmlQ6K);
 }
@@ -2811,7 +2828,7 @@ void VkBackend::LinearMany(Span<const backend::Weight> weights, backend::Rows x,
   bool any_q8 = false;
   bool any_float = false;
   for (uint64_t i = 0; i < weights.size; ++i) {
-    (UsesQ8Input(weights[i]) ? any_q8 : any_float) = true;
+    (UsesQ8Input(weights[i], n) ? any_q8 : any_float) = true;
   }
   // The two forms only read x, so one barrier after both suffices.
   const VkBuffer q8_buf =
@@ -2824,7 +2841,7 @@ void VkBackend::LinearMany(Span<const backend::Weight> weights, backend::Rows x,
   }
   for (uint64_t i = 0; i < weights.size; ++i) {
     const backend::Weight& w = weights[i];
-    if (UsesQ8Input(w)) {
+    if (UsesQ8Input(w, n)) {
       DispatchLinear(w, {q8_buf, 0u}, n, backend::Output::kOverwrite,
                      outputs[i], false, q8_buf);
     } else {

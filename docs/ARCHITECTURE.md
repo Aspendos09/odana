@@ -947,20 +947,22 @@ llama.cpp'dir. **Hedef donanım tavanıdır, llama.cpp değil** (sahibi, 2026-12
 (int8/FP16 tepe, bant genişliği; adım 2) yüzdesi olarak raporlanır, llama.cpp ikinci sütundur. llama.cpp'yi geçmek
 alt sınırdır, bitiş çizgisi değil. `exact` daha katı moddur.
 
-### 5.3.2 `--fast` prompt GEMM'i: int8 MMQ (`mul_mmq_q4k`, `mul_mmq_q6k`) (2026-12-05)
+### 5.3.2 `--fast` prompt GEMM'i: int8 MMQ (`mul_mmq_q4k`, `mul_mmq_q6k`, `mul_mmq_q8_0`) (2026-12-05)
 
 llama.cpp coopmat'sız RDNA2'de prompt GEMM'ini FP16 ile değil, aktivasyonu Q8_1'e nicemleyip int8 nokta çarpımıyla
 yapıyor (RESEARCH 11.7). `--fast` decode'da Q8_1 + DP4A'yı zaten kullandığından, prompt GEMM'i de aynı yola alınır.
 
-- **Yönlendirme:** `n ≥ 4`, `has_int_dot_` (yalnız `--fast`) ve `cols % 256 == 0` ise `DispatchMulMm` →
+- **Yönlendirme:** `n ≥ 4`, `has_int_dot_` (yalnız `--fast`) ve `cols % 256 == 0` (Q8_0 için `cols % 128 == 0`) ise `DispatchMulMm` →
   `mul_mmq_*`. Öncelik: MMQ > FP16 `mul_mm_*_f16` > FP32 `mul_mm_*`. Girdi `PrepareInputQ8` / `QuantizeInputQ8`
   ile üretilen Q8_1 tampondur (blok başına 9 uint: `half2(d, d·Σq)` + 8 × int8x4; token `t` için blok
-  `t·(cols/32) + kb`).
+  `t·(cols/32) + kb`). Q8_0 yalnız prompt GEMM'inde (`n ≥ 4`) Q8_1 okur; decode matvec'i FP32 girdiyle kalır.
 - **Matematik (32'lik blok `kb`, satır `r`, token `t`):**
   - Q4_K: `w = d·sc·q − dmin·m` (q ∈ 0..15) → `Σ w·x = (d·sc)·d_x·Σ(q·q_x) − (dmin·m)·(d_x·Σq_x)`; ikinci terim
     Q8_1'in hazır `d·Σq` alanından gelir. Biriktirme int32 (`dotPacked4x8EXT`), ölçekleme FP32.
   - Q6_K: `w = d·sc_j·(q − 32)` (16'lık alt blok `j`) → blok başına iki alt toplam: `d_x·d·(sc_0·Σ_0 + sc_1·Σ_1)`;
     `q − 32` işaretli int8 olarak paylaşılan belleğe yazılır.
+  - Q8_0 (`mul_mmq_q8_0`, Inkling dikkat projeksiyonları): 34 baytlık bloklar 2 bayt hizalı yüklenir (`LoadHalf` +
+    `LoadWords8`); blok başına tek `d` ölçeği (`shAsc`) ve iki 16'lık alt toplam `dx·d·(q0 + q1)`.
 - **Döşeme (ölçümle seçildi, RESEARCH 11.8):** iş grubu 128 iş parçacığı (wave32 istenir,
   `VK_EXT_subgroup_size_control`), `BM = 128` satır × `BN = 32` token, bariyer başına 4 blok (128 k). İş parçacığı
   başına 4 satır (32 aralıklı: paylaşılan bellek okumaları çakışmaz) × 8 token = 32 FP32 biriktirici; Q4_K'de
@@ -975,7 +977,9 @@ zaten 228 VGPR'da, B yükleri taşmaya (672 B scratch) yol açtı; taşma gideri
 - **Test (önce):** `test_vulkan_fast_prompt_gemm_uses_mmq_and_matches_decode[67/200]` — Lavapipe'ta `--fast`: profil
   `mul_mmq_q4k` ve `mul_mmq_q6k` içerir; son token logitleri, aynı tokenları tek tek işleyen decode yolunun (aynı Q8_1
   nicemlemesi + DP4A matvec) logitlerine `MMQ_TOLERANCE = 2e-2` içinde eşit (ölçülen ≤ 9e-3; dikkat yollarındaki
-  küçük farklar int8 yuvarlamasını çevirebilir; karo/indeks hatası 1e-1 düzeyinde iz bırakır). FP16 çekirdekleri
+  küçük farklar int8 yuvarlamasını çevirebilir; karo/indeks hatası 1e-1 düzeyinde iz bırakır). `tests/test_vk_q8_0_mmq.py`
+  `mul_mmq_q8_0`'ı `3072×2304` ve `300×2304` (70 token, `--fast` + `exact`) üzerinde sınar (`PackHalf2x16` SPIR-V'de
+  RTZ veya RTE olabildiğinden her iki FP16 ölçek yuvarlamasına karşı ≤ 4,4e-7). FP16 çekirdekleri
   artık yalnız DP4A'sız cihazlarda çalışır; testleri `ODANA_VK_NO_INT_DOT=1` ile onları zorlar.
 - **Ayarlar (ayar/deney için):** `ODANA_VK_MMQ_SUBGROUP` (0 = sürücü seçer; varsayılan 32), `ODANA_VK_NO_INT_DOT=1`.
 - **Ölçüm:** `odana --bench --profile --fast` ile şekil başına TFLOPS ve `ODANA_VK_PIPELINE_STATS=1` ile VGPR/LDS.

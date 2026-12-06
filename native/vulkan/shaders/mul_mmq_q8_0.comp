@@ -1,0 +1,172 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// Int8 MMQ GEMM for the --fast prompt path, Q8_0 weights (ARCHITECTURE 5.3.2;
+// Inkling 2 Mini's attention projections):
+//   Y[t][r] (+)= sum_k W[r][k] * X[t][k]
+// W: Q8_0 rows (34-byte blocks of 32 values: half d, 32 int8), X: Q8_1
+// activations (9 uints per 32-value block: half2(d, d*sum q), 8 x int8x4),
+// Y: FP32 [n][rows]. Per block: sum w*x = d * d_x * sum(q * q_x), the int8
+// sums by dotPacked4x8AccSatEXT (v_dot4_i32_i8; |sum| <= 32 * 127 * 127).
+// The tile, LDS layout and inner loop are mul_mmq_q6k.comp's (each block's
+// two 16-value halves get the same scale d), so the two stay in step:
+// 128 threads, 128 rows x 32 tokens, 4 blocks per barrier, 4 rows x 8 tokens
+// per thread. Requires cols % 128 == 0.
+// Extending: keep in step with mul_mmq_q6k; measure with --profile.
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint n;
+  uint x_first;  // unused: the Q8_1 buffer starts at token 0
+  uint y_first;
+  uint add;
+} pc;
+
+const uint kThreads = 128u;
+const uint kBM = 128u;          // rows per workgroup (= threads: one load row each)
+const uint kTN = 8u;             // tokens per thread
+const uint kBkStep = 4u;        // 32-value blocks per barrier
+const uint kTM = 4u;             // rows per thread
+const uint kRowStride = kBM / kTM;  // distance between a thread's rows (32)
+const uint kBN = kTN * (kThreads / (kBM / kTM));  // tokens per workgroup (32)
+const uint kQ8Words = 9u;       // uints per Q8_1 block
+const uint kBWords = kBkStep * kQ8Words;  // uints per token per barrier (36)
+const uint kBlockBytes = 34u;   // bytes per Q8_0 block
+
+// Reads 8 consecutive words starting at a 2-byte aligned byte offset (blocks
+// are 34 bytes, so half of them start 2 bytes into a word).
+uint Funnel(uint lo, uint hi, bool odd) {
+  return odd ? ((lo >> 16u) | (hi << 16u)) : lo;
+}
+
+void LoadWords8(uint off, out uint words[8]) {
+  uint idx = off >> 2u;
+  bool odd = (off & 2u) != 0u;
+  uint raw[9];
+  [[unroll]] for (uint g = 0u; g < 9u; ++g) raw[g] = W[idx + g];
+  [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+    words[g] = Funnel(raw[g], raw[g + 1u], odd);
+  }
+}
+
+// Reads the half at a 2-byte aligned byte offset as float.
+float LoadHalf(uint off) {
+  uint idx = off >> 2u;
+  uint h = ((off & 2u) == 0u) ? (W[idx] & 0xffffu) : (W[idx] >> 16u);
+  return unpackHalf2x16(h).x;
+}
+
+shared uvec4 shAlo[kBkStep][kBM];  // signed quants 0..15 of each block
+shared uvec4 shAhi[kBkStep][kBM];  // signed quants 16..31
+shared float shAsc[kBkStep][kBM];   // scale d per block
+shared uint shB[kBN * kBWords];    // 4 Q8_1 blocks per token, as stored
+
+// Loads this thread's weight row (row r_loc = thread id) for the 4 Q8_0
+// blocks kb0 .. kb0 + 3 into LDS: 32 signed int8 quants and d per block.
+void LoadA(uint r_base, uint kb0) {
+  uint r_loc = gl_LocalInvocationID.x;
+  uint r_glob = r_base + r_loc;
+  if (r_glob >= pc.rows) {
+    [[unroll]] for (uint i = 0u; i < kBkStep; ++i) {
+      shAlo[i][r_loc] = uvec4(0u);
+      shAhi[i][r_loc] = uvec4(0u);
+      shAsc[i][r_loc] = 0.0;
+    }
+    return;
+  }
+  uint nb = pc.cols >> 5u;
+  [[unroll]] for (uint i = 0u; i < kBkStep; ++i) {
+    uint base = (r_glob * nb + kb0 + i) * kBlockBytes;
+    float d = LoadHalf(base);
+    uint q[8];
+    LoadWords8(base + 2u, q);
+    shAlo[i][r_loc] = uvec4(q[0], q[1], q[2], q[3]);
+    shAhi[i][r_loc] = uvec4(q[4], q[5], q[6], q[7]);
+    shAsc[i][r_loc] = d;
+  }
+}
+
+// Copies the Q8_1 blocks kb0..kb0+3 of the workgroup's kBN tokens into LDS;
+// tokens past n get zeros (d = 0 makes them contribute nothing).
+void LoadB(uint t_base, uint kb0) {
+  uint nb = pc.cols >> 5u;
+  [[unroll]] for (uint j = 0u; j < (kBN * kBWords) / kThreads; ++j) {
+    uint slot = j * kThreads + gl_LocalInvocationID.x;
+    uint t_loc = slot / kBWords;
+    uint w = slot - t_loc * kBWords;
+    uint t_glob = t_base + t_loc;
+    shB[slot] = (t_glob < pc.n) ? Xq[(t_glob * nb + kb0) * kQ8Words + w] : 0u;
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint r_base = gl_WorkGroupID.y * kBM;  // token tiles vary fastest: neighbours share weights
+  uint t_base = gl_WorkGroupID.x * kBN;
+  // Rows row0 + m * kRowStride: neighbouring threads read neighbouring LDS
+  // entries (no bank conflicts) and write neighbouring outputs.
+  uint row0 = tid % kRowStride;
+  uint tok0 = (tid / (kBM / kTM)) * kTN;  // first of its 32 tokens
+
+  float sums[kTM * kTN];
+  [[unroll]] for (uint i = 0u; i < kTM * kTN; ++i) sums[i] = 0.0;
+
+  uint nb = pc.cols >> 5u;
+  for (uint kb0 = 0u; kb0 < nb; kb0 += kBkStep) {
+    LoadA(r_base, kb0);
+    LoadB(t_base, kb0);
+    barrier();
+
+    [[dont_unroll]] for (uint i = 0u; i < kBkStep; ++i) {
+      int a[kTM][8];
+      float sc[kTM];
+      [[unroll]] for (uint m = 0u; m < kTM; ++m) {
+        uvec4 lo = shAlo[i][row0 + m * kRowStride];
+        uvec4 hi = shAhi[i][row0 + m * kRowStride];
+        sc[m] = shAsc[i][row0 + m * kRowStride];
+        a[m][0] = int(lo.x);
+        a[m][1] = int(lo.y);
+        a[m][2] = int(lo.z);
+        a[m][3] = int(lo.w);
+        a[m][4] = int(hi.x);
+        a[m][5] = int(hi.y);
+        a[m][6] = int(hi.z);
+        a[m][7] = int(hi.w);
+      }
+      [[unroll]] for (uint c = 0u; c < kTN; ++c) {
+        uint b = (tok0 + c) * kBWords + i * kQ8Words;
+        float dx = unpackHalf2x16(shB[b]).x;
+        int bq[8];
+        [[unroll]] for (uint g = 0u; g < 8u; ++g) bq[g] = int(shB[b + 1u + g]);
+        [[unroll]] for (uint m = 0u; m < kTM; ++m) {
+          int q0 = 0;
+          int q1 = 0;
+          [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+            q0 = dotPacked4x8AccSatEXT(a[m][g], bq[g], q0);
+            q1 = dotPacked4x8AccSatEXT(a[m][g + 4u], bq[g + 4u], q1);
+          }
+          sums[m * kTN + c] += dx * sc[m] * float(q0 + q1);
+        }
+      }
+    }
+    barrier();
+  }
+
+  [[unroll]] for (uint c = 0u; c < kTN; ++c) {
+    uint t = t_base + tok0 + c;
+    if (t >= pc.n) break;
+    [[unroll]] for (uint m = 0u; m < kTM; ++m) {
+      uint r = r_base + row0 + m * kRowStride;
+      if (r >= pc.rows) continue;
+      uint yi = (pc.y_first + t) * pc.rows + r;
+      float v = sums[m * kTN + c];
+      Y[yi] = (pc.add != 0u) ? (Y[yi] + v) : v;
+    }
+  }
+}

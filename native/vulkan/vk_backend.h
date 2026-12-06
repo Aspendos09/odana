@@ -484,7 +484,7 @@ class VkBackend final : public backend::Backend {
   bool UseMmq(const backend::Weight& w, int64_t n) const;
   /// True when --fast feeds w a Q8_1 input (DP4A matvec or int8 MMQ): DP4A
   /// on, whole super-blocks, a K-quant type with int8 kernels.
-  [[nodiscard]] bool UsesQ8Input(const backend::Weight& w) const;
+  [[nodiscard]] bool UsesQ8Input(const backend::Weight& w, int64_t n) const;
   /// True when the --fast prompt attention runs as attention_fa_f16
   /// (ARCHITECTURE 5.3.4): FP16 math, n > 1, head_dim 128, 64 % group == 0,
   /// and ODANA_VK_ATTN is not "serial".
@@ -594,6 +594,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_mul_mm_q4k_f16_{};
   VkPipelineObj p_mul_mmq_q4k_{};  // int8 MMQ prompt GEMM (--fast, 5.3.2)
   VkPipelineObj p_mul_mmq_q6k_{};
+  VkPipelineObj p_mul_mmq_q8_0_{};  // Inkling's Q8_0 projections
   VkPipelineObj p_mul_mm_q6k_{};
   VkPipelineObj p_mul_mm_q6k_f16_{};
   VkPipelineObj p_silu_mul_{};

@@ -140,6 +140,7 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/mul_mm_q4k_f16.comp", .header = "spv_mul_mm_q4k_f16.h", .symbol = "kSpvMulMmQ4kF16" },
     .{ .file = "native/vulkan/shaders/mul_mmq_q4k.comp", .header = "spv_mul_mmq_q4k.h", .symbol = "kSpvMulMmqQ4k" },
     .{ .file = "native/vulkan/shaders/mul_mmq_q6k.comp", .header = "spv_mul_mmq_q6k.h", .symbol = "kSpvMulMmqQ6k" },
+    .{ .file = "native/vulkan/shaders/mul_mmq_q8_0.comp", .header = "spv_mul_mmq_q8_0.h", .symbol = "kSpvMulMmqQ8_0" },
     // Roofline micro-benchmarks (ARCHITECTURE 5.3.3).
     .{ .file = "native/vulkan/shaders/roof_read.comp", .header = "spv_roof_read.h", .symbol = "kSpvRoofRead" },
     .{ .file = "native/vulkan/shaders/roof_fp32.comp", .header = "spv_roof_fp32.h", .symbol = "kSpvRoofFp32" },
