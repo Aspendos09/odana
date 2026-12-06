@@ -1022,5 +1022,5 @@ NVIDIA sayıları ölçüm koşulu belirsiz veya tahmin; yalnız yön verir:
 - Ölçek için: llama.cpp CUDA tablosunda RTX 3060, Llama 2 7B Q4_0 tg128 76,9 t/s
   (https://llamaperf.com/).
 Sonuç [U]: odana 6700 XT'de 9B decode'da aynı sınıf NVIDIA kartların bildirilen llama.cpp sayılarının üstünde
-görünüyor; aynı GGUF ve bayraklarla NVIDIA'da  ölçümü olmadan kesin değil. Inkling için NVIDIA sayısı
+görünüyor; aynı GGUF ve bayraklarla NVIDIA'da llama-bench ölçümü olmadan kesin değil. Inkling için NVIDIA sayısı
 bulunamadı.
