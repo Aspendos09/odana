@@ -289,3 +289,44 @@ def test_vulkan_early_submit_keeps_logits_bit_identical(
         return np.stack(rows)
 
     np.testing.assert_array_equal(run("1"), run("0"))
+
+
+# Context lengths for the KV sizing test: the tensor bytes grow by exactly the
+# KV cache and RoPE table of the extra positions.
+KV_SMALL_CONTEXT, KV_LARGE_CONTEXT = 256, 1280
+FP32_BYTES, FP16_BYTES = 4, 2
+
+
+@pytest.mark.parametrize("fast", [False, True], ids=["exact", "fast"])
+def test_vulkan_kv_cache_is_sized_in_its_format(
+    vk_build, tiny_model, head_dim, monkeypatch, fast
+):
+    """The KV cache is allocated in the backend's cache format (Backend::AllocateKv,
+    ARCHITECTURE 5.3.6): per position and attention layer, K and V take kv_cols
+    FP16 values in --fast and FP32 in exact; the RoPE table stays FP32. 128K
+    contexts fit a 12 GB card only this way."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    if fast:
+        monkeypatch.setenv("ODANA_VK_FAST", "1")
+    else:
+        monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+
+    def tensor_bytes(context: int) -> int:
+        monkeypatch.setenv("ODANA_MAX_CONTEXT", str(context))
+        lib, error = load(vk_build["lib"], tiny_model)
+        assert not error, error
+        lib.odana_tensor_bytes.restype = ctypes.c_double
+        return int(lib.odana_tensor_bytes())
+
+    grown = tensor_bytes(KV_LARGE_CONTEXT) - tensor_bytes(KV_SMALL_CONTEXT)
+    positions = KV_LARGE_CONTEXT - KV_SMALL_CONTEXT
+    attention_layers = sum(
+        tiny_qwen35.is_full_attention(i) for i in range(tiny_qwen35.LAYERS)
+    )
+    kv_cols = tiny_qwen35.KV_HEADS * head_dim
+    kv_value_bytes = FP16_BYTES if fast else FP32_BYTES
+    want = positions * (
+        attention_layers * 2 * kv_cols * kv_value_bytes
+        + tiny_qwen35.ROPE_DIMS * FP32_BYTES
+    )
+    assert grown == want

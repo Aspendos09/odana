@@ -1690,14 +1690,27 @@ VkDescriptorSet VkBackend::BindBuffers(const VkPipelineObj& p,
 }
 
 backend::Tensor VkBackend::Allocate(int64_t rows, int64_t cols) {
-  const VkDeviceSize bytes = VkDeviceSize(rows * cols) * sizeof(float);
+  return AllocateBytes(rows, cols, VkDeviceSize(rows * cols) * sizeof(float),
+                       false);
+}
+
+backend::Tensor VkBackend::AllocateKv(int64_t rows, int64_t cols) {
+  if (!fast_math_) return Allocate(rows, cols);
+  constexpr VkDeviceSize kBytesPerHalf = 2;
+  return AllocateBytes(rows, cols, VkDeviceSize(rows * cols) * kBytesPerHalf,
+                       true);
+}
+
+backend::Tensor VkBackend::AllocateBytes(int64_t rows, int64_t cols,
+                                         VkDeviceSize bytes, bool half_kv) {
   const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   auto buf =
       CreateBuffer(bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
   if (!buf) return {};
-  tensors_.push_back({rows, cols, std::move(*buf), 0});
+  tensors_.push_back({rows, cols, std::move(*buf), 0, half_kv});
+  tensor_bytes_ += int64_t(bytes);
   return {uint32_t(tensors_.size() - 1), rows, cols};
 }
 

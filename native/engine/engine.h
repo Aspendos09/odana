@@ -115,6 +115,13 @@ class Engine {
     return {logits.data, logits.size};
   }
   [[nodiscard]] int64_t vocab() const { return model_->vocab(); }
+  /// Device bytes of the backend's tensors (Vulkan; 0 on the CPU backend).
+  [[nodiscard]] int64_t tensor_bytes() const {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) return vk_backend_->tensor_bytes();
+#endif
+    return 0;
+  }
   /// Positions the loaded model can hold (see Model::max_context).
   [[nodiscard]] int64_t max_context() const { return model_->max_context(); }
   [[nodiscard]] const Tokenizer& tokenizer() const { return tokenizer_; }

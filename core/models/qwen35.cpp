@@ -257,6 +257,11 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
     ok = ok && t.valid();
     return t;
   };
+  const auto kv_cache = [&](int64_t rows, int64_t cols) {
+    const Tensor t = b.AllocateKv(rows, cols);
+    ok = ok && t.valid();
+    return t;
+  };
   const int64_t batch = max_batch_, q_width = c.heads * c.head_dim;
   x_ = tensor(batch, c.dim);
   ffn_hidden_ = tensor(batch, c.ffn);
@@ -275,8 +280,8 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
   rope_ = tensor(max_context_, c.rope_dims);
   for (Layer& l : layers_) {
     if (l.full_attention) {
-      l.keys = tensor(max_context_, c.kv_heads * c.head_dim);
-      l.values = tensor(max_context_, c.kv_heads * c.head_dim);
+      l.keys = kv_cache(max_context_, c.kv_heads * c.head_dim);
+      l.values = kv_cache(max_context_, c.kv_heads * c.head_dim);
     } else {
       l.conv_state = tensor(c.conv_kernel - 1, c.conv_channels());
       l.state = tensor(c.v_heads, c.state * c.state);

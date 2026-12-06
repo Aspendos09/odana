@@ -94,6 +94,11 @@ InitStatus Qwen3::AllocateTensors(Allocator& allocator, double rope_base) {
     ok = ok && t.valid();
     return t;
   };
+  const auto kv_cache = [&](int64_t rows, int64_t cols) {
+    const Tensor t = b.AllocateKv(rows, cols);
+    ok = ok && t.valid();
+    return t;
+  };
   x_ = tensor(max_batch_, dim_);
   q_ = tensor(max_batch_, heads_ * head_dim_);
   k_ = tensor(max_batch_, kv_dim);
@@ -102,8 +107,8 @@ InitStatus Qwen3::AllocateTensors(Allocator& allocator, double rope_base) {
   logits_ = tensor(1, output_.rows);
   rope_ = tensor(max_context_, head_dim_);
   for (Layer& l : layers_) {
-    l.keys = tensor(max_context_, kv_dim);
-    l.values = tensor(max_context_, kv_dim);
+    l.keys = kv_cache(max_context_, kv_dim);
+    l.values = kv_cache(max_context_, kv_dim);
   }
   logits_host_ = AllocateSpan<float>(allocator, uint64_t(output_.rows));
   const Span<float> table =

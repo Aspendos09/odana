@@ -108,6 +108,13 @@ class Backend {
  public:
   /// A zero-filled rows x cols tensor; !valid() when out of memory.
   [[nodiscard]] virtual Tensor Allocate(int64_t rows, int64_t cols) = 0;
+  /// An attention KV cache of rows positions x cols values, stored in the
+  /// backend's cache format (written by HeadNormRopeQKV / QkvNormRope, read by
+  /// Attention; never Upload/Read). Default: Allocate's FP32. Vulkan --fast
+  /// stores FP16, half the bytes (ARCHITECTURE 5.3.6).
+  [[nodiscard]] virtual Tensor AllocateKv(int64_t rows, int64_t cols) {
+    return Allocate(rows, cols);
+  }
   /// Copies t.size() host floats into t.
   virtual void Upload(Tensor t, Span<const float> values) = 0;
   /// Copies row `row` of t to the host (out.size == t.cols).

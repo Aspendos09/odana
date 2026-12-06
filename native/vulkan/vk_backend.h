@@ -191,6 +191,10 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] std::string RooflineCsv();
 
   [[nodiscard]] backend::Tensor Allocate(int64_t rows, int64_t cols) override;
+  /// FP16 cache in --fast (half_kv from the start), else Allocate.
+  [[nodiscard]] backend::Tensor AllocateKv(int64_t rows, int64_t cols) override;
+  /// Device bytes of all tensors (activations, caches; not weights).
+  [[nodiscard]] int64_t tensor_bytes() const { return tensor_bytes_; }
   void Upload(backend::Tensor t, Span<const float> values) override;
   void Read(backend::Tensor t, int64_t row, Span<float> out) override;
   [[nodiscard]] int32_t Argmax(backend::Tensor t, int64_t row) override;
@@ -471,6 +475,10 @@ class VkBackend final : public backend::Backend {
   std::array<VkFence, kCmdRing> fences_{};
   std::array<bool, kCmdRing> in_flight_{};
   int cmd_slot_ = 0;
+  int64_t tensor_bytes_ = 0;  // sum of Allocate / AllocateKv buffer sizes
+  /// A tensor of bytes device bytes holding rows x cols values.
+  [[nodiscard]] backend::Tensor AllocateBytes(int64_t rows, int64_t cols,
+                                              VkDeviceSize bytes, bool half_kv);
   uint32_t barriers_since_submit_ = 0;
   // ODANA_VK_SUBMIT_EVERY; 0 (default) = one submit per Flush. Early submit
   // measured no clear gain on 9B decode (RESEARCH 11.14), so it is opt-in.

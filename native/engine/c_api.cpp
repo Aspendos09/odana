@@ -12,6 +12,7 @@
 //   odana_model_forward(ids, n, first_pos)   -> greedy next token after n
 //                                               tokens (prompt in one call)
 //   odana_model_eos()                        -> end-of-sequence id
+//   odana_tensor_bytes()                     -> device bytes of tensors (Vulkan)
 //   odana_model_logits(out, cap)             -> vocab size; logits of last step
 //   odana_profile_enable(on)                 Vulkan per-kernel GPU profile
 //   on/off odana_profile_report(out, cap)           -> bytes of the profile CSV
@@ -135,6 +136,11 @@ double odana_profile_report(uint8_t* out, double capacity) {
 ODANA_EXPORT(odana_roofline_report)
 double odana_roofline_report(uint8_t* out, double capacity) {
   return !g_model ? 0 : Copy(g_model->RooflineCsv(), out, capacity);
+}
+
+/// Device bytes of the loaded model's tensors (Vulkan; 0 on the CPU).
+ODANA_EXPORT(odana_tensor_bytes) double odana_tensor_bytes() {
+  return !g_model ? 0 : double(g_model->tensor_bytes());
 }
 
 ODANA_EXPORT(odana_model_eos) int32_t odana_model_eos() {
