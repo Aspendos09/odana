@@ -668,7 +668,30 @@ Devam (2026-12-07, aynı makine, ARCHITECTURE 5.3.6 "Bariyer bütçesi"):
   ayrılıyor ("ended with" / "was followed by"). FP32 önbellekli exact yol, seri FP16 çekirdek ve FA aynı seçimi
   yapıyor: yakın eşitlik, çekirdek hatası değil (llama.cpp de Q8 aktivasyonla hesaplıyor). Gerçek modelde nicel ölçüt
   (KL, bölüm 8.0) hâlâ açık. [D]
-- Sıradaki: RGP ile FA d256 ve decode çekirdeği profili (donanım tavanına uzaklık). Backend'in desteklediği en büyük head_dim'i modele bildirmesi (Gemma 4'ün 512'lik başları) açık.
+- Sıradaki: RGP ile FA d256 ve decode çekirdeği profili (donanım tavanına uzaklık).
+
+### 11.14 İlk RGP yakalaması: 9B decode (2026-12-06)
+
+- **Yakalama:** `RadeonDeveloperPanelCLI -m profiling -p odana_vk --rgp-auto-capture=dispatch:1:700
+  --rgp-auto-capture-delay 7000 --rgp-counter-collection --rgp-sqtt-buffer-size high -o X.rgp`, sonra
+  `odana_vk --bench` (süreç yakalama boyunca açık kalmalı; tek prompt'luk çalıştırmada süreç erken çıkınca yakalama
+  -2 ile düşüyor). Sonuç 2 decode adımı: 822 dispatch, 598 bariyer. [D]
+- **Büyük çekirdekler tavanda:** lm_head (Q6_K, 834 MB) 2285 µs = **365 GB/s**; gate_up (24576 × 4096 Q4_K) ~163 µs
+  = **~347 GB/s** (okuma tavanı 366-380). [D]
+- **Bariyerler ucuz:** karenin %0,74'ü (11.12'deki "bariyer ~4,7 µs" tahmini RGP ile doğrulanmadı). Sürücü her
+  bariyerde K/L0/L1 ile birlikte **L2'yi de geçersiz kılıp boşaltıyor** (598 L2 invalidate + flush); bariyer zaten
+  yalnız compute→compute, shader yaz→oku. Etkisi ölçülmedi. [D]
+- **Asıl boşluk tokenler arasında:** token ~17,7 ms, GPU ~15 ms çalışıyor (5,2 GB / 15 ms: tavanın %93'ü); iki token
+  arasında ~2,7 ms GPU boş (gönder, bekle, argmax oku, sonraki token'ın ~410 dispatch'ini kaydet). [D]
+- **Erken gönderim (ARCHITECTURE 5.3.7, `ODANA_VK_SUBMIT_EVERY`):** her N bariyerde beklemeden gönderim; bit-aynı
+  sonuç (test). Aynı oturumda sıralı A/B: eski 55,75 / 55,72, kapalı 55,69 / 55,09, N=48 55,31 / **58,89 ± 1,37**;
+  N=16 daha yavaş. Net kazanç yok, varsayılan kapalı. [D]
+- **Ortam etkisi:** aynı ikili gün içinde 60,0 → 55,7 t/s; aynı anda llama.cpp 59,7 (değişmedi). odana CPU yüküne
+  llama.cpp'den duyarlı (tokenler arası boşluk CPU tarafı). Kalıcı çözüm adayı: adım komut tamponunu bir kez
+  kaydedip yeniden oynatmak (token ve konum GPU tamponundan okunur), ölçülmedi.
+- **RGP dosyası:** `AMD_RDF ` kabı (sürüm 3; dizin girdisi 64 bayt: ad[16], sıkıştırma, sürüm, başlık/veri konumu ve
+  boyutu). İçerik: `SqttData` (19 MB ham iz), `SpmCounterData` ×268 (sayaçlar), `CodeObject` ×42, `QueueEvent`,
+  `PsoCorrelation`. Okuyucu: `scratch/rgp_chunks.py`. Sayaç/kuyruk parçaları okunabilir; ham iz kodlaması belgesiz. Backend'in desteklediği en büyük head_dim'i modele bildirmesi (Gemma 4'ün 512'lik başları) açık.
 
 ## 12. Raspberry Pi 5 donanım bilgileri (2026-12-05)
 

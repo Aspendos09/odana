@@ -461,15 +461,19 @@ VkBackend::~VkBackend() {
     p_causal_conv_silu_.Reset();
     p_gated_delta_net_.Reset();
     p_gated_rms_norm_.Reset();
-    if (fence_ != VK_NULL_HANDLE) g_vk.vkDestroyFence(device_, fence_, nullptr);
+    for (VkFence f : fences_) {
+      if (f != VK_NULL_HANDLE) g_vk.vkDestroyFence(device_, f, nullptr);
+    }
     if (query_pool_ != VK_NULL_HANDLE) {
       g_vk.vkDestroyQueryPool(device_, query_pool_, nullptr);
     }
     if (desc_pool_ != VK_NULL_HANDLE) {
       g_vk.vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
     }
-    if (cmd_pool_ != VK_NULL_HANDLE) {
-      g_vk.vkDestroyCommandPool(device_, cmd_pool_, nullptr);
+    for (VkCommandPool pool : cmd_pools_) {
+      if (pool != VK_NULL_HANDLE) {
+        g_vk.vkDestroyCommandPool(device_, pool, nullptr);
+      }
     }
     g_vk.vkDestroyDevice(device_, nullptr);
   }
@@ -752,28 +756,36 @@ bool VkBackend::CreateDevice() {
 
   g_vk.vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
 
-  VkCommandPoolCreateInfo cpci{};
-  cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-  cpci.queueFamilyIndex = queue_family_;
-  cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-  if (g_vk.vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pool_) !=
-      VK_SUCCESS) {
-    return false;
+  for (int i = 0; i < kCmdRing; ++i) {
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.queueFamilyIndex = queue_family_;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    if (g_vk.vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pools_[i]) !=
+        VK_SUCCESS) {
+      return false;
+    }
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = cmd_pools_[i];
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    if (g_vk.vkAllocateCommandBuffers(device_, &cbai, &cmds_[i]) !=
+        VK_SUCCESS) {
+      return false;
+    }
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (g_vk.vkCreateFence(device_, &fci, nullptr, &fences_[i]) != VK_SUCCESS) {
+      return false;
+    }
   }
-
-  VkCommandBufferAllocateInfo cbai{};
-  cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  cbai.commandPool = cmd_pool_;
-  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cbai.commandBufferCount = 1;
-  if (g_vk.vkAllocateCommandBuffers(device_, &cbai, &cmd_) != VK_SUCCESS) {
-    return false;
-  }
-
-  VkFenceCreateInfo fci{};
-  fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-  if (g_vk.vkCreateFence(device_, &fci, nullptr, &fence_) != VK_SUCCESS) {
-    return false;
+  cmd_slot_ = 0;
+  cmd_pool_ = cmd_pools_[0];
+  cmd_ = cmds_[0];
+  fence_ = fences_[0];
+  if (const char* env = std::getenv("ODANA_VK_SUBMIT_EVERY")) {
+    submit_every_ = uint32_t(std::max(0, std::atoi(env)));
   }
 
   VkDescriptorPoolSize pool_size{};
@@ -1498,6 +1510,7 @@ void VkBackend::BeginCmd() {
   bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   g_vk.vkBeginCommandBuffer(cmd_, &bi);
+  barriers_since_submit_ = 0;
   if (profiling_) {
     g_vk.vkCmdResetQueryPool(cmd_, query_pool_, 0,
                              uint32_t(stamp_kinds_.size() * 2));
@@ -1516,6 +1529,38 @@ void VkBackend::Barrier() {
   g_vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                             nullptr, 0, nullptr);
+  // Early submit (ARCHITECTURE 5.3.7). Off while profiling: the timestamp
+  // queries of a step live in one command buffer.
+  if (submit_every_ > 0 && !profiling_ &&
+      ++barriers_since_submit_ >= submit_every_) {
+    SubmitCurrent();
+    NextCmdSlot();
+    BeginCmd();
+  }
+}
+
+void VkBackend::SubmitCurrent() {
+  g_vk.vkEndCommandBuffer(cmd_);
+  g_vk.vkResetFences(device_, 1, &fence_);
+  VkSubmitInfo si{};
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd_;
+  g_vk.vkQueueSubmit(queue_, 1, &si, fence_);
+  in_flight_[cmd_slot_] = true;
+  recording_ = false;
+}
+
+void VkBackend::NextCmdSlot() {
+  cmd_slot_ = (cmd_slot_ + 1) % kCmdRing;
+  if (in_flight_[cmd_slot_]) {
+    g_vk.vkWaitForFences(device_, 1, &fences_[cmd_slot_], VK_TRUE, UINT64_MAX);
+    g_vk.vkResetCommandPool(device_, cmd_pools_[cmd_slot_], 0);
+    in_flight_[cmd_slot_] = false;
+  }
+  cmd_pool_ = cmd_pools_[cmd_slot_];
+  cmd_ = cmds_[cmd_slot_];
+  fence_ = fences_[cmd_slot_];
 }
 
 void VkBackend::TransferBarrier() {
@@ -1532,15 +1577,14 @@ void VkBackend::TransferBarrier() {
 }
 
 void VkBackend::Flush() {
-  if (!recording_) return;
-  g_vk.vkEndCommandBuffer(cmd_);
-  g_vk.vkResetFences(device_, 1, &fence_);
-  VkSubmitInfo si{};
-  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  si.commandBufferCount = 1;
-  si.pCommandBuffers = &cmd_;
-  g_vk.vkQueueSubmit(queue_, 1, &si, fence_);
-  g_vk.vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+  if (recording_) SubmitCurrent();
+  bool any = false;
+  for (int i = 0; i < kCmdRing; ++i) {
+    if (!in_flight_[i]) continue;
+    any = true;
+    g_vk.vkWaitForFences(device_, 1, &fences_[i], VK_TRUE, UINT64_MAX);
+  }
+  if (!any) return;
   if (profiling_ && stamp_ops_ > 0) {
     std::array<uint64_t, 2048> ts{};
     const uint32_t qcount = stamp_ops_ * 2;
@@ -1563,7 +1607,11 @@ void VkBackend::Flush() {
     }
     stamp_ops_ = 0;
   }
-  g_vk.vkResetCommandPool(device_, cmd_pool_, 0);
+  for (int i = 0; i < kCmdRing; ++i) {
+    if (!in_flight_[i]) continue;
+    g_vk.vkResetCommandPool(device_, cmd_pools_[i], 0);
+    in_flight_[i] = false;
+  }
   recording_ = false;
 }
 

@@ -259,3 +259,33 @@ def test_vulkan_fast_flash_attention_matches_serial(vk_build, tiny_model, monkey
 
     assert "attention_fa_f16" in profiled_kernels(lib)
     assert relative_error(got, want) <= FA_TOLERANCE
+
+
+@pytest.mark.parametrize("fast", [False, True], ids=["exact", "fast"])
+def test_vulkan_early_submit_keeps_logits_bit_identical(
+    vk_build, tiny_model, monkeypatch, fast
+):
+    """Splitting a step into several queue submissions (ODANA_VK_SUBMIT_EVERY=n:
+    submit after every n barriers, so the GPU starts while the rest is recorded)
+    changes no result: submitting at every barrier gives the same logits, bit for
+    bit, as one submission per step (0 = off). Barriers order work across
+    submissions on one queue (ARCHITECTURE 5.3.7)."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    if fast:
+        monkeypatch.setenv("ODANA_VK_FAST", "1")
+    else:
+        monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+
+    def run(every: str) -> np.ndarray:
+        monkeypatch.setenv("ODANA_VK_SUBMIT_EVERY", every)
+        lib, error = load(vk_build["lib"], tiny_model)
+        assert not error, error
+        ids = (ctypes.c_int32 * len(FAST_PROMPT))(*FAST_PROMPT)
+        token = lib.odana_model_forward(ids, len(FAST_PROMPT), 0)
+        rows = [logits(lib)]
+        for step in range(DECODE_STEPS):
+            token = lib.odana_model_step(token, len(FAST_PROMPT) + step)
+            rows.append(logits(lib))
+        return np.stack(rows)
+
+    np.testing.assert_array_equal(run("1"), run("0"))

@@ -1180,6 +1180,32 @@ flowchart LR
   da yapması (kanal başına tek yazıcı, yarış yok) bir geçiş ve bir bariyer kaldırdı, ama decode 103,8 → 103,0
   (yükler sonda) / 101,7 (yükler başta: yazmaç baskısı) t/s. Bellek-bağlı matvec'e iş eklemek bariyerden pahalı.
 
+### 5.3.7 Erken gönderim: CPU kaydı GPU ile örtüşür (2026-12-06)
+
+RGP (RESEARCH 11.14): 9B decode'da token 17,7 ms, GPU yalnız ~15 ms çalışıyor; iki token arasında ~2,7 ms GPU boş,
+çünkü CPU bir token'ın ~410 dispatch'ini tek komut tamponuna kaydedip ancak sonunda gönderiyor ve bekliyor. Çözüm:
+
+```mermaid
+sequenceDiagram
+  participant CPU
+  participant GPU
+  CPU->>GPU: tampon 0 (ilk N bariyer)
+  CPU->>CPU: tampon 1'i kaydet
+  GPU->>GPU: tampon 0'ı çalıştır
+  CPU->>GPU: tampon 1
+  CPU->>GPU: son tampon + Flush (bekle)
+```
+
+- Komut tamponu halkası (`kCmdRing` = 3): her birinin kendi havuzu ve fence'i. `Barrier()` her
+  `ODANA_VK_SUBMIT_EVERY` bariyerde (varsayılan 0 = kapalı; ölçülen net kazanç yok, RESEARCH 11.14) mevcut tamponu **beklemeden** gönderir ve sıradakini açar;
+  çağıran kayda kesintisiz devam eder. Sıradaki yuva hâlâ uçuştaysa önce onun fence'i beklenir.
+- Doğruluk: bir pipeline bariyerinin ilk kapsamı aynı kuyrukta gönderim sırasına göre önceki tüm komutları içerir;
+  bariyerler tampon sınırını aşar, senkronizasyon değişmez. `Flush()` uçuştaki tüm tamponları bekler (okuma,
+  argmax, tampon büyümesi, tanımlayıcı havuzu sıfırlama öncesi).
+- Profil (`--profile`) açıkken zaman damgası sorguları tek tampona bağlı olduğundan erken gönderim kapalı.
+- **Test:** `ODANA_VK_SUBMIT_EVERY=1` (her bariyerde gönderim) ile `=0` (kapalı) bit düzeyinde aynı logitleri verir
+  (minik Qwen3.5, exact ve `--fast`, head_dim 128 ve 256).
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.

@@ -360,6 +360,10 @@ class VkBackend final : public backend::Backend {
   /// Barrier() plus the transfer stage: around buffer copies and fills.
   void TransferBarrier();
   void Flush();
+  /// Ends and submits the current command buffer without waiting.
+  void SubmitCurrent();
+  /// Moves to the next ring slot, waiting for it first if still in flight.
+  void NextCmdSlot();
   void ClearDescCache();
   void StampBegin(const Stamp& stamp);
   void StampEnd();
@@ -458,9 +462,22 @@ class VkBackend final : public backend::Backend {
   std::string roofline_csv_;    // RooflineCsv() cache
   uint32_t max_subgroup_size_ = 0;
 
-  VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
-  VkCommandBuffer cmd_ = VK_NULL_HANDLE;
-  VkFence fence_ = VK_NULL_HANDLE;
+  // Command buffer ring (ARCHITECTURE 5.3.7): Barrier() submits the current
+  // buffer every submit_every_ barriers without waiting, so the GPU runs while
+  // the CPU records the rest of the step; Flush() waits for all of them.
+  static constexpr int kCmdRing = 3;
+  std::array<VkCommandPool, kCmdRing> cmd_pools_{};
+  std::array<VkCommandBuffer, kCmdRing> cmds_{};
+  std::array<VkFence, kCmdRing> fences_{};
+  std::array<bool, kCmdRing> in_flight_{};
+  int cmd_slot_ = 0;
+  uint32_t barriers_since_submit_ = 0;
+  // ODANA_VK_SUBMIT_EVERY; 0 (default) = one submit per Flush. Early submit
+  // measured no clear gain on 9B decode (RESEARCH 11.14), so it is opt-in.
+  uint32_t submit_every_ = 0;
+  VkCommandPool cmd_pool_ = VK_NULL_HANDLE;  // cmd_pools_[cmd_slot_]
+  VkCommandBuffer cmd_ = VK_NULL_HANDLE;     // cmds_[cmd_slot_]
+  VkFence fence_ = VK_NULL_HANDLE;           // fences_[cmd_slot_]
   VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
   VkQueryPool query_pool_ = VK_NULL_HANDLE;
   float timestamp_period_ns_ = 0.0f;
