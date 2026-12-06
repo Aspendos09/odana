@@ -208,6 +208,40 @@ def test_vulkan_linear_matches_dequantized_product(checker, tmp_path, qtype):
     assert error < TOLERANCE, f"{TYPE_NAMES[qtype]}: relative error {error:.3g}"
 
 
+# --fast IQ4_XS matvec (linear_iq4_xs_dp4a, Inkling's lm_head): the input is
+# Q8_1-rounded first, then the int8 dot products are exact; what is left is
+# FP32 summation. Measured on the RX 6700 XT (2026-12-07): 1.2e-7 (fp16 scale
+# rounded toward zero); the gate is ~15x that.
+FAST_DP4A_TOLERANCE = 2e-6
+# Distance to the exact product that shows the Q8_1 input was used (int8
+# rounding moves results by ~1e-3 relative; FP32 alone by ~1e-7).
+Q8_INPUT_MIN_ERROR = 1e-5
+
+
+def test_vulkan_iq4_xs_fast_matvec_uses_q8_1_input(checker, tmp_path):
+    """--fast IQ4_XS matvec equals W . q8_1(X): the DP4A kernel, not FP32."""
+    from tests.test_vk_moe import q8_1_round  # lazy: test_vk_moe imports this module
+
+    rng = np.random.default_rng(SEED + 200)
+    raw = weight_bytes(rng, IQ4_XS)
+    x = rng.standard_normal((TOKENS, COLS)).astype(np.float32)
+    w = reference_weight(IQ4_XS, raw)
+
+    y, log = run_check(checker, tmp_path, IQ4_XS, raw, x, "--fast")
+
+    assert y is not None, log
+    if _device() == "gpu":
+        assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
+    errors = []
+    for toward_zero in (False, True):  # fp16 scale rounding: nearest or RTZ
+        expected = q8_1_round(x, toward_zero) @ w.T
+        errors.append(np.abs(y - expected).max() / np.abs(expected).max())
+    exact = x.astype(np.float64) @ w.T
+    exact_error = np.abs(y - exact).max() / np.abs(exact).max()
+    assert min(errors) < FAST_DP4A_TOLERANCE, f"relative errors {errors}"
+    assert exact_error > Q8_INPUT_MIN_ERROR, f"FP32 path ran: {exact_error:.3g}"
+
+
 # Types the Inkling file stores its embedding in (token_embd is IQ4_XS); Embed
 # dequantizes rows on the CPU (quants::Dequantize) and uploads them.
 EMBED_TYPES = [IQ4_XS, BF16]

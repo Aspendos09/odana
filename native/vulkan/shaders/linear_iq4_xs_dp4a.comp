@@ -1,0 +1,128 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+// DP4A IQ4_XS matvec with Q8_1 activations, --fast (ARCHITECTURE 5.3.8,
+// Inkling's lm_head): Y[t][row] (+)= W[row] . X[t].
+//
+// Inputs: W IQ4_XS rows (cols / 256 super-blocks of 136 bytes: fp16 d,
+// uint16 scales_h, 4 bytes scales_l, 128 bytes qs; dequantize_row_iq4_xs),
+// Xq the input in quantize_q8_1.comp's layout (9 words per 32 values:
+// half2(d, d * sum), then 8 words of int8). Output: Y float, tokens x rows.
+// Dispatch and push constants equal linear_q6k_dp4a (4 rows per workgroup,
+// one wave32 per row, token t = workgroup z).
+//
+// Per super-block, lane = 4 * ib + w takes word w of sub-block ib's 16 qs
+// bytes: its 4 low nibbles are values 4w .. 4w + 3 of the sub-block and its
+// 4 high nibbles values 16 + 4w .. 16 + 4w + 3, so both meet one Q8_1 word.
+// The nibbles become int8 levels (kvalues_iq4nl) through a 256-entry shared
+// table: byte b -> level(b & 15) | level(b >> 4) << 8, four lookups per
+// word. The sub-block scale is d * (ls - 32), ls 6 bits (4 in scales_l, 2 in
+// scales_h).
+//
+// Extending: IQ4_NL (32-value blocks, one fp16 d each) is the same lookup
+// with a simpler block walk.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint x_first;
+  uint y_first;
+  uint add;
+} pc;
+
+const uint kBlockValues = 256u;
+const uint kBlockWords = 136u / 4u;  // super-block bytes / 4 (34)
+const uint kQsWord = 2u;             // qs start: after d, scales_h, scales_l
+const uint kQ8Words = 9u;            // Q8_1 words per 32 values
+const uint kSubBlocks = 8u;          // 32-value sub-blocks per super-block
+const uint kThreads = 128u;          // local_size_x * local_size_y
+const uint kTable = 256u;            // byte values
+
+// kvalues_iq4nl (ggml-common.h), packed little-endian four int8 per word.
+const uint kLevels[4] = uint[4](0xBFAD9881u,   // -127, -104, -83, -65
+                                0xF6EADDCFu,   //  -49,  -35, -22, -10
+                                0x26190D01u,   //    1,   13,  25,  38
+                                0x71594535u);  //   53,   69,  89, 113
+
+shared uint s_pair[kTable];  // byte -> two int8 levels in the low 16 bits
+shared float s_acc[4][32];
+
+/// The int8 level of nibble n, as a byte (0..255).
+uint LevelByte(uint n) { return (kLevels[n >> 2u] >> (8u * (n & 3u))) & 0xffu; }
+
+/// Fills s_pair: entry b holds level(b & 15) | level(b >> 4) << 8.
+void FillTable(uint index) {
+  for (uint b = index; b < kTable; b += kThreads) {
+    s_pair[b] = LevelByte(b & 15u) | (LevelByte(b >> 4u) << 8u);
+  }
+}
+
+/// The 8 nibbles of qs word q as int8 levels: x = low nibbles, y = high.
+ivec2 Levels(uint q) {
+  uint lo = 0u, hi = 0u;
+  for (uint k = 0u; k < 4u; ++k) {
+    uint pair = s_pair[(q >> (8u * k)) & 0xffu];
+    lo |= (pair & 0xffu) << (8u * k);
+    hi |= (pair >> 8u) << (8u * k);
+  }
+  return ivec2(int(lo), int(hi));
+}
+
+/// Sub-block ib's 6-bit scale minus 32, from the super-block's first two
+/// words (head = d | scales_h << 16; low = scales_l).
+float SubScale(uint head, uint low, uint ib) {
+  uint ls = ((low >> (4u * ib)) & 15u) | (((head >> (16u + 2u * ib)) & 3u) << 4u);
+  return float(int(ls) - 32);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  FillTable(ry * 32u + tid);
+  barrier();
+
+  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4u + ry;
+  uint t = gl_WorkGroupID.z;
+  uint blocks = pc.cols / kBlockValues;
+  uint xq_row = (pc.x_first + t) * (pc.cols / 32u);
+  uint ib = tid >> 2u, w = tid & 3u;
+
+  float acc = 0.0;
+  if (row < pc.rows) {
+    uint row_word = row * blocks * kBlockWords;
+    for (uint s = 0u; s < blocks; ++s) {
+      uint base = row_word + s * kBlockWords;
+      uint head = W[base];
+      uint low = W[base + 1u];
+      uint q = W[base + kQsWord + 4u * ib + w];
+      uint xb = (xq_row + s * kSubBlocks + ib) * kQ8Words;
+      float dx = unpackHalf2x16(Xq[xb]).x;
+      ivec2 lv = Levels(q);
+      int dot = dotPacked4x8EXT(lv.x, int(Xq[xb + 1u + w])) +
+                dotPacked4x8EXT(lv.y, int(Xq[xb + 5u + w]));
+      float d = unpackHalf2x16(head).x;
+      acc += d * SubScale(head, low, ib) * dx * float(dot);
+    }
+  }
+
+  float total;
+  if (gl_SubgroupSize == 32u) {
+    total = subgroupAdd(acc);
+  } else {
+    s_acc[ry][tid] = acc;
+    barrier();
+    total = 0.0;
+    if (tid == 0u) {
+      for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+    }
+  }
+  if (tid == 0u && row < pc.rows) {
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+  }
+}

@@ -36,6 +36,7 @@ constexpr uint32_t kGgmlIq2Xxs = 16;
 constexpr uint32_t kGgmlIq2Xs = 17;
 constexpr uint32_t kGgmlIq1S = 19;
 constexpr uint32_t kGgmlIq2S = 22;
+constexpr uint32_t kGgmlIq4Xs = 23;
 constexpr uint32_t kGgmlNvfp4 = 40;
 constexpr uint32_t kGgmlQ2_0 = 42;
 
@@ -699,6 +700,7 @@ VkBackend::~VkBackend() {
     p_linear_q6k_.Reset();
     p_linear_q4k_dp4a_.Reset();
     p_linear_q6k_dp4a_.Reset();
+    p_linear_iq4_xs_dp4a_.Reset();
     p_mul_mm_q4k_.Reset();
     p_mul_mm_q4k_f16_.Reset();
     p_mul_mmq_q4k_.Reset();
@@ -1626,7 +1628,9 @@ bool VkBackend::CreatePipelines() {
   if (!route) return false;
   p_moe_route_ = std::move(*route);
   if (has_int_dot_) {
-    const std::array<Spec, 12> dp4a_specs = {{
+    const std::array<Spec, 13> dp4a_specs = {{
+        {"linear_iq4_xs_dp4a", &p_linear_iq4_xs_dp4a_, kSpvLinearIq4XsDp4a,
+         3, sizeof(LinearPC)},
         {"linear_q4k_dp4a", &p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3,
          sizeof(LinearPC)},
         {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3,
@@ -2386,6 +2390,13 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
   const VkBuffer dst_buf = (dst_override != VK_NULL_HANDLE)
                                ? dst_override
                                : tensors_[y.tensor.id].buf.handle();
+  // --fast IQ4_XS: the DP4A matvec on Q8_1 input (Inkling's lm_head).
+  if (w.type == kGgmlIq4Xs && has_int_dot_ && w.cols % 256 == 0) {
+    DispatchLinearDp4a(w, p_linear_iq4_xs_dp4a_, "linear_iq4_xs_dp4a", in, n,
+                       mode, dst_buf, uint32_t(y.first), with_barrier, q8_buf);
+    if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
+    return;
+  }
   if (const int slot = IqSlot(w.type); slot >= 0) {
     DispatchLinearIq(w, size_t(slot), in, n, mode, dst_buf, uint32_t(y.first),
                      with_barrier);
@@ -2448,6 +2459,36 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
   StampEnd();
   if (with_barrier) Barrier();
   ++tensors_[y.tensor.id].version;
+}
+
+void VkBackend::DispatchLinearDp4a(const backend::Weight& w,
+                                   const VkPipelineObj& p, const char* name,
+                                   InputBinding in, int64_t n,
+                                   backend::Output mode, VkBuffer dst,
+                                   uint32_t y_first, bool with_barrier,
+                                   VkBuffer q8_buf) {
+  const VkBuffer x_buf =
+      (q8_buf != VK_NULL_HANDLE) ? q8_buf : QuantizeInputQ8(in, w.cols, n);
+  BeginCmd();
+  const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(), x_buf,
+                                        dst};
+  const VkDescriptorSet set = BindBuffers(p, bufs);
+  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+                               0, 1, &set, 0, nullptr);
+  const LinearPC pc{uint32_t(w.rows), uint32_t(w.cols), 0u, y_first,
+                    mode == backend::Output::kAdd ? 1u : 0u};
+  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                          sizeof(pc), &pc);
+  const int64_t row_groups = (w.rows + 3) / 4;
+  const uint32_t gx =
+      uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
+  const uint32_t gy =
+      uint32_t((row_groups + kMaxWorkgroupsX - 1) / kMaxWorkgroupsX);
+  StampBegin(MatmulStamp(name, w, n));
+  g_vk.vkCmdDispatch(cmd_, gx, gy, uint32_t(n));
+  StampEnd();
+  if (with_barrier) Barrier();
 }
 
 void VkBackend::DispatchLinearIq(const backend::Weight& w, size_t slot,

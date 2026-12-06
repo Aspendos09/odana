@@ -484,6 +484,12 @@ class VkBackend final : public backend::Backend {
   /// Float-input matvec of an Inkling weight type (linear_iq.comp; slot from
   /// IqSlot): dst rows y_first .. y_first + n - 1 (+)= W x, one token per
   /// workgroup z, any n.
+  // A 4-rows-per-workgroup DP4A matvec p (LinearPC, bindings W, Q8_1 X, Y)
+  // over n tokens; X is quantized here unless q8_buf already holds it.
+  void DispatchLinearDp4a(const backend::Weight& w, const VkPipelineObj& p,
+                          const char* name, InputBinding in, int64_t n,
+                          backend::Output mode, VkBuffer dst, uint32_t y_first,
+                          bool with_barrier, VkBuffer q8_buf);
   void DispatchLinearIq(const backend::Weight& w, size_t slot, InputBinding in,
                         int64_t n, backend::Output mode, VkBuffer dst,
                         uint32_t y_first, bool with_barrier);
@@ -641,6 +647,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_linear_q6k_{};
   VkPipelineObj p_linear_q4k_dp4a_{};
   VkPipelineObj p_linear_q6k_dp4a_{};
+  VkPipelineObj p_linear_iq4_xs_dp4a_{};  // --fast IQ4_XS (Inkling lm_head)
   VkPipelineObj p_mul_mm_q4k_{};
   VkPipelineObj p_mul_mm_q4k_f16_{};
   VkPipelineObj p_mul_mmq_q4k_{};  // int8 MMQ prompt GEMM (--fast, 5.3.2)

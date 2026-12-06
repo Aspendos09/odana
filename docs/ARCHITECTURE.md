@@ -1355,6 +1355,13 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
   kendi dilimini yazar. Tek token için tek CU yerine ~dim / 256 CU çalışır (RESEARCH 21: çağrı başına 22 → 13 µs tek
   iş grubuyla; iki geçişle Inkling decode 52,73 → 53,54 tok/s). Test: `tests/test_vk_depth_mix.py`
   (`odana_kernel_check --depth-mix`, dim 1100 = 5 dilim, son dilim yarım).
+- **lm_head DP4A (`--fast`, IQ4_XS):** `linear_iq4_xs_dp4a.comp`, `linear_q6k_dp4a` ile aynı dağılım (iş grubu başına
+  4 satır, satır başına bir wave32, token = iş grubu z) ve Q8_1 aktivasyon. Süper blok (256 değer, 136 B) başına her
+  şerit bir alt bloğun (32 değer) bir `qs` kelimesini alır: 8 nibble → iki paketli int8 dörtlüsü (düşük nibble'lar
+  değer `4w..4w+3`, yüksekler `16+4w..`), seviyeler `kvalues_iq4nl` 256 girişli LDS tablosundan (bayt →
+  iki seviye), iki `dotPacked4x8EXT`, ölçek `d·(ls − 32)·d_x`. Exact yol `linear_iq.comp` (FP32) olarak kalır.
+  Test: `tests/test_vk_quant_types.py::test_vulkan_iq4_xs_fast_matvec_uses_q8_1_input`. Ölçüm (2026-12-07): lm_head
+  1,42 → 0,67 ms (369 GB/s, okuma tavanı); Inkling decode 57,38 → 59,95 tok/s.
 - **Çıkış:** `output` yalnız son tokenin satırı için koşar; argmax ilk 200 058 logit üzerinde (dolgu satırları
   sıfırdır ve negatif logitleri yenebilirdi).
 

@@ -138,6 +138,7 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/linear_q6k.comp", .header = "spv_linear_q6k.h", .symbol = "kSpvLinearQ6k" },
     .{ .file = "native/vulkan/shaders/linear_q4k_dp4a.comp", .header = "spv_linear_q4k_dp4a.h", .symbol = "kSpvLinearQ4kDp4a" },
     .{ .file = "native/vulkan/shaders/linear_q6k_dp4a.comp", .header = "spv_linear_q6k_dp4a.h", .symbol = "kSpvLinearQ6kDp4a" },
+    .{ .file = "native/vulkan/shaders/linear_iq4_xs_dp4a.comp", .header = "spv_linear_iq4_xs_dp4a.h", .symbol = "kSpvLinearIq4XsDp4a" },
     .{ .file = "native/vulkan/shaders/mul_mm_q4k.comp", .header = "spv_mul_mm_q4k.h", .symbol = "kSpvMulMmQ4k" },
     .{ .file = "native/vulkan/shaders/mul_mm_q4k_f16.comp", .header = "spv_mul_mm_q4k_f16.h", .symbol = "kSpvMulMmQ4kF16" },
     .{ .file = "native/vulkan/shaders/mul_mmq_q4k.comp", .header = "spv_mul_mmq_q4k.h", .symbol = "kSpvMulMmqQ4k" },
