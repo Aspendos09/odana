@@ -206,9 +206,10 @@ struct AttentionFaPC {
   float scale;
 };
 // attention_fa_f16: query rows per workgroup (tokens x heads of one KV head)
-// and the only head_dim it handles.
+// and the head_dims it is built for (attention_fa_f16_d256: Qwen3.5).
 constexpr uint32_t kFaRows = 32;
 constexpr int64_t kFaHeadDim = 128;
+constexpr int64_t kFaHeadDimWide = 256;
 // attention_dec_f16 (ARCHITECTURE 5.3.5): enough workgroups to fill the GPU
 // (RX 6700 XT: 40 CUs x 8), slices of at least kDecMinSlice keys and at most
 // kDecMaxSlice (its LDS score buffer); at most kDecMaxGroup query heads per KV
@@ -425,6 +426,7 @@ VkBackend::~VkBackend() {
     p_attention_split_.Reset();
     p_attention_f16_.Reset();
     p_attention_fa_f16_.Reset();
+    p_attention_fa_f16_d256_.Reset();
     p_attention_dec_f16_.Reset();
     p_attention_split_f16_.Reset();
     p_attention_reduce_.Reset();
@@ -1253,13 +1255,15 @@ bool VkBackend::CreatePipelines() {
     }
   }
   if (has_fp16_) {
-    const std::array<Spec, 4> f16_specs = {{
+    const std::array<Spec, 5> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
          sizeof(MulMmPC)},
         {"attention_fa_f16", &p_attention_fa_f16_, kSpvAttentionFaF16, 4,
          sizeof(AttentionFaPC), kMmqSubgroupSize},
+        {"attention_fa_f16_d256", &p_attention_fa_f16_d256_,
+         kSpvAttentionFaF16D256, 4, sizeof(AttentionFaPC), kMmqSubgroupSize},
         {"attention_dec_f16", &p_attention_dec_f16_, kSpvAttentionDecF16, 4,
          sizeof(AttentionDecPC), kMmqSubgroupSize},
     }};
@@ -2306,7 +2310,8 @@ bool VkBackend::UseFlashAttention(const backend::AttentionShape& shape,
   const char* env = std::getenv("ODANA_VK_ATTN");
   if (env && std::strcmp(env, "serial") == 0) return false;
   const int64_t group = shape.heads / shape.kv_heads;
-  return fast_math_ && has_fp16_ && n > 1 && shape.head_dim == kFaHeadDim &&
+  return fast_math_ && has_fp16_ && n > 1 &&
+         (shape.head_dim == kFaHeadDim || shape.head_dim == kFaHeadDimWide) &&
          group > 0 && kFaRows % uint32_t(group) == 0;
 }
 
@@ -2325,7 +2330,8 @@ void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,
                                        int64_t kv_cols) {
   const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
   const uint32_t tokens_per_group = kFaRows / group;
-  const VkPipelineObj& p = p_attention_fa_f16_;
+  const bool wide = shape.head_dim == kFaHeadDimWide;
+  const VkPipelineObj& p = wide ? p_attention_fa_f16_d256_ : p_attention_fa_f16_;
   const VkDescriptorSet set = BindBuffers(p, bufs);
   g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
   g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),

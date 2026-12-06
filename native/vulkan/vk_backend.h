@@ -504,6 +504,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_attention_split_{};
   VkPipelineObj p_attention_f16_{};
   VkPipelineObj p_attention_fa_f16_{};   // FlashAttention prompt (5.3.4)
+  VkPipelineObj p_attention_fa_f16_d256_{};  // same, head_dim 256 (Qwen3.5)
   VkPipelineObj p_attention_dec_f16_{};  // split-KV decode (5.3.5)
   VkPipelineObj p_attention_split_f16_{};
   VkPipelineObj p_attention_reduce_{};

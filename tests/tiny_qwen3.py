@@ -67,6 +67,7 @@ def write(
     seed: int = 20261205,
     padding: int = 0,
     scale_range: tuple[float, float] = SCALE_RANGE,
+    head_dim: int = HEAD_DIM,
 ) -> Path:
     """Writes the tiny model to path and returns path.
 
@@ -74,6 +75,7 @@ def write(
     (about 20 bytes each); 0 writes no such key.
     scale_range: range of the Q4_K/Q6_K fp16 block scales (d, dmin);
     FP16_SAFE_SCALE_RANGE for tests of FP16 compute paths.
+    head_dim: attention head size (Qwen3.5 uses 256; kernels specialize on it).
     """
     rng = np.random.default_rng(seed)
     w = GGUFWriter(path, ARCH)
@@ -84,8 +86,8 @@ def write(
         ("feed_forward_length", FFN),
         ("attention.head_count", HEADS),
         ("attention.head_count_kv", KV_HEADS),
-        ("attention.key_length", HEAD_DIM),
-        ("attention.value_length", HEAD_DIM),
+        ("attention.key_length", head_dim),
+        ("attention.value_length", head_dim),
     ]:
         w.add_key_value(f"{ARCH}.{key}", value, GGUFValueType.UINT32)
     w.add_key_value(f"{ARCH}.rope.freq_base", 1e6, GGUFValueType.FLOAT32)
@@ -130,24 +132,24 @@ def write(
         w.add_tensor(p + "attn_norm.weight", norm(rng, HIDDEN))
         w.add_tensor(
             p + "attn_q.weight",
-            q4k(rng, HEADS * HEAD_DIM, HIDDEN, scale_range),
+            q4k(rng, HEADS * head_dim, HIDDEN, scale_range),
             raw_dtype=Q.Q4_K,
         )
         w.add_tensor(
             p + "attn_k.weight",
-            q4k(rng, KV_HEADS * HEAD_DIM, HIDDEN, scale_range),
+            q4k(rng, KV_HEADS * head_dim, HIDDEN, scale_range),
             raw_dtype=Q.Q4_K,
         )
         w.add_tensor(
             p + "attn_v.weight",
-            q6k(rng, KV_HEADS * HEAD_DIM, HIDDEN, scale_range),
+            q6k(rng, KV_HEADS * head_dim, HIDDEN, scale_range),
             raw_dtype=Q.Q6_K,
         )
-        w.add_tensor(p + "attn_q_norm.weight", norm(rng, HEAD_DIM))
-        w.add_tensor(p + "attn_k_norm.weight", norm(rng, HEAD_DIM))
+        w.add_tensor(p + "attn_q_norm.weight", norm(rng, head_dim))
+        w.add_tensor(p + "attn_k_norm.weight", norm(rng, head_dim))
         w.add_tensor(
             p + "attn_output.weight",
-            q4k(rng, HIDDEN, HEADS * HEAD_DIM, scale_range),
+            q4k(rng, HIDDEN, HEADS * head_dim, scale_range),
             raw_dtype=Q.Q4_K,
         )
         w.add_tensor(p + "ffn_norm.weight", norm(rng, HIDDEN))

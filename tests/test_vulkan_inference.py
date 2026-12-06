@@ -431,6 +431,71 @@ def test_vulkan_long_context_matches_cpu(vk_build, model_path, monkeypatch):
     assert got_tokens == want_tokens
 
 
+# Head size 256 (Qwen3.5) through the one-wave attention kernels: a prompt of
+# HD256_PROMPT tokens (attention / attention_f16), then HD256_STEPS decode steps
+# whose context (>= 24) takes the split path (attention_split / _f16). Each
+# wave thread must cover several 4-dim groups of the head, not just one.
+HD256_PROMPT = 30
+HD256_STEPS = 3
+# FP16 KV and FP16 GEMMs vs the FP32 CPU on the FP16-safe model, relative:
+# measured 1e-4..5.5e-3 at head_dim 256 over four seeds (this model's prompt
+# row is the largest), 1e-4..1.2e-3 at 128; serial and FlashAttention agree.
+# A lane missing the upper 128 dims gave 0.75 (K, V) and 5.5e-3 alone is
+# noise (scratch/hd_fp16_error.py).
+HD256_FP16_TOLERANCE = 1e-2
+
+
+def _run_prompt_then_steps(lib_path: Path, model: Path, vulkan: bool) -> np.ndarray:
+    """Logits after an HD256_PROMPT-token forward and after each decode step."""
+    lib = _load_lib(lib_path)
+    load_fn = lib.odana_model_load_vulkan if vulkan else lib.odana_model_load
+    assert load_fn(str(model).encode()) == 0, _error_text(lib)
+    prompt = [(i * 29 + 7) % tiny_qwen3.VOCAB for i in range(HD256_PROMPT)]
+    ids = (ctypes.c_int32 * len(prompt))(*prompt)
+    token = lib.odana_model_forward(ids, len(prompt), 0)
+    rows = []
+    for step in range(HD256_STEPS + 1):
+        out = np.zeros(tiny_qwen3.VOCAB, dtype=np.float32)
+        assert lib.odana_model_logits(out.ctypes.data, out.size) == out.size
+        rows.append(out)
+        if step < HD256_STEPS:
+            # Feed a fixed token: the comparison must not depend on argmax ties.
+            token = lib.odana_model_step(prompt[step], len(prompt) + step)
+    assert token >= 0
+    return np.stack(rows)
+
+
+@pytest.mark.parametrize("mode", ["exact", "fp16_kv_serial"])
+def test_vulkan_head_dim_256_attention_matches_cpu(
+    vk_build, tmp_path, monkeypatch, mode
+):
+    """head_dim 256 on the one-wave kernels: exact FP32 KV (attention,
+    attention_split) within GPU_TOLERANCE of the CPU; FP16 KV with the serial
+    kernels (attention_f16, attention_split_f16; FlashAttention off) within
+    HD256_FP16_TOLERANCE."""
+    fp16 = mode == "fp16_kv_serial"
+    model = tiny_qwen3.write(
+        tmp_path / "tiny-qwen3-d256.gguf",
+        head_dim=256,
+        **({"scale_range": tiny_qwen3.FP16_SAFE_SCALE_RANGE} if fp16 else {}),
+    )
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    if fp16:
+        monkeypatch.setenv("ODANA_VK_FAST", "1")
+        monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
+        monkeypatch.setenv("ODANA_VK_NO_INT_DOT", "1")
+        monkeypatch.setenv("ODANA_VK_ATTN", "serial")
+    else:
+        monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+    want = _run_prompt_then_steps(vk_build["lib"], model, vulkan=False)
+    got = _run_prompt_then_steps(vk_build["lib"], model, vulkan=True)
+    tolerance = HD256_FP16_TOLERANCE if fp16 else GPU_TOLERANCE
+    for step, (gpu, cpu) in enumerate(zip(got, want)):
+        scale = float(np.max(np.abs(cpu)))
+        error = float(np.max(np.abs(gpu - cpu)))
+        assert error <= tolerance * scale, f"row {step}: {error} vs {scale}"
+
+
 # FlashAttention vs the serial kernel with DP4A off (ODANA_VK_NO_INT_DOT=1:
 # FP16 GEMMs, no Q8_1 rounding downstream that would amplify tiny attention
 # differences) on the FP16-safe tiny model: the logits differ only by Q and P
@@ -456,13 +521,20 @@ def _run_two_chunks(lib) -> np.ndarray:
     return logits
 
 
+@pytest.mark.parametrize("head_dim", [128, 256])
 def test_vulkan_flash_attention_matches_serial_kernel(
-    vk_build, fp16_model_path, monkeypatch
+    vk_build, tmp_path, monkeypatch, head_dim
 ):
     """--fast on Lavapipe: the prompt attention runs as attention_fa_f16 and its
     logits equal the serial kernel's (ODANA_VK_ATTN=serial) within
     FA_TOLERANCE of their largest magnitude (ARCHITECTURE 5.3.4); DP4A off and
-    the FP16-safe model isolate the attention (see FA_TOLERANCE)."""
+    the FP16-safe model isolate the attention (see FA_TOLERANCE). Head size 256
+    is Qwen3.5's (a second build of the kernel)."""
+    fp16_model_path = tiny_qwen3.write(
+        tmp_path / f"tiny-qwen3-fp16-d{head_dim}.gguf",
+        scale_range=tiny_qwen3.FP16_SAFE_SCALE_RANGE,
+        head_dim=head_dim,
+    )
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
     monkeypatch.setenv("ODANA_VK_FAST", "1")
     monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")  # FP16 math on Lavapipe

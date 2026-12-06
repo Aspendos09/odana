@@ -91,11 +91,13 @@ void main() {
   } else {
     uint head = wg - pc.q_heads - pc.kv_heads;
     uint head4 = pc.head_dim >> 2u;
-    if (tid >= head4) return;
     uint kv_cols4 = (pc.kv_heads * pc.head_dim) >> 2u;
-    uint src = t * kv_cols4 + head * head4 + tid;
-    uint dst = (pc.first_pos + t) * kv_cols4 + head * head4 + tid;
-    vec4 v = Vs4[src];
-    Vals16[dst] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    // Lanes stride over the 4-dim groups: any head_dim (256 for Qwen3.5).
+    for (uint d4 = tid; d4 < head4; d4 += 32u) {
+      uint src = t * kv_cols4 + head * head4 + d4;
+      uint dst = (pc.first_pos + t) * kv_cols4 + head * head4 + d4;
+      vec4 v = Vs4[src];
+      Vals16[dst] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    }
   }
 }

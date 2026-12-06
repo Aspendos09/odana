@@ -52,9 +52,22 @@ def vk_build(tmp_path_factory) -> dict:
         pytest.skip(f"toolchain missing: {error}")
 
 
+# Attention head sizes: 128 (tiny default) and 256 (the real Qwen3.5 models),
+# which needs every attention kernel to cover more than 128 dims per head.
+HEAD_DIMS = [128, 256]
+
+
+@pytest.fixture(scope="module", params=HEAD_DIMS, ids=lambda d: f"d{d}")
+def head_dim(request) -> int:
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def tiny_model(tmp_path_factory) -> Path:
-    return tiny_qwen35.write(tmp_path_factory.mktemp("tiny35vk") / "tiny-qwen35.gguf")
+def tiny_model(tmp_path_factory, head_dim) -> Path:
+    return tiny_qwen35.write(
+        tmp_path_factory.mktemp("tiny35vk") / f"tiny-qwen35-d{head_dim}.gguf",
+        head_dim=head_dim,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -144,7 +157,9 @@ def profiled_rows(lib) -> list[tuple[str, int]]:
     return [(f[0], int(f[3])) for f in (line.split(",") for line in lines[1:])]
 
 
-def test_vulkan_fast_decode_writes_q8_inside_producers(vk_build, tiny_model, monkeypatch):
+def test_vulkan_fast_decode_writes_q8_inside_producers(
+    vk_build, tiny_model, head_dim, monkeypatch
+):
     """A --fast decode step quantizes matvec inputs inside the kernels that produce them
     (gate_up for down, gated_rms_norm for ssm_out, sigmoid_gate for the attention output): no separate quantize_q8_1 pass (and
     barrier, ~5 us on the RX 6700 XT) runs over the FFN or DeltaNet value width."""
@@ -161,7 +176,7 @@ def test_vulkan_fast_decode_writes_q8_inside_producers(vk_build, tiny_model, mon
     rows = profiled_rows(lib)
     assert ("gate_up_q4k_dp4a", tiny_qwen35.HIDDEN) in rows, rows
     assert ("quantize_q8_1", tiny_qwen35.FFN) not in rows, rows
-    assert ("quantize_q8_1", tiny_qwen35.HEADS * tiny_qwen35.HEAD_DIM) not in rows, rows
+    assert ("quantize_q8_1", tiny_qwen35.HEADS * head_dim) not in rows, rows
 
 
 def test_vulkan_fast_runs_mmq_and_matches_q8_oracle(

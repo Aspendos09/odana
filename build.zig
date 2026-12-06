@@ -102,12 +102,19 @@ const engine_sources: []const []const u8 = &.{
     "native/engine/c_api.cpp",
     "native/engine/engine.cpp",
     "native/engine/tokenizer.cpp",
+    "native/server/chat_template.cpp",
+    "native/server/json.cpp",
+    "native/server/sampler.cpp",
+    "native/server/text.cpp",
+    "native/server/tool_parser.cpp",
 };
 
 const ShaderSpec = struct {
     file: []const u8,
     header: []const u8,
     symbol: []const u8,
+    /// Optional glslang -D option: one source built as two kernels.
+    define: ?[]const u8 = null,
 };
 
 const vk_shaders: []const ShaderSpec = &.{
@@ -131,6 +138,7 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/mul_mm_q6k.comp", .header = "spv_mul_mm_q6k.h", .symbol = "kSpvMulMmQ6k" },
     .{ .file = "native/vulkan/shaders/mul_mm_q6k_f16.comp", .header = "spv_mul_mm_q6k_f16.h", .symbol = "kSpvMulMmQ6kF16" },
     .{ .file = "native/vulkan/shaders/attention_fa_f16.comp", .header = "spv_attention_fa_f16.h", .symbol = "kSpvAttentionFaF16" },
+    .{ .file = "native/vulkan/shaders/attention_fa_f16.comp", .header = "spv_attention_fa_f16_d256.h", .symbol = "kSpvAttentionFaF16D256", .define = "-DHEAD_DIM=256" },
     .{ .file = "native/vulkan/shaders/attention_dec_f16.comp", .header = "spv_attention_dec_f16.h", .symbol = "kSpvAttentionDecF16" },
     .{ .file = "native/vulkan/shaders/silu_mul.comp", .header = "spv_silu_mul.h", .symbol = "kSpvSiluMul" },
     .{ .file = "native/vulkan/shaders/gate_up_q4k.comp", .header = "spv_gate_up_q4k.h", .symbol = "kSpvGateUpQ4k" },
@@ -206,8 +214,9 @@ fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteF
             "vulkan1.1",
             "--vn",
             s.symbol,
-            "-o",
         });
+        if (s.define) |d| run.addArg(d);
+        run.addArg("-o");
         const out_h = run.addOutputFileArg(s.header);
         run.addFileArg(b.path(s.file));
         _ = wf.addCopyFile(out_h, s.header);

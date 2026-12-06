@@ -17,6 +17,15 @@
 //   on/off odana_profile_report(out, cap)           -> bytes of the profile CSV
 //   odana_roofline_report(out, cap)          -> bytes of the device ceilings
 //   CSV
+//   odana_chat_render(request_json, out, cap) -> bytes of the Qwen3.5 prompt
+//                                               (server/chat_template), -1 on
+//                                               error (odana_chat_error)
+//   odana_chat_error(out, cap)               -> bytes of the last chat error
+//   odana_chat_parse(text, tools_json, thinking, out, cap)
+//                                            -> bytes of the OpenAI message
+//                                               (server/tool_parser)
+//   odana_sample_many(logits, n, temperature, top_k, top_p, min_p, seed,
+//                     count, out_ids)        count draws (server/sampler)
 //
 // Extending: sampling options and chat templates come with the API module
 // (ARCHITECTURE 4.1); this file stays a thin wrapper.
@@ -30,10 +39,15 @@
 #include "base/export.h"
 #include "engine/engine.h"
 #include "quants/dequant.h"
+#include "server/chat_template.h"
+#include "server/json.h"
+#include "server/sampler.h"
+#include "server/tool_parser.h"
 
 namespace {
 std::optional<odana::engine::Engine> g_model;
 std::string g_error;
+std::string g_chat_error;  // last odana_chat_render failure
 
 double Copy(const std::string& text, uint8_t* out, double capacity) {
   if (double(text.size()) <= capacity)
@@ -135,4 +149,48 @@ double odana_model_logits(float* out, double capacity) {
   const int64_t n = g_model->vocab();
   if (double(n) <= capacity) std::ranges::copy(g_model->Logits(), out);
   return double(n);
+}
+
+/// Renders an OpenAI chat request (JSON text) with the Qwen3.5 template into
+/// out when capacity allows; returns the prompt's bytes, or -1 on error.
+ODANA_EXPORT(odana_chat_render)
+double odana_chat_render(const char* request, uint8_t* out, double capacity) {
+  g_chat_error.clear();
+  auto value = odana::server::json::Parse(request, &g_chat_error);
+  if (!value) return -1;
+  auto prompt = odana::server::RenderQwen35(*value, &g_chat_error);
+  if (!prompt) return -1;
+  return Copy(*prompt, out, capacity);
+}
+
+/// Parses a generated Qwen3.5 reply into an OpenAI assistant message (JSON
+/// text in out when capacity allows); tools_json is the request's tools
+/// array ("" or invalid = none), thinking != 0 when thinking was on.
+/// Returns the message's bytes.
+ODANA_EXPORT(odana_chat_parse)
+double odana_chat_parse(const char* text, const char* tools_json,
+                        int32_t thinking, uint8_t* out, double capacity) {
+  std::string ignored;
+  auto tools = odana::server::json::Parse(tools_json ? tools_json : "", &ignored);
+  const auto message = odana::server::ParseQwen35Reply(
+      text, tools ? *tools : odana::server::json::Value{}, thinking != 0);
+  return Copy(odana::server::json::Dump(message), out, capacity);
+}
+
+/// Draws count tokens from n logits with one sampler seeded by seed (the
+/// same logits each time; tests compare frequencies with a reference).
+ODANA_EXPORT(odana_sample_many)
+void odana_sample_many(const float* logits, int32_t n, float temperature,
+                       int32_t top_k, float top_p, float min_p, uint64_t seed,
+                       int32_t count, int32_t* out) {
+  odana::server::Sampler sampler(seed);
+  const odana::server::SamplingParams params{temperature, top_k, top_p, min_p};
+  for (int32_t i = 0; i < count; ++i)
+    out[i] = sampler.Sample(std::span<const float>(logits, size_t(n)), params);
+}
+
+/// The reason of the last failed odana_chat_render.
+ODANA_EXPORT(odana_chat_error)
+double odana_chat_error(uint8_t* out, double capacity) {
+  return Copy(g_chat_error, out, capacity);
 }

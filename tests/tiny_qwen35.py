@@ -5,8 +5,8 @@ metadata keys and layer pattern of Qwen3.5-4B (read from the real file's
 header) but tiny sizes: hidden 256, 4 layers (3 Gated DeltaNet + 1 gated
 attention, full_attention_interval 4), FFN 512, vocabulary 256, output tied to
 token_embd.
-  - Gated attention: 2 query heads, 1 KV head, head size 128, RoPE on the first
-    32 dimensions.
+  - Gated attention: 2 query heads, 1 KV head, head size 128 (or head_dim:
+    256 is the real model's), RoPE on the first 32 dimensions.
   - Gated DeltaNet: 2 key heads, 4 value heads (so the h mod k_heads mapping of
     value heads to key heads is exercised), head size 64, conv kernel 4.
 Types follow the real file: Q4_K, Q5_K (attn_qkv, ssm_out), Q6_K, Q8_0
@@ -14,7 +14,7 @@ Types follow the real file: Q4_K, Q5_K (attn_qkv, ssm_out), Q6_K, Q8_0
 are random with small finite fp16 scales; ssm_a is negative (it stores
 -exp(A_log)).
 
-Inputs: output path and seed. Output: the file. The weights mean nothing; tests
+Inputs: output path, seed and attention head size. Output: the file. The weights mean nothing; tests
 compare the engine with the numpy oracle (tests/qwen35_reference.py).
 
 Extending: another hybrid architecture gets its own writer; the quant helpers
@@ -102,7 +102,7 @@ def is_full_attention(layer: int) -> bool:
     return (layer + 1) % FULL_ATTENTION_INTERVAL == 0
 
 
-def _metadata(w: GGUFWriter) -> None:
+def _metadata(w: GGUFWriter, head_dim: int) -> None:
     for key, value in [
         ("block_count", LAYERS),
         ("context_length", 4096),
@@ -110,8 +110,8 @@ def _metadata(w: GGUFWriter) -> None:
         ("feed_forward_length", FFN),
         ("attention.head_count", HEADS),
         ("attention.head_count_kv", KV_HEADS),
-        ("attention.key_length", HEAD_DIM),
-        ("attention.value_length", HEAD_DIM),
+        ("attention.key_length", head_dim),
+        ("attention.value_length", head_dim),
         ("rope.dimension_count", ROPE_DIMS),
         ("ssm.conv_kernel", CONV_KERNEL),
         ("ssm.state_size", STATE),
@@ -153,20 +153,20 @@ def _metadata(w: GGUFWriter) -> None:
     w.add_key_value("tokenizer.ggml.eos_token_id", 0, GGUFValueType.UINT32)
 
 
-def _attention_layer(w: GGUFWriter, rng, p: str) -> None:
+def _attention_layer(w: GGUFWriter, rng, p: str, head_dim: int) -> None:
     w.add_tensor(
-        p + "attn_q.weight", _q4k(rng, HEADS * 2 * HEAD_DIM, HIDDEN), raw_dtype=Q.Q4_K
+        p + "attn_q.weight", _q4k(rng, HEADS * 2 * head_dim, HIDDEN), raw_dtype=Q.Q4_K
     )
     w.add_tensor(
-        p + "attn_k.weight", _q4k(rng, KV_HEADS * HEAD_DIM, HIDDEN), raw_dtype=Q.Q4_K
+        p + "attn_k.weight", _q4k(rng, KV_HEADS * head_dim, HIDDEN), raw_dtype=Q.Q4_K
     )
     w.add_tensor(
-        p + "attn_v.weight", _q6k(rng, KV_HEADS * HEAD_DIM, HIDDEN), raw_dtype=Q.Q6_K
+        p + "attn_v.weight", _q6k(rng, KV_HEADS * head_dim, HIDDEN), raw_dtype=Q.Q6_K
     )
-    w.add_tensor(p + "attn_q_norm.weight", norm(rng, HEAD_DIM))
-    w.add_tensor(p + "attn_k_norm.weight", norm(rng, HEAD_DIM))
+    w.add_tensor(p + "attn_q_norm.weight", norm(rng, head_dim))
+    w.add_tensor(p + "attn_k_norm.weight", norm(rng, head_dim))
     w.add_tensor(
-        p + "attn_output.weight", _q4k(rng, HIDDEN, HEADS * HEAD_DIM), raw_dtype=Q.Q4_K
+        p + "attn_output.weight", _q4k(rng, HIDDEN, HEADS * head_dim), raw_dtype=Q.Q4_K
     )
 
 
@@ -187,18 +187,19 @@ def _delta_net_layer(w: GGUFWriter, rng, p: str) -> None:
     w.add_tensor(p + "ssm_out.weight", _q5k(rng, HIDDEN, INNER), raw_dtype=Q.Q5_K)
 
 
-def write(path: Path, seed: int = 20261205) -> Path:
-    """Writes the tiny model to path and returns path."""
+def write(path: Path, seed: int = 20261205, head_dim: int = HEAD_DIM) -> Path:
+    """Writes the tiny model to path and returns path. head_dim: attention head
+    size (the kernels specialize on 128 and 256)."""
     rng = np.random.default_rng(seed)
     w = GGUFWriter(path, ARCH)
-    _metadata(w)
+    _metadata(w, head_dim)
     w.add_tensor("token_embd.weight", _q6k(rng, VOCAB, HIDDEN), raw_dtype=Q.Q6_K)
     w.add_tensor("output_norm.weight", norm(rng, HIDDEN))
     for layer in range(LAYERS):
         p = f"blk.{layer}."
         w.add_tensor(p + "attn_norm.weight", norm(rng, HIDDEN))
         if is_full_attention(layer):
-            _attention_layer(w, rng, p)
+            _attention_layer(w, rng, p, head_dim)
         else:
             _delta_net_layer(w, rng, p)
         w.add_tensor(p + "post_attention_norm.weight", norm(rng, HIDDEN))

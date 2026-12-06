@@ -3,6 +3,12 @@
 // exact online log-sum-exp rescaling. Zero barriers, zero shared memory.
 layout(local_size_x = 32) in;
 
+// Each lane owns the 4-dim groups lane + 32 * c (c < kSlots), so one wave
+// covers head_dim up to 32 * 4 * kSlots = 256 (Qwen3.5); smaller heads leave
+// the upper slots idle (a wave-uniform branch).
+const uint kSlots = 2u;
+const uint kWave = 32u;
+
 layout(set = 0, binding = 0) readonly buffer BufPart { vec4 Part4[]; };
 layout(set = 0, binding = 1) writeonly buffer BufOut { vec4 Out4[]; };
 
@@ -17,12 +23,12 @@ void main() {
   uint h = gl_WorkGroupID.x;
   uint t = gl_WorkGroupID.y;
   uint head4 = pc.head_dim >> 2u;
-  if (tid >= head4) return;
 
   uint stride = head4 + 1u;
   uint base0 = (t * pc.heads + h) * pc.num_splits * stride;
 
-  vec4 acc = vec4(0.0);
+  vec4 acc[kSlots];
+  for (uint c = 0u; c < kSlots; ++c) acc[c] = vec4(0.0);
   float m = -3.4e38;
   float denom = 0.0;
 
@@ -34,11 +40,17 @@ void main() {
       float a = exp2(m - m_new);
       float b = exp2(md.x - m_new);
       denom = denom * a + md.y * b;
-      acc = acc * a + Part4[slot + tid] * b;
+      for (uint c = 0u; c < kSlots; ++c) {
+        uint d4 = tid + kWave * c;
+        if (d4 < head4) acc[c] = acc[c] * a + Part4[slot + d4] * b;
+      }
       m = m_new;
     }
   }
 
   uint qbase = (t * pc.heads + h) * head4;
-  Out4[qbase + tid] = acc / denom;
+  for (uint c = 0u; c < kSlots; ++c) {
+    uint d4 = tid + kWave * c;
+    if (d4 < head4) Out4[qbase + d4] = acc[c] / denom;
+  }
 }
