@@ -142,7 +142,7 @@ void main() {
     [[unroll]] for (uint r = 0u; r < 2u; ++r) {
       uint j = j0 + r * kKeysPerRound + key_in_round;
       [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
-        if (g >= group) break;
+        if (g >= group) continue;
         int isum = 0;
         [[unroll]] for (uint e = 0u; e < 4u; ++e) {
           isum += dotPacked4x8EXT(int(q8[g][e]), int(k0[r][e])) +
@@ -177,7 +177,7 @@ void main() {
     [[unroll]] for (uint r = 0u; r < 2u; ++r) {
       uint j = j0 + r * kKeysPerRound + key_in_round;
       [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
-        if (g >= group) break;
+        if (g >= group) continue;
         float acc = 0.0;
         [[unroll]] for (uint c = 0u; c < kWordsPerLane / 4u; ++c) {
           acc = Dot2Acc(q[g][4u * c], k[r][c].x, acc);
@@ -244,7 +244,7 @@ void main() {
     vec4 b_lo = unpackSnorm4x8(half_u == 0u ? vb.x : vb.z);
     vec4 b_hi = unpackSnorm4x8(half_u == 0u ? vb.y : vb.w);
     [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
-      if (g >= group) break;
+      if (g >= group) continue;
       float pa = shS[g * kMaxSlice + ja] * sca;
       float pb = (jb < count ? shS[g * kMaxSlice + jb] : 0.0) * scb;
       acc_lo[g] += pa * a_lo + pb * b_lo;
@@ -262,7 +262,7 @@ void main() {
     vec4 b_lo = vec4(unpackHalf2x16(vb.x), unpackHalf2x16(vb.y));
     vec4 b_hi = vec4(unpackHalf2x16(vb.z), unpackHalf2x16(vb.w));
     [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
-      if (g >= group) break;
+      if (g >= group) continue;
       float pa = shS[g * kMaxSlice + ja];
       float pb = jb < count ? shS[g * kMaxSlice + jb] : 0.0;
       acc_lo[g] += pa * a_lo + pb * b_lo;
@@ -272,7 +272,7 @@ void main() {
 #endif
   barrier();  // all p reads done: shS becomes the slot-sum buffer
   [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
-    if (g >= group) break;
+    if (g >= group) continue;
     uint b = (g * kRowSlots + slot) * kD + chunk_id * 8u;
     shS[b] = acc_lo[g].x;
     shS[b + 1u] = acc_lo[g].y;
@@ -287,7 +287,7 @@ void main() {
   if (tid < kHead4) {
     uint stride = kHead4 + 1u;
     [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
-      if (g >= group) break;
+      if (g >= group) continue;
       vec4 sum = vec4(0.0);
       for (uint sl = 0u; sl < kRowSlots; ++sl) {
         uint b = (g * kRowSlots + sl) * kD + 4u * tid;

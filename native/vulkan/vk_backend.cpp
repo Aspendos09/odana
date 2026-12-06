@@ -443,6 +443,10 @@ constexpr int64_t kFaHeadDimWide = 256;
 // head (its Q registers).
 constexpr uint32_t kDecTargetWorkgroups = 320;
 constexpr int64_t kDecMinSlice = 64;
+// rel_attention_dec (Inkling): a workgroup's fixed cost outweighs its keys at
+// 64 (RESEARCH 21: 1024-key sliding layer 19.4 us per call at 64, 15.2 at
+// 128, worse at 256).
+constexpr int64_t kRelDecMinSlice = 128;
 constexpr int64_t kDecMaxSlice = 1024;
 constexpr int64_t kDecMaxGroup = 4;
 
@@ -457,11 +461,12 @@ struct AttentionDecPC {
 };
 
 // Key slices for attention_dec_f16 over total_kv positions:
-// max(ceil(total / max slice), min(ceil(total / min slice), target /
+// max(ceil(total / max slice), min(ceil(total / min_slice), target /
 // kv_heads)).
-uint32_t DecodeSplits(int64_t total_kv, int64_t kv_heads) {
+uint32_t DecodeSplits(int64_t total_kv, int64_t kv_heads,
+                      int64_t min_slice = kDecMinSlice) {
   const int64_t by_lds = (total_kv + kDecMaxSlice - 1) / kDecMaxSlice;
-  const int64_t by_min = (total_kv + kDecMinSlice - 1) / kDecMinSlice;
+  const int64_t by_min = (total_kv + min_slice - 1) / min_slice;
   const int64_t by_gpu = (kDecTargetWorkgroups + kv_heads - 1) / kv_heads;
   return uint32_t(std::max(by_lds, std::min(by_min, by_gpu)));
 }
@@ -2793,7 +2798,7 @@ void VkBackend::RelAttentionDecode(backend::Tensor q, backend::Tensor r,
   const int64_t last = int64_t(first_position) + 1;
   const int64_t span =
       shape.window > 0 && shape.window < last ? shape.window : last;
-  const uint32_t splits = DecodeSplits(span, shape.kv_heads);
+  const uint32_t splits = DecodeSplits(span, shape.kv_heads, kRelDecMinSlice);
   const uint32_t head4 = uint32_t(kInklingHeadDim / 4);
   EnsureAttnScratch(VkDeviceSize(shape.heads) * splits * (head4 + 1u) * 16u);
   const std::array<VkBuffer, 7> bufs = {
