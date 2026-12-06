@@ -42,9 +42,33 @@ class CpuBackend final : public Backend {
                  const AttentionShape& shape, int32_t first_position,
                  Tensor out) override;
 
+  [[nodiscard]] bool Supports(Feature feature) const override {
+    return feature == Feature::kRecurrent;
+  }
+  void HeadNormRope(Heads x, int64_t n, Norm norm, int64_t head_dim,
+                    int64_t rope_dims, Tensor table, int32_t first_position,
+                    Rows out) override;
+  void SigmoidGate(Tensor y, int64_t n, Heads gate, int64_t head_dim) override;
+  void CausalConvSilu(Tensor x, int64_t n, const Weight& kernel, Tensor state,
+                      Tensor out) override;
+  void GatedDeltaNet(Tensor qkv, Tensor alpha, Tensor beta, int64_t n,
+                     const Weight& dt_bias, const Weight& decay,
+                     const DeltaNetShape& shape, Tensor state,
+                     Tensor out) override;
+  void GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
+                    Tensor z) override;
+
  private:
-  // Tensor ids per model: Qwen3 needs 2 per layer (KV cache) plus about 12.
+  // Tensor ids per model: Qwen3 needs 2 per layer (KV cache) plus about 12;
+  // Qwen3.5 2 per layer (KV cache or conv + recurrent state) plus about 20.
   static constexpr uint32_t kMaxTensors = 256;
+
+  /// One token of GatedDeltaNet for value head h: decays and updates its
+  /// state row and writes v_dim outputs (q, k already L2-normalized).
+  static void DeltaRuleStep(Span<float> s, Span<const float> q,
+                            Span<const float> k, Span<const float> v,
+                            float decay, float beta, float scale,
+                            Span<float> delta, Span<float> out);
 
   /// A scratch buffer that only grows (bump heap: the old one is abandoned,
   /// so it reaches the largest batch once and stays).
@@ -59,8 +83,8 @@ class CpuBackend final : public Backend {
   [[nodiscard]] Bytes WeightBytes(const Weight& w) const;
   [[nodiscard]] Span<const float> F32(const Weight& w) const;
   /// n rows of x from `first`, normalized into scratch (x itself if no norm).
-  [[nodiscard]] Span<const float> Normalized(Tensor x, int64_t first,
-                                             int64_t n, Norm norm);
+  [[nodiscard]] Span<const float> Normalized(Tensor x, int64_t first, int64_t n,
+                                             Norm norm);
   /// y row t (stride y_stride) = or += W x row t, for t < n.
   void Matmul(const Weight& w, Span<const float> x, int64_t n, Span<float> y,
               int64_t y_stride, Output mode);
@@ -70,7 +94,7 @@ class CpuBackend final : public Backend {
   Allocator* allocator_ = nullptr;  // non-owning; set once by Attach
   Span<float> tensors_[kMaxTensors] = {};
   uint32_t count_ = 1;  // id 0 is reserved for "no tensor"
-  Scratch norm_, gate_up_, weight_row_, scores_;
+  Scratch norm_, gate_up_, weight_row_, scores_, conv_window_, delta_net_;
 };
 
 }  // namespace odana::backend

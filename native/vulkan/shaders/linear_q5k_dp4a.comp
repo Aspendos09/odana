@@ -1,0 +1,101 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+// DP4A Q5_K matvec (Q8_1 activations), --fast decode (ARCHITECTURE 5.3.6):
+// linear_q4k_dp4a's layout (4 rows per workgroup, one wave32 per row, token
+// = workgroup z) with Q5_K blocks (176 bytes = 44 words: d, dmin, 12 scale
+// bytes, 32 qh bytes at word 4, 128 qs bytes at word 12). The fifth bit of
+// value l of sub-block j is bit j of qh byte l; quants 0..31 fit int8.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint x_first;
+  uint y_first;
+  uint add;
+} pc;
+
+uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
+  uint b0 = (w0 >> ((j & 3u) * 8u)) & 0xffu;
+  uint b1 = (w1 >> ((j & 3u) * 8u)) & 0xffu;
+  if (j < 4u) return uvec2(b0 & 63u, b1 & 63u);
+  uint b2 = (w2 >> (((j - 4u) & 3u) * 8u)) & 0xffu;
+  return uvec2((b2 & 0xfu) | ((b0 >> 6u) << 4u),
+               (b2 >> 4u) | ((b1 >> 6u) << 4u));
+}
+
+const uint kBlockWords = 44u;  // 176-byte super-block
+const uint kQhWord = 4u;       // first qh word in a block
+const uint kQsWord = 12u;      // first qs word in a block
+
+shared float s_acc[4][32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4u + ry;
+  uint t = gl_WorkGroupID.z;
+  uint sb = pc.cols >> 8u;
+  uint xq_row = (pc.x_first + t) * (pc.cols >> 5u);
+
+  uint c = tid >> 3u;
+  uint lane = tid & 7u;
+  uint j_lo = c * 2u;
+  uint j_hi = j_lo + 1u;
+
+  float acc = 0.0;
+  if (row < pc.rows) {
+    uint row_base = row * sb * kBlockWords;
+    for (uint s = 0u; s < sb; ++s) {
+      uint base = row_base + s * kBlockWords;
+      vec2 dm = unpackHalf2x16(W[base]);
+      uint w1 = W[base + 1u];
+      uint w2 = W[base + 2u];
+      uint w3 = W[base + 3u];
+      uvec2 sm_lo = ScaleMinK4(j_lo, w1, w2, w3);
+      uvec2 sm_hi = ScaleMinK4(j_hi, w1, w2, w3);
+      uint qw = W[base + kQsWord + tid];
+      uint qhw = W[base + kQhWord + lane];
+
+      uint xq_lo_base = (xq_row + s * 8u + j_lo) * 9u;
+      uint xq_hi_base = (xq_row + s * 8u + j_hi) * 9u;
+      vec2 ds_lo = unpackHalf2x16(Xq[xq_lo_base]);
+      vec2 ds_hi = unpackHalf2x16(Xq[xq_hi_base]);
+      uint xq_lo = Xq[xq_lo_base + 1u + lane];
+      uint xq_hi = Xq[xq_hi_base + 1u + lane];
+
+      uint q_lo = (qw & 0x0f0f0f0fu) | (((qhw >> j_lo) & 0x01010101u) << 4u);
+      uint q_hi = ((qw >> 4u) & 0x0f0f0f0fu) | (((qhw >> j_hi) & 0x01010101u) << 4u);
+      int d_lo = dotPacked4x8EXT(int(q_lo), int(xq_lo));
+      int d_hi = dotPacked4x8EXT(int(q_hi), int(xq_hi));
+
+      acc += (dm.x * float(sm_lo.x)) * (ds_lo.x * float(d_lo))
+           + (dm.x * float(sm_hi.x)) * (ds_hi.x * float(d_hi));
+      if (lane == 0u) {
+        acc -= (dm.y * float(sm_lo.y)) * ds_lo.y
+             + (dm.y * float(sm_hi.y)) * ds_hi.y;
+      }
+    }
+  }
+
+  float total;
+  if (gl_SubgroupSize == 32u) {
+    total = subgroupAdd(acc);
+  } else {
+    s_acc[ry][tid] = acc;
+    barrier();
+    total = 0.0;
+    if (tid == 0u) {
+      for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+    }
+  }
+  if (tid == 0u && row < pc.rows) {
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+  }
+}

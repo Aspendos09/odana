@@ -1,0 +1,82 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Q8_0 matvec, exact FP32 (ARCHITECTURE 5.3.6): Y[t][row] (+)= W[row] . X[t].
+// Same dispatch as linear_q4k (4 rows per workgroup, one wave32 per row, token
+// t = workgroup z). A Q8_0 block is 34 bytes (fp16 d, 32 int8), so blocks are
+// not 4-byte aligned: bytes are shifted out of their 32-bit words. d sits at
+// an even byte offset, so its two bytes never straddle a word. 8 lanes share a
+// block, 4 values each (coalesced loads). Used for Qwen3.5's small
+// alpha/beta projections.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint x_first;
+  uint y_first;
+  uint add;
+} pc;
+
+const uint kBlockBytes = 34u;
+const uint kBlockValues = 32u;
+const uint kLanesPerBlock = 8u;  // 4 values (one 32-bit word's worth) each
+const uint kBlocksPerTrip = 32u / kLanesPerBlock;
+
+uint ByteAt(uint offset) { return (W[offset >> 2u] >> ((offset & 3u) * 8u)) & 0xffu; }
+
+float HalfAt(uint offset) {  // offset is even
+  return unpackHalf2x16((W[offset >> 2u] >> ((offset & 3u) * 8u)) & 0xffffu).x;
+}
+
+shared float s_acc[4][32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4u + ry;
+  uint t = gl_WorkGroupID.z;
+  uint blocks = pc.cols / kBlockValues;
+  uint xrow = (pc.x_first + t) * pc.cols;
+
+  float acc = 0.0;
+  if (row < pc.rows) {
+    uint row_base = row * blocks * kBlockBytes;
+    // 8 lanes share a block (lane takes values 4 * lane .. 4 * lane + 3), so
+    // a wave covers kBlocksPerTrip consecutive blocks per trip: loads stay
+    // within a few cache lines and a decode row needs only blocks / 4 trips.
+    // (A lane per block strided its loads 34 B / 128 B apart, touching 32
+    // lines per load; a block per wave left decode latency-bound.)
+    uint lane = tid % kLanesPerBlock;
+    for (uint b = tid / kLanesPerBlock; b < blocks; b += kBlocksPerTrip) {
+      uint base = row_base + b * kBlockBytes;
+      uint q_at = base + 2u + lane * 4u;
+      uint x_at = xrow + b * kBlockValues + lane * 4u;
+      float sum = 0.0;
+      for (uint i = 0u; i < 4u; ++i) {
+        int q = int(ByteAt(q_at + i) << 24u) >> 24;  // sign-extend int8
+        sum += float(q) * X[x_at + i];
+      }
+      acc += HalfAt(base) * sum;
+    }
+  }
+
+  float total;
+  if (gl_SubgroupSize == 32u) {
+    total = subgroupAdd(acc);
+  } else {
+    s_acc[ry][tid] = acc;
+    barrier();
+    total = 0.0;
+    if (tid == 0u) {
+      for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+    }
+  }
+  if (tid == 0u && row < pc.rows) {
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+  }
+}

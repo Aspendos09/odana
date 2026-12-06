@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <utility>
+
+#include "models/gguf_lookup.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -16,6 +19,42 @@
 #endif
 
 namespace odana::engine {
+namespace {
+
+/// general.architecture as a string view into the file; empty when absent.
+Str Architecture(const gguf::File& file) {
+  const gguf::Kv* kv = gguf::FindKey(file, "general.architecture"_str);
+  if (kv == nullptr || kv->type != gguf::ValueType::kString) return {};
+  // A GGUF string is a little-endian u64 length, then the bytes.
+  const uint64_t size = LoadLe<uint64_t>(file.bytes.data + kv->value_offset);
+  return {reinterpret_cast<const char*>(file.bytes.data + kv->value_offset + 8),
+          size};
+}
+
+/// Text of a Str as std::string (for messages).
+std::string Text(Str s) { return {s.data, s.size}; }
+
+}  // namespace
+
+std::string Engine::ParseOverrides() {
+  Str bad;
+  const Str text{overrides_text_.data(), overrides_text_.size()};
+  switch (models::ParseKvOverrides(text, &overrides_, &bad)) {
+    case models::OverrideParse::kOk:
+      return "";
+    case models::OverrideParse::kFormat:
+      return "override-kv: '" + Text(bad) + "' is not KEY=TYPE:VALUE";
+    case models::OverrideParse::kType:
+      return "override-kv: unknown type in '" + Text(bad) +
+             "' (int, float, bool, str)";
+    case models::OverrideParse::kValue:
+      return "override-kv: bad value in '" + Text(bad) + "'";
+    case models::OverrideParse::kTooMany:
+      return "override-kv: more than " +
+             std::to_string(models::kMaxKvOverrides) + " lines";
+  }
+  return "override-kv: parse error";
+}
 
 MappedFile::~MappedFile() {
 #ifdef _WIN32
@@ -69,7 +108,10 @@ bool MappedFile::Open(const char* path) {
 #endif
 }
 
-std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math) {
+std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
+                         std::string overrides) {
+  overrides_text_ = std::move(overrides);
+  if (std::string err = ParseOverrides(); !err.empty()) return err;
   if (!map_.Open(path)) return "cannot open or map model file";
   const Bytes bytes = map_.bytes();
   const auto status = gguf::Parse(bytes, bytes.size, Heap(), &file_);
@@ -109,7 +151,26 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math) {
   if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
     max_context = std::max(1, std::atoi(env));
   }
-  const auto init = model_.Init(file_, *chosen, Heap(), max_context, max_batch);
+  const Str arch = Architecture(file_);
+  models::InitStatus init = models::InitStatus::kOk;
+  if (models::SameText(arch, "qwen35"_str)) {
+    if (const auto* bad = models::UnusableQwen35Override(overrides_.view())) {
+      return "override-kv: " + Text(bad->key) +
+             " is not a qwen35 key this engine reads, or has the wrong type";
+    }
+    model_ = &qwen35_;
+    init = qwen35_.Init(file_, *chosen, Heap(), max_context, max_batch,
+                        overrides_.view());
+  } else if (models::SameText(arch, "qwen3"_str)) {
+    if (overrides_.size > 0) {
+      return "override-kv: not supported for qwen3 yet (ARCHITECTURE 4.1)";
+    }
+    model_ = &qwen3_;
+    init = qwen3_.Init(file_, *chosen, Heap(), max_context, max_batch);
+  } else {
+    return "unsupported architecture \"" + std::string(arch.data, arch.size) +
+           "\"";
+  }
   if (init != models::InitStatus::kOk) {
     return "model init failed (" + std::to_string(int(init)) + ")";
   }

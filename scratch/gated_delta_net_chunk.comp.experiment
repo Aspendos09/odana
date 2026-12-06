@@ -1,0 +1,208 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Chunked gated delta rule for prompts (n > 1), the same result as
+// gated_delta_net.comp (ARCHITECTURE 2.1 steps 3-5 and 5.3.6 "Parçalı
+// DeltaNet"; identical bindings, push constants and state layout S[i][j] at
+// h * k_dim * v_dim + i * v_dim + j). Workgroup (value head h, 32 value
+// columns) x 4 key slices of 32 state rows held in registers, as there.
+// Tokens go in chunks of kChunk; with k, q L2-normalized (q also scaled),
+// g_t = log decay_t, G_t = sum_{s <= t} g_s within the chunk and S0 the state
+// before it:
+//   u_t = b_t (v_t - e^{G_t} S0^T k_t) - sum_{s<t} A[t][s] u_s,
+//         A[t][s] = b_t e^{G_t - G_s} (k_t . k_s)
+//   o_t = e^{G_t} S0^T q_t + sum_{s<=t} P[t][s] u_s,
+//         P[t][s] = e^{G_t - G_s} (k_s . q_t)
+//   S   = e^{G_C} S0 + sum_s e^{G_C - G_s} k_s u_s^T
+// (u_t is the per-token delta of the sequential form). A chunk costs a few
+// workgroup barriers instead of three per token. Requires k_dim <= 128.
+// Extending: kChunk trades shared memory (k, q rows) against barriers.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQkv { float Qkv[]; };
+layout(set = 0, binding = 1) readonly buffer BufAlpha { float Alpha[]; };
+layout(set = 0, binding = 2) readonly buffer BufBeta { float BetaRaw[]; };
+layout(set = 0, binding = 3) readonly buffer BufDtBias { float DtBias[]; };
+layout(set = 0, binding = 4) readonly buffer BufDecay { float A[]; };
+layout(set = 0, binding = 5) buffer BufState { float State[]; };
+layout(set = 0, binding = 6) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint k_heads;
+  uint v_heads;
+  uint k_dim;
+  uint v_dim;
+  uint n;
+  uint qkv_cols;
+  float eps;
+  float scale;  // 1 / sqrt(k_dim)
+} pc;
+
+const uint kColumns = 32u;                     // value columns per workgroup
+const uint kSlices = 4u;                       // key slices (local_size_y)
+const uint kThreads = kColumns * kSlices;      // 128
+const uint kMaxKeyDim = 128u;
+const uint kSliceRows = kMaxKeyDim / kSlices;  // state registers per thread
+// Tokens per chunk: shared memory (~18 KB at 8) must let all v_heads x
+// v_dim / 32 workgroups (128 for Qwen3.5-4B) be resident at once, since each
+// walks every token: 16 (37 KB) ran in 2-3 rounds and took 6x longer.
+const uint kChunk = 8u;
+// Above this input softplus(x) = x to float precision (same cut-off as the CPU
+// reference and ggml).
+const float kSoftplusLinear = 20.0;
+
+// Rows padded by one float: threads reading the same column of different rows
+// would otherwise hit one LDS bank (row stride 128 floats).
+const uint kRowPitch = kMaxKeyDim + 1u;
+shared float s_k[kChunk][kRowPitch];  // normalized k rows (zero past k_dim)
+shared float s_q[kChunk][kRowPitch];  // normalized, scaled q rows
+shared float s_G[kChunk];              // cumulative log decay
+shared float s_b[kChunk];              // beta
+shared float s_A[kChunk][kChunk];      // see header (s < t)
+shared float s_P[kChunk][kChunk];      // see header (s <= t)
+shared float s_pk[kSlices][kChunk][kColumns];  // slice parts of S0^T k_t
+shared float s_pq[kSlices][kChunk][kColumns];  // slice parts of S0^T q_t
+shared float s_u[kChunk][kColumns];
+
+float Softplus(float x) { return x > kSoftplusLinear ? x : log(1.0 + exp(x)); }
+
+// Raw k, q rows of the chunk into shared memory, gates into s_G (per-token
+// log decay for now) and s_b.
+void LoadChunk(uint t0, uint c, uint h, uint kh, uint flat_id) {
+  uint key_width = pc.k_heads * pc.k_dim;
+  for (uint e = flat_id; e < kChunk * kMaxKeyDim; e += kThreads) {
+    uint t = e / kMaxKeyDim;
+    uint i = e - t * kMaxKeyDim;
+    bool live = t < c && i < pc.k_dim;
+    uint row = (t0 + t) * pc.qkv_cols;
+    s_q[t][i] = live ? Qkv[row + kh * pc.k_dim + i] : 0.0;
+    s_k[t][i] = live ? Qkv[row + key_width + kh * pc.k_dim + i] : 0.0;
+  }
+  if (flat_id < c) {
+    uint r = t0 + flat_id;
+    s_G[flat_id] =
+        Softplus(Alpha[r * pc.v_heads + h] + DtBias[h]) * A[h];  // log decay
+    s_b[flat_id] = 1.0 / (1.0 + exp(-BetaRaw[r * pc.v_heads + h]));
+  }
+}
+
+// L2-normalizes k and q rows (q also times scale); prefix-sums s_G.
+void NormalizeChunk(uint c, uint flat_id) {
+  // Invocation f < 2 * kChunk scales row f % kChunk of k (f < kChunk) or q.
+  if (flat_id < 2u * kChunk) {
+    uint t = flat_id % kChunk;
+    bool is_q = flat_id >= kChunk;
+    float ss = 0.0;
+    for (uint i = 0u; i < kMaxKeyDim; ++i) {
+      float v = is_q ? s_q[t][i] : s_k[t][i];
+      ss += v * v;
+    }
+    float f = inversesqrt(ss + pc.eps) * (is_q ? pc.scale : 1.0);
+    for (uint i = 0u; i < kMaxKeyDim; ++i) {
+      if (is_q) {
+        s_q[t][i] *= f;
+      } else {
+        s_k[t][i] *= f;
+      }
+    }
+  }
+  if (flat_id == 2u * kChunk) {
+    float acc = 0.0;
+    for (uint t = 0u; t < c; ++t) {
+      acc += s_G[t];
+      s_G[t] = acc;
+    }
+  }
+}
+
+void main() {
+  uint x = gl_LocalInvocationID.x;
+  uint y = gl_LocalInvocationID.y;
+  uint flat_id = y * kColumns + x;
+  uint h = gl_WorkGroupID.x;
+  uint j = gl_WorkGroupID.y * kColumns + x;
+  bool in_range = j < pc.v_dim;
+  uint kh = h % pc.k_heads;
+  uint key_width = pc.k_heads * pc.k_dim;
+  uint first_row = y * kSliceRows;
+  uint state_base = h * pc.k_dim * pc.v_dim + first_row * pc.v_dim + j;
+
+  float s[kSliceRows];
+  [[unroll]] for (uint i = 0u; i < kSliceRows; ++i) {
+    s[i] = (in_range && first_row + i < pc.k_dim)
+               ? State[state_base + i * pc.v_dim]
+               : 0.0;
+  }
+
+  for (uint t0 = 0u; t0 < pc.n; t0 += kChunk) {
+    uint c = min(kChunk, pc.n - t0);
+    LoadChunk(t0, c, h, kh, flat_id);
+    barrier();  // 1: raw rows and gates in shared memory
+    NormalizeChunk(c, flat_id);
+    barrier();  // 2: normalized rows, cumulative G
+
+    // A and P: kChunk * kChunk pairs each, two pairs per invocation.
+    for (uint e = flat_id; e < kChunk * kChunk; e += kThreads) {
+      uint t = e / kChunk;
+      uint u = e - t * kChunk;  // the s index
+      float kk = 0.0, qk = 0.0;
+      if (t < c && u <= t) {
+        for (uint i = 0u; i < kMaxKeyDim; ++i) {
+          kk += s_k[t][i] * s_k[u][i];
+          qk += s_q[t][i] * s_k[u][i];
+        }
+      }
+      float ratio = (t < c && u <= t) ? exp(s_G[t] - s_G[u]) : 0.0;
+      s_A[t][u] = (u < t) ? s_b[t] * ratio * kk : 0.0;
+      s_P[t][u] = ratio * qk;
+    }
+    // Slice parts of S0^T k_t and S0^T q_t for this thread's column.
+    for (uint t = 0u; t < c; ++t) {
+      float pk = 0.0, pq = 0.0;
+      [[unroll]] for (uint i = 0u; i < kSliceRows; ++i) {
+        pk += s[i] * s_k[t][first_row + i];
+        pq += s[i] * s_q[t][first_row + i];
+      }
+      s_pk[y][t][x] = pk;
+      s_pq[y][t][x] = pq;
+    }
+    barrier();  // 3: A, P and slice parts ready
+
+    // Per column: forward substitution for u, then the outputs.
+    if (y == 0u) {
+      for (uint t = 0u; t < c; ++t) {
+        float sk = s_pk[0][t][x] + s_pk[1][t][x] + s_pk[2][t][x] + s_pk[3][t][x];
+        uint row = (t0 + t) * pc.qkv_cols;
+        float v = in_range ? Qkv[row + 2u * key_width + h * pc.v_dim + j] : 0.0;
+        float u = s_b[t] * (v - exp(s_G[t]) * sk);
+        for (uint w = 0u; w < t; ++w) u -= s_A[t][w] * s_u[w][x];
+        s_u[t][x] = u;
+      }
+      for (uint t = 0u; t < c; ++t) {
+        float sq = s_pq[0][t][x] + s_pq[1][t][x] + s_pq[2][t][x] + s_pq[3][t][x];
+        float o = exp(s_G[t]) * sq;
+        for (uint w = 0u; w <= t; ++w) o += s_P[t][w] * s_u[w][x];
+        if (in_range) {
+          Out[(t0 + t) * pc.v_heads * pc.v_dim + h * pc.v_dim + j] = o;
+        }
+      }
+    }
+    barrier();  // 4: u of the chunk ready
+
+    // State: S = e^{G_C} S0 + sum_s e^{G_C - G_s} k_s u_s^T.
+    float g_end = s_G[c - 1u];
+    float total_decay = exp(g_end);
+    [[unroll]] for (uint i = 0u; i < kSliceRows; ++i) s[i] *= total_decay;
+    for (uint t = 0u; t < c; ++t) {
+      float coef = exp(g_end - s_G[t]) * s_u[t][x];
+      [[unroll]] for (uint i = 0u; i < kSliceRows; ++i) {
+        s[i] += s_k[t][first_row + i] * coef;
+      }
+    }
+    barrier();  // 5: shared memory free for the next chunk
+  }
+
+  [[unroll]] for (uint i = 0u; i < kSliceRows; ++i) {
+    if (in_range && first_row + i < pc.k_dim)
+      State[state_base + i * pc.v_dim] = s[i];
+  }
+}

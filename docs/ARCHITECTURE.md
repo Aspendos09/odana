@@ -155,21 +155,34 @@ Kaynak: `Qwen/Qwen3.5-4B` `config.json`, llama.cpp `src/models/qwen35.cpp` (mast
 
 Her katman: `x += Karıştırıcı(RMSNorm(x))`, sonra `x += FFN(RMSNorm(x))`.
 
-**Gated DeltaNet (doğrusal dikkat) katmanı**, bir token için:
-1. `qkv, z = W_qkvz · x` (q, k: 16 × 128; v: 32 × 128; z: 32 × 128), `a, b = W_ba · x` (32 + 32).
-2. `qkv` üzerinde 4 uzunluklu nedensel konvolüsyon (son 3 tokenin durumu saklanır), sonra SiLU.
-3. q ve k her başta L2 ile normalize edilir (ağırlıksız).
-4. `β = sigmoid(b)`, `g = A · softplus(a + dt_bias)` (GGUF'ta `A = -exp(A_log)` olarak saklı), `α = exp(g)`.
-5. Her V başı için durum `S` (128 × 128) güncellenir, her k başını iki v başı paylaşır:
-   `S ← α·S + β · k ⊗ (v − α·Sᵀk)`, çıktı `o = Sᵀ q`. (q'nun `1/√128` ile ölçeklenip ölçeklenmediği llama.cpp
-   `delta-net-base.cpp`'den doğrulanacak.)
-6. `o ← RMSNorm(o) · w_norm · SiLU(z)` (baş başına), sonra `W_out · o` (4096 → 2560).
+**Gated DeltaNet (doğrusal dikkat) katmanı**, bir token için (llama.cpp `src/models/qwen35.cpp`,
+`delta-net-base.cpp`, `models.h`, ggml `ssm_conv` / `gated_delta_net` CPU çekirdekleri, 2026-12-05 okundu; GGUF
+tensör adları gerçek `Qwen3.5-4B-Q4_K_M.gguf` başlığından):
+1. `qkv = attn_qkv · x` (8192: önce q 16 × 128, sonra k 16 × 128, sonra v 32 × 128), `z = attn_gate · x` (32 × 128),
+   `a = ssm_alpha · x`, `b = ssm_beta · x` (32'şer; Q8_0). Hepsinin girdisi `attn_norm` ile normalize edilmiş x.
+2. `qkv` üzerinde kanal başına 4 uzunluklu nedensel konvolüsyon: `ssm_conv1d` `[4, 8192]`, `w[c][0]` en eski
+   tokeni, `w[c][3]` şimdiki tokeni çarpar; önceki 3 tokenin girdisi durum olarak saklanır. Sonra SiLU (q, k, v hepsine).
+3. q ve k her başta L2 ile normalize edilir: `x / sqrt(Σx² + ε)`, ε = `layer_norm_rms_epsilon` (karekök içinde).
+4. `β = sigmoid(b)`, `g = softplus(a + ssm_dt.bias) · ssm_a` (GGUF'ta `ssm_a = −exp(A_log)` saklı, g < 0).
+5. Her V başı `h` için durum `S_h[i][j]` (i: anahtar boyutu 128, j: değer boyutu 128); V başı `h`, K başı
+   `h mod 16`'yı kullanır (Qwen3.5'te döşemeli `[k0_v0, k1_v1, k0_v2, …]`; Qwen3Next'te gruplu, karıştırılmamalı).
+   Sıra: `S ← exp(g)·S`; `kv[j] = Σᵢ S[i][j]·k[i]`; `δ[j] = (v[j] − kv[j])·β`; `S[i][j] += k[i]·δ[j]`;
+   `o[j] = Σᵢ S[i][j]·q[i] / √128`.
+6. `o ← RMSNorm(o) · ssm_norm · SiLU(z)` (baş başına; `ssm_norm` 128 değer, bütün başlarda ortak), sonra
+   `ssm_out · o` (4096 → 2560) artığa eklenir.
 
 **Gated Attention (tam dikkat) katmanı:**
-1. `W_q · x` her baş için 256 q + 256 kapı (`gate`) verir; `W_k`, `W_v` 4 KV başı üretir.
-2. q ve k'ye baş başına ağırlıklı RMSNorm, sonra kısmi MRoPE (64 boyut).
+1. `attn_q · x` her baş için `[256 q | 256 kapı]` verir (baş başına iç içe, önce q); `attn_k`, `attn_v` 4 KV başı.
+2. q ve k'ye baş başına ağırlıklı RMSNorm, sonra kısmi RoPE: yalnız ilk 64 boyut (`rope.dimension_count`), NEOX
+   eşlemesi (i ile i + 32), `θᵢ = p · base^(−2i/64)`. llama.cpp bunu IMROPE ile yapar; metin tokenlerinde dört
+   konum bileşeni de `p` olduğu için sıradan kısmi NEOX RoPE'a eşittir [U: ggml rope çekirdeğinin `theta_scale`
+   satırı okunmadı; gerçek model testi doğrular].
 3. Nedensel GQA dikkati, ölçek `1/√256`. KV önbelleği yalnız bu 8 katmanda tutulur.
-4. `o ← o · sigmoid(gate)`, sonra `W_o · o` (4096 → 2560).
+4. `o ← o · sigmoid(kapı)`, sonra `attn_output · o` (4096 → 2560) artığa eklenir.
+
+Katman düzeni: `(i + 1) mod full_attention_interval == 0` ise tam dikkat (4B'de 3, 7, …, 31). FFN'den önceki norm
+`post_attention_norm` adını taşır (Qwen3'teki `ffn_norm`). GGUF'taki bütün norm ağırlıkları düz çarpılır (HF'deki `1 + w`
+biçimini dönüştürücü dosyaya yazarken çözer; llama.cpp `build_norm` da düz çarpar). Ağırlık türleri: Q4_K, Q5_K (`attn_qkv`, `ssm_out`), Q6_K, Q8_0, F32.
 
 ### 2.2 Ternary Bonsai 2.5 27B
 
@@ -360,6 +373,30 @@ Yeni bir model geldiğinde ne değişir:
 | Bilinen model, farklı ayar (bağlam, RoPE ölçeği, örnekleme) | Ev sahibindeki profil | Motor |
 | Bilinen grafiğe yakın yeni mimari (Bonsai gibi) | Tanımlayıcıya satırlar, `ModelConfig`'e bayrak, grafikte bayrakla dallanan küçük bir dal | Diğer mimariler, arka uçlar |
 | Yeni işlemli yeni mimari (Gemma 4 PLE, Inkling döngüsü) | Yeni `models/<arch>`, gerekirse arka uca yeni işlem (bölüm 13) | Mevcut mimariler |
+
+**İlk uygulanan parça: `override-kv` (2026-12-06, yalnız `qwen35`).** İlk kullanıcısı T2 dilimi (bölüm 8.0.1):
+`qwen35.block_count=int:4` gerçek dosyanın yalnız ilk 4 katmanını koşturur (sonraki katmanların ağırlıkları okunmaz).
+
+```mermaid
+flowchart LR
+    TXT["'qwen35.block_count=int:4,...'<br/>(C API / Engine::Load)"] --> P["ParseKvOverrides<br/>(gguf_lookup.h, constexpr)"]
+    P -->|"biçim hatası"| E1["Load hatası: 'override-kv: ...'"]
+    P --> CHK["Qwen35 tablosunda var mı,<br/>türü alanla uyuşuyor mu?"]
+    CHK -->|"hayır"| E2["Load hatası: anahtar adıyla"]
+    CHK --> RD["ReadQwen35Config:<br/>önce override, yoksa GGUF"] --> CONS["Consistent()"] --> MC["Qwen35Config"]
+```
+
+- Biçim llama.cpp `common/arg.cpp` `--override-kv` ile aynı: `KEY=TYPE:VALUE`, `TYPE` ∈ `int`, `float`, `bool`,
+  `str`; birden çok satır virgülle ayrılır. Ayrıştırıcı kopyalamaz: anahtar ve değer, girdi metnine bakan `Str`'lerdir
+  (metni `Engine` saklar).
+- Kural 5 gereği hiçbir satır sessizce yok sayılmaz: mimarinin tablosunda olmayan anahtar ya da alanla uyuşmayan tür
+  (`int` alana `float` gibi; llama.cpp de türü denetler) yüklemeyi hatayla durdurur. Bugün tabloda yalnız sayı alanları
+  olduğu için `bool`/`str` satırları ayrıştırılır ama `qwen35` için reddedilir.
+- Değer GGUF değerinin yerine `Consistent()` denetiminden **önce** konur; tutarsız bir geçersiz kılma (ör.
+  `ssm.inner_size` ile `time_step_rank` uyuşmazlığı) dosyadaki tutarsızlıkla aynı hatayı verir.
+- Giriş noktaları: `Engine::Load(path, use_vulkan, fast_math, overrides)` ve C API
+  `odana_model_load_override(path, overrides, use_vulkan)`. Qwen3 eski okuyucuyla kaldığından, `qwen3` dosyasına boş
+  olmayan geçersiz kılma verilirse yükleme reddedilir.
 
 ### 4.2 GGUF okuyucu (`core/gguf/`)
 
@@ -629,6 +666,49 @@ ve (3) Qwen3.5 + parçalı Gated DeltaNet.
   `Qwen3::Init` onu kullanır.
 - Demo sayfasındaki `<|im_end|>` kimliği ve yerel araçtaki ChatML sarmalayıcısı modele özgü; bunlar `chat` modülüne
   (bölüm 4) taşınacak.
+
+### 4.6 Qwen3.5 grafiği: `core/models/qwen35` (2026-12-05)
+
+Matematik bölüm 2.1'de. Bu bölüm kodun nasıl bölündüğünü anlatır. İlk sürüm yalnız **CPU başvuru arka ucunda**
+çalışır (skaler, token token DeltaNet); Vulkan ve WebGL2 sonraki adımlardır, parçalı DeltaNet (bölüm 5.2) de.
+
+```mermaid
+flowchart TB
+    CFG["Qwen35Config<br/>(bildirimsel anahtar tablosu: qwen35.* → alan)"] --> G["core/models/qwen35<br/>katman düzeni: (i+1) mod aralık"]
+    G -->|"DeltaNet katmanı"| D["Linear ×4 (qkv, z, α, β)<br/>CausalConvSilu → GatedDeltaNet<br/>→ GatedRmsNorm → Linear(+x)"]
+    G -->|"tam dikkat katmanı"| A["Linear (q|kapı, k, v→KV)<br/>HeadNormRope ×2 → Attention<br/>→ SigmoidGate → Linear(+x)"]
+    G --> F["GateUp → Linear(+x)<br/>(Qwen3 ile aynı)"]
+    D & A & F --> B{{"Backend (backend.h)"}}
+    B --> CPU["cpu_backend: hepsi"]
+    B --> VK["vk_backend / WebGL2:<br/>Supports(kRecurrent) = false → Init reddeder"]
+```
+
+**Yeni arka uç işlemleri** (CPU başvurusu anlamı tanımlar; diğer arka uçlar `Supports(Feature::kRecurrent)`
+`true` diyene kadar Qwen3.5'i yüklemez, sessizce yanlış hesap yapmaz):
+
+| İşlem | Anlamı |
+|---|---|
+| `HeadNormRope(Heads x, n, norm, head_dim, rope_dims, table, p0, out)` | Adımlı (strided) başlardan oku, baş başına RMSNorm, ilk `rope_dims` boyutta NEOX RoPE, başları bitişik yaz. Qwen3'ün `NormRope`'u bunun `rope_dims = head_dim`, adım = `head_dim` hâli |
+| `HeadNormRopeQK(q, q_norm, q_out, k, k_norm, k_out, n, ...)` | q ve k için iki `HeadNormRope`; bağımsız olduklarından arka uç aralarına bariyer koymayabilir (varsayılan: iki çağrı) |
+| `SigmoidGate(y, n, Heads gate, head_dim)` | `y_h ← y_h · sigmoid(kapı_h)` |
+| `CausalConvSilu(x, n, kernel, state, out)` | Kanal başına nedensel konvolüsyon + SiLU; `state` son `K−1` girdiyi (en eskisi önce) tutar ve güncellenir |
+| `GatedDeltaNet(qkv, α, β, n, dt_bias, a, shape, state, out)` | Bölüm 2.1 adım 3-5, token sırayla; `state` satırı = bir V başı, `S[i][j]` `i·v_dim + j`'de |
+| `GatedRmsNorm(x, n, norm, head_dim, z)` | Yerinde: `x_h ← RMSNorm(x_h) · w · SiLU(z_h)` |
+
+`Heads = {tensor, offset, stride}`: satırda baş `h`, `offset + h·stride` sütununda başlar. Böylece `attn_q`'nun iç içe
+`[q | kapı]` çıktısı kopyalanmadan okunur.
+
+**Durum ve konumlar.** DeltaNet katmanı başına iki kalıcı tensör: konvolüsyon durumu (3 × 8192) ve özyineli durum
+(32 × 16384 ≈ 2 MB; 24 katmanda 48 MB). Özyineli durum geri alınamaz: `Forward(tokens, p0)` yalnız `p0 = 0` (durum
+sıfırlanır) ya da `p0 = sonraki konum` kabul eder, aksi `kInvalidInput`. Önek anlık görüntüsü (bölüm 6) bu kısıtı
+kaldıracak.
+
+**Yapılandırma.** Bölüm 4.1'in ilk parçası: `Qwen35Config` alanları, `{GGUF anahtarı, üye işaretçisi, zorunlu}`
+satırlarından oluşan `constexpr` bir tablodan okunur; eksik zorunlu anahtar `kMissingKey` verir. `override-kv` ve
+yükleme raporu sonraki adımdır. Qwen3 şimdilik eski okuyucuyla kalır.
+
+**Motor.** `native/engine` mimariyi `general.architecture`'dan seçer; iki model ortak küçük bir arayüz
+(`models::Model`: `Forward`, `Logits`, `vocab`) üzerinden çağrılır.
 
 ## 5. Arka uçlar
 
@@ -948,6 +1028,91 @@ tavan ~131 t/s, %80 çıtası ~105 t/s. Eski çekirdek (`attention_split_f16`) h
   FP16-güvenli model): 300 token prompt + 5 decode adımı (birden çok dilim, 32'nin katı olmayan dilim sınırları);
   profil `attention_dec_f16` içerir; her adımın logitleri `ODANA_VK_ATTN=serial` koşusuna `FA_TOLERANCE` içinde eşit.
 
+### 5.3.6 Qwen3.5 Vulkan'da: önce `exact` (2026-12-06)
+
+Hedef: bölüm 4.6'daki `Feature::kRecurrent` işlemlerini Vulkan'da önce **`exact` (FP32) yolda** doğru çalıştırmak,
+sonra `--fast`'a açmak (bölüm sonunda).
+
+| İşlem / tür | Gölgelendirici | Düzen |
+|---|---|---|
+| Q5_K matvec | `linear_q5k.comp` | `linear_q4k` ile aynı: iş grubu 4 satır, satır başına bir wave32; 5. bit `qh`'den; n < 4 |
+| Q8_0 matvec | `linear_q8_0.comp` | 34 baytlık bloklar 4 bayta hizalı değil: baytlar kelimeden kaydırılarak okunur (yalnız 32 satırlık α/β) |
+| `HeadNormRope` | `head_norm_rope.comp` | `norm_rope` + giriş adımı/ofseti + `rope_dims`; (baş, token) başına bir wave32; yerinde değil |
+| `SigmoidGate` | `sigmoid_gate.comp` | eleman başına bir iş parçacığı |
+| `CausalConvSilu` | `causal_conv_silu.comp` | kanal başına bir iş parçacığı, tokenler sırayla; durum aynı iş parçacığında güncellenir (yarış yok) |
+| `GatedDeltaNet` | `gated_delta_net.comp` | İş grubu = (V başı, 32 sütun), 32 × 4 iş parçacığı: iş parçacığı (x, y), `S`'nin `j` sütununun 32 anahtar satırını (dilim `y`) bütün tokenler boyunca **yazmaçta** tutar; durum çağrı başına bir kez okunur/yazılır (`i·v_dim + j`: komşu iş parçacıkları komşu adresler). q/k L2 normları toplamların dışına alınır; dilim toplamları (normlar, `Sᵀk`, `Sᵀq`) LDS'de birleşir, token başına 3 bariyer. Tokenler sırayla (RESEARCH 11.12: decode 259 µs, okuma+yazma tavanında) |
+| Q5_K GEMM | `mul_mm_q5k.comp` | `mul_mm_q4k`'nın FP32 döşemesi (64 × 64, BK 32) + `qh` biti; n ≥ 4 |
+| `GatedRmsNorm` | `gated_rms_norm.comp` | (baş, token) başına bir wave32, yerinde |
+
+Dikkat çekirdekleri (`attention`, `attention_split`, `attention_reduce`) baş boyutundan bağımsız; 256 değişiklik
+istemez. **Test (önce):** `tests/test_vulkan_qwen35.py`, Lavapipe (`ODANA_VK_DEVICE=cpu`), minik `qwen35` modeli:
+64'ü aşan prompt + decode adımları, logitler numpy oracle'ına karşı ölçülmüş bir toleransla (politika üst sınırı
+`1e-3`) ve açgözlü tokenler aynı.
+
+**`--fast` Qwen3.5'te (2026-12-06, ikinci adım).** Kazanç matmul'lerden gelir (RESEARCH 11.12: prompt'un %90'ı):
+Q4_K/Q6_K için var olan DP4A matvec ve int8 MMQ GEMM'i aynen kullanılır; Q5_K için `linear_q5k_dp4a` ve
+`mul_mmq_q5k` eklendi (5 bitlik değerler LDS'te bayt başına; iç döngü Q4_K MMQ ile aynı); Q8_0 (yalnız α/β) FP32
+kalır. **KV biçimi tensör başına izlenir:** `TensorRecord.half_kv`, yalnız Qwen3'ün
+`qk_norm_rope_kv16` ile yazdığı önbelleklerde `true`; `Attention` FP16 çekirdeklerini (`attention_f16`,
+FlashAttention, `attention_dec_f16`) yalnız `half_kv` önbelleklerde seçer, diğerlerinde FP32 çekirdekleri. Böylece
+Qwen3.5 `--fast`'ta FP32 KV ile doğru çalışır (dikkat payı d1024'te ~%1); FP16 KV yazan `HeadNormRope` uzun bağlam
+için sonra. `Supports(kRecurrent)` `--fast`'ta da `true`. **Test (önce):** aynı minik model `ODANA_VK_FAST=1`,
+oracle'ın `q8_activations` kipine karşı (aynı Q8_1 yuvarlaması, FP16 blok toplamı `s` dahil; ölçülen ~2e-7)
+`exact` ile aynı `1e-4` toleransla, **kısa ufukta** (12 token prompt + 3 adım) ve profilde `mul_mmq_q4k/q5k/q6k`
+ile `linear_q5k_dp4a` görünür.
+- **Ders: Q8_1 oracle'ı kaotik.** Yuvarlama süreksiz olduğu için 1e-7'lik bir kayan nokta farkı, uzun bir dizide bir
+  değeri `.5` sınırının öbür yanına iter ve logitler ~1e-2 sıçrar; oracle kendi çıktısına 1e-7 gürültü eklenince de
+  aynısını yapıyor (`scratch/q8_chaos.py`). Bu yüzden `--fast` uzun ufukta yalnız KL kuralıyla (bölüm 8.0) yargılanır,
+  dar tolerans kısa ufukta kalır.
+- **Ders: düz oracle'a göre %2-4 fark hata değildir.** Çoğu, Q4_K/Q5_K `min` teriminin FP16'ya yuvarlanmış blok
+  toplamıyla (`s = fp16(d·Σq)`) hesaplanmasından geliyor (llama.cpp'nin Q8_1'i de aynı); sıfır ortalamalı küçük
+  modelde büyük ve birbirini götüren `min`'ler bunu büyütür.
+- **Q8 norm önbelleği:** `PrepareInputQ8` aynı (tensör, sürüm, norm) için `q8_scratch_`'i yeniden kullanır
+  (DeltaNet'te qkv ve z aynı girdiyi Q8_1'e çevirir); `QuantizeInputQ8` ve tampon büyümesi önbelleği geçersiz kılar.
+- **Karalama tamponu büyümesi kayıt sırasında:** `Ensure*Scratch` eski tamponu ve tanımlayıcı kümelerini bırakmadan
+  önce bekleyen kaydı gönderir (`Flush`); önceden kaydedilmiş dispatch'ler serbest bırakılmış tamponu bağlıyordu
+  (tanımsız davranış; büyüme yalnız ilk büyük partide).
+
+**`LinearMany` (2026-12-06).** Aynı girdiye birden çok ağırlık (DeltaNet: qkv, z, α, β; dikkat: q, k, v) tek
+çağrıda: `Backend::LinearMany(weights, x, n, norm, outputs)`. Varsayılan uygulama `Linear`'ı sırayla çağırır (CPU ve
+WebGL2 değişmez, anlam aynı); Vulkan girdiyi bir kez hazırlar, dispatch'leri **ara bariyer olmadan** kaydeder ve sonda
+tek bariyer koyar (çıktılar ayrı, girdiler salt okunur: bariyer gerekmez). Decode'da token başına ~90 bariyer kalkar.
+İki girdi biçimi (Q8_1 ve float norm) önce birlikte hazırlanır, tek bariyerle.
+
+**Bariyer bütçesi (2026-12-07).** RX 6700 XT'de bir bariyer ~4,7 µs (ölçüm: RESEARCH 11.12); decode'da tavanla farkın
+çoğu bu. Bu yüzden `--fast` decode'da bir matvec girdisini üreten çekirdek, Q8_1 biçimini de kendisi yazar:
+
+```mermaid
+flowchart LR
+  GN[gated_rms_norm] -->|float + Q8_1| SO[ssm_out DP4A]
+  GU[gate_up DP4A] -->|float + Q8_1| DN[down DP4A]
+```
+
+- **Q8 gölge** (`q8_shadow_`, anahtar: tensör kimliği + sürümü + n): üretici yazar, `PrepareInputQ8` eşleşirse
+  `quantize_q8_1` geçişini ve bariyerini atlar. Nicemleme `quantize_q8_1.comp` ile aynı işlemler: bit-aynı sonuç.
+- `gated_rms_norm`: bir iş grubu = bir head; lane `tid` her 32'lik bloğun `tid`. değerini tutar, blok paylaşımlı
+  bellekte nicemlenir.
+- `gate_up_q4k_dp4a` 4 satır/iş grubu kalır (32 satır/1024 iş parçacığı denendi: %3 yavaş). Bir Q8_1 bloğunun 8 iş
+  grubu atomik sayaçla sayılır; sonuncusu bloğu nicemler ve sayacı sıfırlar ("son biten indirger").
+- **Denendi, geri alındı: `GatedDeltaNetNorm`** (decode'da head'i son bitiren `gated_delta_net` iş grubu, head başına
+  atomik sayaçla, gated RMSNorm + Q8_1'i de yazar): doğru, ama tg128 104,2 → 104,2 (bariyer kazancını kuyruk işi
+  yiyor). Yan bulgu, tutuldu: pipeline oluşturma `kMaxBindings`'i (8) aşan bağlama sayısını artık reddediyor (önce
+  dizileri taşırıp çöküyordu).
+- **Parçalı DeltaNet (prompt, n > 1).** `gated_delta_net_chunk.comp`: iş grubu (değer head'i h, 32 değer sütunu) ×
+  4 anahtar dilimi, C = 16 token'lık parçalar. Parça başına: k, q (L2 normlu; q ölçekli) ve g = log(decay), β LDS'e;
+  G = parça içi kümülatif g; `A[t][s] = β_t e^{G_t−G_s} (k_t·k_s)` (s < t), `P[t][s] = e^{G_t−G_s} (k_s·q_t)` (s ≤ t);
+  dilim başına S₀ᵀk_t ve S₀ᵀq_t kısmi toplamları; sütun başına ileri yerine koyma
+  `u_t = β_t (v_t − e^{G_t} S₀ᵀk_t) − Σ_{s<t} A[t][s] u_s`, çıktı `o_t = e^{G_t} S₀ᵀq_t + Σ_{s≤t} P[t][s] u_s`, state
+  `S ← e^{G_C} S + Σ_s e^{G_C−G_s} k_s u_sᵀ`. Parça başına ~5 bariyer (sıralı çekirdekte token başına 3). Decode
+  (n = 1) bant genişliği için sıralı `gated_delta_net.comp`'ta kalır. **Denendi, geri alındı (2026-12-07):** exact
+  kahinle 1e-4 içinde doğru, ama pp512'de 21 ms → 128 ms (C = 16, 37 KB LDS: 128 iş grubu 2–3 turda) ve 73 ms
+  (C = 8, ~18 KB). Parça içi seri aşamalar (norm, A/P nokta çarpımları, ileri yerine koyma) kazanılan bariyerlerden
+  pahalı; kârlı olması için parça içi matris çarpımlarının paralel (alt grup / karo) yazılması gerekir. Çekirdek
+  `scratch/gated_delta_net_chunk.comp.experiment`'te.
+- **Denendi, geri alındı: conv epilogu.** qkv matvec'inin (Q5_K DP4A) her satır dalgasının o kanalın konvolüsyonunu
+  da yapması (kanal başına tek yazıcı, yarış yok) bir geçiş ve bir bariyer kaldırdı, ama decode 103,8 → 103,0
+  (yükler sonda) / 101,7 (yükler başta: yazmaç baskısı) t/s. Bellek-bağlı matvec'e iş eklemek bariyerden pahalı.
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.
@@ -1006,6 +1171,65 @@ mimarilerde llama.cpp'nin kendisi hatalı olabilir; o zaman onun hatasını kopy
 
 Testler GPU'suz da koşabilmeli. CPU arka ucu her ortamda referans olarak kullanılır. WebGL2 testleri doğruluk için
 Chromium'un yazılım WebGL'iyle (SwiftShader) küçük boyutlarda koşar; hız ölçümü yalnız gerçek makinede yapılır.
+
+### 8.0.1 Büyük modellerde doğrulama: CPU'da uçtan uca koşmak yetmez (2026-12-05 kararı)
+
+Sorun (sahibi): model büyüdükçe skaler CPU referansında tam modeli koşmak hem yavaşlar (4B'de token başına saniyeler)
+hem de üretimde koşan GPU yolunu sınamaz. CPU referansı **küçük girdilerin** hakemidir; büyük modelin doğruluğu
+başka katmanlarda kanıtlanır:
+
+| Katman | Ne | Hakem | Nerede koşar |
+|---|---|---|---|
+| T1 Minik sentetik model | Gerçek mimarinin bütün tensör adları, türleri ve katman düzeni; minik boyutlar, rastgele ağırlık (`tests/tiny_<arch>.py`) | Bağımsız numpy oracle'ı (`tests/<arch>_reference.py`, float64, gguf-py ile açılmış ağırlıklar) | Her arka uç; CI'da saniyeler |
+| T2 Gerçek ağırlık dilimi | Gerçek GGUF'un ilk `L` katmanı (Qwen3.5'te `L = 4`: üç DeltaNet + bir dikkat) + çıkış katmanı; `block_count` geçersiz kılınarak | Aynı numpy oracle'ı, gerçek ağırlıklarla | CPU ve GPU; dakikanın altında |
+| T3 Uçtan uca altın çıktı | Tam model, sabit promptlar | llama.cpp'den bir kez alınmış altın dosyası: ilk 64 açgözlü token + her konumda ilk 20 logit (`tests/golden/`, küçük JSON; model dosyası değil) | Yalnız hızlı arka uç (Vulkan `exact`), `real_models` işaretli |
+| T4 Kalite | KL `< 0,01` ve panel puanı (bölüm 8.0) | BF16 / `exact` | Gerçek GPU, elle |
+
+- T1 indeks, sınır ve formül hatalarını yakalar; T2 gerçek dağılımları (aykırı aktivasyonlar, gerçek nicem türleri)
+  ekler ama tam model maliyetini ödemez; T3 bütün modeli GPU'da llama.cpp'ye bağlar. CPU'da tam büyük model yalnız
+  bir kez, elle, "Paris" gibi bir duman testi olarak koşulur.
+- Oracle bağımsızdır: C++ koduyla ortak kod paylaşmaz; formüller bölüm 2'deki matematikten (llama.cpp ve HF kaynaklı)
+  yazılır. İki uygulama aynı hatayı ancak belge yanlışsa yapar; onu da T3 yakalar.
+- T2 ve T3 için gereken araçlar: `block_count` geçersiz kılma (bölüm 4.1 `override-kv`'nin ilk kullanımı) ve
+  altın dosyası üreten betik (`scratch/` altında, llama.cpp `llama-cli`/`llama-eval-callback` ile). İlk sürümde T1 ve
+  CPU duman testi var; T2 ve T3 sıradaki adım.
+
+**Qwen3.5 için T2 ve T3 (2026-12-06).**
+
+```mermaid
+flowchart LR
+    G["Qwen3.5-4B-Q4_K_M.gguf<br/>(~/models, kopyalanmaz)"] -->|"block_count=int:4"| ENG["odana CPU motoru<br/>(ilk 4 katman)"]
+    G -->|"layers=4"| ORC["numpy oracle, float64"]
+    ENG & ORC --> T2{{"T2: test_qwen35_slice.py<br/>logit göreli hata"}}
+    G --> LS["llama-server b12628<br/>/completion, temperature 0, n_probs 20"]
+    LS -->|"scratch/qwen35_golden.py"| GJ["tests/golden/qwen35-4b-q4km.json<br/>(token kimlikleri + ilk 20 olasılık)"]
+    G --> VK["odana Vulkan exact"]
+    GJ & VK --> T3{{"T3: test_qwen35_golden.py"}}
+```
+
+- **T2** (`tests/test_qwen35_slice.py`, `real_models`): ~8 tokenlik prompt + birkaç açgözlü decode adımı; motor ve
+  oracle aynı ilk 4 katmanı koşar, her adımın logitleri `max|motor − oracle| / max|oracle|` ile karşılaştırılır. Tolerans
+  ölçülen hatadan türetilir (değeri ve ölçümü test dosyasında); minik modelin 1e-5'inden gevşek olabilir çünkü gerçek
+  aktivasyonlar ve 2560 boyutlu toplamlar float32 yuvarlamasını büyütür, ama ölçülenin ~10 katından gevşek olmaz.
+  Ölçülen (2026-12-06, 10 tokenlik prompt + 3 adım): 2,3e-6 … 3,4e-6 → tolerans 3e-5. Test ~32 s sürer, en çok
+  ~12 GB RAM ister (neredeyse hepsi oracle'ın float64 gömme matrisi).
+- **T3** altın dosyası llama.cpp'den bir kez alınır: sabit promptlar (İngilizce + Türkçe), ham token kimlikleriyle
+  (iki motorun tokenleştirici farkı karşılaştırmaya girmesin), açgözlü, konum başına üretilen token + ilk 20 aday ve
+  olasılıkları. Dosyada llama.cpp sürümü, model dosyasının adı ve SHA-256 öneki yazılır; farklı dosyayla test atlanır.
+  Karşılaştırma: llama.cpp'nin aktivasyonları `Q8_K`'ya nicemlemesi yüzünden logitler birebir tutmaz. Motor, promptun
+  ardından llama.cpp'nin açgözlü tokenleriyle **öğretmen zorlamalı** (teacher forcing) ilerler; böylece yakın bir
+  beraberlikte sıra değişse de bütün konumlar karşılaştırılır. Her konumda: (a) llama.cpp'nin ilk 20 adayı üzerinde
+  (iki taraf da bu 20'ye yeniden normalize) `KL(llama.cpp ‖ biz)` sınırın altında: ana ölçüt, farkı tokenin
+  olasılığıyla tartar; (b) bu 20 adayın her birinde mutlak olasılık farkı sınırlı; (c) açgözlü token aynı, değilse
+  llama.cpp'nin ilk iki adayı arasındaki fark `2 × (b)` sınırından küçük (yakın beraberlik). Sınırlar CPU motorunun bu
+  altın dosyasına karşı ölçülen değerlerinden türetilir; değerleri ve ölçüm test dosyasında.
+- İlk ölçüm (2026-12-06, CPU motoru, `en_capital` 14 konum): konum başına KL20 en çok 0,0076, büyüklüğü konumla
+  artmıyor; büyük olasılık farkları (en çok 0,05) yalnız llama.cpp'nin de kararsız olduğu konumlarda (ilk aday
+  0,2-0,3). Bu, nicemleme gürültüsüne uyar; kayan bir hataya (ör. bölüm 2.1'deki doğrulanmamış IMROPE eşdeğerliği)
+  değil. Ayrıntı: `scratch/qwen35_golden_stats.py`.
+- T3 Vulkan'ı hedefler; `odana_model_load_override(path, "", 1)` `qwen35`'i kabul edene kadar test yükleme hatasıyla
+  atlanır (yalnız "desteklenmiyor" hatasında; başka hata testi düşürür). Düzen CPU motorunda sınanabilir
+  (`ODANA_GOLDEN_BACKEND=cpu`, `ODANA_GOLDEN_PROMPTS`, `ODANA_GOLDEN_TOKENS`; tam 4B CPU'da token başına ~3,5 s).
 
 ### 8.1 Geliştirme kuralı: önce test (TDD)
 

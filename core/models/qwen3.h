@@ -26,20 +26,11 @@
 #include "base/bytes.h"
 #include "base/heap.h"
 #include "gguf/gguf.h"
+#include "models/model.h"
 
 namespace odana::models {
 
-enum class InitStatus : int32_t {
-  kOk,
-  kMissingKey,     // a qwen3.* size is missing or not positive
-  kMissingTensor,  // a weight is not in the file
-  kOutOfMemory,
-};
-
-/// Forward's error result: positions or tokens out of range.
-inline constexpr int32_t kInvalidInput = -1;
-
-class Qwen3 {
+class Qwen3 final : public Model {
  public:
   [[nodiscard]] InitStatus Init(const gguf::File& file,
                                 backend::Backend& backend, Allocator& allocator,
@@ -47,14 +38,10 @@ class Qwen3 {
   /// Runs tokens at positions first_position...; returns the greedy next
   /// token after the last one, or kInvalidInput.
   [[nodiscard]] int32_t Forward(Span<const int32_t> tokens,
-                                int32_t first_position);
-  /// Forward of one token.
-  [[nodiscard]] int32_t Step(int32_t token, int32_t position) {
-    return Forward({&token, 1}, position);
-  }
+                                int32_t first_position) override;
   /// The last Forward's logits (vocab floats), read from the backend.
-  [[nodiscard]] Span<const float> Logits();
-  [[nodiscard]] int64_t vocab() const { return output_.rows; }
+  [[nodiscard]] Span<const float> Logits() override;
+  [[nodiscard]] int64_t vocab() const override { return output_.rows; }
 
  private:
   struct Layer {

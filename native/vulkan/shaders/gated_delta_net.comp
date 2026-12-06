@@ -1,0 +1,132 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Backend::GatedDeltaNet (ARCHITECTURE 2.1 steps 3-5, 4.6, 5.3.6), exact FP32.
+// Workgroup (h, b): value head h (key head h % k_heads) and value columns
+// b * 32 .. b * 32 + 31; tokens in order. Thread (x, y) owns column
+// j = b * 32 + x and key rows y * 32 .. y * 32 + 31 of the head's state S
+// (k_dim x v_dim, S[i][j] at State[h * k_dim * v_dim + i * v_dim + j]) and
+// keeps those 32 values in registers for all n tokens: the state is read and
+// written once per call, neighbouring threads touch neighbouring addresses,
+// and 4 waves per workgroup keep enough loads in flight for one-token decode.
+// Per token (q, k raw; the L2 norms are factored out of the sums):
+//   inv_q, inv_k = 1 / sqrt(sum x^2 + eps); decay = exp(softplus(alpha +
+//   dt_bias) * A); beta = sigmoid(beta_raw);
+//   kv_j = decay * inv_k * sum_i S[i][j] k_i;  delta_j = (v_j - kv_j) * beta;
+//   S[i][j] = decay * S[i][j] + inv_k * k_i * delta_j;
+//   o_j = scale * inv_q * sum_i S[i][j] q_i.
+// Sums over i are split across the 4 key slices and combined in shared memory
+// (three barriers per token). Limit: k_dim <= kMaxKeyDim; key rows past k_dim
+// are zero, so the unrolled loops need no guard.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQkv { float Qkv[]; };
+layout(set = 0, binding = 1) readonly buffer BufAlpha { float Alpha[]; };
+layout(set = 0, binding = 2) readonly buffer BufBeta { float BetaRaw[]; };
+layout(set = 0, binding = 3) readonly buffer BufDtBias { float DtBias[]; };
+layout(set = 0, binding = 4) readonly buffer BufDecay { float A[]; };
+layout(set = 0, binding = 5) buffer BufState { float State[]; };
+layout(set = 0, binding = 6) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint k_heads;
+  uint v_heads;
+  uint k_dim;
+  uint v_dim;
+  uint n;
+  uint qkv_cols;
+  float eps;
+  float scale;  // 1 / sqrt(k_dim)
+} pc;
+
+const uint kColumns = 32u;                     // value columns per workgroup
+const uint kSlices = 4u;                       // key slices (local_size_y)
+const uint kMaxKeyDim = 128u;
+const uint kSliceRows = kMaxKeyDim / kSlices;  // state registers per thread
+// Above this input softplus(x) = x to float precision (same cut-off as the CPU
+// reference and ggml).
+const float kSoftplusLinear = 20.0;
+
+shared float s_q[kMaxKeyDim];
+shared float s_k[kMaxKeyDim];
+shared float s_norm_q[kSlices];
+shared float s_norm_k[kSlices];
+shared float s_kv[kSlices][kColumns];
+shared float s_o[kSlices][kColumns];
+
+float Softplus(float x) { return x > kSoftplusLinear ? x : log(1.0 + exp(x)); }
+
+void main() {
+  uint x = gl_LocalInvocationID.x;
+  uint y = gl_LocalInvocationID.y;
+  uint flat_id = y * kColumns + x;
+  uint h = gl_WorkGroupID.x;
+  uint j = gl_WorkGroupID.y * kColumns + x;
+  bool in_range = j < pc.v_dim;
+  uint kh = h % pc.k_heads;
+  uint key_width = pc.k_heads * pc.k_dim;
+  uint first_row = y * kSliceRows;
+  uint state_base = h * pc.k_dim * pc.v_dim + first_row * pc.v_dim + j;
+  float dt_bias = DtBias[h];
+  float a = A[h];
+
+  float s[kSliceRows];
+  [[unroll]] for (uint i = 0u; i < kSliceRows; ++i) {
+    s[i] = (in_range && first_row + i < pc.k_dim)
+               ? State[state_base + i * pc.v_dim]
+               : 0.0;
+  }
+
+  for (uint r = 0u; r < pc.n; ++r) {
+    uint row = r * pc.qkv_cols;
+    for (uint i = flat_id; i < kMaxKeyDim; i += kColumns * kSlices) {
+      bool key = i < pc.k_dim;
+      s_q[i] = key ? Qkv[row + kh * pc.k_dim + i] : 0.0;
+      s_k[i] = key ? Qkv[row + key_width + kh * pc.k_dim + i] : 0.0;
+    }
+    barrier();  // A: q, k of token r loaded
+
+    float part_kv = 0.0;
+    [[unroll]] for (uint i = 0u; i < kSliceRows; ++i) {
+      part_kv += s[i] * s_k[first_row + i];
+    }
+    s_kv[y][x] = part_kv;
+    if (x == 0u) {
+      float nq = 0.0, nk = 0.0;
+      for (uint i = 0u; i < kSliceRows; ++i) {
+        nq += s_q[first_row + i] * s_q[first_row + i];
+        nk += s_k[first_row + i] * s_k[first_row + i];
+      }
+      s_norm_q[y] = nq;
+      s_norm_k[y] = nk;
+    }
+    barrier();  // B: partial sums written
+
+    float inv_q = inversesqrt(s_norm_q[0] + s_norm_q[1] + s_norm_q[2] +
+                              s_norm_q[3] + pc.eps);
+    float inv_k = inversesqrt(s_norm_k[0] + s_norm_k[1] + s_norm_k[2] +
+                              s_norm_k[3] + pc.eps);
+    float decay = exp(Softplus(Alpha[r * pc.v_heads + h] + dt_bias) * a);
+    float beta = 1.0 / (1.0 + exp(-BetaRaw[r * pc.v_heads + h]));
+    float v = in_range ? Qkv[row + 2u * key_width + h * pc.v_dim + j] : 0.0;
+    float kv =
+        decay * inv_k * (s_kv[0][x] + s_kv[1][x] + s_kv[2][x] + s_kv[3][x]);
+    float delta_k = (v - kv) * beta * inv_k;
+    float part_o = 0.0;
+    [[unroll]] for (uint i = 0u; i < kSliceRows; ++i) {
+      s[i] = s[i] * decay + s_k[first_row + i] * delta_k;
+      part_o += s[i] * s_q[first_row + i];
+    }
+    s_o[y][x] = part_o;
+    barrier();  // C: partial outputs written; s_q, s_k free for token r + 1
+
+    if (y == 0u && in_range) {
+      float o = s_o[0][x] + s_o[1][x] + s_o[2][x] + s_o[3][x];
+      Out[r * pc.v_heads * pc.v_dim + h * pc.v_dim + j] = o * inv_q * pc.scale;
+    }
+  }
+
+  [[unroll]] for (uint i = 0u; i < kSliceRows; ++i) {
+    if (in_range && first_row + i < pc.k_dim)
+      State[state_base + i * pc.v_dim] = s[i];
+  }
+}

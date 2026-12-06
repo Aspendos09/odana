@@ -1,5 +1,6 @@
-// Native engine: memory-maps a GGUF file and runs core/models/qwen3 on the
-// CPU reference backend (core/backend/cpu_backend), with the native tokenizer
+// Native engine: memory-maps a GGUF file and runs the model graph named by
+// general.architecture (core/models/qwen3 or qwen35) on the CPU reference
+// backend (core/backend/cpu_backend) or Vulkan, with the native tokenizer
 // (docs/ARCHITECTURE.md 4.3-4.5).
 //
 // Engine::Load(path) -> "" on success, else the reason. Forward(tokens,
@@ -7,8 +8,8 @@
 // next token; Logits() the last token's vocab floats. The mapping is released
 // by the destructor (RAII).
 //
-// Extending: a faster CPU path is another backend::Backend; other
-// architectures add a model member chosen by general.architecture.
+// Extending: a faster CPU path is another backend::Backend; another
+// architecture is one more model member and one more case in Load.
 
 #pragma once
 
@@ -21,6 +22,7 @@
 #include "engine/tokenizer.h"
 #include "gguf/gguf.h"
 #include "models/qwen3.h"
+#include "models/qwen35.h"
 #ifdef ODANA_WITH_VULKAN
 #include "vulkan/vk_backend.h"
 #endif
@@ -58,8 +60,13 @@ class MappedFile {
 
 class Engine {
  public:
+  /// Maps and loads path. overrides: llama.cpp --override-kv text
+  /// ("KEY=TYPE:VALUE,...", ARCHITECTURE 4.1) applied to the model config
+  /// (qwen35 only for now). Returns "" on success, else the reason; a bad
+  /// override is an error naming the line or key, never ignored.
   [[nodiscard]] std::string Load(const char* path, bool use_vulkan = false,
-                                 bool fast_math = false);
+                                 bool fast_math = false,
+                                 std::string overrides = {});
   [[nodiscard]] std::string backend_info() const { return backend_info_; }
   void EnableProfiling(bool enable) {
 #ifdef ODANA_WITH_VULKAN
@@ -98,26 +105,33 @@ class Engine {
   }
   [[nodiscard]] int32_t Forward(std::span<const int32_t> tokens,
                                 int32_t first_position) {
-    return model_.Forward({tokens.data(), tokens.size()}, first_position);
+    return model_->Forward({tokens.data(), tokens.size()}, first_position);
   }
   [[nodiscard]] int32_t Step(int32_t token, int32_t position) {
-    return model_.Step(token, position);
+    return model_->Step(token, position);
   }
   [[nodiscard]] std::span<const float> Logits() {
-    const Span<const float> logits = model_.Logits();
+    const Span<const float> logits = model_->Logits();
     return {logits.data, logits.size};
   }
-  [[nodiscard]] int64_t vocab() const { return model_.vocab(); }
+  [[nodiscard]] int64_t vocab() const { return model_->vocab(); }
   [[nodiscard]] const Tokenizer& tokenizer() const { return tokenizer_; }
 
  private:
+  /// Parses overrides_text_ into overrides_; "" or the load error.
+  [[nodiscard]] std::string ParseOverrides();
+
   MappedFile map_;
+  std::string overrides_text_;      // owns the text overrides_ points into
+  models::KvOverrides overrides_;  // parsed override-kv lines
   gguf::File file_;
   backend::CpuBackend cpu_backend_;
 #ifdef ODANA_WITH_VULKAN
   std::optional<vulkan::VkBackend> vk_backend_;
 #endif
-  models::Qwen3 model_;
+  models::Qwen3 qwen3_;
+  models::Qwen35 qwen35_;
+  models::Model* model_ = &qwen3_;  // the one Load chose (non-owning)
   Tokenizer tokenizer_;
   std::string backend_info_ = "cpu";
 };

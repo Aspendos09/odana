@@ -26,6 +26,31 @@ constexpr float Silu(float g) { return g / (1.0f + float(Exp(-double(g)))); }
 static_assert(Silu(0) == 0);
 static_assert(Near(Silu(1), 0.7310585786300049, 1e-7));
 
+/// sigmoid(x) = 1 / (1 + e^-x).
+constexpr float Sigmoid(float x) {
+  return 1.0f / (1.0f + float(Exp(-double(x))));
+}
+static_assert(Sigmoid(0) == 0.5f);
+
+/// Above this input softplus(x) = x to float precision (ggml uses the same
+/// cut-off), and e^x would only lose digits.
+constexpr float kSoftplusLinear = 20.0f;
+
+/// softplus(x) = ln(1 + e^x).
+constexpr float Softplus(float x) {
+  return x > kSoftplusLinear ? x : float(Log(1.0 + Exp(double(x))));
+}
+static_assert(Near(Softplus(0), 0.6931471805599453, 1e-7));
+
+/// Scales x in place to unit L2 norm: x / sqrt(sum(x^2) + eps), eps inside
+/// the root as in llama.cpp build_gdn_l2_norm; the sum is double.
+void L2NormalizeRow(Span<float> x, float eps) {
+  double sum = 0;
+  for (const float v : x) sum += double(v) * v;
+  const float scale = float(1.0 / Sqrt(sum + eps));
+  for (float& v : x) v *= scale;
+}
+
 /// a . b in float, index order.
 float Dot(Span<const float> a, Span<const float> b) {
   float sum = 0;
@@ -62,7 +87,8 @@ Span<const float> CpuBackend::F32(const Weight& w) const {
 
 Tensor CpuBackend::Allocate(int64_t rows, int64_t cols) {
   if (count_ >= kMaxTensors) return {0, rows, cols};
-  const Span<float> values = AllocateSpan<float>(*allocator_, uint64_t(rows * cols));
+  const Span<float> values =
+      AllocateSpan<float>(*allocator_, uint64_t(rows * cols));
   if (values.empty()) return {0, rows, cols};  // AllocateSpan zero-fills
   tensors_[count_] = values;
   return {count_++, rows, cols};
@@ -121,8 +147,8 @@ void CpuBackend::Matmul(const Weight& w, Span<const float> x, int64_t n,
   const Bytes bytes = WeightBytes(w);
   const uint64_t cols = uint64_t(w.cols);
   for (int64_t r = 0; r < w.rows; ++r) {
-    quants::Dequantize(w.type, {bytes.data + r * row_bytes, uint64_t(row_bytes)},
-                       row);
+    quants::Dequantize(w.type,
+                       {bytes.data + r * row_bytes, uint64_t(row_bytes)}, row);
     for (int64_t t = 0; t < n; ++t) {
       const float sum = Dot(row, x.Sub(uint64_t(t) * cols, cols));
       float& out = y[uint64_t(t * y_stride + r)];
@@ -205,6 +231,157 @@ void CpuBackend::Attention(Tensor q, int64_t n, Tensor keys, Tensor values,
         const float p = scores[uint64_t(t)] / total;
         for (uint64_t i = 0; i < d; ++i) o[i] += p * value[i];
       }
+    }
+  }
+}
+
+void CpuBackend::HeadNormRope(Heads x, int64_t n, Norm norm, int64_t head_dim,
+                              int64_t rope_dims, Tensor table,
+                              int32_t first_position, Rows out) {
+  const uint64_t d = uint64_t(head_dim), half = uint64_t(rope_dims) / 2;
+  const Span<const float> weight = F32(norm.weight);
+  const int64_t heads = out.tensor.cols / head_dim;
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> angles = Row(table, first_position + r);  // cos, sin
+    const Span<float> src = Row(x.tensor, r);
+    const Span<float> dst = Row(out.tensor, out.first + r);
+    for (int64_t h = 0; h < heads; ++h) {
+      const Span<float> head = dst.Sub(uint64_t(h) * d, d);
+      RmsNormRow(src.Sub(uint64_t(x.offset + h * x.stride), d), weight,
+                 norm.eps, head);
+      for (uint64_t i = 0; i < half; ++i) {
+        const float c = angles[i], s = angles[half + i];
+        const float a = head[i], b = head[i + half];
+        head[i] = a * c - b * s;
+        head[i + half] = a * s + b * c;
+      }
+    }
+  }
+}
+
+void CpuBackend::SigmoidGate(Tensor y, int64_t n, Heads gate,
+                             int64_t head_dim) {
+  const int64_t heads = y.cols / head_dim;
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> out = Row(y, r);
+    const Span<float> g = Row(gate.tensor, r);
+    for (int64_t h = 0; h < heads; ++h) {
+      for (int64_t i = 0; i < head_dim; ++i) {
+        out[uint64_t(h * head_dim + i)] *=
+            Sigmoid(g[uint64_t(gate.offset + h * gate.stride + i)]);
+      }
+    }
+  }
+}
+
+void CpuBackend::CausalConvSilu(Tensor x, int64_t n, const Weight& kernel,
+                                Tensor state, Tensor out) {
+  const int64_t taps = kernel.cols, channels = x.cols, history = taps - 1;
+  const Span<const float> w = F32(kernel);
+  // window rows: the history (old state), then the n inputs, oldest first.
+  const Span<float> window =
+      conv_window_.Get(*allocator_, (history + n) * channels);
+  if (window.empty()) return;
+  for (int64_t t = 0; t < history; ++t) {
+    const Span<float> src = Row(state, t);
+    for (int64_t c = 0; c < channels; ++c)
+      window[uint64_t(t * channels + c)] = src[uint64_t(c)];
+  }
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> src = Row(x, r);
+    for (int64_t c = 0; c < channels; ++c)
+      window[uint64_t((history + r) * channels + c)] = src[uint64_t(c)];
+  }
+  for (int64_t r = 0; r < n; ++r) {  // output r uses window rows r..r+history
+    const Span<float> dst = Row(out, r);
+    for (int64_t c = 0; c < channels; ++c) {
+      float sum = 0;
+      for (int64_t j = 0; j < taps; ++j) {
+        sum += w[uint64_t(c * taps + j)] *
+               window[uint64_t((r + j) * channels + c)];
+      }
+      dst[uint64_t(c)] = Silu(sum);
+    }
+  }
+  for (int64_t t = 0; t < history; ++t) {  // keep the last `history` inputs
+    const Span<float> dst = Row(state, t);
+    for (int64_t c = 0; c < channels; ++c)
+      dst[uint64_t(c)] = window[uint64_t((n + t) * channels + c)];
+  }
+}
+
+void CpuBackend::DeltaRuleStep(Span<float> s, Span<const float> q,
+                               Span<const float> k, Span<const float> v,
+                               float decay, float beta, float scale,
+                               Span<float> delta, Span<float> out) {
+  const uint64_t k_dim = k.size, v_dim = v.size;
+  for (float& value : s) value *= decay;
+  for (uint64_t j = 0; j < v_dim; ++j) {  // delta = (v - S^T k) * beta
+    float kv = 0;
+    for (uint64_t i = 0; i < k_dim; ++i) kv += s[i * v_dim + j] * k[i];
+    delta[j] = (v[j] - kv) * beta;
+  }
+  for (uint64_t i = 0; i < k_dim; ++i) {  // S += k delta^T
+    for (uint64_t j = 0; j < v_dim; ++j) s[i * v_dim + j] += k[i] * delta[j];
+  }
+  for (uint64_t j = 0; j < v_dim; ++j) {  // o = S^T q * scale
+    float sum = 0;
+    for (uint64_t i = 0; i < k_dim; ++i) sum += s[i * v_dim + j] * q[i];
+    out[j] = sum * scale;
+  }
+}
+
+void CpuBackend::GatedDeltaNet(Tensor qkv, Tensor alpha, Tensor beta, int64_t n,
+                               const Weight& dt_bias, const Weight& decay,
+                               const DeltaNetShape& shape, Tensor state,
+                               Tensor out) {
+  const uint64_t k_dim = uint64_t(shape.k_dim), v_dim = uint64_t(shape.v_dim);
+  const uint64_t key_width = uint64_t(shape.k_heads) * k_dim;
+  // q and k of one token (normalized copies), then delta (v_dim).
+  const Span<float> scratch =
+      delta_net_.Get(*allocator_, int64_t(2 * key_width + v_dim));
+  if (scratch.empty()) return;
+  const Span<float> q = scratch.Sub(0, key_width);
+  const Span<float> k = scratch.Sub(key_width, key_width);
+  const Span<float> delta = scratch.Sub(2 * key_width, v_dim);
+  const Span<const float> bias = F32(dt_bias), a = F32(decay);
+  // ggml gated_delta_net scales the output by 1 / sqrt(state size).
+  const float scale = float(1.0 / Sqrt(double(shape.k_dim)));
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> row = Row(qkv, r);
+    for (uint64_t i = 0; i < key_width; ++i) {
+      q[i] = row[i];
+      k[i] = row[key_width + i];
+    }
+    for (uint64_t h = 0; h < uint64_t(shape.k_heads); ++h) {
+      L2NormalizeRow(q.Sub(h * k_dim, k_dim), shape.eps);
+      L2NormalizeRow(k.Sub(h * k_dim, k_dim), shape.eps);
+    }
+    const Span<float> v =
+        row.Sub(2 * key_width, uint64_t(shape.v_heads) * v_dim);
+    for (int64_t h = 0; h < shape.v_heads; ++h) {
+      const uint64_t kh = uint64_t(h % shape.k_heads) * k_dim;
+      const float g = Softplus(Row(alpha, r)[uint64_t(h)] + bias[uint64_t(h)]) *
+                      a[uint64_t(h)];
+      DeltaRuleStep(Row(state, h), q.Sub(kh, k_dim), k.Sub(kh, k_dim),
+                    v.Sub(uint64_t(h) * v_dim, v_dim), float(Exp(double(g))),
+                    Sigmoid(Row(beta, r)[uint64_t(h)]), scale, delta,
+                    Row(out, r).Sub(uint64_t(h) * v_dim, v_dim));
+    }
+  }
+}
+
+void CpuBackend::GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
+                              Tensor z) {
+  const uint64_t d = uint64_t(head_dim);
+  const Span<const float> weight = F32(norm.weight);
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> row = Row(x, r);
+    const Span<float> gate = Row(z, r);
+    for (uint64_t h = 0; h < row.size / d; ++h) {
+      const Span<float> head = row.Sub(h * d, d);
+      RmsNormRow(head, weight, norm.eps, head);
+      for (uint64_t i = 0; i < d; ++i) head[i] *= Silu(gate[h * d + i]);
     }
   }
 }

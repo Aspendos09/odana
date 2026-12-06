@@ -4,6 +4,7 @@
 //
 // Dequantize(type, src, n, dst): n values (a multiple of the type's block
 // size) from packed blocks at src into dst. Supported: F32, F16, Q8_0, Q4_K,
+// Q5_K,
 // Q6_K; formulas follow llama.cpp ggml-quants.c dequantize_row_* line by
 // line. Returns false for other types. RowBytes(type, n) gives the bytes of n
 // values. HalfToFloat converts IEEE fp16 exactly.
@@ -27,7 +28,8 @@ int64_t RowBytes(uint32_t type, int64_t n);
 
 /// Span form: dst.size values from src (which must hold RowBytes(type,
 /// dst.size) bytes).
-inline bool Dequantize(uint32_t type, Span<const uint8_t> src, Span<float> dst) {
+inline bool Dequantize(uint32_t type, Span<const uint8_t> src,
+                       Span<float> dst) {
   return Dequantize(type, src.data, int64_t(dst.size), dst.data);
 }
 

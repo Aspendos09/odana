@@ -1,5 +1,5 @@
 // Row dequantization (see dequant.h). Formulas follow llama.cpp
-// ggml-quants.c dequantize_row_q8_0 / _q4_K / _q6_K line by line.
+// ggml-quants.c dequantize_row_q8_0 / _q4_K / _q5_K / _q6_K line by line.
 
 #include "quants/dequant.h"
 
@@ -13,6 +13,7 @@ using gguf::GgmlType;
 
 constexpr int kQK = 256;        // values per K-quant super-block
 constexpr int kQ4KBytes = 144;  // half d, half dmin, 12 scale bytes, 128 qs
+constexpr int kQ5KBytes = 176;  // half d, half dmin, 12 scales, 32 qh, 128 qs
 constexpr int kQ6KBytes = 210;  // 128 ql, 64 qh, 16 scales, half d
 constexpr int kQ8Bytes = 34;    // half d, 32 int8
 
@@ -43,6 +44,31 @@ void DequantizeQ4K(const uint8_t* block, float* y) {
     const float d2 = d * sc, m2 = dmin * m;
     for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
     for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l] >> 4) - m2;
+  }
+}
+
+/// Q5_K: like Q4_K plus a fifth bit per value from qh (dequantize_row_q5_K):
+/// bit (2 * pair) of qh[l] adds 16 to the low nibble, bit (2 * pair + 1) to
+/// the high nibble, for the pair-th 64-value group.
+void DequantizeQ5K(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  const float dmin = HalfToFloat(LoadU16(block + 2));
+  const uint8_t* scales = block + 4;
+  const uint8_t* qh = block + 16;
+  const uint8_t* q = block + 48;
+  uint8_t low_bit = 1, high_bit = 2;
+  for (int j = 0, is = 0; j < kQK; j += 64, is += 2, q += 32) {
+    uint8_t sc = 0, m = 0;
+    ScaleMinK4(is, scales, &sc, &m);
+    const float d1 = d * sc, m1 = dmin * m;
+    ScaleMinK4(is + 1, scales, &sc, &m);
+    const float d2 = d * sc, m2 = dmin * m;
+    for (int l = 0; l < 32; ++l)
+      *y++ = d1 * ((q[l] & 0xF) + ((qh[l] & low_bit) ? 16 : 0)) - m1;
+    for (int l = 0; l < 32; ++l)
+      *y++ = d2 * ((q[l] >> 4) + ((qh[l] & high_bit) ? 16 : 0)) - m2;
+    low_bit = uint8_t(low_bit << 2);
+    high_bit = uint8_t(high_bit << 2);
   }
 }
 
@@ -112,6 +138,10 @@ bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
     case GgmlType::kQ4_K:
       for (int64_t i = 0; i < n / kQK; ++i)
         DequantizeQ4K(src + i * kQ4KBytes, dst + i * kQK);
+      return true;
+    case GgmlType::kQ5_K:
+      for (int64_t i = 0; i < n / kQK; ++i)
+        DequantizeQ5K(src + i * kQ5KBytes, dst + i * kQK);
       return true;
     case GgmlType::kQ6_K:
       for (int64_t i = 0; i < n / kQK; ++i)

@@ -1,0 +1,193 @@
+"""The Qwen3.5 graph on the native Vulkan backend (exact FP32) equals the numpy oracle.
+
+What it checks (docs/ARCHITECTURE.md section 5.3.6): the tiny random qwen35 model
+(tests/tiny_qwen35.py: Q4_K, Q5_K, Q6_K, Q8_0, 3 Gated DeltaNet + 1 gated
+attention layer) runs on Vulkan through Lavapipe (ODANA_VK_DEVICE=cpu), so
+pytest stays GPU-free:
+  - a prompt longer than one CPU chunk (70 tokens) in one call, then greedy
+    decode steps: logits equal the independent float64 oracle
+    (tests/qwen35_reference.py) within VK_TOLERANCE and greedy tokens agree;
+  - --fast runs the Q4_K/Q5_K/Q6_K prompt matrices through int8 MMQ and equals the
+    oracle in its q8_activations mode (the same Q8_1 rounding, fp16 block
+    sums included) within VK_TOLERANCE over a short horizon (12 prompt tokens
+    + decode steps); qwen35 keeps FP32 KV in --fast.
+
+Extending: real-model --fast quality is the KL rule of ARCHITECTURE 8.0.
+"""
+
+import ctypes
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tests import tiny_qwen35
+from tests.qwen35_reference import Qwen35Reference
+from tests.test_qwen35 import PROMPT
+
+DECODE_STEPS = 3
+# max |vulkan - oracle| relative to max |oracle|. Policy ceiling for exact vs a
+# reference is 1e-3 (ARCHITECTURE 8.0); the CPU reference measures ~1e-6 on this
+# model, and a 1e-3 gate missed a wrong head mapping (1.2e-3), so the gate is
+# set from the measured Vulkan error with margin.
+VK_TOLERANCE = 1e-4
+# --fast vs the plain oracle differs by 2-4% on this model: Q8_1 rounding, and
+# mostly the fp16 block sum s of the Q4_K min term (large, cancelling mins in
+# the zero-mean blocks; llama.cpp's Q8_1 rounds s the same way). The oracle's
+# q8_activations mode reproduces that arithmetic (measured ~2e-7), so --fast
+# gets the exact gate, on a short horizon: Q8_1 rounding is discontinuous, so
+# over many tokens a 1e-7 float difference flips one rounded value and the
+# logits jump by ~1e-2 (scratch/q8_chaos.py shows the oracle doing this to
+# itself). 12 prompt tokens (MMQ) + DECODE_STEPS steps (DP4A) stay ~2e-7.
+FAST_PROMPT = PROMPT[:12]
+
+
+@pytest.fixture(scope="module")
+def vk_build(tmp_path_factory) -> dict:
+    from tools import build
+
+    try:
+        return build.build_vulkan(tmp_path_factory.mktemp("vk35"))
+    except (build.ZigNotFoundError, build.GlslangNotFoundError) as error:
+        pytest.skip(f"toolchain missing: {error}")
+
+
+@pytest.fixture(scope="module")
+def tiny_model(tmp_path_factory) -> Path:
+    return tiny_qwen35.write(tmp_path_factory.mktemp("tiny35vk") / "tiny-qwen35.gguf")
+
+
+@pytest.fixture(scope="module")
+def oracle_logits(tiny_model) -> np.ndarray:
+    return oracle_run(Qwen35Reference(tiny_model))
+
+
+@pytest.fixture(scope="module")
+def oracle_logits_q8(tiny_model) -> np.ndarray:
+    return oracle_run(Qwen35Reference(tiny_model, q8_activations=True), FAST_PROMPT)
+
+
+def oracle_run(oracle: Qwen35Reference, prompt: list[int] = PROMPT) -> np.ndarray:
+    """Logits after the prompt and after each of DECODE_STEPS greedy tokens."""
+    logits = list(oracle.run(prompt))
+    for _ in range(DECODE_STEPS):
+        logits.append(oracle.step(int(np.argmax(logits[-1]))))
+    return np.stack(logits)
+
+
+def load(lib_path: Path, model: Path):
+    """The library with model loaded on Vulkan; (lib, 0) or (lib, error text)."""
+    lib = ctypes.CDLL(str(lib_path))
+    lib.odana_model_load_vulkan.argtypes = [ctypes.c_char_p]
+    lib.odana_model_load_vulkan.restype = ctypes.c_int32
+    lib.odana_model_error.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_model_error.restype = ctypes.c_double
+    lib.odana_model_forward.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]
+    lib.odana_model_forward.restype = ctypes.c_int32
+    lib.odana_model_step.argtypes = [ctypes.c_int32, ctypes.c_int32]
+    lib.odana_model_step.restype = ctypes.c_int32
+    lib.odana_model_logits.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_model_logits.restype = ctypes.c_double
+    if lib.odana_model_load_vulkan(str(model).encode()) == 0:
+        return lib, ""
+    buf = ctypes.create_string_buffer(512)
+    n = int(lib.odana_model_error(buf, len(buf)))
+    return lib, buf.raw[: min(n, len(buf))].decode()
+
+
+def logits(lib) -> np.ndarray:
+    out = np.zeros(tiny_qwen35.VOCAB, dtype=np.float32)
+    assert lib.odana_model_logits(out.ctypes.data, out.size) == out.size
+    return out
+
+
+def relative_error(actual: np.ndarray, expected: np.ndarray) -> float:
+    return float(np.max(np.abs(actual - expected)) / np.max(np.abs(expected)))
+
+
+def test_vulkan_exact_matches_oracle(vk_build, tiny_model, oracle_logits, monkeypatch):
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+    lib, error = load(vk_build["lib"], tiny_model)
+    assert not error, error
+
+    ids = (ctypes.c_int32 * len(PROMPT))(*PROMPT)
+    next_token = lib.odana_model_forward(ids, len(PROMPT), 0)
+    errors = [relative_error(logits(lib), oracle_logits[len(PROMPT) - 1])]
+    for step in range(DECODE_STEPS):
+        assert next_token == int(np.argmax(oracle_logits[len(PROMPT) - 1 + step]))
+        next_token = lib.odana_model_step(next_token, len(PROMPT) + step)
+        errors.append(relative_error(logits(lib), oracle_logits[len(PROMPT) + step]))
+
+    assert max(errors) <= VK_TOLERANCE, f"relative errors {errors}"
+
+
+def profiled_kernels(lib) -> set[str]:
+    """Kernel names in the profile report (CSV with a header line)."""
+    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_profile_report.restype = ctypes.c_double
+    need = int(lib.odana_profile_report(None, 0))
+    report = ctypes.create_string_buffer(need)
+    lib.odana_profile_report(report, need)
+    lines = report.raw[:need].decode().strip().splitlines()
+    return {line.split(",")[0] for line in lines[1:]}
+
+
+def profiled_rows(lib) -> list[tuple[str, int]]:
+    """(kernel, cols) of every profile report row."""
+    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_profile_report.restype = ctypes.c_double
+    need = int(lib.odana_profile_report(None, 0))
+    report = ctypes.create_string_buffer(need)
+    lib.odana_profile_report(report, need)
+    lines = report.raw[:need].decode().strip().splitlines()
+    return [(f[0], int(f[3])) for f in (line.split(",") for line in lines[1:])]
+
+
+def test_vulkan_fast_decode_writes_q8_inside_producers(vk_build, tiny_model, monkeypatch):
+    """A --fast decode step quantizes matvec inputs inside the kernels that produce them
+    (gate_up for down, gated_rms_norm for ssm_out, sigmoid_gate for the attention output): no separate quantize_q8_1 pass (and
+    barrier, ~5 us on the RX 6700 XT) runs over the FFN or DeltaNet value width."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.delenv("ODANA_VK_NO_INT_DOT", raising=False)
+    lib, error = load(vk_build["lib"], tiny_model)
+    assert not error, error
+    ids = (ctypes.c_int32 * len(FAST_PROMPT))(*FAST_PROMPT)
+    lib.odana_model_forward(ids, len(FAST_PROMPT), 0)
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+    lib.odana_profile_enable(1)
+    lib.odana_model_step(FAST_PROMPT[0], len(FAST_PROMPT))
+    rows = profiled_rows(lib)
+    assert ("gate_up_q4k_dp4a", tiny_qwen35.HIDDEN) in rows, rows
+    assert ("quantize_q8_1", tiny_qwen35.FFN) not in rows, rows
+    assert ("quantize_q8_1", tiny_qwen35.HEADS * tiny_qwen35.HEAD_DIM) not in rows, rows
+
+
+def test_vulkan_fast_runs_mmq_and_matches_q8_oracle(
+    vk_build, tiny_model, oracle_logits_q8, monkeypatch
+):
+    """--fast runs the Q4_K/Q5_K/Q6_K prompt matrices through int8 MMQ and stays within
+    VK_TOLERANCE of the Q8_1-emulating oracle. Decode steps are fed the oracle's greedy tokens,
+    so a near-tie that --fast breaks differently cannot shift the comparison."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.delenv("ODANA_VK_NO_INT_DOT", raising=False)
+    lib, error = load(vk_build["lib"], tiny_model)
+    assert not error, error
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+
+    lib.odana_profile_enable(1)
+    ids = (ctypes.c_int32 * len(FAST_PROMPT))(*FAST_PROMPT)
+    lib.odana_model_forward(ids, len(FAST_PROMPT), 0)
+    errors = [relative_error(logits(lib), oracle_logits_q8[len(FAST_PROMPT) - 1])]
+    for step in range(DECODE_STEPS):
+        token = int(np.argmax(oracle_logits_q8[len(FAST_PROMPT) - 1 + step]))
+        lib.odana_model_step(token, len(FAST_PROMPT) + step)
+        errors.append(
+            relative_error(logits(lib), oracle_logits_q8[len(FAST_PROMPT) + step])
+        )
+
+    kernels = profiled_kernels(lib)
+    assert {"mul_mmq_q4k", "mul_mmq_q5k", "mul_mmq_q6k", "linear_q5k_dp4a"} <= kernels
+    assert max(errors) <= VK_TOLERANCE, f"relative errors {errors}"

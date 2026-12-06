@@ -1,0 +1,36 @@
+#version 450
+// Backend::CausalConvSilu (ARCHITECTURE 4.6, 5.3.6): depthwise causal
+// convolution + SiLU. Out[r][c] = silu(sum_j K[c][j] * in(r - taps + 1 + j)[c]),
+// tap 0 = oldest; in(t) for t < 0 is State row taps - 1 + t. Afterwards State
+// holds the last taps - 1 inputs. One thread per channel walks the n tokens in
+// order, so the state update needs no synchronization. taps <= kMaxTaps.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { float K[]; };
+layout(set = 0, binding = 2) buffer BufState { float State[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint channels;
+  uint n;
+  uint taps;
+} pc;
+
+const uint kMaxTaps = 8u;  // Qwen3.5 uses 4
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= pc.channels) return;
+  uint history = pc.taps - 1u;
+  float window[kMaxTaps];  // window[0] oldest .. window[history] current
+  for (uint j = 0u; j < history; ++j) window[j] = State[j * pc.channels + c];
+  for (uint r = 0u; r < pc.n; ++r) {
+    window[history] = X[r * pc.channels + c];
+    float sum = 0.0;
+    for (uint j = 0u; j < pc.taps; ++j) sum += K[c * pc.taps + j] * window[j];
+    Out[r * pc.channels + c] = sum / (1.0 + exp(-sum));
+    for (uint j = 0u; j < history; ++j) window[j] = window[j + 1u];
+  }
+  for (uint j = 0u; j < history; ++j) State[j * pc.channels + c] = window[j];
+}

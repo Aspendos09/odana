@@ -77,6 +77,33 @@ struct AttentionShape {
   float scale;
 };
 
+/// Heads laid out with a stride inside each row of a tensor: head h of a row
+/// starts at column offset + h * stride (e.g. the q part of Qwen3.5's
+/// interleaved [q | gate] heads: offset 0, stride 2 * head_dim).
+struct Heads {
+  Tensor tensor;
+  int64_t offset = 0;
+  int64_t stride = 0;
+};
+
+/// Gated DeltaNet sizes (ARCHITECTURE 2.1): k_heads key heads and v_heads
+/// value heads (value head h uses key head h % k_heads), k_dim / v_dim values
+/// per head, eps of the q/k L2 norm.
+struct DeltaNetShape {
+  int64_t k_heads;
+  int64_t v_heads;
+  int64_t k_dim;
+  int64_t v_dim;
+  float eps;
+};
+
+/// Operation groups beyond the Qwen3 set. A model asks Supports() in Init and
+/// refuses a backend that lacks one, instead of computing nonsense.
+enum class Feature : uint8_t {
+  kRecurrent,  // HeadNormRope, SigmoidGate, CausalConvSilu, GatedDeltaNet,
+               // GatedRmsNorm (Qwen3.5, ARCHITECTURE 4.6)
+};
+
 class Backend {
  public:
   /// A zero-filled rows x cols tensor; !valid() when out of memory.
@@ -94,13 +121,24 @@ class Backend {
   /// For r < n: y row (y.first + r) = (or +=) W norm(x row (x.first + r)).
   virtual void Linear(const Weight& w, Rows x, int64_t n, Norm norm,
                       Output mode, Rows y) = 0;
+  /// For each i: Linear(weights[i], x, n, norm, Output::kOverwrite,
+  /// outputs[i]). One input, several products (e.g. Qwen3.5's qkv, z, alpha,
+  /// beta): a backend may prepare the input once and skip the barriers
+  /// between them (outputs must not alias x or each other).
+  virtual void LinearMany(Span<const Weight> weights, Rows x, int64_t n,
+                          Norm norm, Span<const Rows> outputs) {
+    for (uint64_t i = 0; i < weights.size; ++i) {
+      Linear(weights[i], x, n, norm, Output::kOverwrite, outputs[i]);
+    }
+  }
   /// For r < n: out row r = silu(Wg h) * (Wu h), h = norm(x row r).
-  virtual void GateUp(const Weight& gate, const Weight& up, Tensor x,
-                      int64_t n, Norm norm, Tensor out) = 0;
+  virtual void GateUp(const Weight& gate, const Weight& up, Tensor x, int64_t n,
+                      Norm norm, Tensor out) = 0;
   /// Per head of head_dim values in each of n rows of x: RMSNorm with
   /// norm.weight (head_dim values), then NEOX RoPE at position first_position
   /// + r with angles from table (row p: head_dim / 2 cosines, then as many
-  /// sines). Writes rows out.first .. out.first + n - 1; out may be x (first 0).
+  /// sines). Writes rows out.first .. out.first + n - 1; out may be x (first
+  /// 0).
   virtual void NormRope(Tensor x, int64_t n, Norm norm, int64_t head_dim,
                         Tensor table, int32_t first_position, Rows out) = 0;
   /// Causal attention for n query rows of q (row r at position
@@ -126,6 +164,73 @@ class Backend {
     NormRope(q, n, q_norm, head_dim, table, first_position, {q});
     NormRope(k_scratch, n, k_norm, head_dim, table, first_position,
              {keys, first_position});
+  }
+
+  // --- Feature::kRecurrent (Qwen3.5). Defaults do nothing: a backend that
+  // does not override them returns false from Supports(kRecurrent).
+
+  /// Whether every operation of `feature` is implemented.
+  [[nodiscard]] virtual bool Supports(Feature feature) const {
+    (void)feature;
+    return false;
+  }
+  /// For r < n and each head h of out (out.tensor.cols / head_dim heads):
+  /// read head_dim values of x row r at x.offset + h * x.stride, RMSNorm them
+  /// with norm.weight, rotate the first rope_dims dims NEOX-style (pairs i,
+  /// i + rope_dims / 2) at position first_position + r with angles from table
+  /// (row p: rope_dims / 2 cosines, then as many sines), and write them to
+  /// out row out.first + r at h * head_dim.
+  virtual void HeadNormRope(Heads x, int64_t n, Norm norm, int64_t head_dim,
+                            int64_t rope_dims, Tensor table,
+                            int32_t first_position, Rows out) {
+    (void)x, (void)n, (void)norm, (void)head_dim, (void)rope_dims;
+    (void)table, (void)first_position, (void)out;
+  }
+  /// HeadNormRope of q (into q_out) and of k (into k_out) with the same n,
+  /// head_dim, rope_dims, table and positions. The two are independent, so a
+  /// backend may run them without a barrier between.
+  virtual void HeadNormRopeQK(Heads q, Norm q_norm, Rows q_out, Heads k,
+                              Norm k_norm, Rows k_out, int64_t n,
+                              int64_t head_dim, int64_t rope_dims, Tensor table,
+                              int32_t first_position) {
+    HeadNormRope(q, n, q_norm, head_dim, rope_dims, table, first_position,
+                 q_out);
+    HeadNormRope(k, n, k_norm, head_dim, rope_dims, table, first_position,
+                 k_out);
+  }
+  /// For r < n, each head h of y (y.cols / head_dim heads), i < head_dim:
+  /// y[r][h * head_dim + i] *= sigmoid(gate row r at gate.offset + h *
+  /// gate.stride + i).
+  virtual void SigmoidGate(Tensor y, int64_t n, Heads gate, int64_t head_dim) {
+    (void)y, (void)n, (void)gate, (void)head_dim;
+  }
+  /// Causal depthwise convolution + SiLU over n rows of x (x.cols channels).
+  /// kernel: K taps per channel (cols = K, rows = channels), tap 0 multiplies
+  /// the oldest input. out[r][c] = silu(sum_j kernel[c][j] * in(r - K + 1 +
+  /// j)[c]), where in(t) for t < 0 is state row K - 1 + t (state: K - 1 rows,
+  /// oldest first). Afterwards state holds the last K - 1 inputs.
+  virtual void CausalConvSilu(Tensor x, int64_t n, const Weight& kernel,
+                              Tensor state, Tensor out) {
+    (void)x, (void)n, (void)kernel, (void)state, (void)out;
+  }
+  /// Gated delta rule over n rows, in order (ARCHITECTURE 2.1 steps 3-5).
+  /// qkv row: q (k_heads * k_dim) | k (same) | v (v_heads * v_dim), already
+  /// convolved. alpha, beta rows: v_heads raw projections. dt_bias, decay:
+  /// v_heads floats (decay = ssm_a = -exp(A_log)). state: v_heads rows of
+  /// k_dim * v_dim, S[i][j] at i * v_dim + j (updated). out row r: v_heads *
+  /// v_dim outputs (before the gated norm).
+  virtual void GatedDeltaNet(Tensor qkv, Tensor alpha, Tensor beta, int64_t n,
+                             const Weight& dt_bias, const Weight& decay,
+                             const DeltaNetShape& shape, Tensor state,
+                             Tensor out) {
+    (void)qkv, (void)alpha, (void)beta, (void)n, (void)dt_bias, (void)decay;
+    (void)shape, (void)state, (void)out;
+  }
+  /// In place, for r < n and each head of head_dim values of x:
+  /// x_h = RMSNorm(x_h) * norm.weight * silu(z_h) (z: same layout as x).
+  virtual void GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
+                            Tensor z) {
+    (void)x, (void)n, (void)norm, (void)head_dim, (void)z;
   }
 
  protected:

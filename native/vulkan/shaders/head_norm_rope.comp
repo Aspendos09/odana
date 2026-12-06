@@ -1,0 +1,64 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Backend::HeadNormRope (ARCHITECTURE 4.6, 5.3.6): per (head, token), read
+// head_dim values of X at row t, column x_offset + head * x_stride; RMSNorm
+// with weight G; rotate the first rope_dims dims NEOX-style (pairs j,
+// j + rope_dims / 2) with Table row first_pos + t (rope_dims / 2 cosines, then
+// sines); write the head contiguously to Out row out_first + t. One wave32 per
+// (head, token); X and Out must differ (heads are strided in X).
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) readonly buffer BufG { float G[]; };
+layout(set = 0, binding = 2) readonly buffer BufTable { float Table[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint x_cols;
+  uint x_offset;
+  uint x_stride;
+  uint head_dim;
+  uint rope_dims;
+  uint first_pos;
+  uint out_cols;
+  uint out_first;
+  float eps;
+} pc;
+
+shared float s_part[32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint head = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint xbase = t * pc.x_cols + pc.x_offset + head * pc.x_stride;
+  uint obase = (pc.out_first + t) * pc.out_cols + head * pc.head_dim;
+
+  float sum = 0.0;
+  for (uint i = tid; i < pc.head_dim; i += 32u) {
+    float v = X[xbase + i];
+    sum += v * v;
+  }
+  float total = subgroupAdd(sum);
+  if (gl_SubgroupSize < 32u) {
+    if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = total;
+    barrier();
+    total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
+  }
+  float inv = inversesqrt(total / float(pc.head_dim) + pc.eps);
+  uint half_rot = pc.rope_dims >> 1u;
+  uint angle_base = (pc.first_pos + t) * pc.rope_dims;
+
+  for (uint j = tid; j < half_rot; j += 32u) {
+    float a = X[xbase + j] * inv * G[j];
+    float b = X[xbase + j + half_rot] * inv * G[j + half_rot];
+    float co = Table[angle_base + j];
+    float si = Table[angle_base + half_rot + j];
+    Out[obase + j] = a * co - b * si;
+    Out[obase + half_rot + j] = a * si + b * co;
+  }
+  for (uint j = pc.rope_dims + tid; j < pc.head_dim; j += 32u) {
+    Out[obase + j] = X[xbase + j] * inv * G[j];
+  }
+}

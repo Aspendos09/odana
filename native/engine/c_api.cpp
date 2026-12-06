@@ -3,6 +3,8 @@
 // One model at a time. Sizes as doubles, text through (out, capacity) ->
 // bytes needed, as in core/gguf/gguf_c_api.cpp.
 //   odana_model_load(path) -> 0 ok, 1 error (odana_model_error explains)
+//   odana_model_load_override(path, overrides, use_vulkan)  same, with
+//                                            --override-kv "K=T:V,..." lines
 //   odana_dequantize(type, src, n, dst)      rows to float32 (tests)
 //   odana_tokenize(text, len, out_ids, cap)  -> number of ids
 //   odana_token_text(id, out, cap)           -> bytes of the token
@@ -50,6 +52,18 @@ ODANA_EXPORT(odana_model_load_vulkan)
 int32_t odana_model_load_vulkan(const char* path) {
   g_model.emplace();
   g_error = g_model->Load(path, true);
+  return g_error.empty() ? 0 : 1;
+}
+
+/// Loads path with llama.cpp-style metadata overrides (ARCHITECTURE 4.1):
+/// overrides is "KEY=TYPE:VALUE[,KEY=TYPE:VALUE...]" or "" (nullptr = none),
+/// use_vulkan 0 = CPU reference backend, 1 = Vulkan exact. 0 ok, 1 error.
+ODANA_EXPORT(odana_model_load_override)
+int32_t odana_model_load_override(const char* path, const char* overrides,
+                                  int32_t use_vulkan) {
+  g_model.emplace();
+  g_error = g_model->Load(path, use_vulkan != 0, false,
+                          overrides != nullptr ? overrides : "");
   return g_error.empty() ? 0 : 1;
 }
 

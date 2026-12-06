@@ -3,6 +3,8 @@
 #include "models/qwen3.h"
 
 #include "base/math.h"
+#include "models/gguf_lookup.h"
+#include "models/rope_table.h"
 
 namespace odana::models {
 namespace {
@@ -13,93 +15,12 @@ using backend::Rows;
 using backend::Tensor;
 using backend::Weight;
 
-constexpr uint64_t kNameCapacity = 64;  // GGUF tensor names are < 64 bytes
-
-/// A tensor name built from parts ("blk." + layer + ".attn_q.weight").
-class Name {
- public:
-  constexpr Name& Add(Str part) {
-    for (uint64_t i = 0; i < part.size && size_ < kNameCapacity; ++i) {
-      text_[size_++] = part.data[i];
-    }
-    return *this;
-  }
-  constexpr Name& Add(int64_t number) {
-    char digits[20] = {};
-    int count = 0;
-    do {
-      digits[count++] = char('0' + number % 10);
-      number /= 10;
-    } while (number > 0);
-    while (count > 0 && size_ < kNameCapacity) text_[size_++] = digits[--count];
-    return *this;
-  }
-  [[nodiscard]] constexpr Str view() const { return {text_, size_}; }
-
- private:
-  char text_[kNameCapacity] = {};
-  uint64_t size_ = 0;
-};
-
-/// Equal character slices (constexpr, unlike the byte comparison).
-constexpr bool SameText(Str a, Str b) {
-  if (a.size != b.size) return false;
-  for (uint64_t i = 0; i < a.size; ++i) {
-    if (a.data[i] != b.data[i]) return false;
-  }
-  return true;
-}
-
-static_assert([] {
-  Name name;
-  name.Add("blk."_str).Add(int64_t{27}).Add(".attn_q.weight"_str);
-  return SameText(name.view(), "blk.27.attn_q.weight"_str);
-}());
-
-/// The tensor called name, or found = false when absent.
-Weight FindWeight(const gguf::File& file, Str name, bool& found) {
-  for (uint64_t i = 0; i < file.tensors.size; ++i) {
-    const gguf::TensorInfo& t = file.tensors[i];
-    if (BytesEqual(file.bytes.data + t.name_offset, t.name_size, name)) {
-      return {uint32_t(i), t.type, t.dims[0],
-              t.dims[1] * t.dims[2] * t.dims[3]};
-    }
-  }
-  found = false;
-  return {};
-}
-
 /// A numeric "qwen3.<key>" value as double; 0 when missing.
 double Number(const gguf::File& file, Str key) {
   Name full;
   full.Add("qwen3."_str).Add(key);
-  const gguf::Kv* kv = gguf::FindKey(file, full.view());
-  if (kv == nullptr) return 0;
-  uint64_t u = 0;
-  int64_t i = 0;
-  double f = 0;
-  if (gguf::ReadUint(file.bytes, kv->type, kv->value_offset, &u))
-    return double(u);
-  if (gguf::ReadInt(file.bytes, kv->type, kv->value_offset, &i))
-    return double(i);
-  if (gguf::ReadFloat(file.bytes, kv->type, kv->value_offset, &f)) return f;
-  return 0;
-}
-
-/// RoPE angle table: row p = cos(p f_i) for i < half, then sin(p f_i), with
-/// f_i = base^(-2i / head_dim). Computed in double with core math, rounded
-/// to float: the same values the section 4.3 graph used per call.
-void FillRopeTable(double base, int64_t head_dim, Span<float> table) {
-  const int64_t half = head_dim / 2;
-  const int64_t positions = int64_t(table.size) / head_dim;
-  for (int64_t i = 0; i < half; ++i) {
-    const double frequency = Pow(base, -2.0 * double(i) / double(head_dim));
-    for (int64_t p = 0; p < positions; ++p) {
-      const double angle = double(p) * frequency;
-      table[uint64_t(p * head_dim + i)] = float(Cos(angle));
-      table[uint64_t(p * head_dim + half + i)] = float(Sin(angle));
-    }
-  }
+  double value = 0;
+  return models::Number(file, full.view(), &value) ? value : 0;
 }
 
 }  // namespace

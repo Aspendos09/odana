@@ -94,6 +94,7 @@ const core_sources: []const []const u8 = &.{
     "core/gguf/gguf_c_api.cpp",
     "core/gguf/gguf_static_tests.cpp",
     "core/models/qwen3.cpp",
+    "core/models/qwen35.cpp",
     "core/quants/dequant.cpp",
 };
 
@@ -144,6 +145,16 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/attention_split_f16.comp", .header = "spv_attention_split_f16.h", .symbol = "kSpvAttentionSplitF16" },
     .{ .file = "native/vulkan/shaders/attention_reduce.comp", .header = "spv_attention_reduce.h", .symbol = "kSpvAttentionReduce" },
     .{ .file = "native/vulkan/shaders/argmax.comp", .header = "spv_argmax.h", .symbol = "kSpvArgmax" },
+    .{ .file = "native/vulkan/shaders/linear_q5k.comp", .header = "spv_linear_q5k.h", .symbol = "kSpvLinearQ5k" },
+    .{ .file = "native/vulkan/shaders/mul_mm_q5k.comp", .header = "spv_mul_mm_q5k.h", .symbol = "kSpvMulMmQ5k" },
+    .{ .file = "native/vulkan/shaders/linear_q5k_dp4a.comp", .header = "spv_linear_q5k_dp4a.h", .symbol = "kSpvLinearQ5kDp4a" },
+    .{ .file = "native/vulkan/shaders/mul_mmq_q5k.comp", .header = "spv_mul_mmq_q5k.h", .symbol = "kSpvMulMmqQ5k" },
+    .{ .file = "native/vulkan/shaders/linear_q8_0.comp", .header = "spv_linear_q8_0.h", .symbol = "kSpvLinearQ8_0" },
+    .{ .file = "native/vulkan/shaders/head_norm_rope.comp", .header = "spv_head_norm_rope.h", .symbol = "kSpvHeadNormRope" },
+    .{ .file = "native/vulkan/shaders/sigmoid_gate.comp", .header = "spv_sigmoid_gate.h", .symbol = "kSpvSigmoidGate" },
+    .{ .file = "native/vulkan/shaders/causal_conv_silu.comp", .header = "spv_causal_conv_silu.h", .symbol = "kSpvCausalConvSilu" },
+    .{ .file = "native/vulkan/shaders/gated_delta_net.comp", .header = "spv_gated_delta_net.h", .symbol = "kSpvGatedDeltaNet" },
+    .{ .file = "native/vulkan/shaders/gated_rms_norm.comp", .header = "spv_gated_rms_norm.h", .symbol = "kSpvGatedRmsNorm" },
 };
 
 fn addWasmModule(

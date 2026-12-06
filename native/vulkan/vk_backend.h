@@ -200,6 +200,9 @@ class VkBackend final : public backend::Backend {
   void Linear(const backend::Weight& w, backend::Rows x, int64_t n,
               backend::Norm norm, backend::Output mode,
               backend::Rows y) override;
+  void LinearMany(Span<const backend::Weight> weights, backend::Rows x,
+                  int64_t n, backend::Norm norm,
+                  Span<const backend::Rows> outputs) override;
   void GateUp(const backend::Weight& gate, const backend::Weight& up,
               backend::Tensor x, int64_t n, backend::Norm norm,
               backend::Tensor out) override;
@@ -217,12 +220,42 @@ class VkBackend final : public backend::Backend {
                    backend::Tensor q, backend::Tensor k_scratch,
                    backend::Tensor keys, backend::Tensor values) override;
 
+  // Feature::kRecurrent (Qwen3.5, ARCHITECTURE 5.3.6): exact and --fast (Q5_K,
+  // Q8_0 and the recurrent operations stay FP32; KV stays FP32).
+  [[nodiscard]] bool Supports(backend::Feature feature) const override {
+    return feature == backend::Feature::kRecurrent;
+  }
+  void HeadNormRope(backend::Heads x, int64_t n, backend::Norm norm,
+                    int64_t head_dim, int64_t rope_dims, backend::Tensor table,
+                    int32_t first_position, backend::Rows out) override;
+  void HeadNormRopeQK(backend::Heads q, backend::Norm q_norm,
+                      backend::Rows q_out, backend::Heads k,
+                      backend::Norm k_norm, backend::Rows k_out, int64_t n,
+                      int64_t head_dim, int64_t rope_dims,
+                      backend::Tensor table, int32_t first_position) override;
+  void SigmoidGate(backend::Tensor y, int64_t n, backend::Heads gate,
+                   int64_t head_dim) override;
+  void CausalConvSilu(backend::Tensor x, int64_t n,
+                      const backend::Weight& kernel, backend::Tensor state,
+                      backend::Tensor out) override;
+  void GatedDeltaNet(backend::Tensor qkv, backend::Tensor alpha,
+                     backend::Tensor beta, int64_t n,
+                     const backend::Weight& dt_bias,
+                     const backend::Weight& decay,
+                     const backend::DeltaNetShape& shape, backend::Tensor state,
+                     backend::Tensor out) override;
+  void GatedRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
+                    int64_t head_dim, backend::Tensor z) override;
+
  private:
   struct TensorRecord {
     int64_t rows = 0;
     int64_t cols = 0;
     VkBufferAlloc buf{};
     uint64_t version = 0;
+    // Rows hold packed FP16 K or V (written by qk_norm_rope_kv16 in --fast);
+    // Attention picks its FP16 kernels only for such caches.
+    bool half_kv = false;
   };
 
   struct WeightRecord {
@@ -262,9 +295,15 @@ class VkBackend final : public backend::Backend {
   void EnsureAttnScratch(VkDeviceSize bytes);
   void EnsureGateScratch(VkDeviceSize bytes);
   void EnsureQ8Scratch(VkDeviceSize bytes);
+  void EnsureQ8Shadow(VkDeviceSize bytes);
+  /// gate_up_q4k_dp4a block counters: `count` zeroed uints.
+  [[nodiscard]] VkBuffer GateUpCounters(int64_t count);
   void EnsureVScratch(VkDeviceSize bytes);
+  // barrier = false leaves the closing barrier to the caller (LinearMany
+  // prepares both input forms, then waits once).
   [[nodiscard]] VkBuffer PrepareInputQ8(uint32_t x_id, int64_t x_first,
-                                        int64_t n, backend::Norm norm);
+                                        int64_t n, backend::Norm norm,
+                                        bool barrier = true);
   [[nodiscard]] VkBuffer QuantizeInputQ8(InputBinding in, int64_t cols,
                                          int64_t n);
 
@@ -315,6 +354,8 @@ class VkBackend final : public backend::Backend {
 
   void BeginCmd();
   void Barrier();
+  /// Barrier() plus the transfer stage: around buffer copies and fills.
+  void TransferBarrier();
   void Flush();
   void ClearDescCache();
   void StampBegin(const Stamp& stamp);
@@ -345,7 +386,8 @@ class VkBackend final : public backend::Backend {
   /// one pipeline executable to stderr.
   void PrintPipelineIsa(const VkPipelineExecutableInfoKHR& exec) const;
   [[nodiscard]] InputBinding PrepareInput(uint32_t x_id, int64_t x_first,
-                                          int64_t n, backend::Norm norm);
+                                          int64_t n, backend::Norm norm,
+                                          bool barrier = true);
   void DispatchLinear(const backend::Weight& w, InputBinding in, int64_t n,
                       backend::Output mode, backend::Rows y, bool with_barrier,
                       VkBuffer q8_buf = VK_NULL_HANDLE,
@@ -357,6 +399,9 @@ class VkBackend final : public backend::Backend {
   // (ARCHITECTURE 5.3.2): DP4A on, n >= kGemmMinTokens, whole Q4_K/Q6_K
   // super-blocks. DispatchMulMm uses it when given a Q8_1 input.
   bool UseMmq(const backend::Weight& w, int64_t n) const;
+  /// True when --fast feeds w a Q8_1 input (DP4A matvec or int8 MMQ): DP4A
+  /// on, whole super-blocks, a K-quant type with int8 kernels.
+  [[nodiscard]] bool UsesQ8Input(const backend::Weight& w) const;
   /// True when the --fast prompt attention runs as attention_fa_f16
   /// (ARCHITECTURE 5.3.4): FP16 math, n > 1, head_dim 128, 64 % group == 0,
   /// and ODANA_VK_ATTN is not "serial".
@@ -371,6 +416,18 @@ class VkBackend final : public backend::Backend {
   void DispatchFlashAttention(std::span<const VkBuffer> bufs,
                               const backend::AttentionShape& shape, int64_t n,
                               int32_t first_position, int64_t kv_cols);
+  /// Binds p with bufs and push constants pc, dispatches (gx, gy, gz) under a
+  /// profile stamp, then a barrier; the Qwen3.5 operations' common tail.
+  void DispatchSimple(const VkPipelineObj& p, std::span<const VkBuffer> bufs,
+                      std::span<const std::byte> pc, const Stamp& stamp,
+                      uint32_t gx, uint32_t gy, uint32_t gz,
+                      bool with_barrier = true);
+  /// HeadNormRope's recording; with_barrier = false leaves the closing
+  /// barrier to the caller (HeadNormRopeQK).
+  void RecordHeadNormRope(backend::Heads x, int64_t n, backend::Norm norm,
+                          int64_t head_dim, int64_t rope_dims,
+                          backend::Tensor table, int32_t first_position,
+                          backend::Rows out, bool with_barrier);
   void DispatchNormRope(backend::Tensor x, int64_t n, backend::Norm norm,
                         int64_t head_dim, backend::Tensor table,
                         int32_t first_position, backend::Rows out,
@@ -451,6 +508,17 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_attention_split_f16_{};
   VkPipelineObj p_attention_reduce_{};
   VkPipelineObj p_argmax_{};
+  // Qwen3.5 (ARCHITECTURE 5.3.6).
+  VkPipelineObj p_linear_q5k_{};
+  VkPipelineObj p_mul_mm_q5k_{};
+  VkPipelineObj p_linear_q5k_dp4a_{};  // --fast
+  VkPipelineObj p_mul_mmq_q5k_{};      // --fast
+  VkPipelineObj p_linear_q8_0_{};
+  VkPipelineObj p_head_norm_rope_{};
+  VkPipelineObj p_sigmoid_gate_{};
+  VkPipelineObj p_causal_conv_silu_{};
+  VkPipelineObj p_gated_delta_net_{};
+  VkPipelineObj p_gated_rms_norm_{};
 
   VkBufferAlloc staging_{};
   VkBufferAlloc norm_scratch_{};
@@ -460,6 +528,14 @@ class VkBackend final : public backend::Backend {
   VkBufferAlloc v_scratch_{};
   VkBufferAlloc argmax_out_{};
   NormCache norm_cache_{};
+  // What q8_scratch_ holds when rms_norm_q8_1 wrote it (PrepareInputQ8).
+  NormCache q8_norm_cache_{};
+  // Q8_1 rows that a producer wrote next to its float output (decode GateUp
+  // writes them to q8_shadow_): tensor x_id at version x_version, rows 0 ..
+  // n - 1. PrepareInputQ8 returns q8_shadow_ instead of quantizing again.
+  NormCache q8_shadow_key_{};
+  VkBufferAlloc q8_shadow_{};
+  backend::Tensor gate_up_count_{};
 
   Span<const gguf::TensorInfo> tensor_infos_{};
   Bytes tensor_data_{};

@@ -1,13 +1,32 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_integer_dot_product : require
-// High-occupancy 4-rows-per-WG Wave32 DP4A fused GateUp (Q4_K + Q4_K, Q8_1 X).
+// Decode GateUp (Q4_K gate and up, Q8_1 input X): Out[t][row] =
+// silu(gate_row . x_t) * (up_row . x_t), one wave32 per row, kGroupRows rows
+// per workgroup. When rows % 32 == 0 it also writes the Q8_1 form of Out to
+// OutQ8 (9 words per 32 values: half2 (d, d * sum q), then 32 int8; the last
+// of a block's workgroups does it, see QuantizeIfLast), so the down
+// projection needs no quantize pass and barrier (~5 us each on the RX 6700
+// XT, RESEARCH 11.12). Count: one zeroed uint per (token, block).
+// Extending: another producer of a matvec input can write Q8_1 the same way.
 layout(local_size_x = 32, local_size_y = 4) in;
 
 layout(set = 0, binding = 0) readonly buffer BufWg { uint Wg[]; };
 layout(set = 0, binding = 1) readonly buffer BufWu { uint Wu[]; };
 layout(set = 0, binding = 2) readonly buffer BufXq { uint Xq[]; };
-layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+layout(set = 0, binding = 3) coherent buffer BufOut { float Out[]; };
+layout(set = 0, binding = 4) writeonly buffer BufOutQ8 { uint OutQ8[]; };
+layout(set = 0, binding = 5) coherent buffer BufCount { uint Count[]; };
+
+const uint kGroupRows = 4u;     // rows per workgroup (local_size_y)
+const uint kQ8Block = 32u;      // values per Q8_1 block
+const uint kQ8BlockWords = 9u;  // half2 (d, s) + 32 int8
+
+shared bool s_last;
+shared float s_y[kQ8Block];
+shared int s_q[kQ8Block];
+
+void QuantizeIfLast(uint t);
 
 layout(push_constant) uniform PC {
   uint rows;
@@ -96,5 +115,50 @@ void main() {
   }
   if (tid == 0u && row < pc.rows) {
     Out[t * pc.rows + row] = (total.x / (1.0 + exp(-total.x))) * total.y;
+  }
+  if (pc.rows % kQ8Block == 0u) QuantizeIfLast(t);
+}
+
+// The 8 workgroups of a Q8_1 block (kQ8Block rows) count themselves in
+// Count[block]; the last one quantizes the block's outputs (now all in Out)
+// and resets the counter. Release: memoryBarrierBuffer before the atomic;
+// acquire: after it, and Out is `coherent` so its reads bypass stale caches.
+void QuantizeIfLast(uint t) {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint groups_per_block = kQ8Block / kGroupRows;
+  uint block = gl_WorkGroupID.x / groups_per_block;
+  uint counter = t * (pc.rows / kQ8Block) + block;
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u && ry == 0u) {
+    s_last = atomicAdd(Count[counter], 1u) == groups_per_block - 1u;
+  }
+  barrier();
+  if (!s_last) return;  // workgroup-uniform
+  memoryBarrierBuffer();
+  if (ry == 0u) s_y[tid] = Out[t * pc.rows + block * kQ8Block + tid];
+  barrier();
+  // Same operations as quantize_q8_1.comp: bit-identical Q8_1 words.
+  float amax = 0.0;
+  for (uint i = 0u; i < kQ8Block; ++i) amax = max(amax, abs(s_y[i]));
+  float d = amax / 127.0;
+  float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+  if (ry == 0u) s_q[tid] = clamp(int(round(s_y[tid] * inv_d)), -127, 127);
+  barrier();
+  if (ry != 0u) return;
+  uint out_base = counter * kQ8BlockWords;
+  if (tid < kQ8Block / 4u) {
+    uint k = tid * 4u;
+    OutQ8[out_base + 1u + tid] =
+        (uint(s_q[k]) & 0xffu) | ((uint(s_q[k + 1u]) & 0xffu) << 8u) |
+        ((uint(s_q[k + 2u]) & 0xffu) << 16u) |
+        ((uint(s_q[k + 3u]) & 0xffu) << 24u);
+  }
+  if (tid == 0u) {
+    int qsum = 0;
+    for (uint i = 0u; i < kQ8Block; ++i) qsum += s_q[i];
+    OutQ8[out_base] = packHalf2x16(vec2(d, d * float(qsum)));
+    Count[counter] = 0u;  // ready for the next dispatch (after a barrier)
   }
 }

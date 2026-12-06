@@ -481,3 +481,159 @@ Aynı oturumda RX 6700 XT, Qwen3-1.7B Q4_K_M; biz `--fast`, llama.cpp `-fa 0/1` 
   çekirdeğin profil süresi bir önceki çekirdeğin kuyruğunu içeriyor olabilir); geri alındı.
 - d16384 decode adımı 9,7 ms: dikkat %56, kalan ~4,2 ms ağırlık matvec'leri (271-366 GB/s) ve küçük çekirdekler;
   ağırlıklar tavanda 2,7 ms sürerdi. Kalan açık oradadır (d0'da da `tg128` 230 vs 236).
+
+### 11.12 Qwen3.5-4B Vulkan'da ilk ölçüm: başlangıç çizgisi (2026-12-06)
+
+Sahibinin kuralı (2026-12-06): Qwen3.5-4B kullanacağımız en küçük model; llama.cpp'yi bu modelde geçmeden başka
+modele/özelliğe geçilmez. RX 6700 XT, `Qwen3.5-4B-Q4_K_M.gguf` (Unsloth, 2,54 GiB; `E:\odana_tmp\qwen35-4b.gguf`),
+aynı oturumda. Biz: `odana_vk --bench`, `exact` (ARCHITECTURE 5.3.6; `--fast` Qwen3.5'i henüz desteklemiyor).
+llama.cpp: `llama-bench -p 512 -n 128 -d 0,1024 -fa 0,1 -r 3 -ngl 99`, `b12628`. [D] (bizim ölçümümüz)
+
+| Test | odana `exact` | llama.cpp `-fa 0` | llama.cpp `-fa 1` | Biz / en iyi |
+|---|---:|---:|---:|---:|
+| `pp512` | 291 | **1414** | 1383 | %21 |
+| `tg128` | 79 | 96 | 96 | %82 |
+| `pp512 @ d1024` | 284 | **1384** | 934 | %21 |
+| `tg128 @ d1024` | 78 | 95 | 94 | %82 |
+
+Doğruluk: gerçek GPU'da "The capital of France is" → "**Paris**." (`exact`). Decode tavanı: ağırlıklar 2,73 GB +
+DeltaNet durumu (24 katman × 2 MB oku + yaz ≈ 0,1 GB) / 380 GB/s ≈ 7,4 ms → **~135 t/s**; llama.cpp tavanın %71'i,
+sahibinin çıtası (%80) ≈ 108 t/s.
+
+**Profil** (`--profile`; damgalar süreyi şişirir, oranlar geçerli):
+- `pp512` (1870 ms): `linear_q5k` matvec olarak token token %49 (8192×2560 `attn_qkv` %34, 2560×4096 `ssm_out`
+  %16; 0,8 TFLOPS: Q5_K GEMM yok); `gated_delta_net` %19 (32 iş grubu, GPU boş; 147 GB/s); `mul_mm_q4k` FP32
+  döşemeleri 4,6-6,8 TFLOPS (`--fast` MMQ'su 13+ verirdi); dikkat %0,6.
+- `tg128` (11,8 ms): `gate_up_q4k` 2,90 ms (294 GB/s), `lm_head` Q6_K 1,51 ms (347), `linear_q5k` 2,12 ms
+  (227-257 GB/s), `gated_delta_net` **1,21 ms** (83 GB/s; tavanda ~0,26 ms), Q6_K/Q4_K `down` 2,0 ms (253-270),
+  48 minik Q8_0 matvec (α, β) 0,22 ms, 65 `rms_norm` 0,23 ms.
+
+**Plan (sırayla, her adım ölçülür):** (1) `gated_delta_net`: sütunları daha çok iş grubuna böl, durum sütununu
+token boyunca yazmaçta tut (prompt ve decode); (2) Q5_K GEMM (önce FP32 döşeme, sonra MMQ); (3) `--fast`'ı Qwen3.5'e
+aç (DP4A/MMQ, FP16 KV); (4) α+β tek matvec, normları birleştir; (5) prompt için parçalı DeltaNet (WY/UT).
+
+**İlerleme (aynı ölçüm düzeni, `exact`)** [D]:
+
+| Adım | `pp512` | `tg128` | `pp512 @ d1024` | `tg128 @ d1024` | Not |
+|---|---:|---:|---:|---:|---|
+| Başlangıç | 291 | 79,0 | 284 | 77,8 | |
+| DeltaNet: iş grubu başına 32 sütun, tek dalga, sütun yazmaçta (128 değer) | 338 | 77,4 | 329 | 76,0 | 256 VGPR + 624 B scratch: taştı; decode'da yalnız 128 dalga, kötüleşti |
+| DeltaNet: 32 sütun × 4 anahtar dilimi (iş parçacığı başına 32 değer, kısmi toplamlar LDS'de) | 349 | **85,3** | 339 | 83,4 | 108 VGPR, scratch 0; çekirdek decode'da 1208 → **259 µs** (389 GB/s, okuma+yazma tavanında), prompt'ta 351 → 22 ms |
+| Q5_K FP32 GEMM döşemesi (`mul_mm_q5k`) | **803** | 85,2 | **757** | 83,5 | Q5_K artık token token matvec değil |
+| `--fast` açıldı (Q4_K/Q6_K DP4A + MMQ; Q5_K FP32; KV FP32) | 1280 | 91,4 | 1170 | 89,5 | |
+| + Q5_K DP4A matvec + int8 MMQ | **1547** | 93,8 | **1390** | 92,8 | prompt'ta llama.cpp geçildi (+%9,6 / +%0,7) |
+| + Q8 norm önbelleği (`rms_norm_q8_1` 105 → ~57 çağrı) | 1550 | 95,3 | 1391 | 92,9 | |
+| + `LinearMany` (qkv/z/α/β ve q/k/v arası bariyer yok) | **1563** | **100,6** | **1403** | **99,3** | dört ölçümde de llama.cpp geçildi |
+| + Q8_0 matvec bitişik okuma; LinearMany önce iki girdi, tek bariyer | **1615** | **102,3** | **1442** | **100,1** | llama.cpp aynı oturumda 1418 / 96,65 / — / 95,2 |
+
+- Decode tavanı: token başına ~2,83 GB okuma, 366 GB/s ölçülmüş tavanda 7,74 ms → **~129 t/s**; 102,3 = %79.
+  [D] (profil × GB/s toplamı)
+- **Bariyer başına ~4,7 µs** (24 bariyer kaldırmak 0,11 ms kazandırdı); token başına ~400 bariyer var → kalan farkın
+  çoğu. Sıradaki: üreticilerin Q8_1'i doğrudan yazması (gated_rms_norm → ssm_out, sigmoid_gate → attn_out), conv +
+  DeltaNet birleştirme.
+- Negatif sonuçlar: gate_up döngüsünü 2'li açmak (değişiklik yok), `row`'u `subgroupBroadcastFirst` ile skaler yapmak
+  (değişiklik yok), gate_up'ı 32 satır/iş grubu (1024 iş parçacığı) yapıp Q8_1 de yazdırmak (102,3 → 99,4; geri alındı).
+
+Devam (2026-12-07, aynı makine, ARCHITECTURE 5.3.6 "Bariyer bütçesi"):
+
+| Adım | pp512 | tg128 | pp512@d1024 | tg128@d1024 | Not |
+|---|---:|---:|---:|---:|---|
+| + `gated_rms_norm` Q8_1'i de yazar (ssm_out quantize'sız) | 1636 | 102,9 | 1462 | 101,4 | quantize 4096: 32 → 8 çağrı |
+| + `gate_up` Q8_1'i "son biten iş grubu" ile yazar (down quantize'sız) | 1630 | **103,8** | 1462 | **101,6** | ITL p50 9,58 ms |
+| + bariyer yalnız compute→compute (transfer bitleri ayrı `TransferBarrier`) | 1599-1633 | 103,8 | 1461 | 101,7 | etkisiz; daha dar olduğu için tutuldu |
+| + `sigmoid_gate` Q8_1'i de yazar (attn_out quantize'sız) | **1633** | **103,9** | 1457 | 101,6 | gürültü içinde |
+
+- Sonuç: tg128 103,9 = ölçülmüş tavanın (~129 t/s) **%80,5**'i; llama.cpp'nin (96,65) %7,5 önünde. pp512 1633 (+%15).
+- **Negatif: conv epilogu** (qkv Q5_K DP4A matvec'i kanal başına konvolüsyonu da yapar; bir geçiş ve bariyer kalkar):
+  103,8 → 103,0 (state/kernel yükleri indirgemeden sonra) ve → 101,7 (yükler başta: +16 VGPR, doluluk düşer). Bellek-bağlı
+  matvec'e iş eklemek ~4,7 µs'lik bariyerden pahalı; geri alındı.
+- Ölçüm notu: Vulkan `Allocate` belleği sıfırlamıyor (arayüz "zero-filled" diyor); sayaç tamponu `vkCmdFillBuffer` ile
+  sıfırlanıyor. Diğer `Allocate` kullanıcıları ilk yazmadan önce okumuyor gibi, ama sözleşme farkı açık.
+- **Tek geçişlik okuma tavanı boyuta bağlı** (`--roofline`, `ODANA_VK_ROOF_MB`; RX 6700 XT): 8 MiB **178**, 26 MiB
+  **303**, 64 MiB **351**, 512 MiB **380** GB/s. [D] (bu makinede ölçüm) Bizim matvec'ler kendi boyutlarında bunun
+  üstünde (gate_up 26,5 MB → 332; ssm_out 7,2 MB → 309; down Q6_K 19,4 MB → 321): çekirdekler pratik tavanda. 129 t/s
+  "tavanı" tek büyük okumanın tavanıdır; decode'un sıralı ~300 dispatch'i bu tavana ilke olarak ulaşamaz. Kalan fark
+  dispatch başlama/bitme ve bariyer kaybı; aşmak için ağırlıkları ayrı bir hesaplama kuyruğunda Infinity Cache'e
+  (96 MB) önceden okumak gibi bambaşka bir düzen gerekir (denenmedi).
+- **Negatif: kalıcı ızgara** (gate_up iş grupları satır grupları üzerinde döner, GPU'yu bir kez dolduracak kadar grup):
+  160 grup 82, 320 → 96, 640 → 100,4, 1280 → 102,2 t/s; döngülü yapı sınırsızken bile 102,4 (önce 103,8). Geri alındı.
+- **Negatif: split-K** (az satırlı Q4_K matvec'lerde satır başına 4 dalga): ≤2560 satır 103,6, ≤4096 101,8, hepsi
+  100,2 t/s (kapalı 103,7). Dalga sayısı darboğaz değil; geri alındı.
+- **Önyükleme işe yaramaz:** 64 MiB okuma (Infinity Cache'e, 96 MB, sığar) 351, sığmayan 512 MiB 380 GB/s; yani küçük
+  dispatch'i önbellek değil başlama/bitme sınırlıyor. Ağırlıkları ayrı kuyrukta önbelleğe almak bunu kaldırmaz. [D]
+- **Negatif: residual matvec'te sonraki RMSNorm** (down/ssm_out/attn_out'un son biten iş grubu, `rms_norm_q8_1` ile
+  bit-aynı norm + Q8_1 + float yazar; 64 norm geçişi ve bariyeri kalkar): 103,9 → 97,7 t/s. Çekirdek başına +7..+24
+  µs (Q6_K down 967 → 1354 µs): 640 iş grubunun tek sayaca atomiği + tek iş grubunun tutarlı yüklerle iki geçişi, ayrı
+  geçiş + bariyerden (~8,4 µs) pahalı. Geri alındı.
+- **Prompt tavanı:** `--roofline` int8 **51,4 TOPS** (fp32 12,8, fp16 18,6). pp512 = 4,2 G parametre × 2 × 512 ≈ 4,3 TOP;
+  1634 t/s'de 13,8 TOPS = tavanın %27'si (llama.cpp 1418: %23). Prompt'ta decode'dan çok daha fazla boşluk var.
+- **`mul_mmq_q6k` hizasız yükler:** Q6_K süper bloğu 210 bayt, satırların yarısı kelimeye 2 bayt kayık başlar;
+  `LoadU32HalfAligned` her kelimede dallanıp iki yük yapıyordu. 17 (+9) hizalı yük + dalsız seç-kaydır ile: Q6_K down
+  GEMM 8,1 TOPS (Q4_K aynı boyutta 16,3), pp512 **1634 → 1718** (+%5,1), pp512@d1024 1460 → 1522 (+%4,2).
+- Prompt'ta kalan büyük kalemler (profil, çakışma yüzünden şişik): gate/up Q4_K GEMM ~11,6 TOPS (K = 2560 kısa: down
+  16,3), sıralı `gated_delta_net` ~21 ms/pp512 (~%7; parçalı DeltaNet ile paralelleşir), FlashAttention ~11 ms.
+- **Negatif (`mul_mmq_q4k`):** adım başına 8 blok (bir süper blok; LDS 17 → 33 KB) pp512 1718 → **967**; sonraki
+  adımın global yüklerini yazmaçlarda önceden almak (çift tampon, ~+30 VGPR) 1718 → 1643. MMQ gecikmeye değil iç
+  döngüye (LDS + açma + DP4A) bağlı; doluluk yükleri zaten örtüyor. İkisi de geri alındı. Q8_1 bloklarını LDS'te 16
+  bayt hizalı tutmak (9 × b32 yerine 2 × b128 + 1) da kazandırmadı (1685 / 1495): bir dalga aynı token'ı okur, B
+  okumaları zaten yayın. Geri alındı.
+- **Negatif: birleşik gate+up MMQ** (A karosunun 0..63 satırı gate, 64..127 satırı aynı çıkışların up satırları;
+  akümülatör sayısı aynı, B karosu bir kez, gate ara tamponu ve `silu_mul` geçişi yok). Testler geçti, ama A/B iki
+  turda pp512 1712 / 1698 (eski) vs 1697 / 1711 (birleşik), d1024 1520 / 1518 vs 1508 / 1503: kazanç yok. Geri alındı.
+- **Negatif (`gated_delta_net` prompt):** (1) sonraki token'ın q/k'sini ve α/β/v'yi önceden yüklemek: 21,4 → 21,3 ms,
+  yük gecikmesi kritik yolda değil; (2) tek dalga/iş grubu, dalga başına 128 state yazmacı, dilimler arası indirgeme ve
+  iş grubu bariyeri yok: 21 → **74 ms** (pp512 1478; 128 adımlık sıralı toplama zinciri + yazmaç baskısı). Mevcut
+  4 dalgalı düzen (token başına ~1,7 µs) iyi; ikisi de geri alındı.
+- **`mul_mmq_q4k` ISA karışımı** (`ODANA_VK_PIPELINE_ISA=mul_mmq_q4k`, iç döngü, 4 blok): 1024 `v_dot4_i32_i8`,
+  256 `v_fma_mix_f32`, 126'şar `v_fma_f32` / `v_cvt_f32_i32` / `v_add_f32`, 141 nibble ayırma (`and`/`lshr`), 128
+  LDS okuması, 120 `s_waitcnt`. Vektör komutlarının ~%57'si DP4A: bu karonun ALU tavanı ≈ 0,57 × 51,4 ≈ **29 TOPS**.
+  Ölçülen: down 16,3 TOPS (bu tavanın ~%56'sı), gate/up 11,6. [D] (bu makinede ISA dökümü)
+- **Üst sınır deneyi (yalnız zamanlama, sonuç yanlış):** iç döngüde blok başına float işlemleri (dönüşüm, ölçek FMA'sı,
+  min terimi) kaldırılıp yalnız int toplama bırakıldı: pp512 1642 / d1024 1500 (mevcut 1715 / 1521). Float komutlar
+  darboğaz değil; aktivasyonları 256'lık bloklarla nicemlemek (Q8_K, blok başına int ölçek) kazandırmaz. MMQ'yu
+  sınırlayan LDS / `s_waitcnt` beklemeleri ve bariyerler; bunlar dört ayrı denemede (adım boyu, ön-yükleme, LDS hizası,
+  gate+up birleştirme) iyileşmedi.
+- **Negatif: parçalı DeltaNet** (ARCHITECTURE 5.3.6): doğru (exact 1e-4), ama `gated_delta_net` pp512'de 21 ms →
+  148 ms (C = 16, LDS bank çakışması) → 128 ms (satır dolgusu) → 73 ms (C = 8, tüm iş grupları tek turda). Parça içi
+  seri aşamalar token başına ~6 µs (sıralı: ~1,7 µs). Geri alındı; kârlı sürüm parça içi işin karo/alt grup
+  paralelliğiyle yazılmasını gerektirir. MMQ iç döngüsü ~14 TOPS'ta
+  (int8 tavanı 51,4): dört farklı değişiklik (adım boyu, ön-yükleme, LDS hizası, gate+up birleştirme) kazandırmadı.
+- **`HeadNormRopeQK`:** dikkat katmanlarında q ve k'nin `head_norm_rope` geçişleri arasında bariyer yok (8 bariyer):
+  tg128 103,9 → **104,2**, d1024 101,7 → **102,1**.
+- **Negatif: DeltaNet + gated norm birleştirme** (decode, head'i son bitiren iş grubu normu ve Q8_1'i yazar; 24 bariyer
+  kalkar): 104,18 → 104,24 / 102,11 → 102,09, fark yok. Geri alındı.
+- Son durum (aynı oturum): pp512 **~1700-1718**, tg128 **104,2**, pp512@d1024 **1523**, tg128@d1024 **102,1**.
+- Kalan fark: ~300 bağımlılık noktası (bariyer) × ~4,7 µs ≈ 1,4 ms ve büyük matvec'lerin dispatch başı/sonu kaybı
+  (gate_up 332 GB/s, lm_head 371). Sıradaki adaylar: q/k `head_norm_rope` arasındaki bariyer (8), DeltaNet conv'unu
+  `gated_delta_net`'e çift tamponlu state ile katmak (24), sonraki RMSNorm'u residual yazan matvec'in "son biten" iş
+  grubuna katmak (64; tek iş grubunun kuyruk gecikmesiyle yarışır, ölçülmeli).
+| llama.cpp en iyi (aynı oturumda yeniden: 1412 / 96,5 / 1380 / 95,1) | 1414 | 96 | 1384 | 95 | |
+
+- `--fast` decode profili (Q5_K DP4A sonrası, 9,71 ms GPU): `gate_up_q4k_dp4a` 2,57 ms (332 GB/s), `lm_head` 1,41
+  (371), Q5_K qkv 1,07 (324), Q6_K/Q4_K `down` 1,66 (305-324), Q5_K `ssm_out` 0,57 (305), `rms_norm_q8_1` 0,37,
+  `gated_delta_net` 0,28, 48 Q8_0 α/β 0,23. Duvar süresi (10,5 ms) ile GPU süresi arasındaki ~0,8 ms bariyer/dispatch.
+- **İnce ayarlı model farkı:** `Qwen3.5-4B-FT-v3` birleşik `attn_qkv_gate` (Q4_K/Q6_K) ve 33 `ffn_gate` taşıyor
+  (temel modelde ayrı `attn_qkv` + `attn_gate`, 32 blok). Motor bu dosyayı henüz yükleyemez. [D] (başlık taraması)
+
+- Ders: büyük yazmaç dizisi, çalışma zamanı koşullu 128 adımlık döngüde derleyiciyle açılmıyor ve taşıyor; koşulu
+  sıfır dolgusuyla kaldırmak ve diziyi 32'ye indirmek (anahtar boyutunu dalgalar arasında bölmek) ikisini birden çözdü.
+- Kalan açık: prompt %57 (FP32 döşemeler 4,6-6,8 TFLOPS; `--fast` MMQ ve FP16 gerekli), decode %89 (matvec'ler
+  227-347 GB/s, 48 minik Q8_0 ve 65 norm dispatch'i).
+
+## 12. Raspberry Pi 5 donanım bilgileri (2026-12-05)
+
+Gemini'nin `PERFORMANCE_LIMITS_RPI5.md` taslağındaki dış bilgilerin kaynak kontrolü (Claude, web araması). Pi'de henüz
+bizim ölçümümüz yok. Hesaplanan CPU tavanları (153,6 GFLOPS FP32, 307,2 FP16, 614,4 GOPS `SDOT`) Cortex-A76'nın
+2 × 128-bit ASIMD hattından ve 2,4 GHz'den türetilmiştir; Pi'de ölçülecek.
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| Pi 5 belleği LPDDR4X-4267 (32-bit yol → 17,07 GB/s teorik, bizim hesabımız) | [D] | https://cdn.sparkfun.com/assets/9/9/0/d/e/raspberry-pi-5-product-brief.pdf |
+| Pratik bellek hızı: ilk yazılımla ~14 GB/s, sonraki donanım yazılımıyla 9,3 GB/s (STREAM değil) | [U] | https://jeffgeerling.com/node/3424 |
+| Raspberry Pi OS Pi 5'te varsayılan olarak `kernel_2712.img` (**16 KB sayfa**) yükler; `kernel8.img` 4 KB'tır | [D] | https://www.raspberrypi.com/documentation/linux/kernel/index.html |
+| 16 KB sayfa bazı yazılımları bozuyor (jemalloc) | [D] | https://discuss.elastic.co/t/raspberry-pi-5-default-page-size-results-in-uninstall-and-integration-errors-due-to-jemalloc-unsupported-page-size/379781 |
+| VideoCore VII: 12 çekirdek, 800 MHz'e kadar; FP32 ~120 GFLOPS (üçüncü taraf tahmini; kaynaklar çelişkili, Gemini 16 QPU / 123-147 GFLOPS demişti) | [U] | https://www.notebookcheck.net/Broadcom-VideoCore-VII-Benchmarks-and-Specs.873281.0.html ; https://www.cpu-monkey.com/en/igpu-broadcom_videocore_vii |
+| `v3dv` (`get_device_properties`): `maxComputeSharedMemorySize = 16384`, `maxComputeWorkGroupInvocations = 256`, `subgroupSize = V3D_CHANNELS = 16`; alt grup işlemleri yalnız compute + fragment'ta, V3D 7.1'de BALLOT/SHUFFLE/VOTE/QUAD/ARITHMETIC dahil | [D] | https://fuchsia.googlesource.com/third_party/mesa/+/main/src/broadcom/vulkan/v3dv_device.c ; https://fuchsia.googlesource.com/third_party/mesa/+/main/src/broadcom/common/v3d_limits.h (Mesa yansısı, sürüm/tarih görünmüyor) |
+| `v3dv` `get_features`: `shaderIntegerDotProduct = true` (Vulkan 1.3 zorunluluğu; donanım hızlandırması `integerDotProduct*Accelerated` doğrulanmadı); `shaderFloat16` orada açılmıyor | [D] / hızlandırma [U] | aynı `v3dv_device.c` |
+| Hailo-10H LLM çalıştırır ama `.hef`'e derleme ister, keyfi işlem sunmaz | [U] | kaynak yok (sahibinin Pi'sinde NPU yok, karar etkilenmiyor) |
+| llama.cpp Pi 5'te 3B Q4 decode 4-6 tok/s, repacked Q4_0 `pp512` 35-40 tok/s | [U] | kaynak yok |
