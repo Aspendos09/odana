@@ -1232,3 +1232,52 @@ L2 miss, Infinity Cache (96 MB) isabetlerini de içerir; bu yüzden DRAM trafiğ
 
   366 GB/s'de tavan ≈ 131 tok/s; şu an 47,6 (%36). Uzmanlar baytın yalnız ~%33'ü; tavana yaklaşmak için MoE dışı
   çekirdekler (`linear_q8_0`, `depth_mix`, `linear_f32`) ve token arası boşluk da ele alınmalı.
+
+## 21. MoE dışı decode: dispatch maliyeti, token arası boşluk ve çekirdek düzeltmeleri (2026-12-06/07) [D]
+
+RX 6700 XT, Inkling 2 Mini (, ), ~7,4K bağlam derinliğinde 300 token
+decode. Hızlar dönüşümlü A/B ölçümünün medyanıdır ( ortam değişkenleri,
+ iki exe için; 3–5 tur). Çekirdek süreleri tek çekirdek düzeneğinde
+(, : 24 baş, 8 KV baş, pencere 1024, extent 1024)
+ ile; mutlak değerler damga yüzünden ~1 µs şişkin (RESEARCH 20), karşılaştırmalar geçerli.
+
+**Ölçüm dersi:** art arda serilerle ölçülen hızlar aynı exe'de 42,9 ile 51,7 tok/s arasında oynadı (saat/ısı
+kayması). Bu bölümdeki her karar dönüşümlü ölçümle verildi.
+
+**Dispatch tavanı (, yeni satırlar):**  küçük dispatch + bariyer 1,02 µs;
+ bariyersiz 0,06 µs. Inkling tokeni ~1830–1950 dispatch → yalnız sabit maliyet ~2 ms.
+
+**Token arası boşluk ():** kayıt token başına ~0,8 ms,  ~23 µs. GPU
+kayıt sırasında boş bekliyordu → adım başına tek erken gönderim (, ARCHITECTURE 5.3.7):
+51,30 → 52,72 tok/s; Qwen3.5-9B 57,58 → 57,76.  = 16, 32, 160, 400 daha yavaş.
+
+**Çekirdek başına fazlalık** (ideal = bayt / 366 GB/s + 1,02 µs/dispatch; , token
+başına µs, düzeltmelerden önce):  1440,  1180, MoE gate 1030 / down 930 (
+şişkinliği dahil), lm_head  740,  580,  380,  350,
+ 310,  280,  240,  210. İdeal toplam ~10 ms, gerçek ~19 ms.
+
+**Düzeltmeler (hepsi testli ve commit'li):**
+
+| Değişiklik | Çekirdek ölçümü | Inkling tok/s |
+|---|---|---|
+|  tüm durumları aynı anda yükler (1024 iş parçacığı) | 21,9 → 13,2 µs/çağrı | 50,3 → 51,2 |
+|  iki geçiş, 256'lık dilimler (tek CU yerine ~dim/256) | çift ~9,7 µs | 52,73 → 53,54 |
+|  bölmeleri aynı anda okur (iki geçiş, 8'li yük) | 16 bölmede 6,7 → 2,6 µs | 53,54 → 54,29 |
+| decode dikkati  döngüsü  →  (tam açılır, 143 → 95 VGPR) | kayan katman 29,3 → 19,4 µs | |
+|  dilim ≥ 128 anahtar | 19,4 → 15,2 µs | 54,16 → 56,80 (son iki satır birlikte) |
+
+Qwen3.5-4B (aynı derinlik, 'daki aynı döngü düzeltmesi + yeni reduce): 96,63 → 98,03 tok/s.
+
+**Bulgu yöntemi — parça çıkarma (ablation):**  decode dikkat çekirdeğinin parçalarını
+tek tek çıkarıp süreyi ölçtü. 1024 anahtarda: geçiş 1 ~13,6 µs, geçiş 2 ~9 µs, softmax + yazım ~5,5 µs; tek anahtarla
+bile 11 µs. K ve rel-bias yüklerini kaldırmak süreyi değiştirmedi → darboğaz bellek değil kod. ISA
+() sorgu başı döngüsünün açılmadığını ve  register
+dizisinin dal zinciriyle indekslendiğini gösterdi. Ders:  döngüde  yerine .
+
+**Negatif sonuç:** lm_head için IQ4_XS çözümünü bayt başına yük yerine iki kelime yükü ve sabit dizi yerine
+seçimli paketli tabloyla yazmak çekirdeği yavaşlattı (1,42 → 1,65 ms; Inkling 57,24 → 56,50). Geri alındı. lm_head
+(~174 GB/s, tavanın %47'si) için sıradaki aday DP4A'lı bir IQ4_XS matvec'i ( gibi Q8_1 aktivasyon).
+
+**Durum:** Inkling decode bu bölümde 51,2 → 56,8 tok/s (başlangıç 43,1). Kalan fazlalıklar: lm_head, ,
+,  (çağrı başına ~8 µs; aynı sabit gecikme zinciri şüphesi), norm çekirdekleri ve dispatch
+sayısı (birleştirme).
