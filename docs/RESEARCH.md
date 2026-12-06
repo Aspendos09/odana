@@ -1009,3 +1009,18 @@ Mevcut `ODANA_VK_PIPELINE_ISA` (statik ISA) ve `vkCmdWriteTimestamp` (zaman damg
 | Vulkan Memory Model (`gl_ScopeDevice`, acquire/release semantiği, `coherent` yerine hedefli görünürlük) | [D] | https://docs.vulkan.org/spec/latest/chapters/memorymodel.html ; https://docs.vulkan.org/guide/latest/memory_model.html |
 | `llama.cpp` `ggml-vulkan` (`mul_mmq.comp`, `mul_mat_vec_q6_k.comp`, `gated_delta_net` ve global vs buffer barrier L2 önbellek tartışmaları) | [D] | https://github.com/ggml-org/llama.cpp |
 | Flash Linear Attention (`chunk_gated_delta_rule`): Gated DeltaNet 3 aşamalı blok-WY algoritması | [D] | https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk.py |
+
+## 15. Aynı sınıf NVIDIA kartlarla kaba kıyas (2026-12-06) [U]
+
+Bant genişliği (decode'un tavanı): RX 6700 XT 384 GB/s, RTX 3060 12 GB 360 GB/s, RTX 4060 Ti 288 GB/s. Bulunan
+NVIDIA sayıları ölçüm koşulu belirsiz veya tahmin; yalnız yön verir:
+- Qwen3.5 9B Q4_K_M, RTX 3060 12 GB: ~45 t/s (https://llmrun.dev/gpu/rtx-3060-12gb, koşul belirtilmemiş),
+  ~52 t/s (est., https://openclawdc.com/blog/best-local-llm-rtx-3060-12gb/). Bizde aynı model, kısa bağlam:
+  odana **60,0**, llama.cpp Vulkan 59,6 t/s (bölüm 11.13).
+- Qwen3 8B, 16K bağlam, llama-bench CUDA 12.8: RTX 3060 ~42,0, RTX 4060 Ti ~34,3 t/s
+  (https://www.hardware-corner.net/gpu-ranking-local-llm/). Bizde 9B @ d16384: odana **53,4** t/s.
+- Ölçek için: llama.cpp CUDA tablosunda RTX 3060, Llama 2 7B Q4_0 tg128 76,9 t/s
+  (https://llamaperf.com/).
+Sonuç [U]: odana 6700 XT'de 9B decode'da aynı sınıf NVIDIA kartların bildirilen llama.cpp sayılarının üstünde
+görünüyor; aynı GGUF ve bayraklarla NVIDIA'da  ölçümü olmadan kesin değil. Inkling için NVIDIA sayısı
+bulunamadı.
