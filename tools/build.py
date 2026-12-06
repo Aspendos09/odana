@@ -97,7 +97,7 @@ def build_core(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
 def build_native(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     out = Path(out_dir)
     _zig_build("native", out)
-    return {"lib": out / "libodana.so", "cli": out / "odana"}
+    return {"lib": out / "libodana.so", "cli": out / "odana", "server": out / "odana_server"}
 
 
 def build_vulkan(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
@@ -113,7 +113,7 @@ def build_vulkan_win(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     glslang = find_glslang()
     vk_inc = _ensure_vk_inc(out)
     _zig_build("vulkan-win", out, [f"-Dglslang={glslang}", f"-Dvk-inc={vk_inc}"])
-    return {"cli": out / "odana_vk.exe"}
+    return {"cli": out / "odana_vk.exe", "server": out / "odana_server.exe"}
 
 
 def inline_text(path: Path) -> str:

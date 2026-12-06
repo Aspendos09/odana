@@ -79,6 +79,7 @@ class Qwen35 final : public Model {
                                 int32_t first_position) override;
   [[nodiscard]] Span<const float> Logits() override;
   [[nodiscard]] int64_t vocab() const override { return output_.rows; }
+  [[nodiscard]] int64_t max_context() const override { return max_context_; }
 
  private:
   struct Layer {  // trivial, so the array comes from AllocateSpan

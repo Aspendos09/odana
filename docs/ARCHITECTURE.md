@@ -750,6 +750,33 @@ flowchart LR
 - **Bellek:** 9B + 128K bağlamda KV yalnız 8 dikkat katmanında (Qwen3.5); FP16 KV ≈ 8 × 2 × 4 × 256 × 2 B ×
   131 072 ≈ 4,3 GB, model 5,7 GB: 12 GB'a sığar. Q8_0 KV ileride.
 
+**İlk sürüm (2026-12-06): `odana_server` yürütülebiliri.**
+
+| Dosya | İş |
+|---|---|
+| `http.h/.cpp` | `HttpServer::Listen(host, port)`, `Serve(handler)`: tek iş parçacığı, istek başına bir bağlantı (`Connection: close`), `Content-Length` gövdesi; `Responder` ile düz yanıt ya da SSE (`text/event-stream`, `data: …\n\n`). POSIX ve Winsock. Tüm yanıtlarda `Access-Control-Allow-Origin: *`; `OPTIONS` → 204. |
+| `chat_api.h/.cpp` | `ChatApi(Engine&, model_id)`: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`. Şablon → `Encode` → önek önbelleği → `Forward` → döngü (`Sampler`, `Step`) → `ParseQwen35Reply`. |
+| `main.cpp` | `odana_server MODEL.gguf [--host H] [--port P] [--vulkan] [--fast] [--ctx N] [--alias AD]`; hazır olunca `listening on http://H:P` yazar. |
+
+- **İstek alanları:** `messages`, `tools`, `stream`, `stream_options.include_usage`, `max_tokens` /
+  `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop` (metin ya da dizi),
+  `chat_template_kwargs.enable_thinking` (varsayılan: şablonunki, açık). Anlamı sessizce bozulacak alanlar açık 400
+  hatası verir: `n > 1`, `logprobs: true`, `response_format` (`text` dışı), sıfır olmayan `presence_penalty` /
+  `frequency_penalty`. Diğer bilinmeyen alanlar (`user`, `parallel_tool_calls`, `tool_choice: auto` …) yok sayılır.
+- **Önek önbelleği (ilk adım):** modelde duran token dizisi (`cached`) yeni isteğin tam öneki ise yalnız fark
+  `Forward(fark, len(cached))`; değilse `Forward(hepsi, 0)` (konum 0 DeltaNet durumlarını sıfırlar). DeltaNet geri
+  sarılamadığı için kısmi eşleşme şimdilik baştan işlenir; mesaj sınırında anlık görüntü sonraki adım (bölüm 6).
+- **Durma:** EOS ya da `<|im_end|>` token'ı, `stop` metinleri (metin kesilir), `max_tokens` (`finish_reason:
+  length`), bağlam sonu. Araç çağrısı varsa `finish_reason: tool_calls`.
+- **Akış:** metin UTF-8 sınırında ve olası etiket/`stop` öneki tutularak ilerler; her adımda güvenli metin
+  `ParseQwen35Reply` ile ayrıştırılır, `reasoning_content` ve `content` önceki gönderilenin uzantısıysa fark yollanır.
+  `<tool_call>` görülünce içerik akışı durur; çağrılar sonda tek parçada (`index`, `id: call_N`). Son parça
+  `finish_reason`, istenirse `usage`, sonra `data: [DONE]`.
+- **Test (önce):** `tests/test_server_http.py`: tiny Qwen3.5 (bayt sözlüklü: `tiny_qwen35.write(byte_vocab=True)`)
+  ile Linux sunucusu CPU backend'de alt süreç; `/health`, `/v1/models`, açgözlü yanıt = C API ile aynı token'lar
+  (`odana_chat_render` + `odana_tokenize` + `forward/step`), akış parçalarının birleşimi = akışsız yanıt, `[DONE]`,
+  `max_tokens` → `length`, desteklenmeyen alan → 400, ikinci tur önek önbelleğiyle aynı sonuç.
+
 ## 5. Arka uçlar
 
 ### 5.1 CPU (tarayıcıda çok çalışanlı)

@@ -60,4 +60,82 @@ std::string StripChar(std::string_view s, char c, bool left, bool right) {
   return std::string(s.substr(b, e - b));
 }
 
+namespace {
+
+/// Bytes a sequence starting with lead byte b has (0 = b cannot start one).
+size_t SequenceLength(uint8_t b) {
+  if (b < 0x80) return 1;
+  if (b >= 0xC2 && b <= 0xDF) return 2;
+  if (b >= 0xE0 && b <= 0xEF) return 3;
+  if (b >= 0xF0 && b <= 0xF4) return 4;
+  return 0;
+}
+
+/// Whether c may follow lead byte b as its first continuation byte (the
+/// ranges that exclude overlongs, surrogates and code points past U+10FFFF).
+bool ValidSecond(uint8_t b, uint8_t c) {
+  if (b == 0xE0) return c >= 0xA0 && c <= 0xBF;
+  if (b == 0xED) return c >= 0x80 && c <= 0x9F;
+  if (b == 0xF0) return c >= 0x90 && c <= 0xBF;
+  if (b == 0xF4) return c >= 0x80 && c <= 0x8F;
+  return c >= 0x80 && c <= 0xBF;
+}
+
+/// Valid bytes of the sequence at s[i] (its maximal subpart): the full
+/// length when complete, fewer when it breaks off or s ends.
+size_t ValidRun(std::string_view s, size_t i, size_t length) {
+  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+  size_t run = 1;
+  while (run < length && i + run < s.size()) {
+    const uint8_t c = p[i + run];
+    const bool ok = run == 1 ? ValidSecond(p[i], c) : (c & 0xC0) == 0x80;
+    if (!ok) break;
+    ++run;
+  }
+  return run;
+}
+
+constexpr std::string_view kReplacement = "\xEF\xBF\xBD";  // U+FFFD
+
+}  // namespace
+
+size_t CompleteUtf8Prefix(std::string_view s) {
+  // Only the last (at most 3) bytes can start an unfinished sequence.
+  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+  const size_t from = s.size() > 3 ? s.size() - 3 : 0;
+  for (size_t i = from; i < s.size(); ++i) {
+    const size_t length = SequenceLength(p[i]);
+    if (length <= 1) continue;
+    const size_t run = ValidRun(s, i, length);
+    if (run < length && i + run == s.size()) return i;  // cut off by the end
+  }
+  return s.size();
+}
+
+std::string ReplaceInvalidUtf8(std::string_view s) {
+  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    const size_t length = SequenceLength(p[i]);
+    if (length == 1) {
+      out += char(p[i++]);
+      continue;
+    }
+    if (length == 0) {
+      out += kReplacement;
+      ++i;
+      continue;
+    }
+    const size_t run = ValidRun(s, i, length);
+    if (run == length) {
+      out.append(s.substr(i, length));
+    } else {
+      out += kReplacement;
+    }
+    i += run;
+  }
+  return out;
+}
+
 }  // namespace odana::server::text

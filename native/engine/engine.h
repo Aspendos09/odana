@@ -115,6 +115,8 @@ class Engine {
     return {logits.data, logits.size};
   }
   [[nodiscard]] int64_t vocab() const { return model_->vocab(); }
+  /// Positions the loaded model can hold (see Model::max_context).
+  [[nodiscard]] int64_t max_context() const { return model_->max_context(); }
   [[nodiscard]] const Tokenizer& tokenizer() const { return tokenizer_; }
 
  private:

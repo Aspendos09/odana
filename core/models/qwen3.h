@@ -42,6 +42,7 @@ class Qwen3 final : public Model {
   /// The last Forward's logits (vocab floats), read from the backend.
   [[nodiscard]] Span<const float> Logits() override;
   [[nodiscard]] int64_t vocab() const override { return output_.rows; }
+  [[nodiscard]] int64_t max_context() const override { return max_context_; }
 
  private:
   struct Layer {

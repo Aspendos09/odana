@@ -98,6 +98,14 @@ const core_sources: []const []const u8 = &.{
     "core/quants/dequant.cpp",
 };
 
+// The server executable's own files (the shared server pieces are in
+// engine_sources for the C API).
+const server_sources: []const []const u8 = &.{
+    "native/server/http.cpp",
+    "native/server/chat_api.cpp",
+    "native/server/main.cpp",
+};
+
 const engine_sources: []const []const u8 = &.{
     "native/engine/c_api.cpp",
     "native/engine/engine.cpp",
@@ -319,6 +327,24 @@ pub fn build(b: *std.Build) void {
     });
     installFlat(b, native_step, native_cli, "odana");
 
+    // Local OpenAI-compatible server, CPU backend (tests; ARCHITECTURE 4.7).
+    const native_server_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    native_server_mod.addIncludePath(b.path("core"));
+    native_server_mod.addIncludePath(b.path("native"));
+    native_server_mod.addCSourceFiles(.{ .files = core_sources, .flags = common_cpp_flags });
+    native_server_mod.addCSourceFiles(.{ .files = engine_sources, .flags = common_cpp_flags });
+    native_server_mod.addCSourceFiles(.{ .files = server_sources, .flags = common_cpp_flags });
+    const native_server = b.addExecutable(.{
+        .name = "odana_server",
+        .root_module = native_server_mod,
+    });
+    installFlat(b, native_step, native_server, "odana_server");
+
     // ---- web (WASM engine) -------------------------------------------------
     const web_step = b.step("web", "Build browser WASM engine (odana_engine.wasm)");
     const web_sources = b.allocator.alloc([]const u8, core_sources.len + 1) catch @panic("OOM");
@@ -395,6 +421,28 @@ pub fn build(b: *std.Build) void {
     // UTF-8 argv and paths on Windows (native/windows/odana.manifest).
     win_cli.win32_manifest = b.path("native/windows/odana.manifest");
     installFlat(b, vulkan_win_step, win_cli, "odana_vk.exe");
+
+    const win_server_mod = b.createModule(.{
+        .target = win_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    win_server_mod.addIncludePath(b.path("core"));
+    win_server_mod.addIncludePath(b.path("native"));
+    win_server_mod.addIncludePath(shader_dir);
+    if (vk_inc_opt) |inc| win_server_mod.addIncludePath(.{ .cwd_relative = inc });
+    win_server_mod.addCSourceFiles(.{ .files = core_sources, .flags = win_vk_flags });
+    win_server_mod.addCSourceFiles(.{ .files = engine_sources, .flags = win_vk_flags });
+    win_server_mod.addCSourceFiles(.{ .files = server_sources, .flags = win_vk_flags });
+    win_server_mod.addCSourceFiles(.{ .files = &.{"native/vulkan/vk_backend.cpp"}, .flags = win_vk_flags });
+    win_server_mod.linkSystemLibrary("ws2_32", .{});
+    const win_server = b.addExecutable(.{
+        .name = "odana_server",
+        .root_module = win_server_mod,
+    });
+    win_server.win32_manifest = b.path("native/windows/odana.manifest");
+    installFlat(b, vulkan_win_step, win_server, "odana_server.exe");
 
     // Default `zig build`: kernels + core + native + web
     const all = b.getInstallStep();

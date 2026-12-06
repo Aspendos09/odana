@@ -26,4 +26,14 @@ inline bool EndsWith(std::string_view s, std::string_view p) {
   return s.size() >= p.size() && s.substr(s.size() - p.size()) == p;
 }
 
+/// Length of the longest prefix of s that does not end inside an incomplete
+/// UTF-8 sequence (bytes of a model's reply arrive token by token; a
+/// streamed delta must not split a character).
+size_t CompleteUtf8Prefix(std::string_view s);
+
+/// s with every ill-formed UTF-8 subsequence replaced by U+FFFD, exactly as
+/// Python's bytes.decode("utf-8", errors="replace") does (one U+FFFD per
+/// maximal subpart, Unicode 3.9 / W3C practice).
+std::string ReplaceInvalidUtf8(std::string_view s);
+
 }  // namespace odana::server::text

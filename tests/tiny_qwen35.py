@@ -14,7 +14,11 @@ Types follow the real file: Q4_K, Q5_K (attn_qkv, ssm_out), Q6_K, Q8_0
 are random with small finite fp16 scales; ssm_a is negative (it stores
 -exp(A_log)).
 
-Inputs: output path, seed and attention head size. Output: the file. The weights mean nothing; tests
+Inputs: output path, seed, attention head size and the vocabulary kind:
+`byte_vocab=True` gives a GPT-2 byte-level vocabulary (any UTF-8 text encodes)
+whose never-in-UTF-8 bytes 0xFA..0xFF are replaced by the chat specials
+(SPECIALS, <|im_end|> = EOS), for the server tests; the default `t0..t255`
+vocabulary keeps the older tests' token ids. Output: the file. The weights mean nothing; tests
 compare the engine with the numpy oracle (tests/qwen35_reference.py).
 
 Extending: another hybrid architecture gets its own writer; the quant helpers
@@ -102,7 +106,49 @@ def is_full_attention(layer: int) -> bool:
     return (layer + 1) % FULL_ATTENTION_INTERVAL == 0
 
 
-def _metadata(w: GGUFWriter, head_dim: int) -> None:
+# Chat specials of the byte vocabulary: token id -> (text, llama token type).
+# Ids 250..255 are bytes 0xFA..0xFF, which never occur in UTF-8 text.
+SPECIALS = {
+    250: ("</tool_call>", 4),
+    251: ("<tool_call>", 4),
+    252: ("</think>", 4),
+    253: ("<think>", 4),
+    254: ("<|im_start|>", 3),
+    255: ("<|im_end|>", 3),
+}
+BYTE_VOCAB_EOS = 255
+
+
+def _gpt2_byte_chars() -> list[str]:
+    """GPT-2's bytes_to_unicode: the printable character standing for each byte."""
+    printable = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    chars, extra = {}, 0
+    for b in range(256):
+        if b in printable:
+            chars[b] = chr(b)
+        else:
+            chars[b] = chr(256 + extra)
+            extra += 1
+    return [chars[b] for b in range(256)]
+
+
+def _vocabulary(byte_vocab: bool) -> tuple[list[str], list[int], list[str], int]:
+    """(tokens, token types, merges, eos id) for the chosen vocabulary."""
+    if not byte_vocab:
+        return [f"t{i}" for i in range(VOCAB)], [1] * VOCAB, ["t 1"], 0
+    tokens, types = _gpt2_byte_chars(), [1] * VOCAB
+    for token_id, (text, kind) in SPECIALS.items():
+        tokens[token_id], types[token_id] = text, kind
+    # GGUF arrays cannot be empty: one merge of bytes 0x00 and 0x01, which never
+    # meet in the tests' text, so no merge ever applies.
+    return tokens, types, [f"{tokens[0]} {tokens[1]}"], BYTE_VOCAB_EOS
+
+
+def _metadata(w: GGUFWriter, head_dim: int, byte_vocab: bool) -> None:
     for key, value in [
         ("block_count", LAYERS),
         ("context_length", 4096),
@@ -131,26 +177,18 @@ def _metadata(w: GGUFWriter, head_dim: int) -> None:
     w.add_key_value(
         f"{ARCH}.attention.layer_norm_rms_epsilon", EPS, GGUFValueType.FLOAT32
     )
+    tokens, types, merges, eos = _vocabulary(byte_vocab)
     w.add_key_value("tokenizer.ggml.model", "gpt2", GGUFValueType.STRING)
     w.add_key_value(
-        "tokenizer.ggml.tokens",
-        [f"t{i}" for i in range(VOCAB)],
-        GGUFValueType.ARRAY,
-        sub_type=GGUFValueType.STRING,
+        "tokenizer.ggml.tokens", tokens, GGUFValueType.ARRAY, sub_type=GGUFValueType.STRING
     )
     w.add_key_value(
-        "tokenizer.ggml.token_type",
-        [1] * VOCAB,
-        GGUFValueType.ARRAY,
-        sub_type=GGUFValueType.INT32,
+        "tokenizer.ggml.token_type", types, GGUFValueType.ARRAY, sub_type=GGUFValueType.INT32
     )
     w.add_key_value(
-        "tokenizer.ggml.merges",
-        ["t 1"],
-        GGUFValueType.ARRAY,
-        sub_type=GGUFValueType.STRING,
+        "tokenizer.ggml.merges", merges, GGUFValueType.ARRAY, sub_type=GGUFValueType.STRING
     )
-    w.add_key_value("tokenizer.ggml.eos_token_id", 0, GGUFValueType.UINT32)
+    w.add_key_value("tokenizer.ggml.eos_token_id", eos, GGUFValueType.UINT32)
 
 
 def _attention_layer(w: GGUFWriter, rng, p: str, head_dim: int) -> None:
@@ -187,12 +225,14 @@ def _delta_net_layer(w: GGUFWriter, rng, p: str) -> None:
     w.add_tensor(p + "ssm_out.weight", _q5k(rng, HIDDEN, INNER), raw_dtype=Q.Q5_K)
 
 
-def write(path: Path, seed: int = 20261205, head_dim: int = HEAD_DIM) -> Path:
+def write(
+    path: Path, seed: int = 20261205, head_dim: int = HEAD_DIM, byte_vocab: bool = False
+) -> Path:
     """Writes the tiny model to path and returns path. head_dim: attention head
     size (the kernels specialize on 128 and 256)."""
     rng = np.random.default_rng(seed)
     w = GGUFWriter(path, ARCH)
-    _metadata(w, head_dim)
+    _metadata(w, head_dim, byte_vocab)
     w.add_tensor("token_embd.weight", _q6k(rng, VOCAB, HIDDEN), raw_dtype=Q.Q6_K)
     w.add_tensor("output_norm.weight", norm(rng, HIDDEN))
     for layer in range(LAYERS):

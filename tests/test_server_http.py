@@ -1,0 +1,262 @@
+"""The local OpenAI-compatible server (native/server, ARCHITECTURE 4.7) over HTTP.
+
+What it checks: `odana_server` (Linux build, CPU backend) serving the tiny
+Qwen3.5 model with a byte-level vocabulary (tests/tiny_qwen35.py,
+byte_vocab=True), started as a subprocess on a free port:
+  - GET /health and /v1/models;
+  - a greedy POST /v1/chat/completions gives the message the C API gives for
+    the same request (odana_chat_render -> odana_tokenize -> forward/step until
+    EOS or max_tokens -> bytes decoded with errors="replace" -> odana_chat_parse),
+    with finish_reason and usage;
+  - streaming: the deltas joined equal the non-streamed message, chunks are SSE
+    "data:" lines ending with "data: [DONE]";
+  - a second turn reuses the cached prefix and still equals a fresh run;
+  - seeded sampling repeats; fields that would silently change the meaning
+    (n > 1) are a 400 error.
+
+Extending: the Anthropic Messages endpoint gets its own tests here.
+"""
+
+import ctypes
+import json
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from tests import tiny_qwen35
+
+MAX_TOKENS = 24
+START_TIMEOUT_S = 60
+READY_LINE = "listening on http://"
+TEXT_CAPACITY = 1 << 20
+
+
+@pytest.fixture(scope="module")
+def native(tmp_path_factory) -> dict:
+    from tools import build
+
+    try:
+        return build.build_native(tmp_path_factory.mktemp("srv"))
+    except build.ZigNotFoundError as error:
+        pytest.skip(f"toolchain missing: {error}")
+
+
+@pytest.fixture(scope="module")
+def model(tmp_path_factory) -> Path:
+    return tiny_qwen35.write(
+        tmp_path_factory.mktemp("srvmodel") / "tiny-qwen35-bytes.gguf", byte_vocab=True
+    )
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture()
+def server(native, model):
+    """A running server; yields its base URL and stops it afterwards."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [str(native["server"]), str(model), "--port", str(port), "--alias", "tiny"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    deadline = time.monotonic() + START_TIMEOUT_S
+    lines = []
+    while time.monotonic() < deadline:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        lines.append(line)
+        if READY_LINE in line:
+            break
+    else:
+        proc.kill()
+        pytest.fail("server did not start: " + "".join(lines))
+    if proc.poll() is not None:
+        pytest.fail("server exited: " + "".join(lines))
+    yield f"http://127.0.0.1:{port}"
+    proc.terminate()
+    proc.wait(timeout=10)
+
+
+def _get(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return json.loads(response.read())
+
+
+def _post(url: str, body: dict) -> tuple[int, bytes]:
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+@pytest.fixture(scope="module")
+def reference(native, model):
+    """The C API on the same model: the expected greedy message for a request."""
+    lib = ctypes.CDLL(str(native["lib"]))
+    lib.odana_model_load.argtypes = [ctypes.c_char_p]
+    lib.odana_chat_render.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_double]
+    lib.odana_chat_render.restype = ctypes.c_double
+    lib.odana_tokenize.argtypes = [
+        ctypes.c_char_p, ctypes.c_double, ctypes.c_void_p, ctypes.c_double
+    ]
+    lib.odana_tokenize.restype = ctypes.c_double
+    lib.odana_token_text.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_double]
+    lib.odana_token_text.restype = ctypes.c_double
+    lib.odana_model_forward.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]
+    lib.odana_model_step.argtypes = [ctypes.c_int32, ctypes.c_int32]
+    lib.odana_chat_parse.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_double
+    ]
+    lib.odana_chat_parse.restype = ctypes.c_double
+    assert lib.odana_model_load(str(model).encode()) == 0
+
+    def expected(request: dict) -> tuple[dict, str, int, int]:
+        """(message, finish_reason, prompt tokens, completion tokens)."""
+        thinking = request.get("chat_template_kwargs", {}).get("enable_thinking", True)
+        render = dict(request, enable_thinking=thinking)
+        buf = ctypes.create_string_buffer(TEXT_CAPACITY)
+        n = int(lib.odana_chat_render(json.dumps(render).encode(), buf, TEXT_CAPACITY))
+        assert n >= 0
+        prompt = buf.raw[:n]
+        ids = (ctypes.c_int32 * TEXT_CAPACITY)()
+        count = int(lib.odana_tokenize(prompt, len(prompt), ids, TEXT_CAPACITY))
+        token = lib.odana_model_forward(ids, count, 0)
+        generated, finish = [], "length"
+        while len(generated) < request.get("max_tokens", MAX_TOKENS):
+            if token == tiny_qwen35.BYTE_VOCAB_EOS:
+                finish = "stop"
+                break
+            generated.append(token)
+            token = lib.odana_model_step(token, count + len(generated) - 1)
+        text = b""
+        piece = ctypes.create_string_buffer(64)
+        for t in generated:
+            size = int(lib.odana_token_text(t, piece, 64))  # write, then read
+            text += piece.raw[:size]
+        out = ctypes.create_string_buffer(TEXT_CAPACITY)
+        size = int(
+            lib.odana_chat_parse(
+                text.decode("utf-8", errors="replace").encode(), b"", int(thinking),
+                out, TEXT_CAPACITY,
+            )
+        )
+        return json.loads(out.raw[:size]), finish, count, len(generated)
+
+    return expected
+
+
+def _request(**extra) -> dict:
+    body = {
+        "model": "tiny",
+        "messages": [{"role": "user", "content": "Write a sort function."}],
+        "max_tokens": MAX_TOKENS,
+        "temperature": 0,
+    }
+    body.update(extra)
+    return body
+
+
+def _message_fields(message: dict) -> dict:
+    return {k: message.get(k) or "" for k in ("content", "reasoning_content")}
+
+
+def test_health_and_models(server):
+    assert _get(server + "/health")["status"] == "ok"
+    models = _get(server + "/v1/models")
+    assert [m["id"] for m in models["data"]] == ["tiny"]
+
+
+def test_greedy_reply_equals_the_c_api(server, reference):
+    status, body = _post(server + "/v1/chat/completions", _request())
+    assert status == 200, body
+    reply = json.loads(body)
+    message, finish, prompt_tokens, completion_tokens = reference(_request())
+    choice = reply["choices"][0]
+    assert reply["object"] == "chat.completion"
+    assert _message_fields(choice["message"]) == _message_fields(message)
+    assert choice["finish_reason"] == finish
+    assert reply["usage"]["prompt_tokens"] == prompt_tokens
+    assert reply["usage"]["completion_tokens"] == completion_tokens
+
+
+def test_thinking_off_uses_the_template_switch(server, reference):
+    request = _request(chat_template_kwargs={"enable_thinking": False})
+    status, body = _post(server + "/v1/chat/completions", request)
+    assert status == 200, body
+    message, *_ = reference(request)
+    assert _message_fields(json.loads(body)["choices"][0]["message"]) == _message_fields(
+        message
+    )
+
+
+def test_stream_deltas_join_to_the_reply(server):
+    _, plain = _post(server + "/v1/chat/completions", _request())
+    status, body = _post(
+        server + "/v1/chat/completions",
+        _request(stream=True, stream_options={"include_usage": True}),
+    )
+    assert status == 200
+    events = [line[len("data: ") :] for line in body.decode().split("\n\n") if line]
+    assert events[-1] == "[DONE]"
+    chunks = [json.loads(e) for e in events[:-1]]
+    joined = {"content": "", "reasoning_content": ""}
+    finish = None
+    for chunk in chunks:
+        assert chunk["object"] == "chat.completion.chunk"
+        for choice in chunk["choices"]:
+            for key in joined:
+                joined[key] += choice["delta"].get(key) or ""
+            finish = choice.get("finish_reason") or finish
+    want = json.loads(plain)["choices"][0]
+    assert joined == _message_fields(want["message"])
+    assert finish == want["finish_reason"]
+    assert chunks[-1]["usage"]["completion_tokens"] == json.loads(plain)["usage"][
+        "completion_tokens"
+    ]
+
+
+def test_second_turn_reuses_the_prefix_and_matches_a_fresh_run(server, reference):
+    first = _request()
+    _, body = _post(server + "/v1/chat/completions", first)
+    answer = json.loads(body)["choices"][0]["message"]
+    second = _request(
+        messages=first["messages"]
+        + [
+            {"role": "assistant", "content": answer.get("content") or "ok"},
+            {"role": "user", "content": "Now in reverse."},
+        ]
+    )
+    status, body = _post(server + "/v1/chat/completions", second)
+    assert status == 200, body
+    message, *_ = reference(second)
+    assert _message_fields(json.loads(body)["choices"][0]["message"]) == _message_fields(
+        message
+    )
+
+
+def test_seeded_sampling_repeats(server):
+    request = _request(temperature=0.9, top_p=0.95, seed=7)
+    _, a = _post(server + "/v1/chat/completions", request)
+    _, b = _post(server + "/v1/chat/completions", request)
+    assert json.loads(a)["choices"][0]["message"] == json.loads(b)["choices"][0]["message"]
+
+
+def test_unsupported_field_is_an_error(server):
+    status, body = _post(server + "/v1/chat/completions", _request(n=2))
+    assert status == 400
+    assert "n" in json.loads(body)["error"]["message"]

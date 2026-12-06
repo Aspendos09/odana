@@ -37,6 +37,9 @@ class Model {
                                         int32_t first_position) = 0;
   [[nodiscard]] virtual Span<const float> Logits() = 0;
   [[nodiscard]] virtual int64_t vocab() const = 0;
+  /// Positions the model can hold (the smaller of the engine's limit and the
+  /// trained context); Forward refuses positions at or past it.
+  [[nodiscard]] virtual int64_t max_context() const = 0;
   /// Forward of one token.
   [[nodiscard]] int32_t Step(int32_t token, int32_t position) {
     return Forward({&token, 1}, position);
