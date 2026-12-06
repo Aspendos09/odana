@@ -1246,9 +1246,21 @@ sequenceDiagram
 - Doğruluk: bir pipeline bariyerinin ilk kapsamı aynı kuyrukta gönderim sırasına göre önceki tüm komutları içerir;
   bariyerler tampon sınırını aşar, senkronizasyon değişmez. `Flush()` uçuştaki tüm tamponları bekler (okuma,
   argmax, tampon büyümesi, tanımlayıcı havuzu sıfırlama öncesi).
+- **Adım başına tek erken gönderim (`ODANA_VK_SUBMIT_FIRST=k`, varsayılan 64, 2026-12-06):** adımın ilk `k`
+  bariyerinden sonra bir kez gönderilir, kalanı kaydedilirken GPU çalışır. Adım başına yalnız bir ek tampon sınırı
+  vardır. Gerekçe (RESEARCH 21):
+  - Inkling decode'da CPU tokenin ~1830 dispatch'ini ~0,8 ms'de kaydediyor ve GPU bu sürede boş bekliyordu.
+  - `SUBMIT_EVERY=n` (sık gönderim) boşluğu azalttı, ama tampon sınırlarının maliyeti kazancı yedi.
+  - Dönüşümlü ölçüm (3 tur): Inkling 51,30 → 52,72 tok/s; Qwen3.5-9B 57,58 → 57,76 tok/s.
+  - `k` = 16, 32, 160 ve 400 daha yavaştı.
+
+  `Flush` sayacı sıfırlar.
 - Profil (`--profile`) açıkken zaman damgası sorguları tek tampona bağlı olduğundan erken gönderim kapalı.
 - **Test:** `ODANA_VK_SUBMIT_EVERY=1` (her bariyerde gönderim) ile `=0` (kapalı) bit düzeyinde aynı logitleri verir
-  (minik Qwen3.5, exact ve `--fast`, head_dim 128 ve 256).
+  (minik Qwen3.5, exact ve `--fast`, head_dim 128 ve 256). `ODANA_VK_SUBMIT_FIRST=1` ve `=3` ile `=0` de bit
+  düzeyinde aynıdır.
+- **Host zamanlayıcıları:** `ODANA_VK_HOST_TIMING=1` kapanışta flush başına kayıt, `vkQueueSubmit` ve fence bekleme
+  sürelerini basar.
 
 ### 5.3.8 Inkling 2 Mini Vulkan'da: yeni ağırlık türleri, MoE, döngü (taslak, 2026-12-06)
 

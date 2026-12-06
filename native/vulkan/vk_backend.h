@@ -19,6 +19,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -454,6 +455,13 @@ class VkBackend final : public backend::Backend {
   uint32_t MmqSubgroupSize() const;
   /// Runs one roofline kernel (a warm-up, then kRoofRepeats timed runs of
   /// `groups` workgroups) and returns its fastest GPU time in microseconds.
+  /// GPU time (us, best of kRoofRepeats) of `count` one-workgroup
+  /// dispatches of p in one command buffer, with a compute barrier after
+  /// each when `barriers` (roofline roof_dispatch rows).
+  double TimeDispatchChain(const char* name, const VkPipelineObj& p,
+                           std::span<const VkBuffer> bufs,
+                           std::span<const std::byte> push, uint32_t count,
+                           bool barriers);
   double TimeRoofKernel(const char* name, const VkPipelineObj& p,
                         std::span<const VkBuffer> bufs,
                         std::span<const std::byte> push, uint32_t groups);
@@ -581,6 +589,23 @@ class VkBackend final : public backend::Backend {
   // ODANA_VK_SUBMIT_EVERY; 0 (default) = one submit per Flush. Early submit
   // measured no clear gain on 9B decode (RESEARCH 11.14), so it is opt-in.
   uint32_t submit_every_ = 0;
+  // ODANA_VK_SUBMIT_FIRST=k: submit once per step, after its first k
+  // barriers (the GPU starts while the rest is recorded; one extra command
+  // buffer boundary per step). first_submitted_ resets in Flush.
+  // Default 64 (measured, RESEARCH 21): Inkling decode +2.8%, Qwen3.5-9B
+  // +0.3%; 16 / 32 / 160 / 400 were slower. 0 turns it off.
+  static constexpr uint32_t kDefaultSubmitFirst = 64;
+  uint32_t submit_first_ = kDefaultSubmitFirst;
+  bool first_submitted_ = false;
+  // ODANA_VK_HOST_TIMING=1: host time spent recording command buffers (from
+  // BeginCmd to submit), in vkQueueSubmit and waiting on fences in Flush,
+  // printed at shutdown; locates GPU idle time between tokens (RESEARCH 21).
+  struct HostTiming {
+    bool on = false;
+    double record_us = 0, submit_us = 0, wait_us = 0;
+    uint64_t submits = 0, flushes = 0;
+    std::chrono::steady_clock::time_point record_start{};
+  } host_timing_;
   VkCommandPool cmd_pool_ = VK_NULL_HANDLE;  // cmd_pools_[cmd_slot_]
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;     // cmds_[cmd_slot_]
   VkFence fence_ = VK_NULL_HANDLE;           // fences_[cmd_slot_]

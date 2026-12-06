@@ -630,6 +630,16 @@ void VkPipelineObj::Reset() {
 // ---- VkBackend --------------------------------------------------------------
 
 VkBackend::~VkBackend() {
+  if (host_timing_.on && host_timing_.flushes > 0) {
+    const double f = double(host_timing_.flushes);
+    std::fprintf(stderr,
+                 "[host timing: %llu flushes, %llu submits; per flush: record "
+                 "%.1f us, submit %.1f us, fence wait %.1f us]\n",
+                 (unsigned long long)host_timing_.flushes,
+                 (unsigned long long)host_timing_.submits,
+                 host_timing_.record_us / f, host_timing_.submit_us / f,
+                 host_timing_.wait_us / f);
+  }
   if (device_ != VK_NULL_HANDLE) {
     if (recording_) Flush();
     g_vk.vkDeviceWaitIdle(device_);
@@ -1049,6 +1059,12 @@ bool VkBackend::CreateDevice() {
   fence_ = fences_[0];
   if (const char* env = std::getenv("ODANA_VK_SUBMIT_EVERY")) {
     submit_every_ = uint32_t(std::max(0, std::atoi(env)));
+  }
+  if (const char* env = std::getenv("ODANA_VK_SUBMIT_FIRST")) {
+    submit_first_ = uint32_t(std::max(0, std::atoi(env)));
+  }
+  if (const char* env = std::getenv("ODANA_VK_HOST_TIMING")) {
+    host_timing_.on = std::strcmp(env, "1") == 0;
   }
 
   VkDescriptorPoolSize pool_size{};
@@ -1892,6 +1908,7 @@ void VkBackend::BeginCmd() {
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   g_vk.vkBeginCommandBuffer(cmd_, &bi);
   barriers_since_submit_ = 0;
+  if (host_timing_.on) host_timing_.record_start = std::chrono::steady_clock::now();
   if (profiling_) {
     g_vk.vkCmdResetQueryPool(cmd_, query_pool_, 0,
                              uint32_t(stamp_kinds_.size() * 2));
@@ -1912,8 +1929,12 @@ void VkBackend::Barrier() {
                             nullptr, 0, nullptr);
   // Early submit (ARCHITECTURE 5.3.7). Off while profiling: the timestamp
   // queries of a step live in one command buffer.
-  if (submit_every_ > 0 && !profiling_ &&
-      ++barriers_since_submit_ >= submit_every_) {
+  ++barriers_since_submit_;
+  const bool every = submit_every_ > 0 && barriers_since_submit_ >= submit_every_;
+  const bool first = submit_first_ > 0 && !first_submitted_ &&
+                     barriers_since_submit_ >= submit_first_;
+  if (!profiling_ && (every || first)) {
+    first_submitted_ = true;
     SubmitCurrent();
     NextCmdSlot();
     BeginCmd();
@@ -1921,6 +1942,8 @@ void VkBackend::Barrier() {
 }
 
 void VkBackend::SubmitCurrent() {
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point t0 = Clock::now();
   g_vk.vkEndCommandBuffer(cmd_);
   g_vk.vkResetFences(device_, 1, &fence_);
   VkSubmitInfo si{};
@@ -1928,6 +1951,14 @@ void VkBackend::SubmitCurrent() {
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
   g_vk.vkQueueSubmit(queue_, 1, &si, fence_);
+  if (host_timing_.on) {
+    const auto us = [](Clock::duration d) {
+      return std::chrono::duration<double, std::micro>(d).count();
+    };
+    host_timing_.record_us += us(t0 - host_timing_.record_start);
+    host_timing_.submit_us += us(Clock::now() - t0);
+    ++host_timing_.submits;
+  }
   in_flight_[cmd_slot_] = true;
   recording_ = false;
 }
@@ -1958,12 +1989,20 @@ void VkBackend::TransferBarrier() {
 }
 
 void VkBackend::Flush() {
+  first_submitted_ = false;  // the next step may submit early again
   if (recording_) SubmitCurrent();
   bool any = false;
+  const auto wait_start = std::chrono::steady_clock::now();
   for (int i = 0; i < kCmdRing; ++i) {
     if (!in_flight_[i]) continue;
     any = true;
     g_vk.vkWaitForFences(device_, 1, &fences_[i], VK_TRUE, UINT64_MAX);
+  }
+  if (host_timing_.on && any) {
+    host_timing_.wait_us += std::chrono::duration<double, std::micro>(
+                                std::chrono::steady_clock::now() - wait_start)
+                                .count();
+    ++host_timing_.flushes;
   }
   if (!any) return;
   if (profiling_ && stamp_ops_ > 0) {
@@ -3653,6 +3692,12 @@ struct RoofSizes {
 };
 constexpr RoofSizes kRoofGpu{4096, 32768, 1024, VkDeviceSize(512) << 20};
 constexpr RoofSizes kRoofCpu{8, 64, 8, VkDeviceSize(4) << 20};
+// Dispatch chain: one roof_read workgroup reading kTinyReadVec4 vec4 (4 KB,
+// cache resident) per dispatch, the cost of the dispatch itself; decode runs
+// ~1800 such small dispatches per Inkling token (RESEARCH 21).
+constexpr uint32_t kChainGpu = 1000;
+constexpr uint32_t kChainCpu = 10;
+constexpr uint32_t kTinyReadVec4 = kRoofThreads;
 
 }  // namespace
 
@@ -3680,6 +3725,36 @@ double VkBackend::TimeRoofKernel(const char* name, const VkPipelineObj& p,
     best = std::min(best, us);
   }
   // The caller's pipeline is temporary: drop descriptor sets cached for it.
+  ClearDescCache();
+  return best;
+}
+
+double VkBackend::TimeDispatchChain(const char* name, const VkPipelineObj& p,
+                                    std::span<const VkBuffer> bufs,
+                                    std::span<const std::byte> push,
+                                    uint32_t count, bool barriers) {
+  double best = std::numeric_limits<double>::infinity();
+  for (int r = 0; r <= kRoofRepeats; ++r) {
+    ResetProfile();
+    BeginCmd();
+    const VkDescriptorSet set = BindBuffers(p, bufs);
+    StampBegin(Stamp{name, ProfileKind::kOther, 0, 0, 0, 0, 0});
+    for (uint32_t i = 0; i < count; ++i) {
+      g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+      g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                   p.layout(), 0, 1, &set, 0, nullptr);
+      g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                              uint32_t(push.size()), push.data());
+      g_vk.vkCmdDispatch(cmd_, 1, 1, 1);
+      if (barriers) Barrier();  // profiling_ is on: never an early submit
+    }
+    StampEnd();
+    Flush();
+    if (r == 0) continue;  // warm-up
+    double us = 0;
+    for (const auto& [key, totals] : profile_) us += totals.us;
+    best = std::min(best, us);
+  }
   ClearDescCache();
   return best;
 }
@@ -3720,7 +3795,7 @@ std::string VkBackend::RooflineCsv() {
   const auto add_row = [&](const char* kernel, const char* unit, double work,
                            double us, bool ok) {
     std::array<char, 256> line{};
-    std::snprintf(line.data(), line.size(), "%s,%s,%.0f,%.3f,%.6f,%d\n", kernel,
+    std::snprintf(line.data(), line.size(), "%s,%s,%.0f,%.3f,%.6g,%d\n", kernel,
                   unit, work, us, work / us / 1e3, ok ? 1 : 0);
     csv += line.data();
   };
@@ -3747,6 +3822,23 @@ std::string VkBackend::RooflineCsv() {
     for (float x : partial) sum += x;
     add_row("roof_read", "byte", double(sz.read_bytes), us,
             sum == double(sz.read_bytes / sizeof(float)));
+
+    // Dispatch cost: chains of one-workgroup reads of the first 4 KB.
+    const uint32_t chain = is_cpu_device_ ? kChainCpu : kChainGpu;
+    const RoofReadPC tiny{kTinyReadVec4};
+    const auto tiny_ok = [&] {
+      const std::vector<float> part = out_floats(kRoofThreads);
+      double total = 0;
+      for (float x : part) total += x;
+      return total == double(kTinyReadVec4 * 4);
+    };
+    for (const bool barriers : {true, false}) {
+      const char* name = barriers ? "roof_dispatch" : "roof_dispatch_free";
+      const double chain_us = TimeDispatchChain(
+          name, *p_read, bufs, std::as_bytes(std::span(&tiny, 1)), chain,
+          barriers);
+      add_row(name, "dispatch", double(chain), chain_us, tiny_ok());
+    }
   }
 
   const std::array<VkBuffer, 1> out_buf = {out->handle()};

@@ -156,7 +156,7 @@ void RunStandardBench(odana::engine::Engine& model, bool profile,
   if (profile) PrintBenchProfiles(model, prompt_ids, depth_ids, kGenN);
 }
 // Prints the device ceilings (Engine::RooflineCsv) as a table: GB/s for the
-// read bandwidth, TFLOPS/TOPS for the compute peaks.
+// read bandwidth, TFLOPS/TOPS for the compute peaks, us per tiny dispatch.
 void PrintRoofline(odana::engine::Engine& model) {
   const std::string csv = model.RooflineCsv();
   if (csv.empty()) {
@@ -179,6 +179,11 @@ void PrintRoofline(odana::engine::Engine& model) {
       continue;
     }
     const bool bytes = std::strcmp(unit.data(), "byte") == 0;
+    if (std::strcmp(unit.data(), "dispatch") == 0) {  // GPU time per dispatch
+      std::printf("| %s | %8.2f us/dispatch | %s |\n", kernel.data(),
+                  us / work, ok ? "ok" : "MISMATCH");
+      continue;
+    }
     std::printf("| %s | %8.2f %s | %s |\n", kernel.data(),
                 bytes ? rate : rate / kGigaPerTera,
                 bytes

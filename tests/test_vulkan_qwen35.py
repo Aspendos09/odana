@@ -326,6 +326,37 @@ def test_vulkan_early_submit_keeps_logits_bit_identical(
     np.testing.assert_array_equal(run("1"), run("0"))
 
 
+@pytest.mark.parametrize("fast", [False, True], ids=["exact", "fast"])
+@pytest.mark.parametrize("first", ["1", "3"])
+def test_vulkan_first_early_submit_keeps_logits_bit_identical(
+    vk_build, tiny_model, monkeypatch, fast, first
+):
+    """ODANA_VK_SUBMIT_FIRST=k (submit once per step, after its first k
+    barriers, so the GPU starts while the rest of the step is recorded; one
+    extra submission instead of one every n) gives the same logits, bit for
+    bit, as one submission per step (ARCHITECTURE 5.3.7)."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.delenv("ODANA_VK_SUBMIT_EVERY", raising=False)
+    if fast:
+        monkeypatch.setenv("ODANA_VK_FAST", "1")
+    else:
+        monkeypatch.delenv("ODANA_VK_FAST", raising=False)
+
+    def run(k: str) -> np.ndarray:
+        monkeypatch.setenv("ODANA_VK_SUBMIT_FIRST", k)
+        lib, error = load(vk_build["lib"], tiny_model)
+        assert not error, error
+        ids = (ctypes.c_int32 * len(FAST_PROMPT))(*FAST_PROMPT)
+        token = lib.odana_model_forward(ids, len(FAST_PROMPT), 0)
+        rows = [logits(lib)]
+        for step in range(DECODE_STEPS):
+            token = lib.odana_model_step(token, len(FAST_PROMPT) + step)
+            rows.append(logits(lib))
+        return np.stack(rows)
+
+    np.testing.assert_array_equal(run(first), run("0"))
+
+
 # Context lengths for the KV sizing test: the tensor bytes grow by exactly the
 # KV cache and RoPE table of the extra positions.
 KV_SMALL_CONTEXT, KV_LARGE_CONTEXT = 256, 1280
