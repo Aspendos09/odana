@@ -1957,8 +1957,8 @@ void VkBackend::Flush() {
   }
   if (!any) return;
   if (profiling_ && stamp_ops_ > 0) {
-    std::array<uint64_t, 2048> ts{};
     const uint32_t qcount = stamp_ops_ * 2;
+    std::vector<uint64_t> ts(qcount);
     if (g_vk.vkGetQueryPoolResults(
             device_, query_pool_, 0, qcount, qcount * sizeof(uint64_t),
             ts.data(), sizeof(uint64_t),

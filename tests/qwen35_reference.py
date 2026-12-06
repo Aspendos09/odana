@@ -121,13 +121,18 @@ class Q8InputMatrix:
     DP4A / int8 MMQ paths of --fast compute them: x rounded to Q8_1, and for
     Q4_K / Q5_K the min term uses the stored fp16 block sum s instead of the exact
     sum (w = d sc q - dmin m, so the product gains -dmin m (s - d sum q) per
-    block). Row lookup is unchanged."""
+    block). Row lookup is unchanged. prompt_only matches Q8_0 (MMQ >= 4 tokens,
+    matvec in decode uses FP32)."""
 
-    def __init__(self, matrix: np.ndarray, block_mins: np.ndarray | None):
+    def __init__(self, matrix: np.ndarray, block_mins: np.ndarray | None, prompt_only: bool = False):
         self.matrix = matrix
         self.block_mins = block_mins
+        self.prompt_only = prompt_only
+        self.enabled = not prompt_only
 
     def __matmul__(self, x: np.ndarray) -> np.ndarray:
+        if not self.enabled:
+            return self.matrix @ x
         rounded, sum_error = quantize_q8_1(x)
         out = self.matrix @ rounded
         if self.block_mins is not None:
@@ -160,6 +165,13 @@ class Weights:
                         K_QUANT_BLOCK_BYTES[t.tensor_type],
                     )
                 matrix = Q8InputMatrix(matrix, mins)
+            elif (
+                q8_types
+                and t.tensor_type == GGMLQuantizationType.Q8_0
+                and matrix.shape[0] > 1
+                and matrix.shape[1] % 128 == 0
+            ):
+                matrix = Q8InputMatrix(matrix, None, prompt_only=True)
             self._tensors[t.name] = matrix
 
     def __getitem__(self, name: str) -> np.ndarray:
@@ -316,4 +328,13 @@ class Qwen35Reference:
 
     def run(self, tokens: list[int]) -> np.ndarray:
         """Logits after each token, (len(tokens), vocab)."""
-        return np.stack([self.step(t) for t in tokens])
+        prompt_q8 = len(tokens) >= 4
+        for w in self.w._tensors.values():
+            if isinstance(w, Q8InputMatrix) and w.prompt_only:
+                w.enabled = prompt_q8
+        try:
+            return np.stack([self.step(t) for t in tokens])
+        finally:
+            for w in self.w._tensors.values():
+                if isinstance(w, Q8InputMatrix) and w.prompt_only:
+                    w.enabled = False

@@ -1091,3 +1091,33 @@ darboğazını (%46,6 paylaşım @ `d8192`) kaldırmak için:
   - `attention_dec_kv8` (Qwen3.5-9B @ `d8192`): `1130,0 µs` (`134,9 GB/s`) → **`884,6 µs` (`172,3 GB/s`, %28 artış, `tg128 @ d8192 = 53,96 t/s`)**; `102K` decode `27,4 → 30,24 t/s`.
   - `rel_attention_dec_kv8` (Inkling-2-Mini küresel @ `d8192`): `4,7–5,2 µs` (`142–155 GB/s`) → **`3,8–4,1 µs` (`182–194 GB/s`, `tg128 @ d8192 = 40,61 t/s`)**.
   - Birim testleri ([test_vk_rel_attention.py](tests/test_vk_rel_attention.py) + `kv_q8` Qwen3.5): **16/16** geçti; gerçek modellerde açgözlü çıktılar (Inkling 25, Qwen3.5 32 token) birebir aynı kaldı.
+
+## 18. `--kv-q8` KL ıraksaması, 38K–119K kod içi NIAH ve tam 48 katmanlı Inkling profili (2026-12-06)
+
+- **Birim testi düzeltmesi (`20/20` yeşil):** `tests/qwen35_reference.py` içindeki Python referansına `Q8_0` matrislerde yalnızca `len(tokens) >= 4` (`kGemmMinTokens = 4`, `cols % 128 == 0`) iken `Q8InputMatrix` kullanan `prompt_only` desteği eklendi ve `tests/test_vulkan_qwen35.py` içindeki `FAST_PROMPT` 8 tokena çıkarıldı; `.venv/bin/pytest tests/test_vulkan_qwen35.py -v` **`20 passed in 40.40s`** ile tamamen geçti.
+- **KL(`FP16 KV || --kv-q8`) ölçümü (`odana_eval.exe`, ~2K Python kodu + 16 adım):**
+  - `Qwen3.5-9B-Q4_K_M` (`1 914` prompt token): `greedy_match = 17/17`, `step0 KL = 0,000358`, `mean KL = 0,000209`, `max KL = 0,001497`.
+  - `Inkling-2-Mini-UD-IQ2_XXS` (`2 235` prompt token): `greedy_match = 16/17`, `step0 KL = 0,008155`, `mean KL = 0,002537`, `max KL = 0,024442`.
+- **Kod içi NIAH (`odana_server.exe --vulkan --fast --kv-q8 --ctx 131072`, çok dosyalı Python yığını, %50 derinlikte iğne):**
+  - `Qwen3.5-9B` (`chat_template_kwargs: {"enable_thinking": false}`, `max_tokens: 32`):
+    - `38K` (`38 042` tok): **PASS** (`47291`), `TTFT = 52,75 s` (`721,2 t/s`), decode `24,6 t/s`.
+    - `76K` (`76 729` tok): **PASS** (`83914`), `TTFT = 135,86 s` (`564,8 t/s`), decode `22,6 t/s`.
+    - `119K` (`119 648` tok): **PASS** (`59127`), `TTFT = 263,32 s` (`454,4 t/s`), decode `20,5 t/s`.
+  - `Inkling-2-Mini`:
+    - `43K` (`42 948` tok, `reasoning_effort: "low"`): **PASS** (`47291`, reasoning içinde), `TTFT = 87,76 s` (`489,4 t/s`), decode `30,2 t/s`.
+    - `64K` (`64 785` tok, `reasoning_effort: "none"`, `max_tokens: 256`): **PASS** (`61847`), `TTFT = 141,83 s` (`456,8 t/s`), decode `28,3 t/s`.
+    - `86K` (`86 624` tok, `reasoning_effort: "none"`, `max_tokens: 256`): **PASS** (`83914`), `TTFT = 201,65 s` (`429,6 t/s`), decode `27,5 t/s`.
+    - Not: `Inkling-2-Mini` üzerinde `Thinking effort level: 0` verildiğinde bile model ~`180–249` `<|content_thinking|>` tokenı üretmeyi sürdürdü.
+- **Tam 48/48 Inkling-2-Mini profili (`vk_backend` stamp havuzu `1024 → 4096`, `odana_vk.exe --vulkan --fast --kv-q8 --bench --profile --depth 8192`, `ODANA_MAX_CONTEXT=16384`):**
+  - Zamanlanan bench: `pp512 @ d0 = 724,85 ± 13,22 t/s`, `tg128 @ d0 = 43,59 ± 0,54 t/s` (`ITL p50/p95/p99 = 23,07 / 23,85 / 24,18 ms`), `pp512 @ d8192 = 724,48 ± 4,63 t/s`, `tg128 @ d8192 = 41,17 ± 0,49 t/s`.
+  - **`pp512 @ d0` (tam GPU aktif `692,78 ms`, wall-clock `706,4 ms`):**
+    - `moe_mm_gate_up_f16` (48 çağrı): `202,76 ms` (**%29,3**, `10,29 TFLOPS`) + `moe_mm_down_f16` (48 çağrı): `102,58 ms` (**%14,8**, `10,17 TFLOPS`) = **%44,1**.
+    - `linear_f32` loop controller katmanları (`2304×64` 192 çağrı `94,62 ms` / `%13,7` @ `0,31 TFLOPS`; `64×4608` 96 çağrı `31,75 ms` / `%4,6` @ `0,91 TFLOPS`; `128×2304` 48 çağrı `14,54 ms` / `%2,1` @ `1,00 TFLOPS`): toplam **`140,9 ms` (%20,4)** (tiled F32/FP16 GEMM eksik olduğu için per-token matvec çalışıyor).
+    - `mul_mmq_q8_0`: ~`73,7 ms` (**%10,7**, `7,7–13,1 TFLOPS`); `short_conv`: `43,22 ms` (**%6,2**); `mul_mmq_q6k`: ~`26,8 ms` (**%3,9**); `linear_iq3_xxs` (sadece 3 `attn_q` `3072×2304` çağrısı): **`24,05 ms` (%3,5, `0,90 TFLOPS`, `1,7 GB/s`)** (tiled GEMM yok, matvec düşüşü); `rel_attention_fa_kv8` (48 çağrı): `17,99 ms` (**%2,6**, `8,59 TFLOPS`).
+  - **`tg128 @ d8192` (profilli GPU aktif `34,87 ms`, profilsiz wall-clock `24,29 ms` — ~`1 600+` dispatch'te ~`10 ms` timestamp yükü):**
+    - `moe_gate_up` (`8,31 ms`, `%23,8`, `65,5 GB/s`) + `moe_down` (`4,67 ms`, `%13,4`, `80,6 GB/s`) = **%37,2** (8 dağınık uzman okuması, 384 GB/s tepe bant genişliğinin oldukça altında).
+    - `linear_q8_0` (203 çağrı): ~`5,38 ms` (**%15,4**, `88–214 GB/s`).
+    - `depth_mix` (120 çağrı): `3,61 ms` (**%10,4**, `1,0–3,4 GB/s`).
+    - `rel_attention_dec_kv8` (`40` sliding `1,78 ms` / `%5,1`, `8` global split ~`0,15 ms`) + `attention_reduce` (`0,73 ms` / `%2,1`) ≈ **%7,7**.
+    - `linear_f32` (`1,91 ms` / `%5,5`), `linear_q6k_dp4a` (`1,32 ms` / `%3,8`), `linear_iq4_xs` (`lm_head`, `1,31 ms` / `%3,7`, `188,9 GB/s`), `short_conv` (`1,06 ms` / `%3,1`, `1,3–3,7 GB/s`).
+

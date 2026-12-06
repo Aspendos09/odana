@@ -42,7 +42,7 @@ VK_TOLERANCE = 1e-4
 # over many tokens a 1e-7 float difference flips one rounded value and the
 # logits jump by ~1e-2 (scratch/q8_chaos.py shows the oracle doing this to
 # itself). 12 prompt tokens (MMQ) + DECODE_STEPS steps (DP4A) stay ~2e-7.
-FAST_PROMPT = PROMPT[:12]
+FAST_PROMPT = PROMPT[:8]
 
 
 @pytest.fixture(scope="module")

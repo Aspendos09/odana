@@ -594,7 +594,7 @@ class VkBackend final : public backend::Backend {
 
   uint32_t desc_used_ = 0;
   uint32_t stamp_ops_ = 0;
-  std::array<Stamp, 1024> stamp_kinds_{};  // this submit's dispatches
+  std::array<Stamp, 4096> stamp_kinds_{};  // this submit's dispatches
   std::map<ProfileKey, ProfileTotals> profile_;
 
   VkPipelineObj p_rms_norm_{};
