@@ -31,11 +31,11 @@
 namespace odana::engine {
 
 // KV cache positions per backend (ARCHITECTURE 5.3.4), capped by the model's
-// context_length; ODANA_MAX_CONTEXT overrides. CPU: FP32 KV (~0.9 GB for
-// Qwen3-1.7B at 4096). Vulkan --fast: FP16 KV (~3.8 GB at 32768). Vulkan
-// exact: FP32 KV, half the positions for the same memory. 65536 (2026-12-06)
-// is the coding-assistant limit: 9B 5.3 + 2.1 GB, Inkling 7.9 + 2.1 GB (8
-// global slots x 32 KB/token) on the 12 GB RX 6700 XT; decode stays ~42 t/s.
+// context_length; --ctx / ODANA_MAX_CONTEXT overrides. Coding tiers (--fast,
+// FP16 KV): 32K (8 GB GPUs), 64K default (12 GB safe limit: 9B 5.3 + 2.1 GB,
+// Inkling 7.9 + 2.1 GB with 8 global slots x 32 KB/token), 128K via --ctx
+// 131072 (fits 12 GB on 4B/9B today; Inkling 128K awaits Q8_0 KV). CPU uses
+// FP32 KV (~0.9 GB at 4096); Vulkan exact uses FP32 KV (half the positions).
 inline constexpr int32_t kMaxContextCpu = 4096;
 inline constexpr int32_t kMaxContextVulkanFast = 65536;
 inline constexpr int32_t kMaxContextVulkanExact = 16384;

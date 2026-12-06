@@ -71,10 +71,11 @@ H1 ve H4, motor yazmadan llama-server bayraklarıyla da test edilebilir; önce �
 büyük kayıp, hibrit modellerde her turda promptun baştan işlenmesi (llama.cpp #22384: 12k token ≈ 11 s; denetim
 noktasıyla 115 ms). DeltaNet anlık görüntü desteği llama.cpp `b12676`'da geldi; evdeki sürüm `b12628`.
 
-### 1.3 İkinci iş yükü: yerel kodlama ajanları
+### 1.3 Öncelikli iş yükü: yerel LLM kullanımı ve kodlama ajanları (2026-12-06 kararı)
 
-Hedef (sahibinin notu, 2026-12-04): yerel motor, ev ve iş makinelerinde **kodlama ajanlarına** (Claude Code; VS Code'da
-Cline) model sunarken de llama-server'dan hızlı olmalı. Bu iş yükü panelden farklı:
+Öncelik (sahibinin notu, 2026-12-06): **yerel LLM kullanımı ve kodlama ajanları** (Claude Code; VS Code'da Cline) performans
+açısından birincil hedeftir; tarayıcı ve Pi hedeflerinin önünde yer alır. Yerel motor ev (RX 6700 XT 12 GB) ve iş
+(RTX 4060 8 GB) makinelerinde kodlama ajanlarına model sunarken `llama-server`'dan hızlı olmalı. Bu iş yükü panelden farklı:
 
 | Özellik | Panel (bölüm 1.2) | Kodlama ajanı |
 |---|---|---|
@@ -1025,13 +1026,22 @@ kaynağı doyurur; süre profil altyapısının zaman damgalarıyla ölçülür 
 bir dalga açıp anahtarları tek tek dolaşıyor, her anahtarda bir alt grup indirgemesi yapıyor: `v_dot2_f32_f16`
 tavanının (25,6 TFLOPS, RESEARCH 11.9) %6'sı. Hedef: tavanın en az %80'i (~20 TFLOPS).
 
-**Uzun bağlam:**
-- Bağlam üst sınırı arka uca göre: CPU 4096 (FP32 KV, gerçek modelde ~0,9 GB), Vulkan `--fast` 32768 (FP16 KV:
-  28 katman × 2 × 32768 × 1024 × 2 B ≈ 3,8 GB), Vulkan `exact` 16384 (FP32 KV, aynı bellek). Hepsi modelin
-  `context_length`'i ile sınırlanır; `ODANA_MAX_CONTEXT` daha küçük (veya cihaz kaldırıyorsa büyük) değer verir.
-- `odana_vk --bench` için `--depth N` (varsayılan 1024): `pp512 @ dN`, `tg128 @ dN`.
-- Decode dikkati (`attention_split*`) uzun bağlamda bant genişliği sınırlıdır (32k'da adım başına ~3,8 GB KV
-  okuması); bölme sayısı şimdilik 32'de sınırlı, ayrı adımda ele alınır (%80 okuma tavanı hedefi).
+**Uzun bağlam ve kodlama hedefleri (32K / 64K / 128K, 2026-12-06 revizyonu):**
+- Arka uç varsayılanları: CPU `4096` (FP32 KV, ~0,9 GB), Vulkan `exact` `16384` (FP32 KV), Vulkan `--fast` **`65536`**
+  (FP16 KV). Hepsi modelin `context_length`'i ile sınırlanır; `--ctx` / `ODANA_MAX_CONTEXT` üzerine yazar.
+- Kodlama ajanı bağlam basamakları (FP16 KV):
+  - **32K (`32768`) — 8 GB GPU basamağı** (RTX 4060): Qwen3.5-4B (~2,6 + 1,0 = ~3,6 GB) ve Qwen3.5-9B (~5,3 + 1,0 = ~6,3 GB) sığar.
+  - **64K (`65536`) — 12 GB GPU varsayılanı** (`kMaxContextVulkanFast`, RX 6700 XT): Qwen3.5-9B (5,3 + 2,1 = 7,4 GB;
+    64K'da decode 42,6 t/s) ve Inkling-2-Mini (7,9 + 2,1 = 10,0 GB; 8 global yuva × 32 KB/token) rahat sığar.
+  - **128K (`131072`, `--ctx 131072`) — büyük depo kodlama basamağı:** Qwen3.5-4B (~2,6 + 4,0 = ~6,6 GB) ve Qwen3.5-9B
+    (~5,3 + 4,3 = ~9,6 GB) 12 GB'a bugün sığar. Inkling-2-Mini FP16 KV ile 7,9 + 4,3 = 12,2 GB olduğu için 12 GB
+    kartta OOM'dan kaçınmak adına varsayılan `65536` korunur; Inkling'in 128K hedefi **Q8_0 KV** (~2,1 GB KV → ~10,0 GB
+    toplam) ile açılacaktır.
+- `odana_vk --bench` için `--depth N` (varsayılan 1024): `pp512 @ dN`, `tg128 @ dN`; kodlama ajanı eğrileri için hedef
+  ölçüm derinlikleri `1024`, `8192`, `32768`, `65536` ve `131072`.
+- Decode dikkati (`attention_split*`, `rel_attention_dec`) uzun bağlamda bant genişliği sınırlıdır (hibrit/kayan modellerde
+  yalnız global katmanların KV'si bağlamla büyür: 64K'da ~2,1 GB, 128K'da ~4,3 GB); bölme sayısı ve Q8_0 KV ayrı adımda
+  ele alınır (%80 okuma tavanı hedefi).
 
 **FlashAttention-2 (yalnız `--fast`, FP16 KV, `head_dim = 128`; diğer durumlar eski çekirdeğe gider):**
 
@@ -1301,8 +1311,9 @@ yuva başına geçmiş durumu), `ClipQKV` (Q/R ölçek + L2 kırpma, global katm
 KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır logitli sink, kayan pencere; B sorgu başına
 `rel_bias·R`'den hesaplanır), `LoopControl` (`[rms(x); rms(m)]` → rank 64 → `tanh` kapıları), `Softcap`.
 - **KV önbelleği:** 48 katman uygulamasının her biri ayrı önbellek. 40 kayan yuva **halka tampon**: pencere 1024 +
-  en büyük toplu iş satırı, konum `p` satır `p mod R`'de; 8 global yuva tam bağlam. `--fast`'ta FP16. 32K bağlamda
-  global KV 8 × 32 KB/token ≈ 1 GB (FP16), kayan halkalar ~40 MB.
+  en büyük toplu iş satırı, konum `p` satır `p mod R`'de; 8 global yuva tam bağlam. `--fast`'ta FP16: 64K varsayılanında
+  global KV 8 × 32 KB/token ≈ 2,1 GB (toplam ~10,0 GB, 12 GB'a sığar), kayan halkalar ~40 MB; 128K hedefi (~4,3 GB
+  FP16 KV) 12 GB kartta Q8_0 KV (~2,1 GB) gerektirir.
 - **Decode dikkati (`--fast`, n = 1):** `rel_attention_dec.comp` + `attention_reduce` (`-DWITH_SINK`). Qwen'in
   `attention_dec_f16`'sının türevi: iş grubu = KV başı × anahtar dilimi (`DecodeSplits`), grubun 3 sorgu başı her
   K/V okumasını paylaşır; anahtar başına 4 şerit, her biri 16 bias teriminin 4'ünü toplar; halka adresleme; sink
@@ -1570,7 +1581,7 @@ olduğunu doğrular; değilse başarısız olur). `shader-f16`'lı ve WebGPU'suz
 |---|---|---|
 | DeltaNet prompt işleme WebGL2'de çok çizim gerektirir | Prompt süresi, TDR | Baştan parçalı delta kuralı (bölüm 5.2); ölçümde çizim maliyeti ayrıca ölçülür |
 | Doğruluk referansımız (llama.cpp) yeni mimaride hatalıdır | Hatayı kopyalarız | BF16 referansı + KL ıraksaması (bölüm 8) |
-| Kapsam büyüdü (tarayıcı, yerel panel, kodlama ajanı, Pi) | Hiçbiri bitmez | Öncelik tarayıcı motoru; yerel hedefler ancak ölçülmüş boşlukla (bölüm 1.2) |
+| Kapsam büyüdü (tarayıcı, yerel panel, kodlama ajanı, Pi) | Hiçbiri bitmez | Öncelik yerel LLM / kodlama ajanı performansı (bölüm 1.3); diğer hedefler ölçülmüş boşlukla |
 | WebGL bağlamı bellek baskısında kaybolabilir | Model yeniden yüklenir | `webglcontextlost` dinlenir, kullanıcıya söylenir, CPU'ya geçilir |
 | Windows'ta uzun çizim (> 2 s) sürücü zaman aşımına (TDR) yol açar | Bağlam kaybı | İşler küçük çizimlere bölünür |
 | CPU'da prompt işleme yavaş (tahmin: 4B'de dakikalar) | Kullanılabilirlik | Önek anlık görüntüleri; CPU'da küçük model önerisi |
