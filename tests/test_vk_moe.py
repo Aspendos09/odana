@@ -54,6 +54,16 @@ TOLERANCE = 3e-6
 # --fast runs the v_dot2_f32_f16 inner loop in moe_mm.comp (packed f16vec2
 # weights/activations accumulated in FP32).
 FAST_TOLERANCE = 2e-3
+# --fast decode (ARCHITECTURE 5.3.9): moe_dec.comp takes Q8_1 activations (X
+# and H rounded to int8 per 32 values) into DP4A dots. The reference rounds
+# them the same way (q8_1_round), so what is left is FP32 order, and for the
+# offset types (value = q - c: IQ1_S delta, Q2_0) the fp16 d * sum q field,
+# which the reference takes as d16 * sum q. Measured on the RX 6700 XT
+# (2026-12-06): 1.6e-7 without offset types; 1.6e-4 with Q2_0, 1.2e-3 with
+# IQ1_S + Q2_0. Without the emulation the error is 1.1e-2 .. 1.7e-2.
+FAST_DECODE_TOLERANCE = 1e-5
+FAST_DECODE_OFFSET_TOLERANCE = 2e-3
+Q8_BLOCK = 32
 SEED = 11
 F32 = 0
 
@@ -81,18 +91,40 @@ def dequantized(qtype: int, raw: bytes, rows: int, cols: int) -> np.ndarray:
     return np.asarray(values, dtype=np.float64).reshape(rows, cols)
 
 
-def reference(x, router, bias, gate_up, gu_scale, down, down_scale) -> np.ndarray:
-    """float64 MoE of x [TOKENS, DIM]; gate_up [E, 2FF, DIM], down [E, DIM, FF]."""
+def q8_1_round(v: np.ndarray, toward_zero: bool) -> np.ndarray:
+    """v after quantize_q8_1.comp and back: per 32 values int8
+    q = round(v * 127 / max |v|), times d = max |v| / 127 stored as fp16.
+    packHalf2x16 may round to nearest or toward zero (AMD: v_cvt_pkrtz)."""
+    blocks = v.reshape(-1, Q8_BLOCK).astype(np.float32)
+    amax = np.abs(blocks).max(axis=1, keepdims=True)
+    inv = np.where(amax > 0, 127.0 / np.maximum(amax, 1e-30), 0.0).astype(np.float32)
+    q = np.clip(np.round(blocks * inv), -127, 127)
+    d32 = (amax / np.float32(127.0)).astype(np.float32)
+    d16 = d32.astype(np.float16)
+    if toward_zero:
+        over = np.abs(d16.astype(np.float32)) > np.abs(d32)
+        d16 = np.where(over, np.nextafter(d16, np.float16(0)), d16)
+    return (q * d16.astype(np.float64)).reshape(v.shape)
+
+
+def reference(x, router, bias, gate_up, gu_scale, down, down_scale, q8=None) -> np.ndarray:
+    """float64 MoE of x [TOKENS, DIM]; gate_up [E, 2FF, DIM], down [E, DIM, FF].
+    q8: None, or the fp16 rounding (toward_zero) with which the expert
+    inputs (x, then situ) are Q8_1-rounded first."""
+    act_q8 = q8 is not None
     out = np.zeros((x.shape[0], DIM))
     for t, row in enumerate(x):
+        expert_in = q8_1_round(row, q8) if act_q8 else row
         p = 1.0 / (1.0 + np.exp(-(router @ row)))
         chosen = np.argsort(-(p + bias), kind="stable")[:USED]
         w = p[chosen] / (p[chosen].sum() + NORM_EPS) * WEIGHTS_SCALE
         for e, we in zip(chosen, w):
-            gu = gate_up[e] @ row * gu_scale[e]
+            gu = gate_up[e] @ expert_in * gu_scale[e]
             g, u = gu[:FF], gu[FF:]
             act = SITU_BETA * np.tanh(g / SITU_BETA) / (1.0 + np.exp(-g))
             act *= SITU_LINEAR_BETA * np.tanh(u / SITU_LINEAR_BETA)
+            if act_q8:
+                act = q8_1_round(act, q8)
             out[t] += we * down_scale[e] * (down[e] @ act)
     return out
 
@@ -109,8 +141,8 @@ def selection_margin(x, router, bias) -> float:
 
 @pytest.mark.parametrize(
     "tokens,fast",
-    [(TOKENS, False), (PROMPT_TOKENS, False), (PROMPT_TOKENS, True)],
-    ids=["decode", "prompt", "prompt-fast"],
+    [(TOKENS, False), (TOKENS, True), (PROMPT_TOKENS, False), (PROMPT_TOKENS, True)],
+    ids=["decode", "decode-fast", "prompt", "prompt-fast"],
 )
 @pytest.mark.parametrize(
     "gate_type,down_type,extras",
@@ -181,5 +213,21 @@ def test_vulkan_moe_matches_reference(checker, tmp_path, gate_type, down_type, e
         assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
     y = np.fromfile(y_path, dtype="<f4").reshape(tokens, DIM)
     error = np.abs(y - expected).max() / np.abs(expected).max()
-    tol = FAST_TOLERANCE if fast else TOLERANCE
+    if fast and tokens == TOKENS:
+        # The Q8_1 reference, with whichever fp16 rounding the GPU used.
+        error = min(
+            np.abs(y - r).max() / np.abs(r).max()
+            for r in (
+                reference(
+                    x64, router.astype(np.float64), bias.astype(np.float64), gate_up,
+                    gu_scale.astype(np.float64), down, down_scale.astype(np.float64), q8=rtz,
+                )
+                for rtz in (False, True)
+            )
+        )
+    tol = TOLERANCE
+    if fast:
+        offset = gate_type == IQ1_S or down_type == Q2_0
+        decode_tol = FAST_DECODE_OFFSET_TOLERANCE if offset else FAST_DECODE_TOLERANCE
+        tol = decode_tol if tokens == TOKENS else FAST_TOLERANCE
     assert error < tol, f"relative error {error:.3g}"

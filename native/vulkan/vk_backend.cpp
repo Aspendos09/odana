@@ -31,6 +31,13 @@ constexpr uint32_t kGgmlQ8_0 = 8;
 constexpr uint32_t kGgmlQ4K = 12;
 constexpr uint32_t kGgmlQ5K = 13;
 constexpr uint32_t kGgmlQ6K = 14;
+// moe_dec.comp weight types (ggml.h ids).
+constexpr uint32_t kGgmlIq2Xxs = 16;
+constexpr uint32_t kGgmlIq2Xs = 17;
+constexpr uint32_t kGgmlIq1S = 19;
+constexpr uint32_t kGgmlIq2S = 22;
+constexpr uint32_t kGgmlNvfp4 = 40;
+constexpr uint32_t kGgmlQ2_0 = 42;
 
 // Inkling 2 Mini weight types with a linear_iq.comp pipeline (ARCHITECTURE
 // 5.3.8), in p_linear_iq_ slot order (ggml.h ids).
@@ -641,6 +648,8 @@ VkBackend::~VkBackend() {
     for (VkPipelineObj& p : p_linear_iq_) p.Reset();
     for (VkPipelineObj& p : p_moe_gate_up_) p.Reset();
     for (VkPipelineObj& p : p_moe_down_) p.Reset();
+    for (VkPipelineObj& p : p_moe_dec_gate_up_) p.Reset();
+    for (VkPipelineObj& p : p_moe_dec_down_) p.Reset();
     for (VkPipelineObj& p : p_moe_mm_gate_up_) p.Reset();
     for (VkPipelineObj& p : p_moe_mm_down_) p.Reset();
     for (VkPipelineObj& p : p_moe_mm_gate_up_f16_) p.Reset();
@@ -1623,6 +1632,7 @@ bool VkBackend::CreatePipelines() {
       }
       *s.slot = std::move(*pipe);
     }
+    if (has_int_dot_ && !CreateMoeDecPipelines()) has_int_dot_ = false;
   }
   if (has_fp16_) {
     const std::array<Spec, 11> f16_specs = {{
@@ -2441,6 +2451,34 @@ VkBackend::Stamp VkBackend::MoeStamp(const char* kernel,
   return s;
 }
 
+/// moe_dec.comp pipelines (DP4A MoE decode) for the weight types it decodes,
+/// by IqSlot; other slots stay empty. Returns false if one fails to build.
+bool VkBackend::CreateMoeDecPipelines() {
+  struct DecSpv {
+    int slot;
+    std::span<const uint32_t> gate_up, down;
+  };
+  const std::array<DecSpv, 6> specs = {{
+      {IqSlot(kGgmlIq2Xxs), kSpvMoeDecGateUpIq2Xxs, kSpvMoeDecDownIq2Xxs},
+      {IqSlot(kGgmlIq2Xs), kSpvMoeDecGateUpIq2Xs, kSpvMoeDecDownIq2Xs},
+      {IqSlot(kGgmlIq1S), kSpvMoeDecGateUpIq1S, kSpvMoeDecDownIq1S},
+      {IqSlot(kGgmlNvfp4), kSpvMoeDecGateUpNvfp4, kSpvMoeDecDownNvfp4},
+      {IqSlot(kGgmlQ2_0), kSpvMoeDecGateUpQ2_0, kSpvMoeDecDownQ2_0},
+      {IqSlot(kGgmlIq2S), kSpvMoeDecGateUpIq2S, kSpvMoeDecDownIq2S},
+  }};
+  for (const DecSpv& d : specs) {
+    // 32-lane subgroups: the row clusters of moe_dec.comp assume wave32.
+    auto gate = CreateComputePipeline("moe_gate_up_dp4a", d.gate_up, 7,
+                                      sizeof(MoePC), kMmqSubgroupSize);
+    auto down = CreateComputePipeline("moe_down_dp4a", d.down, 7,
+                                      sizeof(MoePC), kMmqSubgroupSize);
+    if (!gate || !down) return false;
+    p_moe_dec_gate_up_[size_t(d.slot)] = std::move(*gate);
+    p_moe_dec_down_[size_t(d.slot)] = std::move(*down);
+  }
+  return true;
+}
+
 void VkBackend::DispatchMoe(const VkPipelineObj& p,
                             std::span<const VkBuffer> bufs, const void* pc,
                             uint32_t pc_bytes, uint32_t gx, uint32_t gy,
@@ -2885,6 +2923,13 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
     ++tensors_[out.tensor.id].version;
     return;
   }
+  if (UseMoeDec(gate_slot, down_slot, gate_up.cols, shape.ff)) {
+    MoeDecode(in, n, gate_up, gate_up_scale, down, down_scale, shape, mode,
+              out, gate_slot, down_slot);
+    ++tensors_[moe_h_.id].version;
+    ++tensors_[out.tensor.id].version;
+    return;
+  }
   {
     const std::array<VkBuffer, 7> bufs = {
         weights_[gate_up.index].buf.handle(), in.buffer, h_buf,
@@ -2913,6 +2958,65 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
   }
   ++tensors_[moe_h_.id].version;
   ++tensors_[out.tensor.id].version;
+}
+
+bool VkBackend::UseMoeDec(int gate_slot, int down_slot, int64_t cols,
+                          int64_t ff) const {
+  return fast_math_ && has_int_dot_ && cols % 32 == 0 && ff % 32 == 0 &&
+         p_moe_dec_gate_up_[size_t(gate_slot)].handle() != VK_NULL_HANDLE &&
+         p_moe_dec_down_[size_t(down_slot)].handle() != VK_NULL_HANDLE;
+}
+
+void VkBackend::MoeDecode(const InputBinding& in, int64_t n,
+                          const backend::Weight& gate_up,
+                          const backend::Weight& gate_up_scale,
+                          const backend::Weight& down,
+                          const backend::Weight& down_scale,
+                          const backend::MoeShape& shape, backend::Output mode,
+                          backend::Rows out, int gate_slot, int down_slot) {
+  const int64_t used = shape.used;
+  const int64_t rows = down.rows / shape.experts;
+  const VkBuffer ids_buf = tensors_[moe_ids_.id].buf.handle();
+  const VkBuffer wts_buf = tensors_[moe_weights_.id].buf.handle();
+  const VkBuffer h_buf = tensors_[moe_h_.id].buf.handle();
+  const auto scale_buf = [&](const backend::Weight& s) {
+    return s.rows != 0 ? weights_[s.index].buf.handle() : wts_buf;
+  };
+  // X and H go through the one Q8_1 scratch buffer in turn; size it for the
+  // larger (H: used rows of ff per token) first so it is not reallocated
+  // between the two stages.
+  constexpr int64_t kQ8BlockBytes = 9 * sizeof(uint32_t);  // per 32 values
+  EnsureQ8Scratch(VkDeviceSize(
+      std::max(n * gate_up.cols, n * used * shape.ff) / 32 * kQ8BlockBytes));
+  constexpr uint32_t kGateRowsPerGroup = 16;  // moe_dec.comp: 4 waves x 4
+  constexpr uint32_t kDownRowsPerGroup = 8;   // moe_dec.comp: 32 / 4 lanes
+  {
+    const VkBuffer xq = QuantizeInputQ8(in, gate_up.cols, n);
+    const std::array<VkBuffer, 7> bufs = {
+        weights_[gate_up.index].buf.handle(), xq, h_buf,
+        iq_grid_.handle(), ids_buf, wts_buf, scale_buf(gate_up_scale)};
+    const MoePC pc{uint32_t(shape.ff), uint32_t(gate_up.cols), uint32_t(used),
+                   gate_up_scale.rows != 0 ? 1u : 0u, 0u, 0u, 0u,
+                   shape.situ_beta, shape.situ_linear_beta};
+    DispatchMoe(p_moe_dec_gate_up_[size_t(gate_slot)], bufs, &pc, sizeof(pc),
+                uint32_t((shape.ff + kGateRowsPerGroup - 1) / kGateRowsPerGroup),
+                uint32_t(used), uint32_t(n),
+                MoeStamp("moe_gate_up_dp4a", gate_up, shape, n));
+  }
+  {
+    const VkBuffer hq =
+        QuantizeInputQ8(InputBinding{h_buf, 0u}, shape.ff, n * used);
+    const std::array<VkBuffer, 7> bufs = {
+        weights_[down.index].buf.handle(), hq,
+        tensors_[out.tensor.id].buf.handle(), iq_grid_.handle(), ids_buf,
+        wts_buf, scale_buf(down_scale)};
+    const MoePC pc{uint32_t(rows), uint32_t(shape.ff), uint32_t(used),
+                   down_scale.rows != 0 ? 1u : 0u, 0u, uint32_t(out.first),
+                   mode == backend::Output::kAdd ? 1u : 0u, 0.0f, 0.0f};
+    DispatchMoe(p_moe_dec_down_[size_t(down_slot)], bufs, &pc, sizeof(pc),
+                uint32_t((rows + kDownRowsPerGroup - 1) / kDownRowsPerGroup), 1,
+                uint32_t(n), MoeStamp("moe_down_dp4a", down, shape, n));
+  }
 }
 
 void VkBackend::MoePrompt(const InputBinding& in, int64_t n,

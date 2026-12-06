@@ -1339,6 +1339,46 @@ uygulamalı minik modelde logit hatası ≤ 6,6e-5 (parça boyutları 1, 4, 5, 6
 tamponunu önceki parçanın henüz gönderilmemiş kopyası okurken ezdiğini buldu (3+ parçalı promptlar; aynı yol Qwen'de
 de vardı): `Embed` ve `Upload` artık staging'e yazmadan önce `Flush` eder.
 
+### 5.3.9 MoE decode: DP4A uzman matvec'i `moe_dec` (`--fast`, taslak 2026-12-06)
+
+**Neden:** RGP ve `--profile` (RESEARCH 19) Inkling decode'unun bant genişliğiyle sınırlı olmadığını gösteriyor: L2
+miss 121 GB/s (tavanın %31'i), L0 istek hızı 4,1 TB/s. Decode GPU süresinin %39'u `moe_gate_up` (65 GB/s) ile
+`moe_down`'da (82 GB/s). Bugünkü `moe_iq.comp`:
+- satır başına bir dalga kullanıyor;
+- lane başına 8 değeri FP32'ye çözüyor (`Decode8`: hizasız `U32At`/`ByteAt`, grid'den bayt bayt okuma);
+- her değer için bir FMA ve bir `X` float okuması yapıyor.
+
+Bu yüzden komut sayısıyla sınırlı. Hedef, `roof_read` tavanının (366 GB/s) **≥ %80'i**. Inkling'de token başına
+uzman baytı ~1,1 GB'tır; buna göre `moe_*` ≈ 3,7 ms/token, bugün ≈ 12,9 ms.
+
+**Tasarım (yalnız `--fast` + DP4A; `exact` yol `moe_iq.comp` ile kalır):**
+1. **Girdi Q8_1.** `X` (normlu) `quantize_q8_1` ile 32'lik bloklara çevrilir (`[d, d·Σq]` yarım hassasiyet + 8 kelime
+   int8). Down'un girdisi `H` (`[t][yuva][ff]`) de gate_up'tan sonra aynı çekirdekle Q8_1'e çevrilir.
+2. **Lane başına 32 değerlik alt blok.** Her alt blok için:
+   - Ağırlık baytları birkaç kelimelik okumayla alınır.
+   - Tür başına tamsayı çözme yapılır (paketli int8 × 4). Grid ve işaret maskeleri ile işaretler bit hilesiyle
+     uygulanır: `m = ((s·0x204081) & 0x01010101)·0xFF`, değer `(v ^ m) + (m & 0x01010101)`. Grid baytları
+     ≥ 1 olduğu için taşma olmaz.
+   - 8 `dotPacked4x8EXT` çağrısı yapılır.
+   - Sonuç `scale_w · d_x · Σ` olur. Sabit kayma içeren türlerde düzeltme terimi `Q8_1`'in `d·Σq` alanından
+     gelir: IQ1_S'nin `delta`'sı ve Q2_0'ın `−1`'i.
+3. **Satır başına `L` lane, dalga başına `32/L` satır.** Alt blok döngüsü `sb = lane; sb < cols/32; sb += L`'dir.
+   Toplama `subgroupClusteredAdd(·, L)` ile yapılır (deterministik sıra).
+   - **gate_up:** `L = 8`. Bir küme çıkışın `r` satırı için hem gate (`r`) hem up (`r + ff`) satırını hesaplar ve
+     aynı `x` kelimelerini iki kez kullanır. İş grubu `(16 satır, yuva, token)`'dır.
+   - **down:** `L = 4`. İş grubunun 4 dalgası aynı 8 satırı işler; dalga `y`, `y` ve `y + 4` yuvalarını hesaplar.
+     Kısmi toplamlar LDS'de sabit sırayla toplanır (atomik yok, determinizm 8.0 korunur).
+4. **Türler ilk adımda Inkling'inkiler:** IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S (gate_up); NVFP4, Q2_0 (down). Desteklenmeyen
+   tür `moe_iq.comp`'a düşer. Sonra gelecek MoE modelleri için Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/MXFP4 eklenir; bunlar
+   bugün `IqSlot` dışında olduğu için hiç çalışmıyor.
+
+**Test (önce):** `tests/test_vk_moe.py`'ye `decode-fast` durumu eklenir (3 token, `--fast`). Q8_1 girdi hatası için ayrı
+`FAST_DECODE_TOLERANCE` konur, ölçülen değerle. Çekirdeğin gerçekten koştuğu, kasıtlı bozma (mutasyon) ile
+doğrulanır.
+
+**Ölçüm:** gerçek Inkling'de üretim kipi `--profile` (`moe_gate_up`/`moe_down` µs ve GB/s), `roof_read`'e oranla. RGP
+yakalaması yalnız hedef süreç ayaktayken alınır (RESEARCH 19).
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.

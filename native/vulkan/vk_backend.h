@@ -331,6 +331,18 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] bool LoadLoader();
   [[nodiscard]] bool CreateDevice();
   [[nodiscard]] bool CreatePipelines();
+  [[nodiscard]] bool CreateMoeDecPipelines();
+  /// --fast decode MoE through moe_dec.comp (DP4A, ARCHITECTURE 5.3.9) is
+  /// available for these expert types and widths.
+  [[nodiscard]] bool UseMoeDec(int gate_slot, int down_slot, int64_t cols,
+                               int64_t ff) const;
+  /// Steps 3-4 of MoeFfn for decode: X and H to Q8_1, moe_dec gate_up, down.
+  void MoeDecode(const InputBinding& in, int64_t n,
+                 const backend::Weight& gate_up,
+                 const backend::Weight& gate_up_scale,
+                 const backend::Weight& down, const backend::Weight& down_scale,
+                 const backend::MoeShape& shape, backend::Output mode,
+                 backend::Rows out, int gate_slot, int down_slot);
   [[nodiscard]] uint32_t FindMemoryType(uint32_t type_bits,
                                         VkMemoryPropertyFlags want) const;
   [[nodiscard]] std::optional<VkBufferAlloc> CreateBuffer(
@@ -676,6 +688,10 @@ class VkBackend final : public backend::Backend {
   backend::Tensor ctrl_pair_{}, ctrl_gate_{}, ctrl_gain_{}, ctrl_forget_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_gate_up_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_down_{};
+  // --fast decode with DP4A (moe_dec.comp, ARCHITECTURE 5.3.9); handle 0
+  // for types without a SubDot (those use p_moe_gate_up_ / p_moe_down_).
+  std::array<VkPipelineObj, kIqTypes> p_moe_dec_gate_up_{};
+  std::array<VkPipelineObj, kIqTypes> p_moe_dec_down_{};
   // Prompt path (n >= kMoeGemmMinTokens): entries grouped by expert, tiled
   // GEMM per stage, slot sum (ARCHITECTURE 5.3.8).
   std::array<VkPipelineObj, kIqTypes> p_moe_mm_gate_up_{};

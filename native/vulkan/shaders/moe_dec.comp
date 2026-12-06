@@ -1,0 +1,319 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : require
+// MoE expert matvecs for --fast decode with DP4A (ARCHITECTURE 5.3.9). One
+// source, built per weight type (QTYPE_*) and stage; the exact FP32 path is
+// moe_iq.comp, whose outputs these equal up to the Q8_1 input rounding.
+//
+// Activations are Q8_1 (quantize_q8_1.comp): per 32 values 9 words, word 0 =
+// half2(d, d * sum q), words 1..8 = 32 int8. A lane owns one 32-value
+// sub-block of a weight row at a time: it decodes the sub-block to packed
+// int8 (SubDot, per type) and takes 8 dotPacked4x8EXT with the activation
+// words; a cluster of L lanes sums a row (subgroupClusteredAdd, fixed order).
+//
+// MOE_GATE_UP: L = 8, 4 rows per wave, 16 rows per workgroup; workgroup
+//   (row block, slot, token t), expert e = Ids[t][slot]. A cluster computes
+//   gate row r and up row r + ff of expert e on Xq[t] (sharing the
+//   activation words), times Scale[e] when has_scale, and writes
+//   H[t][slot][r] = beta tanh(g / beta) sigmoid(g) * lb tanh(u / lb)
+//   (lb <= 0: plain u), as moe_iq.comp.
+// MOE_DOWN: L = 4, 8 rows per workgroup; its 4 waves split the slots (wave y
+//   takes slots y, y + 4, ...), each slot's row sum times Weights[t][slot] *
+//   Scale[e]; the waves' partial sums meet in LDS and wave 0 adds them in
+//   order 0..3 (deterministic) into Y[t][r] (+= when add). Binding 1 holds
+//   the Q8_1 rows of H, row t * used + slot.
+//
+// Inputs: W (all experts; expert e at e * rows_per_expert * row bytes), Xq
+// (Q8_1 rows, token t at row t), Ids / Weights (moe_route.comp), Scale
+// (float [experts] or ignored), G (iq grids, quant_decode.glsl offsets).
+// Requires cols % 32 == 0 and 32-lane subgroups (pipeline created so).
+// Leaves to others: routing, the input norm and Q8_1 rounding, prompt GEMMs.
+//
+// Extending: a new weight type is a SubDot branch returning
+// sum_k w_k x_k for one 32-value sub-block, plus build entries; types with an
+// offset (value = q - c) use the Q8_1 sum field instead of extra dots.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+layout(set = 0, binding = 3) readonly buffer BufGrid { uint G[]; };
+layout(set = 0, binding = 4) readonly buffer BufIds { uint Ids[]; };
+layout(set = 0, binding = 5) readonly buffer BufWeights { float Weights[]; };
+layout(set = 0, binding = 6) readonly buffer BufScale { float Scale[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;       // output rows per expert (gate_up: ff; down: model dim)
+  uint cols;       // input values per row (multiple of 32)
+  uint used;       // selected experts per token
+  uint has_scale;  // Scale[] holds per-expert weight scales
+  uint x_first;    // unused (Xq rows start at token 0)
+  uint y_first;    // first Y row (token 0; down only)
+  uint add;        // down: add to Y instead of overwriting
+  float beta;      // situ gate softcap (gate_up)
+  float linear_beta;  // situ up softcap (gate_up; <= 0: none)
+} pc;
+
+#include "quant_decode.glsl"
+
+const uint kSubValues = 32u;   // values per Q8_1 block and per lane step
+const uint kQ8Words = 9u;      // words per Q8_1 block
+const uint kSubsPerBlock = kBlockValues / kSubValues;
+const uint kWaves = 4u;        // local_size_y
+const uint kByteOnes = 0x01010101u;
+
+#if defined(MOE_GATE_UP)
+const uint kLanes = 8u;        // lanes per row
+#else
+const uint kLanes = 4u;
+#endif
+const uint kRowsPerWave = 32u / kLanes;
+
+/// One Q8_1 block of the activation: scale d, d * sum q, and the 32 int8.
+struct Act {
+  float d;
+  float s;
+  uint q[8];
+};
+
+Act LoadAct(uint block) {
+  Act a;
+  uint at = block * kQ8Words;
+  vec2 ds = unpackHalf2x16(Xq[at]);
+  a.d = ds.x;
+  a.s = ds.y;
+  for (uint k = 0u; k < 8u; ++k) a.q[k] = Xq[at + 1u + k];
+  return a;
+}
+
+int Dot4(uint w, uint x) { return dotPacked4x8EXT(int(w), int(x)); }
+
+/// Byte mask for 4 sign bits: byte k = 0xff when bit k of s is set. The
+/// multiply moves bit k to bit 8k (shifts 0, 7, 14, 21 never collide).
+uint SignMask4(uint s) { return ((s * 0x204081u) & kByteOnes) * 0xffu; }
+
+/// Negates the bytes of v (each 1..127) selected by sign bits s (4 bits):
+/// -v = (v ^ 0xff) + 1 never carries out of a byte for v >= 1.
+uint ApplySigns4(uint v, uint s) {
+  uint m = SignMask4(s);
+  return (v ^ m) + (m & kByteOnes);
+}
+
+/// ksigns_iq2xs[i]: the 7 stored sign bits plus an even-parity 8th bit.
+uint Ksign7(uint i) { return i | ((uint(bitCount(i)) & 1u) << 7u); }
+
+/// Signed dot of one 8-byte grid row (words g0, g1) with 8 activation values
+/// starting at word x of the block, with 8 sign bits.
+int GridDot8(uint g0, uint g1, uint signs, uint x0, uint x1) {
+  return Dot4(ApplySigns4(g0, signs & 15u), x0) + Dot4(ApplySigns4(g1, signs >> 4u), x1);
+}
+
+#if defined(QTYPE_NVFP4)
+// byte -> (int8 value of the low nibble) | (int8 value of the high nibble)
+// << 8 (kValues of quant_decode.glsl: twice the E2M1 values).
+shared uint s_fp4[256];
+const int kFp4[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+
+void FillFp4Table() {
+  uint index = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+  for (uint i = index; i < 256u; i += 32u * kWaves) {
+    s_fp4[i] = (uint(kFp4[i & 15u]) & 0xffu) | ((uint(kFp4[i >> 4u]) & 0xffu) << 8u);
+  }
+  barrier();
+}
+
+/// ggml_ue4m3_to_fp32 with its 0.5 factor (as quant_decode.glsl).
+float Ue4m3(uint e) {
+  if (e == 0u || e == 0x7fu) return 0.0;
+  uint ex = (e >> 3u) & 15u;
+  float man = float(e & 7u);
+  return (ex == 0u ? ldexp(man, -9) : ldexp(1.0 + man / 8.0, int(ex) - 7)) * 0.5;
+}
+
+/// Low and high nibble values of the 4 bytes of w as two packed int8 words.
+uvec2 Fp4Bytes(uint w) {
+  uint lo = 0u, hi = 0u;
+  for (uint i = 0u; i < 4u; ++i) {
+    uint e = s_fp4[(w >> (8u * i)) & 0xffu];
+    lo |= (e & 0xffu) << (8u * i);
+    hi |= ((e >> 8u) & 0xffu) << (8u * i);
+  }
+  return uvec2(lo, hi);
+}
+#endif
+
+#if defined(QTYPE_Q2_0)
+/// The four 2-bit fields of byte b as four bytes (field k -> byte k).
+uint Spread2(uint b) { return (b | (b << 6u) | (b << 12u) | (b << 18u)) & 0x03030303u; }
+#endif
+
+/// sum_k w_k x_k over sub-block `sub` (32 values) of the block at byte base,
+/// x the activation block. Formulas: ggml-quants.c dequantize_row_*.
+float SubDot(uint base, uint sub, Act x) {
+#if defined(QTYPE_IQ2_XXS)
+  // 8 bytes per 32 values: 4 grid indices, then 4 x 7 sign bits + 4-bit scale.
+  uint at = base + 2u + 8u * sub;
+  uint q = U32At(at);
+  uint aux = U32At(at + 4u);
+  int acc = 0;
+  for (uint l = 0u; l < 4u; ++l) {
+    uint row = kIq2xxsGrid + 2u * ((q >> (8u * l)) & 0xffu);
+    uint signs = Ksign7((aux >> (7u * l)) & 127u);
+    acc += GridDot8(G[row], G[row + 1u], signs, x.q[2u * l], x.q[2u * l + 1u]);
+  }
+  float db = HalfAt(base) * (0.5 + float(aux >> 28u)) * 0.25;
+  return db * x.d * float(acc);
+#elif defined(QTYPE_IQ2_XS)
+  // uint16 per 8 values (9-bit index | 7 sign bits); scale byte per 32
+  // values: low nibble for values 0-15, high for 16-31.
+  uint at = base + 2u + 8u * sub;
+  uint w0 = U32At(at), w1 = U32At(at + 4u);
+  int acc[2] = int[2](0, 0);
+  for (uint l = 0u; l < 4u; ++l) {
+    uint q = ((l < 2u ? w0 : w1) >> (16u * (l & 1u))) & 0xffffu;
+    uint row = kIq2xsGrid + 2u * (q & 511u);
+    acc[l >> 1u] += GridDot8(G[row], G[row + 1u], Ksign7(q >> 9u), x.q[2u * l], x.q[2u * l + 1u]);
+  }
+  uint sc = ByteAt(base + 66u + sub);
+  float d = HalfAt(base) * 0.25 * x.d;
+  return d * ((0.5 + float(sc & 15u)) * float(acc[0]) + (0.5 + float(sc >> 4u)) * float(acc[1]));
+#elif defined(QTYPE_IQ2_S)
+  // 32 low index bytes, 32 sign bytes, qh byte per 32 values (2 high index
+  // bits per 8), scale byte per 32 (nibble per 16 values, as IQ2_XS).
+  uint qs = U32At(base + 2u + 4u * sub);
+  uint sg = U32At(base + 34u + 4u * sub);
+  uint qh = ByteAt(base + 66u + sub);
+  int acc[2] = int[2](0, 0);
+  for (uint l = 0u; l < 4u; ++l) {
+    uint index = ((qs >> (8u * l)) & 0xffu) | ((qh << (8u - 2u * l)) & 0x300u);
+    uint row = kIq2sGrid + 2u * index;
+    acc[l >> 1u] += GridDot8(G[row], G[row + 1u], (sg >> (8u * l)) & 0xffu,
+                             x.q[2u * l], x.q[2u * l + 1u]);
+  }
+  uint sc = ByteAt(base + 74u + sub);
+  float d = HalfAt(base) * 0.25 * x.d;
+  return d * ((0.5 + float(sc & 15u)) * float(acc[0]) + (0.5 + float(sc >> 4u)) * float(acc[1]));
+#elif defined(QTYPE_IQ1_S)
+  // 4 low index bytes per 32 values; qh uint16: 3 high index bits per 8,
+  // 3-bit scale (bits 12-14), delta sign (bit 15). Grid bytes are int8
+  // -1/0/+1; value = dl (g + delta), so delta needs only sum x (Q8_1 s).
+  uint qs = U32At(base + 2u + 4u * sub);
+  uint qh = U16At(base + 34u + 2u * sub);
+  int acc = 0;
+  for (uint l = 0u; l < 4u; ++l) {
+    uint index = ((qs >> (8u * l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+    uint row = kIq1sGrid + 2u * index;
+    acc += Dot4(G[row], x.q[2u * l]) + Dot4(G[row + 1u], x.q[2u * l + 1u]);
+  }
+  float dl = HalfAt(base) * float(2u * ((qh >> 12u) & 7u) + 1u);
+  float delta = (qh & 0x8000u) != 0u ? -kIq1sDelta : kIq1sDelta;
+  return dl * (x.d * float(acc) + delta * x.s);
+#elif defined(QTYPE_NVFP4)
+  // 64-value blocks: 4 UE4M3 scales (one per 16 values), then 8 bytes per
+  // 16 values (low nibbles values 0-7, high 8-15). Blocks are 36 bytes, so
+  // word aligned. Sub-block `sub` covers 16-value groups 2 sub, 2 sub + 1.
+  float acc = 0.0;
+  for (uint h = 0u; h < 2u; ++h) {
+    uint s = 2u * sub + h;
+    uint w = (base >> 2u) + 1u + 2u * s;
+    uvec2 b0 = Fp4Bytes(W[w]), b1 = Fp4Bytes(W[w + 1u]);
+    int dot = Dot4(b0.x, x.q[4u * h]) + Dot4(b1.x, x.q[4u * h + 1u]) +
+              Dot4(b0.y, x.q[4u * h + 2u]) + Dot4(b1.y, x.q[4u * h + 3u]);
+    acc += Ue4m3(ByteAt(base + s)) * float(dot);
+  }
+  return x.d * acc;
+#elif defined(QTYPE_Q2_0)
+  // 64-value blocks: fp16 d, then 2 bits per value from the low bits up;
+  // value (q - 1) d, so sum = d (dx dot(q, xq) - s).
+  uint at = base + 2u + 8u * sub;
+  uint w[2] = uint[2](U32At(at), U32At(at + 4u));
+  int acc = 0;
+  for (uint k = 0u; k < 8u; ++k) {
+    uint b = (w[k >> 2u] >> (8u * (k & 3u))) & 0xffu;
+    acc += Dot4(Spread2(b), x.q[k]);
+  }
+  return HalfAt(base) * (x.d * float(acc) - x.s);
+#else
+#error "moe_dec.comp: no SubDot for this QTYPE"
+#endif
+}
+
+/// Partial dot of row `row_byte` (cols values) with activation row `act_row`
+/// over the sub-blocks lane, lane + kLanes, ...
+float RowPartial(uint row_byte, uint act_row, uint lane) {
+  uint subs = pc.cols / kSubValues;
+  float acc = 0.0;
+  for (uint sb = lane; sb < subs; sb += kLanes) {
+    uint base = row_byte + (sb / kSubsPerBlock) * kBlockBytes;
+    acc += SubDot(base, sb % kSubsPerBlock, LoadAct(act_row * subs + sb));
+  }
+  return acc;
+}
+
+#if defined(MOE_DOWN)
+shared float s_part[kWaves][kRowsPerWave];
+#endif
+
+void main() {
+#if defined(QTYPE_NVFP4)
+  FillFp4Table();
+#endif
+  uint tid = gl_LocalInvocationID.x;
+  uint wave = gl_LocalInvocationID.y;
+  uint lane = tid % kLanes;
+  uint t = gl_WorkGroupID.z;
+  uint row_bytes = (pc.cols / kBlockValues) * kBlockBytes;
+
+#if defined(MOE_GATE_UP)
+  uint row = (gl_WorkGroupID.x * kWaves + wave) * kRowsPerWave + tid / kLanes;
+  bool valid = row < pc.rows;
+  uint slot = gl_WorkGroupID.y;
+  uint e = Ids[t * pc.used + slot];
+  uint expert_base = e * 2u * pc.rows * row_bytes;
+  float g = 0.0, u = 0.0;
+  if (valid) {
+    uint subs = pc.cols / kSubValues;
+    for (uint sb = lane; sb < subs; sb += kLanes) {
+      uint off = (sb / kSubsPerBlock) * kBlockBytes;
+      Act x = LoadAct(t * subs + sb);
+      g += SubDot(expert_base + row * row_bytes + off, sb % kSubsPerBlock, x);
+      u += SubDot(expert_base + (row + pc.rows) * row_bytes + off, sb % kSubsPerBlock, x);
+    }
+  }
+  g = subgroupClusteredAdd(g, kLanes);
+  u = subgroupClusteredAdd(u, kLanes);
+  if (pc.has_scale != 0u) {
+    g *= Scale[e];
+    u *= Scale[e];
+  }
+  if (lane == 0u && valid) {
+    float act = pc.beta * tanh(g / pc.beta) * (1.0 / (1.0 + exp(-g)));
+    float up = pc.linear_beta > 0.0 ? pc.linear_beta * tanh(u / pc.linear_beta) : u;
+    Y[(t * pc.used + slot) * pc.rows + row] = act * up;
+  }
+#elif defined(MOE_DOWN)
+  uint local = tid / kLanes;
+  uint row = gl_WorkGroupID.x * kRowsPerWave + local;
+  bool valid = row < pc.rows;
+  float total = 0.0;
+  for (uint slot = wave; slot < pc.used; slot += kWaves) {
+    uint e = Ids[t * pc.used + slot];
+    float w = Weights[t * pc.used + slot];
+    if (pc.has_scale != 0u) w *= Scale[e];
+    float part = valid ? RowPartial(e * pc.rows * row_bytes + row * row_bytes,
+                                    t * pc.used + slot, lane)
+                       : 0.0;
+    total += w * subgroupClusteredAdd(part, kLanes);
+  }
+  if (lane == 0u) s_part[wave][local] = total;
+  barrier();
+  if (wave == 0u && lane == 0u && valid) {
+    float sum = s_part[0][local] + s_part[1][local] + s_part[2][local] + s_part[3][local];
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + sum) : sum;
+  }
+#else
+#error "define MOE_GATE_UP or MOE_DOWN"
+#endif
+}

@@ -124,7 +124,7 @@ const ShaderSpec = struct {
     symbol: []const u8,
     /// Optional glslang -D option: one source built as two kernels.
     define: ?[]const u8 = null,
-    /// A second -D option (moe_iq.comp: weight type and stage).
+    /// A second -D option (moe_iq.comp, moe_dec.comp: weight type and stage).
     define2: ?[]const u8 = null,
     /// A third -D option (moe_mm.comp: -DMOE_MM_F16).
     define3: ?[]const u8 = null,
@@ -252,6 +252,18 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/norm_pair.comp", .header = "spv_norm_pair.h", .symbol = "kSpvNormPair" },
     .{ .file = "native/vulkan/shaders/control_mix.comp", .header = "spv_control_mix.h", .symbol = "kSpvControlMix" },
     .{ .file = "native/vulkan/shaders/softcap.comp", .header = "spv_softcap.h", .symbol = "kSpvSoftcap" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_gate_up_iq2_xxs.h", .symbol = "kSpvMoeDecGateUpIq2Xxs", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_down_iq2_xxs.h", .symbol = "kSpvMoeDecDownIq2Xxs", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_gate_up_iq2_xs.h", .symbol = "kSpvMoeDecGateUpIq2Xs", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_down_iq2_xs.h", .symbol = "kSpvMoeDecDownIq2Xs", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_gate_up_iq1_s.h", .symbol = "kSpvMoeDecGateUpIq1S", .define = "-DQTYPE_IQ1_S", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_down_iq1_s.h", .symbol = "kSpvMoeDecDownIq1S", .define = "-DQTYPE_IQ1_S", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_gate_up_nvfp4.h", .symbol = "kSpvMoeDecGateUpNvfp4", .define = "-DQTYPE_NVFP4", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_down_nvfp4.h", .symbol = "kSpvMoeDecDownNvfp4", .define = "-DQTYPE_NVFP4", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_gate_up_q2_0.h", .symbol = "kSpvMoeDecGateUpQ2_0", .define = "-DQTYPE_Q2_0", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_down_q2_0.h", .symbol = "kSpvMoeDecDownQ2_0", .define = "-DQTYPE_Q2_0", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_gate_up_iq2_s.h", .symbol = "kSpvMoeDecGateUpIq2S", .define = "-DQTYPE_IQ2_S", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_dec.comp", .header = "spv_moe_dec_down_iq2_s.h", .symbol = "kSpvMoeDecDownIq2S", .define = "-DQTYPE_IQ2_S", .define2 = "-DMOE_DOWN" },
     .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_iq2_xxs.h", .symbol = "kSpvMoeGateUpIq2Xxs", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_GATE_UP" },
     .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_iq2_xxs.h", .symbol = "kSpvMoeDownIq2Xxs", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_DOWN" },
     .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_iq2_xs.h", .symbol = "kSpvMoeGateUpIq2Xs", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_GATE_UP" },
