@@ -29,27 +29,36 @@ Bugün çalışan mimari ve özellikler:
 ## 2. Güncel Ölçülen Performans (`RX 6700 XT`, `odana` vs `llama.cpp b12628`)
 
 ### A. Inkling-2-Mini-UD-IQ2_XXS (`--fast`)
-| Test | `odana` (`e61ce73` / `329fecc`) | `llama.cpp b12628` (`fa1`) | Not |
+| Test (KV modu) | `odana` | `llama.cpp b12628` (`fa1`) | Not |
 |---|---:|---:|---|
-| `pp512 @ d0` | **723,2 t/s** (`712–719` `--kv-q8`) | 418 t/s | `+%73` |
-| `tg128 @ d0` | **43,6 t/s** (`41,9–43,6` `--kv-q8`) | 42,2 t/s | Başa baş / hafif önde |
-| `pp512 @ d8192` | **730,7 t/s** (`725,9` `--kv-q8`) | **69,7 t/s** | **10,5×** (`rel_attention_fa` %8,2–8,3 pay; eskiden %46,6) |
-| `tg128 @ d8192` | **40,6 t/s** (`40,6` `--kv-q8`) | **23,7 t/s** | **1,71×** (`rel_attention_dec_kv8` `182–194 GB/s`) |
-| `128K` (`--ctx 131072`) | **`--kv-q8` ile açılır** (`36K` TTFT `72,52 s` = `497,4 t/s`) | FP16 KV ile 12 GB'a sığmaz | Eskiden `--ctx 65536`'da `36K` TTFT `118,88 s` (`303,1 t/s`) idi |
+| `pp512 @ d0` (FP16 KV) | **723,2 t/s** | 418 t/s | `+%73` |
+| `tg128 @ d0` (FP16 KV) | **43,6 t/s** | 42,2 t/s | Başa baş / hafif önde |
+| `pp512 @ d8192` (FP16 KV) | **730,7 t/s** | **69,7 t/s** | **10,5×** (`rel_attention_fa` %8,3 pay) |
+| `tg128 @ d8192` (FP16 KV) | **40,6 t/s** | **23,7 t/s** | **1,71×** |
+| **`pp512 @ d0` (Q8 KV vs Q8 KV)** | **724,85 t/s** (`--kv-q8`) | 411,22 t/s (`q8_0/q8_0`) | **1,76× (`+%76`)** |
+| **`tg128 @ d0` (Q8 KV vs Q8 KV)** | **43,59 t/s** (`--kv-q8`) | 41,39 t/s (`q8_0/q8_0`) | **`+%5,3`** |
+| **`pp512 @ d8192` (Q8 KV vs Q8 KV)** | **724,48 t/s** (`--kv-q8`) | 74,59 t/s (`q8_0/q8_0`) | **9,7×** |
+| **`tg128 @ d8192` (Q8 KV vs Q8 KV)** | **41,17 t/s** (`--kv-q8`) | 23,86 t/s (`q8_0/q8_0`) | **1,73× (`+%73`)** |
+| `128K` (`--ctx / -c 131072`) | **`--kv-q8` ile 12 GB'a sığar** (`86K` NIAH `429,6 / 27,5 t/s`) | **`q8_0/q8_0` ile 12 GB'a sığar** (`-n 1`: `41,06 t/s`); FP16 KV sığmaz | `llama-bench` `d32768` Q8 KV `>3 dk` sürede bitmediği için kesildi |
 
 ### B. Qwen3.5-9B-Q4_K_M (`--fast`)
-| Test | `odana` (`--fast` / `--kv-q8`) | `llama.cpp b12628` (en iyi `fa0/fa1`) | Not |
+| Test (KV modu) | `odana` | `llama.cpp b12628` (`fa0/fa1`) | Not |
 |---|---:|---:|---|
-| `pp512 @ d0` | **969–984 t/s** (`967` `--kv-q8`) | 751 t/s | `+%29–31` |
-| `tg128 @ d0` | **57,7–60,0 t/s** (`57,4` `--kv-q8`) | 59,6 t/s | Başa baş |
-| `pp512 @ d16384` | **730 t/s** (`d8192`: `848,1` `--kv-q8`) | 577 t/s (`fa0`) | `+%27` |
-| `tg128 @ d16384` | **53,4 t/s** (`d8192`: `54,0` `--kv-q8`) | 52,15 t/s (`fa1`) | `+%2,4` |
-| `pp512 @ d32256` | **570,6 t/s** | 86,6 t/s (`fa1`) | **6,6×** |
-| `tg128 @ d32256` | **49,3 t/s** | 46,1 t/s (`fa1`) | `+%7` |
-| `pp512 @ d65536` | **395,5 t/s** | 43,1 (`fa1`) / 19,6 (`fa0`) | **9,2×** |
-| `tg128 @ d65536` | **42,6 t/s** | 38,5 (`fa1`) / 23,1 (`fa0`) | `+%11` |
-| `64K` (`--kv-q8`, `64 986` tok) | **`TTFT 107,33 s` (`605,5 t/s`), decode `33,64 t/s`** | — | — |
-| `102K` (`--kv-q8`, `102 366` tok) | **`TTFT 207,18 s` (`494,1 t/s`), decode `30,24 t/s`** | — | `~8,5 GB` VRAM kullanımı (12 GB'da rahat) |
+| `pp512 @ d0` (FP16 KV) | **969–984 t/s** | 751 t/s | `+%29–31` |
+| `tg128 @ d0` (FP16 KV) | **57,7–60,0 t/s** | 59,6 t/s | Başa baş |
+| `pp512 @ d16384` (FP16 KV) | **730 t/s** | 577 t/s (`fa0`) | `+%27` |
+| `tg128 @ d16384` (FP16 KV) | **53,4 t/s** | 52,15 t/s (`fa1`) | `+%2,4` |
+| `pp512 @ d32256` (FP16 KV) | **570,6 t/s** | 86,6 t/s (`fa1`) | **6,6×** |
+| `tg128 @ d32256` (FP16 KV) | **49,3 t/s** | 46,1 t/s (`fa1`) | `+%7` |
+| `pp512 @ d65536` (FP16 KV) | **395,5 t/s** | 43,1 (`fa1`) / 19,6 (`fa0`) | **9,2×** |
+| `tg128 @ d65536` (FP16 KV) | **42,6 t/s** | 38,5 (`fa1`) / 23,1 (`fa0`) | `+%11` |
+| **`pp512 @ d0` (Q8 KV vs Q8 KV)** | **970,2–973,2 t/s** (`--kv-q8`) | 742,01 t/s (`q8_0/q8_0, fa1`) | **1,31× (`+%31`)** |
+| **`tg128 @ d0` (Q8 KV vs Q8 KV)** | 57,73–57,80 t/s (`--kv-q8`) | **59,06 t/s** (`q8_0/q8_0, fa1`) | `llama.cpp` **`+%2,2`** önde |
+| **`pp512 @ d8192` (Q8 KV vs Q8 KV)** | **850,11 t/s** (`--kv-q8`) | 258,17 t/s (`q8_0/q8_0, fa1`) | **3,29×** |
+| **`tg128 @ d8192` (Q8 KV vs Q8 KV)** | 54,84 t/s (`--kv-q8`) | **55,91 t/s** (`q8_0/q8_0, fa1`) | `llama.cpp` **`+%1,9`** önde |
+| **`pp512 @ d16384` (Q8 KV vs Q8 KV)** | **748,48 t/s** (`--kv-q8`) | 153,62 t/s (`q8_0/q8_0, fa1`) | **4,87×** |
+| **`tg128 @ d16384` (Q8 KV vs Q8 KV)** | 52,67 t/s (`--kv-q8`) | **53,95 t/s** (`q8_0/q8_0, fa1`) | `llama.cpp` **`+%2,4`** önde |
+| `64K`–`119K` (`--kv-q8` NIAH) | `102K`: **`494,1 / 30,24 t/s`**; `119K`: **`454,4 / 20,5 t/s`** | `d32768` Q8 KV `>3 dk` sürede bitmedi | `~8,5 GB` VRAM kullanımı (12 GB'da rahat) |
 
 ### C. Çoklu Tur Kodlama Sunucusu TTFT (`odana_server`, RX 6700 XT)
 - **Qwen3.5-9B (`18 370` token `system+tools`, 2. turda `<think>` soyulmuş):** 1. tur `22,880 s` → 2. tur **`0,507 s`** (**45×** hızlanma), farklı kullanıcı sorusuyla sticky dalda **`0,497 s`** (**46×**).
@@ -67,9 +76,9 @@ Değerlendirirken gözden kaçmaması gereken gerçek açıklar şunlardır:
      - **Kod içi NIAH (`--kv-q8 --ctx 131072`, %50 derinlik):** `Qwen3.5-9B` `38K` (`38 042` tok, `721,2 t/s` prompt / `24,6 t/s` decode), `76K` (`76 729` tok, `564,8 t/s` / `22,6 t/s`) ve `119K` (`119 648` tok, `454,4 t/s` / `20,5 t/s`) hedeflerinin **tamamını** geçti; `Inkling-2-Mini` `43K` (`42 948` tok, `489,4 t/s` / `30,2 t/s`), `64K` (`64 785` tok, `456,8 t/s` / `28,3 t/s`) ve `86K` (`86 624` tok, `429,6 t/s` / `27,5 t/s`) hedeflerinin **tamamını** geçti (not: `Thinking effort level: 0` ayarında bile Inkling ~`180–249` düşünme tokenı üretti).
      - **Hâlâ eksik olanlar:** Tam PPL taraması ve çok adımlı kodlama benchmarkları (LiveCodeBench / Aider vb.) henüz koşulmadı; `IQ2_XXS` nicemlemesinin kendi kod kalitesi sınırı da model boyutu/nicemleme tercihiyle ilişkili (yerel diskte yalnızca `IQ2_XXS` 8,0 GB mevcut).
 2. **Decode KV8 bant genişliği hâlâ tavanın altında:**
-   - `attention_dec_kv8` Pass 1'i DP4A'ya geçirdikten sonra `d8192`'de `134,9 → 172,3 GB/s`'ye çıktı (`102K` decode `27,4 → 30,24 t/s`), ama FP16 muadili `attention_dec_f16` **`277 GB/s`** görüyor. Kalan darboğaz Pass 2 (`p·v`) içindeki `unpackSnorm4x8` + FP32 biriktirmede.
+   - `attention_dec_kv8` Pass 1'i DP4A'ya geçirdikten sonra `d8192`'de `134,9 → 172,3 GB/s`'ye çıktı (`102K` decode `27,4 → 30,24 t/s`), ama FP16 muadili `attention_dec_f16` **`277 GB/s`** görüyor. Bunun sonucu birebir Q8 KV (`Qwen3.5-9B`, `d0–d16384`) ölçümünde ortaya çıktı: prompt'ta `odana` **3,3–4,9×** öndeyken, decode'da `llama.cpp` `-ctk q8_0 -ctv q8_0 -fa 1` `%1,9–2,4` önde kalıyor (`59,06 / 55,91 / 53,95` vs `57,80 / 54,84 / 52,67 t/s`). Kalan darboğaz Pass 2 (`p·v`) içindeki `unpackSnorm4x8` + FP32 biriktirmede.
 3. **Kıyaslama kapsamı (`llama.cpp`):**
-   - Tablodaki `llama.cpp` sayıları aynı kartta **Vulkan `b12628` (FP16 KV)** ile alınmış kıyaslardır; aynı oturumda güncel `llama.cpp -ctk q8_0 -ctv q8_0` veya ROCm/HIP ile taze `d65536`/`d102400` A/B çalıştırması henüz yenilenmedi. Ayrıca `llama-bench`'te `fa1` prompt çekirdeği uzun bağlamda (`32K–64K`) bilinen bir şekilde çok yavaş kalıyor (`fa0` da aynı şekilde düşüyor), yani prompt farkının bir kısmı `llama.cpp`'nin RDNA2/Vulkan prompt yolundaki zayıflığından geliyor.
+   - Hem FP16 KV hem de `Q8_0` KV (`-ctk q8_0 -ctv q8_0 -fa 1`) A/B ölçümleri aynı kartta **Vulkan `b12628`** ile alındı; yalnızca `ROCm/HIP` backend veya `llama.cpp` `32K–64K` Q8 KV (3 dakikayı aşan `fa1` prompt dolumu nedeniyle kesildi) ölçülmedi. Ayrıca `llama-bench`'te `fa1` prompt çekirdeği uzun bağlamda (`8K–64K`) bilinen bir şekilde çok yavaş kalıyor (`fa0` da düşüyor), yani prompt farkının büyük kısmı `llama.cpp`'nin RDNA2/Vulkan prompt dikkat yolundaki zayıflığından geliyor.
 4. **Kapsam ve mimari sınırları:**
    - **VLM / görsel kodlayıcı yok:** Şablon `<|content_image|>` token yer tutucusunu tanıyor ama görüntü işleme boru hattı yok (yalnız metin).
    - **Yalnız tek istek (`-np 1`):** Sürekli batching (continuous batching), paralel slotlar veya ağ dağıtık çalıştırma yok; tek geliştirici makinesi için tasarlandı.

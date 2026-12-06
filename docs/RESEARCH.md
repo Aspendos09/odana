@@ -1121,3 +1121,22 @@ darboğazını (%46,6 paylaşım @ `d8192`) kaldırmak için:
     - `rel_attention_dec_kv8` (`40` sliding `1,78 ms` / `%5,1`, `8` global split ~`0,15 ms`) + `attention_reduce` (`0,73 ms` / `%2,1`) ≈ **%7,7**.
     - `linear_f32` (`1,91 ms` / `%5,5`), `linear_q6k_dp4a` (`1,32 ms` / `%3,8`), `linear_iq4_xs` (`lm_head`, `1,31 ms` / `%3,7`, `188,9 GB/s`), `short_conv` (`1,06 ms` / `%3,1`, `1,3–3,7 GB/s`).
 
+### 18.1 Birebir `Q8_0 KV` (`odana --kv-q8` vs `llama.cpp b12628 -ctk q8_0 -ctv q8_0 -fa 1`) kıyası (2026-12-06)
+
+- **Inkling-2-Mini-UD-IQ2_XXS (`RX 6700 XT`, `llama-bench` `-r 1` vs `odana_vk --fast --kv-q8`):**
+  - `pp512 @ d0`: `odana` **724,85 t/s** vs `llama.cpp` `411,22 t/s` (**1,76×**)
+  - `tg128 @ d0`: `odana` **43,59 t/s** vs `llama.cpp` `41,39 t/s` (**+%5,3**)
+  - `pp512 @ d8192`: `odana` **724,48 t/s** vs `llama.cpp` `74,59 t/s` (**9,7×**)
+  - `tg128 @ d8192`: `odana` **41,17 t/s** vs `llama.cpp` `23,86 t/s` (**1,73×**)
+  - `llama-bench` `-d 32768 -r 1` `>180 s` içinde ilk çıktıyı tamamlamadığı için durduruldu.
+  - **128K (`-c 131072`) VRAM sığması:** `llama-completion.exe -c 131072 -ctk q8_0 -ctv q8_0 -fa 1 -ngl 99 -no-cnv -n 1` 12 GB RX 6700 XT'de **başarıyla açıldı ve 1 token üretti** (`41,06 t/s` tek-token eval); yani `Q8_0 KV` açıldığında `llama.cpp` de 128K Inkling'i 12 GB'a sığdırabiliyor.
+- **Qwen3.5-9B-Q4_K_M (`RX 6700 XT`, `llama-bench` `-r 1` vs `odana_vk --fast --kv-q8 --ctx 131072`):**
+  - `pp512 @ d0`: `odana` **970,21–973,24 t/s** vs `llama.cpp` `742,01 t/s` (**1,31×**)
+  - `tg128 @ d0`: `odana` `57,73–57,80 t/s` vs `llama.cpp` **59,06 t/s** (`llama.cpp` **+%2,2** önde)
+  - `pp512 @ d8192`: `odana` **850,11 t/s** vs `llama.cpp` `258,17 t/s` (**3,29×**)
+  - `tg128 @ d8192`: `odana` `54,84 t/s` vs `llama.cpp` **55,91 t/s** (`llama.cpp` **+%1,9** önde)
+  - `pp512 @ d16384`: `odana` **748,48 t/s** vs `llama.cpp` `153,62 t/s` (**4,87×**)
+  - `tg128 @ d16384`: `odana` `52,67 t/s` vs `llama.cpp` **53,95 t/s** (`llama.cpp` **+%2,4** önde)
+  - `llama-bench` `-d 32768 -r 1` `>180 s` içinde tamamlanmadığı için durduruldu.
+
+
