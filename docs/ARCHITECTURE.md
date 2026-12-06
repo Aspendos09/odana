@@ -1264,9 +1264,36 @@ alır (IQ türlerinin ızgara satırı 8 değer). Dağıtım ve itme sabitleri `
   yoksa Lavapipe'ta (`=lavapipe`). Bu, bölüm 8.0'daki "pytest GPU'suz" kuralına sahibinin istediği istisna: çekirdek
   testleri küçük ve deterministik, CPU'yu kilitlemiyor.
 
-**2. MoE.** Uzman ağırlıkları 3B tensör `[uzman][satır][sütun]`. Decode'da token başına 8 uzman seçilir; `MoeLinear`
-seçilen uzman kimliklerini bir tampondan okur (CPU'ya dönüş yok), iş grubu `(satır bloğu, seçim yuvası, token)`.
-Ayrıntı o adımda bu bölüme eklenir.
+**2. MoE (`MoeFfn`).** Uzman ağırlıkları 3B tensör `[uzman][satır][sütun]`. Üç dağıtım, CPU'ya dönüş yok:
+1. `Linear(router)` (F32; `linear_iq` F32 kipi) → `[n, 128]` logit.
+2. `moe_route.comp`: token başına bir dalga; `p = σ(logit)`, `top8(p + bias)`, ağırlık `p/(Σp + 1e-20)·8` →
+   `ids [n, 8]`, `weights [n, 8]`.
+3. `moe_gate_up_<tür>`: iş grubu `(satır bloğu, yuva, token)`; bir dalga uzmanın gate satırı `r` ile up satırı
+   `r + 1152`'yi aynı anda okur, `situ`'yu uygular (uzman ölçeği `scale[e]` çarpılır) → `h [n, 8, 1152]`.
+4. `moe_down_<tür>`: bir dalga bir çıkış satırı, 8 uzmanın `w_e·scale_e·down_e[row]·h_e` toplamı (indirgeme kerneli
+   gerekmez); çıkış `kAdd` ile artığa da yazılabilir.
+Bu decode biçimi (token başına uzman satırlarını yeniden okur). Prompt'ta uzman başına tokenleri gruplayan GEMM
+sonra, ölçülerek.
+
+**3. Inkling'e özgü işlemler** (`Feature::kInkling`, model `Supports` ile ister; CPU arka ucu desteklemez, test
+gerçek GPU'da): `RmsNormRows` (gömme normu), `DepthMix` (blokların normlu durumları üzerinde sorgu başına softmax
+toplamı, en çok 5 durum), `ShortConv` (kanal başına 4 dokunuşlu nedensel konvolüsyon + artık + dinamik dallar,
+yuva başına geçmiş durumu), `ClipQKV` (Q/R ölçek + L2 kırpma, global katmanda τ; K kırpma ve V RMS normu doğrudan
+KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır logitli sink, kayan pencere; B sorgu başına
+`rel_bias·R`'den hesaplanır), `LoopControl` (`[rms(x); rms(m)]` → rank 64 → `tanh` kapıları), `Softcap`.
+- **KV önbelleği:** 48 katman uygulamasının her biri ayrı önbellek. 40 kayan yuva **halka tampon**: pencere 1024 +
+  en büyük toplu iş satırı, konum `p` satır `p mod R`'de; 8 global yuva tam bağlam. `--fast`'ta FP16. 32K bağlamda
+  global KV 8 × 32 KB/token ≈ 1 GB (FP16), kayan halkalar ~40 MB.
+- **Çıkış:** `output` yalnız son tokenin satırı için koşar; argmax ilk 200 058 logit üzerinde (dolgu satırları
+  sıfırdır ve negatif logitleri yenebilirdi).
+
+**4. Test aracı `odana_eval`** (`native/eval.cpp`): `odana_eval MODEL.gguf IDS STEPS OUT.bin [--vulkan] [--fast]`;
+virgüllü token kimlikleriyle prompt, sonra STEPS açgözlü adım; her adımın logitleri `OUT.bin`'e. Minik Inkling
+modeli (`tests/tiny_inkling.py`) ve bağımsız numpy oracle'ı (`tests/inkling_reference.py`) ile T1 testi
+(`tests/test_vk_inkling.py`) Windows exe üzerinden gerçek GPU'da koşar. Durum (2026-12-06): yeşil; 16 katman
+uygulamalı minik modelde logit hatası ≤ 6,6e-5 (parça boyutları 1, 4, 5, 6, 512). Test, `Embed`'in ortak staging
+tamponunu önceki parçanın henüz gönderilmemiş kopyası okurken ezdiğini buldu (3+ parçalı promptlar; aynı yol Qwen'de
+de vardı): `Embed` ve `Upload` artık staging'e yazmadan önce `Flush` eder.
 
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 

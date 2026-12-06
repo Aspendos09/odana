@@ -1,12 +1,13 @@
 """Generates core/quants/iq_grids.h: the i-quant lookup grids as packed uint32 words.
 
 What it computes: the grids of IQ2_XXS (256 x 8 bytes), IQ2_XS (512 x 8),
-IQ1_S (2048 x 8, int8 -1/0/+1), IQ3_XXS (256 x 4), IQ3_S (512 x 4) and the
-IQ2 sign table ksigns (128 bytes), each packed little-endian into uint32 words
-(4 bytes per word), so a GPU shader reads one 8-value grid row as two words.
+IQ1_S (2048 x 8, int8 -1/0/+1), IQ3_XXS (256 x 4), IQ3_S (512 x 4), IQ2_S
+(1024 x 8) and the IQ2 sign table ksigns (128 bytes), each packed
+little-endian into uint32 words (4 bytes per word), so a GPU shader reads one
+8-value grid row as two words; plus the 16 IQ4_NL levels as int8.
 Source: gguf-py's gguf.quants tables (MIT), which equal llama.cpp
 ggml-common.h iq2xxs_grid / iq2xs_grid / iq1s_grid / iq3xxs_grid / iq3s_grid /
-ksigns_iq2xs. Grid bytes are the original values (e.g. 0x08, 0x19, 0x2b), not
+ksigns_iq2xs / kvalues_iq4nl. Grid bytes are the original values (e.g. 0x08, 0x19, 0x2b), not
 gguf-py's 2-bit indices.
 
 Usage: .venv/bin/python tools/gen_iq_grids.py  (rewrites the header)
@@ -21,6 +22,7 @@ from gguf import quants
 
 OUT = Path(__file__).resolve().parents[1] / "core/quants/iq_grids.h"
 WORDS_PER_LINE = 8
+IQ4NL_VALUES = [int(v) for v in quants.IQ4_NL.kvalues]
 
 GRIDS = [
     ("kIq2xxsGrid", quants.IQ2_XXS),
@@ -28,6 +30,7 @@ GRIDS = [
     ("kIq1sGrid", quants.IQ1_S),
     ("kIq3xxsGrid", quants.IQ3_XXS),
     ("kIq3sGrid", quants.IQ3_S),
+    ("kIq2sGrid", quants.IQ2_S),
 ]
 
 
@@ -81,6 +84,10 @@ def main() -> None:
         parts.append("")
     ksigns = np.frombuffer(quants.IQ2_XXS.ksigns, dtype=np.uint8)
     parts.append(array("kKsignsIq2xs", "ksigns_iq2xs: 128 bytes", words(ksigns)))
+    parts.append("")
+    parts.append("// kvalues_iq4nl: the 16 int8 levels of IQ4_NL / IQ4_XS.")
+    parts.append("inline constexpr int8_t kValuesIq4nl[16] = {" + ", ".join(
+        str(v) for v in IQ4NL_VALUES) + "};")
     parts += ["", "}  // namespace odana::quants", ""]
     OUT.write_text("\n".join(parts))
     print(f"wrote {OUT}")

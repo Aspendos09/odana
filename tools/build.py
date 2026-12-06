@@ -109,6 +109,7 @@ def build_vulkan(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
         "lib": out / "libodana_vk.so",
         "cli": out / "odana_vk",
         "kernel_check": out / "odana_kernel_check",
+        "eval": out / "odana_eval",
     }
 
 
@@ -121,6 +122,7 @@ def build_vulkan_win(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
         "cli": out / "odana_vk.exe",
         "server": out / "odana_server.exe",
         "kernel_check": out / "odana_kernel_check.exe",
+        "eval": out / "odana_eval.exe",
     }
 
 

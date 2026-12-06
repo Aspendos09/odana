@@ -5,6 +5,7 @@
 
 #include "base/bytes.h"
 #include "gguf/ggml_types.h"
+#include "quants/iq_grids.h"
 
 namespace odana::quants {
 namespace {
@@ -16,6 +17,7 @@ constexpr int kQ4KBytes = 144;  // half d, half dmin, 12 scale bytes, 128 qs
 constexpr int kQ5KBytes = 176;  // half d, half dmin, 12 scales, 32 qh, 128 qs
 constexpr int kQ6KBytes = 210;  // 128 ql, 64 qh, 16 scales, half d
 constexpr int kQ8Bytes = 34;    // half d, 32 int8
+constexpr int kIq4XsBytes = 136;  // half d, u16 scales_h, 4 scales_l, 128 qs
 
 uint16_t LoadU16(const uint8_t* p) { return uint16_t(p[0] | (p[1] << 8)); }
 
@@ -97,6 +99,25 @@ void DequantizeQ80(const uint8_t* block, float* y) {
   for (int i = 0; i < 32; ++i) y[i] = d * int8_t(block[2 + i]);
 }
 
+/// IQ4_XS (dequantize_row_iq4_xs): per 32 values a 6-bit scale (4 low bits
+/// in scales_l, 2 high bits in scales_h) minus 32; 16 bytes whose low nibbles
+/// are values 0-15 and high nibbles 16-31, levels kvalues_iq4nl.
+void DequantizeIq4Xs(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  const uint16_t scales_h = LoadU16(block + 2);
+  const uint8_t* scales_l = block + 4;
+  const uint8_t* qs = block + 8;
+  for (int ib = 0; ib < kQK / 32; ++ib, qs += 16, y += 32) {
+    const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) |
+                   (((scales_h >> (2 * ib)) & 3) << 4);
+    const float dl = d * float(ls - 32);
+    for (int j = 0; j < 16; ++j) {
+      y[j] = dl * kValuesIq4nl[qs[j] & 0xF];
+      y[j + 16] = dl * kValuesIq4nl[qs[j] >> 4];
+    }
+  }
+}
+
 }  // namespace
 
 float HalfToFloat(uint16_t half) {
@@ -130,6 +151,14 @@ bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
     case GgmlType::kF16:
       for (int64_t i = 0; i < n; ++i)
         dst[i] = HalfToFloat(LoadU16(src + 2 * i));
+      return true;
+    case GgmlType::kBF16:  // the high half of a float32
+      for (int64_t i = 0; i < n; ++i)
+        dst[i] = BitCast<float>(uint32_t(LoadU16(src + 2 * i)) << 16);
+      return true;
+    case GgmlType::kIQ4_XS:
+      for (int64_t i = 0; i < n / kQK; ++i)
+        DequantizeIq4Xs(src + i * kIq4XsBytes, dst + i * kQK);
       return true;
     case GgmlType::kQ8_0:
       for (int64_t i = 0; i < n / 32; ++i)

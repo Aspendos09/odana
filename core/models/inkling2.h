@@ -1,0 +1,151 @@
+// Inkling 2 Mini graph (GGUF architecture "inkling2_loop"), over batches of
+// tokens. Math: docs/RESEARCH.md section 13.1 (from llama.cpp
+// src/models/inkling2.cpp and inkling2-loop.cpp); code layout and backend
+// operations: docs/ARCHITECTURE.md section 5.3.8.
+//
+// Layers 0 .. loop_start - 1 run once, loop_start .. loop_end - 1 run
+// loop_count times (each pass restarts from the prelude output; passes > 0
+// mix cross-pass messages into their inputs through learned controllers),
+// loop_end .. layers - 1 run once: 48 layer applications for the 24 physical
+// layers, sharing weights, each with its own KV cache and convolution states.
+// A layer: depth mix of the block stack -> (controller) -> Q, K, V, R, sinks
+// -> short convolutions of K and V -> clipping -> relative-bias attention with
+// a sink -> sigmoid gate -> output projection + short convolution -> residual
+// (or a new block every attn_res_block_size layers) -> depth mix ->
+// (controller) -> MoE FFN -> short convolution -> residual. Output: depth mix,
+// norm, lm_head on the last token, softcap, the unpadded vocabulary.
+//
+// Inputs: a parsed gguf::File, a Backend that Supports(Feature::kInkling), an
+// Allocator for small host tables. Forward(tokens, first_position) accepts
+// first_position 0 (states are cleared) or the position after the last
+// processed token, like Qwen35 (convolution states cannot be rewound).
+// Prompts run in chunks of max_batch tokens.
+//
+// KV caches: full-attention applications keep max_context rows; sliding ones
+// a ring of window + max_batch rows (position p at row p % rows).
+//
+// What it leaves to others: speed (MoE GEMM for prompts, split attention),
+// sampling, the tokenizer (engine).
+//
+// Extending: a non-looped Inkling 2 ("inkling2") is loop_count = 1 without
+// controllers; set loop_start = loop_end = 0.
+
+#pragma once
+
+#include <stdint.h>
+
+#include "backend/backend.h"
+#include "base/bytes.h"
+#include "base/heap.h"
+#include "gguf/gguf.h"
+#include "models/gguf_lookup.h"
+#include "models/model.h"
+
+namespace odana::models {
+
+/// Inkling 2 hyperparameters (GGUF keys inkling2_loop.*, RESEARCH 13).
+struct Inkling2Config {
+  static constexpr int64_t kMaxLayers = 64;
+  int64_t layers = 0, dim = 0, heads = 0, kv_heads = 0, head_dim = 0;
+  int64_t experts = 0, used = 0, ff = 0;
+  int64_t vocab = 0, vocab_unpadded = 0, context = 0;
+  int64_t loop_start = 0, loop_end = 0, loop_count = 1, gate_rank = 0;
+  int64_t window = 0, conv = 0, block_size = 0, n_rel = 0, extent = 0;
+  int64_t log_floor = 0;
+  double eps = 0, qk_clip = 0, rel_clip = 0, log_alpha = 0, softcap = 0;
+  double weights_scale = 0, situ_beta = 0, situ_linear_beta = 0;
+  bool sliding[kMaxLayers] = {};
+
+  /// Layer applications per token (cache slots): 24 + 2 * 12 = 48.
+  [[nodiscard]] constexpr int64_t applications() const {
+    return layers + (loop_count - 1) * (loop_end - loop_start);
+  }
+};
+
+/// Reads Inkling2Config; kMissingKey when a key is missing or a size is
+/// inconsistent (e.g. heads not a multiple of kv_heads, head_dim != 128).
+[[nodiscard]] InitStatus ReadInkling2Config(const gguf::File& file,
+                                            Inkling2Config* config);
+
+class Inkling2 final : public Model {
+ public:
+  [[nodiscard]] InitStatus Init(const gguf::File& file,
+                                backend::Backend& backend, Allocator& allocator,
+                                int32_t max_context, int32_t max_batch);
+  [[nodiscard]] int32_t Forward(Span<const int32_t> tokens,
+                                int32_t first_position) override;
+  [[nodiscard]] Span<const float> Logits() override;
+  [[nodiscard]] int64_t vocab() const override {
+    return config_.vocab_unpadded;
+  }
+  [[nodiscard]] int64_t max_context() const override { return max_context_; }
+
+ private:
+  static constexpr int kControllers = 4;  // Q, K, V, FFN (llama.cpp order)
+  static constexpr int kMaxBlocks = 8;    // depth_mix states - 1
+
+  struct Layer {  // one physical layer; trivial for AllocateSpan
+    bool sliding;
+    backend::Weight q, k, v, out, gate, q_clip, sink, rel, rel_bias, rel_clip;
+    backend::Weight k_conv, v_conv, attn_post_conv, ffn_post_conv;
+    backend::Weight attn_norm, q_norm, k_norm, v_norm;  // sliding: attn_norm
+    backend::Weight k_conv_proj, v_conv_proj;           // full attention only
+    backend::Weight attn_res_query, ffn_res_query;      // first: rows 0 at 0
+    backend::Weight ffn_norm, router, probs_bias, gate_up, gate_up_scale;
+    backend::Weight down, down_scale;
+    // Loop core layers only: message queries and controllers (rows 0 else).
+    backend::Weight msg_query;
+    backend::Weight ctrl_down[kControllers], ctrl_gain[kControllers],
+        ctrl_forget[kControllers];
+  };
+  struct Slot {  // one layer application: its caches and states
+    backend::Tensor keys, values;  // ring or full-context KV cache
+    backend::Tensor k_state, v_state, attn_state, ffn_state;  // 3 x channels
+  };
+  /// The physical layer and pass of application `slot` order (visit order).
+  struct Visit {
+    int64_t layer;  // physical layer
+    int64_t slot;   // cache slot (llama.cpp il)
+    int64_t pass;   // loop pass (0 outside the loop core)
+  };
+
+  [[nodiscard]] InitStatus FindWeights(const gguf::File& file);
+  [[nodiscard]] InitStatus AllocateTensors(Allocator& allocator);
+  void ResetStates();
+  void Chunk(Span<const int32_t> tokens, int32_t first_position);
+  /// One layer application on x_ (n rows); `messages` when pass > 0.
+  void ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
+                  bool messages);
+  /// Pushes x_ rows as the next block of the stack.
+  void PushBlock(int64_t n);
+  [[nodiscard]] backend::Norm NormOf(const backend::Weight& w) const {
+    return backend::Norm::With(w, float(config_.eps));
+  }
+
+  backend::Backend* backend_ = nullptr;  // non-owning; set by Init
+  Inkling2Config config_;
+  Span<Layer> layers_;
+  Span<Slot> slots_;
+  backend::Weight embed_{}, embed_norm_{}, output_{}, output_norm_{};
+  backend::Weight output_res_query_{};
+  int32_t max_context_ = 0, max_batch_ = 0;
+  int32_t next_position_ = 0;
+  int64_t blocks_ = 0;       // blocks on the stack
+  int64_t bank_blocks_ = 0;  // blocks in bank_ (loop passes > 0)
+  // Activations (max_batch rows unless noted).
+  backend::Tensor x_{}, embed_rows_{};
+  backend::Tensor stack_{};    // kMaxBlocks * max_batch rows: block b at b * B
+  backend::Tensor mixed_{};    // 3 * max_batch rows: depth-mix outputs
+  backend::Tensor ctl_{};      // 3 * max_batch rows: controlled inputs
+  backend::Tensor messages_{};  // kControllers * max_batch rows
+  backend::Tensor bank_{}, bank_out_{}, prelude_x_{};
+  backend::Tensor q_{}, k_raw_{}, v_raw_{}, k_{}, v_{}, k_dyn_{}, v_dyn_{};
+  backend::Tensor r_{}, sinks_{}, gate_{}, attention_{}, proj_{};
+  backend::Tensor ffn_in_{}, moe_out_{};
+  backend::Tensor logits_{};  // one row: the last token (padded vocabulary)
+  Span<float> logits_host_;
+  Span<const float> zeros_;  // host zeros for the convolution states
+  int32_t last_row_ = 0;
+};
+
+}  // namespace odana::models

@@ -1,0 +1,100 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Inkling 2 Mini attention inputs (ARCHITECTURE 5.3.8 step 3; RESEARCH 13.1),
+// for token t at position p = first_pos + t:
+//   Q head (128 dims): x = q * q_clip[h]; x = qk_clip * x / max(|x|, qk_clip);
+//                      times tau(p) on full-attention layers; in place.
+//   R head (n_rel):    the same with rel_clip[h] and r_clip; in place.
+//   K head:            clipped to qk_clip (no scale), written to the key cache.
+//   V head:            RMS-normed (no weight, eps), written to the value cache.
+// tau(p) = 1 + alpha * ln(max(1, (p + 1) / floor)) (log-scaled positions).
+// The cache row of position p is p % ring_rows.
+//
+// One wave per (head slot, token): slots 0..heads-1 are Q heads, then heads
+// R heads, then kv_heads K heads, then kv_heads V heads. Each lane holds 4
+// of the 128 dims (n_rel <= 32 dims: one per lane).
+// KV16 builds write an FP16 cache (--fast), otherwise FP32.
+//
+// Extending: other head sizes need more values per lane.
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) buffer BufQ { vec4 Q4[]; };
+layout(set = 0, binding = 1) buffer BufR { float R[]; };
+layout(set = 0, binding = 2) readonly buffer BufK { vec4 Kin4[]; };
+layout(set = 0, binding = 3) readonly buffer BufV { vec4 Vin4[]; };
+layout(set = 0, binding = 4) readonly buffer BufQClip { vec4 QClip4[]; };
+layout(set = 0, binding = 5) readonly buffer BufRClip { float RClip[]; };
+#ifdef KV16
+layout(set = 0, binding = 6) writeonly buffer BufKeys { uvec2 Keys16[]; };
+layout(set = 0, binding = 7) writeonly buffer BufVals { uvec2 Vals16[]; };
+#else
+layout(set = 0, binding = 6) writeonly buffer BufKeys { vec4 Keys4[]; };
+layout(set = 0, binding = 7) writeonly buffer BufVals { vec4 Vals4[]; };
+#endif
+
+layout(push_constant) uniform PC {
+  uint heads;
+  uint kv_heads;
+  uint n_rel;
+  uint first_pos;
+  uint ring_rows;
+  uint log_scale;     // 1 on full-attention layers: multiply Q and R by tau
+  float qk_clip;
+  float r_clip;
+  float eps;          // V RMSNorm epsilon
+  float scale_alpha;  // tau's alpha
+  float scale_floor;  // tau's floor (positions)
+} pc;
+
+const uint kHead4 = 32u;
+
+void StoreCache(bool keys, uint at, vec4 v) {
+#ifdef KV16
+  uvec2 packed = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+  if (keys) Keys16[at] = packed; else Vals16[at] = packed;
+#else
+  if (keys) Keys4[at] = v; else Vals4[at] = v;
+#endif
+}
+
+/// t * x / max(|x|, t), with the squared norm already reduced over the head.
+float ClipFactor(float sum_sq, float threshold) {
+  return threshold / max(sqrt(sum_sq), threshold);
+}
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint slot = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint pos = pc.first_pos + t;
+  float tau = 1.0;
+  if (pc.log_scale != 0u) {
+    tau = 1.0 + pc.scale_alpha * log(max(1.0, float(pos + 1u) / pc.scale_floor));
+  }
+  uint cache_row = pos % pc.ring_rows;
+  uint kv_cols4 = pc.kv_heads * kHead4;
+
+  if (slot < pc.heads) {  // Q head
+    uint at = (t * pc.heads + slot) * kHead4 + lane;
+    vec4 x = Q4[at] * QClip4[slot * kHead4 + lane];
+    float f = ClipFactor(subgroupAdd(dot(x, x)), pc.qk_clip);
+    Q4[at] = x * f * tau;
+  } else if (slot < 2u * pc.heads) {  // R head
+    uint h = slot - pc.heads;
+    bool in_head = lane < pc.n_rel;
+    uint at = (t * pc.heads + h) * pc.n_rel + lane;
+    float x = in_head ? R[at] * RClip[h * pc.n_rel + lane] : 0.0;
+    float f = ClipFactor(subgroupAdd(x * x), pc.r_clip);
+    if (in_head) R[at] = x * f * tau;
+  } else if (slot < 2u * pc.heads + pc.kv_heads) {  // K head
+    uint h = slot - 2u * pc.heads;
+    vec4 x = Kin4[t * kv_cols4 + h * kHead4 + lane];
+    float f = ClipFactor(subgroupAdd(dot(x, x)), pc.qk_clip);
+    StoreCache(true, cache_row * kv_cols4 + h * kHead4 + lane, x * f);
+  } else {  // V head
+    uint h = slot - 2u * pc.heads - pc.kv_heads;
+    vec4 x = Vin4[t * kv_cols4 + h * kHead4 + lane];
+    float inv = inversesqrt(subgroupAdd(dot(x, x)) / 128.0 + pc.eps);
+    StoreCache(false, cache_row * kv_cols4 + h * kHead4 + lane, x * inv);
+  }
+}

@@ -1,0 +1,105 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Inkling 2 Mini attention (ARCHITECTURE 5.3.8 step 3; RESEARCH 13.1): no
+// RoPE; for query token t (position p = first_pos + t) and head h, key at
+// position j <= p (and p - j < window when window > 0):
+//   logit = q.k * scale + B[h][d] - sink[t][h],  d = p - j,
+//   B[h][d] = sum_i rel_bias[d][i] * R[t][h][i] for d < extent, else 0,
+// plus a sink key with logit 0 and a zero value (it only adds exp(0) to the
+// softmax denominator). out = softmax-weighted sum of the values.
+//
+// One wave per (head, token), head_dim 128: each lane owns 4 dims (vec4) of
+// q, the accumulator and each K/V row, and lanes 0..n_rel-1 one term of the
+// bias dot, so one subgroupAdd per key gives q.k * scale + B. Online softmax
+// in the log2 domain starts at m = 0, denominator 1 (the sink). The cache is
+// a ring of ring_rows rows: position j lives in row j % ring_rows (a full
+// cache has ring_rows >= the context, so the ring never wraps).
+// KV16 builds read an FP16 cache (--fast), otherwise FP32.
+//
+// Inputs: Q [n x heads*128] (clipped, tau-scaled), K/V caches [rows x
+// kv_heads*128], R [n x heads*n_rel], RelBias [extent x n_rel] (F32 weight),
+// Sinks [n x heads]. Output: Out [n x heads*128].
+// Leaves to others: splitting long contexts across workgroups (decode at
+// 32K+), FlashAttention-style prompt tiles; measured later.
+//
+// Extending: other head sizes need more vec4 slots per lane (attention.comp).
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
+#ifdef KV16
+layout(set = 0, binding = 1) readonly buffer BufK { uvec2 K16[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uvec2 V16[]; };
+#else
+layout(set = 0, binding = 1) readonly buffer BufK { vec4 K4[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { vec4 V4[]; };
+#endif
+layout(set = 0, binding = 3) writeonly buffer BufOut { vec4 Out4[]; };
+layout(set = 0, binding = 4) readonly buffer BufR { float R[]; };
+layout(set = 0, binding = 5) readonly buffer BufRelBias { float RelBias[]; };
+layout(set = 0, binding = 6) readonly buffer BufSinks { float Sinks[]; };
+
+layout(push_constant) uniform PC {
+  uint heads;
+  uint group;      // query heads per KV head
+  uint kv_cols;    // kv_heads * 128
+  uint first_pos;  // position of query token 0
+  float scale;     // 1 / sqrt(128)
+  uint ring_rows;  // cache rows (position j at row j % ring_rows)
+  uint window;     // sliding window in positions (0 = full attention)
+  uint extent;     // relative-bias distances 0 .. extent - 1
+  uint n_rel;      // bias dims per head (16)
+} pc;
+
+const uint kHead4 = 32u;  // 128 dims / 4 per lane
+const float kLog2E = 1.4426950408889634;
+
+vec4 LoadK(uint at) {
+#ifdef KV16
+  uvec2 p = K16[at];
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+#else
+  return K4[at];
+#endif
+}
+
+vec4 LoadV(uint at) {
+#ifdef KV16
+  uvec2 p = V16[at];
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+#else
+  return V4[at];
+#endif
+}
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint qbase = (t * pc.heads + h) * kHead4;
+  uint kv_cols4 = pc.kv_cols >> 2u;
+  uint kv_head_off = (h / pc.group) * kHead4;
+  vec4 q = Q4[qbase + lane];
+  bool rel_lane = lane < pc.n_rel;
+  float r = rel_lane ? R[(t * pc.heads + h) * pc.n_rel + lane] : 0.0;
+  float sink = Sinks[t * pc.heads + h];
+
+  uint last = pc.first_pos + t;
+  uint first = (pc.window > 0u && last + 1u > pc.window) ? last + 1u - pc.window : 0u;
+  float m = 0.0;      // the sink's logit (log2 domain)
+  float denom = 1.0;  // exp2(0 - m) of the sink
+  vec4 acc = vec4(0.0);
+  for (uint j = first; j <= last; ++j) {
+    uint d = last - j;
+    uint kbase = (j % pc.ring_rows) * kv_cols4 + kv_head_off;
+    float part = dot(q, LoadK(kbase + lane)) * pc.scale;
+    if (d < pc.extent && rel_lane) part += RelBias[d * pc.n_rel + lane] * r;
+    float score = (subgroupAdd(part) - sink) * kLog2E;
+    float m_new = max(m, score);
+    float alpha = exp2(m - m_new);
+    float w = exp2(score - m_new);
+    denom = denom * alpha + w;
+    m = m_new;
+    acc = acc * alpha + w * LoadV(kbase + lane);
+  }
+  Out4[qbase + lane] = acc / denom;
+}

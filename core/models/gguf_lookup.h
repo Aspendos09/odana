@@ -109,6 +109,36 @@ inline bool Number(const gguf::File& file, Str key, double* out) {
   return true;
 }
 
+/// Element `index` of a numeric or bool array key as double (a scalar key
+/// answers for every index, as llama.cpp's get_key_or_arr does); false when
+/// the key is missing, not numeric, or index is out of range.
+inline bool ArrayNumber(const gguf::File& file, Str key, uint64_t index,
+                        double* out) {
+  const gguf::Kv* kv = gguf::FindKey(file, key);
+  if (kv == nullptr) return false;
+  if (kv->type != gguf::ValueType::kArray) return Number(file, key, out);
+  const uint64_t size = gguf::ScalarBytes(kv->element_type);
+  if (size == 0 || index >= kv->count) return false;
+  const uint64_t at = kv->value_offset + index * size;
+  if (kv->element_type == gguf::ValueType::kBool) {
+    *out = file.bytes.data[at] != 0 ? 1.0 : 0.0;
+    return true;
+  }
+  uint64_t u = 0;
+  int64_t i = 0;
+  double f = 0;
+  if (gguf::ReadUint(file.bytes, kv->element_type, at, &u)) {
+    *out = double(u);
+  } else if (gguf::ReadInt(file.bytes, kv->element_type, at, &i)) {
+    *out = double(i);
+  } else if (gguf::ReadFloat(file.bytes, kv->element_type, at, &f)) {
+    *out = f;
+  } else {
+    return false;
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // override-kv (ARCHITECTURE 4.1): "KEY=TYPE:VALUE[,KEY=TYPE:VALUE...]", the
 // llama.cpp --override-kv format. TYPE is int, float, bool or str. Parsing

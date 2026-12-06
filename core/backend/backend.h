@@ -97,11 +97,55 @@ struct DeltaNetShape {
   float eps;
 };
 
+/// Mixture-of-experts FFN sizes (ARCHITECTURE 5.3.8; llama.cpp
+/// build_moe_ffn with sigmoid gating and the SITU activation): `used` of
+/// `experts` experts per token, `ff` intermediate values per expert; selected
+/// weights are normalized to sum 1, then multiplied by weights_scale; situ(g,
+/// u) = beta tanh(g / beta) sigmoid(g) * linear_beta tanh(u / linear_beta).
+struct MoeShape {
+  int64_t experts;
+  int64_t used;
+  int64_t ff;
+  float weights_scale;
+  float situ_beta;
+  float situ_linear_beta;
+};
+
+/// Inkling 2 Mini attention-input sizes (ClipQKV; RESEARCH 13.1): heads query
+/// heads and kv_heads key/value heads of 128 dims, n_rel relative-bias dims per
+/// head, the L2 clip thresholds of q/k and r, the V RMSNorm epsilon, and the
+/// log-scaled positions tau = 1 + scale_alpha ln(max(1, (p + 1) / scale_floor))
+/// applied to q and r when log_scale (full-attention layers).
+struct ClipShape {
+  int64_t heads;
+  int64_t kv_heads;
+  int64_t n_rel;
+  float qk_clip;
+  float r_clip;
+  float eps;
+  bool log_scale;
+  float scale_alpha;
+  float scale_floor;
+};
+
+/// Inkling 2 Mini attention sizes (RelAttention): heads, kv_heads of 128
+/// dims, n_rel bias dims, bias distances 0 .. extent - 1, sliding window in
+/// positions (0: full attention) and the q.k scale.
+struct RelAttentionShape {
+  int64_t heads;
+  int64_t kv_heads;
+  int64_t n_rel;
+  int64_t extent;
+  int64_t window;
+  float scale;
+};
+
 /// Operation groups beyond the Qwen3 set. A model asks Supports() in Init and
 /// refuses a backend that lacks one, instead of computing nonsense.
 enum class Feature : uint8_t {
   kRecurrent,  // HeadNormRope, SigmoidGate, CausalConvSilu, GatedDeltaNet,
                // GatedRmsNorm (Qwen3.5, ARCHITECTURE 4.6)
+  kInkling,    // MoeFfn and the Inkling 2 Mini operations (ARCHITECTURE 5.3.8)
 };
 
 class Backend {
@@ -214,6 +258,11 @@ class Backend {
   virtual void CopyRows(Tensor src, int64_t n, Rows dst) {
     (void)src, (void)n, (void)dst;
   }
+  /// Copies rows src.first .. src.first + n - 1 into dst rows dst.first...
+  /// (same width); the default handles src.first == 0 only.
+  virtual void CopyRowRange(Rows src, int64_t n, Rows dst) {
+    if (src.first == 0) CopyRows(src.tensor, n, dst);
+  }
   /// For r < n, each head h of y (y.cols / head_dim heads), i < head_dim:
   /// y[r][h * head_dim + i] *= sigmoid(gate row r at gate.offset + h *
   /// gate.stride + i).
@@ -242,6 +291,94 @@ class Backend {
     (void)qkv, (void)alpha, (void)beta, (void)n, (void)dt_bias, (void)decay;
     (void)shape, (void)state, (void)out;
   }
+  // --- Feature::kInkling (ARCHITECTURE 5.3.8).
+
+  /// For r < n: out row out.first + r = (or +=, mode) the MoE FFN of
+  /// h = norm(x row r): p = sigmoid(router h) (router: experts rows), the
+  /// shape.used experts with the largest p + probs_bias (F32, may be absent:
+  /// rows 0) and weights w = p / (sum p + 1e-20) * weights_scale; per expert
+  /// e: [g | u] = gate_up_e h (2 ff rows: gate first), times gate_up_scale[e]
+  /// when present (rows != 0); a = situ(g, u); y_e = down_e a, times
+  /// down_scale[e]; out = sum over the selected e of w_e y_e. gate_up and
+  /// down are 3D: experts x rows x cols.
+  virtual void MoeFfn(Tensor x, int64_t n, Norm norm, const Weight& router,
+                      const Weight& probs_bias, const Weight& gate_up,
+                      const Weight& gate_up_scale, const Weight& down,
+                      const Weight& down_scale, const MoeShape& shape,
+                      Output mode, Rows out) {
+    (void)x, (void)n, (void)norm, (void)router, (void)probs_bias;
+    (void)gate_up, (void)gate_up_scale, (void)down, (void)down_scale;
+    (void)shape, (void)mode, (void)out;
+  }
+
+  /// out rows out.first + r = RMSNorm(x row r) * norm.weight, r < n.
+  virtual void RmsNormRows(Tensor x, int64_t n, Norm norm, Rows out) {
+    (void)x, (void)n, (void)norm, (void)out;
+  }
+  /// Attention over depth (Inkling mix): for r < n the states are rows
+  /// b * stack_stride + r of stack (b < blocks) and row r of cur, each
+  /// RMS-normed without weight (eps); for each column j of query (F32,
+  /// query.rows columns of query.cols = dim values) out row j * out_stride + r
+  /// = sum over states of softmax(S . q_j / sqrt(dim)) S.
+  virtual void DepthMix(Tensor stack, int64_t blocks, int64_t stack_stride,
+                        Tensor cur, int64_t n, const Weight& query, float eps,
+                        Tensor out, int64_t out_stride) {
+    (void)stack, (void)blocks, (void)stack_stride, (void)cur, (void)n;
+    (void)query, (void)eps, (void)out, (void)out_stride;
+  }
+  /// Short convolution with residual over n rows of x (x.cols channels),
+  /// kernel F32 [channels x 4] (tap 3 = current input), optional dynamic taps
+  /// dyn (n rows of heads * 4, head = channel / head_size; dyn.id 0 = none):
+  /// out row out.first + r = residual row r (when residual.id != 0; it may
+  /// be out itself) + (x + conv + dyn) / sqrt(4 m + 1), m = 2 with dyn, else
+  /// 1. state: 3 x channels, the previous inputs (oldest first), updated.
+  virtual void ShortConv(Tensor x, int64_t n, const Weight& kernel, Tensor dyn,
+                         int64_t head_size, Tensor state, Tensor residual,
+                         Rows out) {
+    (void)x, (void)n, (void)kernel, (void)dyn, (void)head_size, (void)state;
+    (void)residual, (void)out;
+  }
+  /// Inkling attention inputs for n tokens at positions first_position + r:
+  /// q (n x heads*128) and r (n x heads*n_rel) scaled by q_clip / r_clip
+  /// (F32, per head and dim), L2-clipped per head and times tau when
+  /// shape.log_scale, in place; k clipped (no scale) and v RMS-normed into
+  /// keys / values (an attention cache in the backend's format, AllocateKv)
+  /// at row position % keys.rows (a ring when the cache is shorter than the
+  /// context).
+  virtual void ClipQKV(Tensor q, Tensor r, Tensor k, Tensor v, int64_t n,
+                       const Weight& q_clip, const Weight& r_clip,
+                       const ClipShape& shape, int32_t first_position,
+                       Tensor keys, Tensor values) {
+    (void)q, (void)r, (void)k, (void)v, (void)n, (void)q_clip, (void)r_clip;
+    (void)shape, (void)first_position, (void)keys, (void)values;
+  }
+  /// Inkling attention for n query rows (positions first_position + r) over
+  /// the ring cache (ClipQKV): logit = q.k * scale + B[h][d] - sinks[r][h],
+  /// d = query position - key position, B[h][d] = rel_bias row d . r_h for
+  /// d < extent (else 0), keys within the window, plus a zero-logit sink with
+  /// no value. out: n rows of heads * 128.
+  virtual void RelAttention(Tensor q, Tensor r, Tensor sinks, int64_t n,
+                            Tensor keys, Tensor values,
+                            const Weight& rel_bias,
+                            const RelAttentionShape& shape,
+                            int32_t first_position, Tensor out) {
+    (void)q, (void)r, (void)sinks, (void)n, (void)keys, (void)values;
+    (void)rel_bias, (void)shape, (void)first_position, (void)out;
+  }
+  /// Inkling loop controller for n rows: g = down [rms(x); rms(m)] (eps, no
+  /// weights), out = x - tanh(forget g) x + tanh(gain g) m. down, gain and
+  /// forget are F32 matrices. out may be x.
+  virtual void LoopControl(Rows x, Rows m, int64_t n, const Weight& down,
+                           const Weight& gain, const Weight& forget, float eps,
+                           Rows out) {
+    (void)x, (void)m, (void)n, (void)down, (void)gain, (void)forget, (void)eps;
+    (void)out;
+  }
+  /// In place: x = cap * tanh(x / cap) for the first `count` floats of x.
+  virtual void Softcap(Tensor x, int64_t count, float cap) {
+    (void)x, (void)count, (void)cap;
+  }
+
   /// In place, for r < n and each head of head_dim values of x:
   /// x_h = RMSNorm(x_h) * norm.weight * silu(z_h) (z: same layout as x).
   virtual void GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,

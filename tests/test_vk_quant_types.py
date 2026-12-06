@@ -1,7 +1,8 @@
 """Vulkan matvec for Inkling 2 Mini's weight types equals W . X (ARCHITECTURE 5.3.8).
 
 What it checks: for each ggml type the Inkling file uses beyond the Qwen set
-(IQ2_XXS, IQ2_XS, IQ1_S, IQ3_XXS, IQ3_S, NVFP4, Q2_0, BF16), a GGUF holding one
+(IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ3_XXS, IQ4_XS, NVFP4, Q2_0, BF16; IQ3_S
+too, which Bonsai-style mixes use), a GGUF holding one
 random but valid weight `w` (ROWS x COLS) and a random input X (TOKENS rows)
 go through `odana_kernel_check`, which runs the backend's Linear. The result
 must equal float64 W . X, where W is dequantized by gguf-py (Q2_0, which
@@ -39,16 +40,20 @@ RUN_TIMEOUT_S = 120
 SEED = 7
 
 # ggml type ids (ggml.h; gguf-py 0.19 lacks Q2_0).
-IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, BF16, NVFP4, Q2_0 = 16, 17, 18, 19, 21, 30, 40, 42
+IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS = 16, 17, 18, 19, 21, 22, 23
+F32, BF16, NVFP4, Q2_0 = 0, 30, 40, 42
 TYPE_NAMES = {
     IQ2_XXS: "iq2_xxs",
     IQ2_XS: "iq2_xs",
+    IQ2_S: "iq2_s",
+    IQ4_XS: "iq4_xs",
     IQ1_S: "iq1_s",
     IQ3_XXS: "iq3_xxs",
     IQ3_S: "iq3_s",
     NVFP4: "nvfp4",
     Q2_0: "q2_0",
     BF16: "bf16",
+    F32: "f32",
 }
 # Super-block scale d: small positive fp16 so values stay O(1).
 SCALE_LOW, SCALE_HIGH = 0.002, 0.02
@@ -88,6 +93,8 @@ def _bf16(rng, n_values: int) -> np.ndarray:
 BLOCKS = {
     IQ2_XXS: (256, 66, _blocks_with_d(66)),
     IQ2_XS: (256, 74, _blocks_with_d(74)),
+    IQ2_S: (256, 82, _blocks_with_d(82)),
+    IQ4_XS: (256, 136, _blocks_with_d(136)),
     IQ1_S: (256, 50, _blocks_with_d(50)),
     IQ3_XXS: (256, 98, _blocks_with_d(98)),
     IQ3_S: (256, 110, _blocks_with_d(110)),
@@ -108,6 +115,8 @@ def dequantize_q2_0(raw: np.ndarray) -> np.ndarray:
 def weight_bytes(rng, qtype: int) -> bytes:
     if qtype == BF16:
         return _bf16(rng, ROWS * COLS).tobytes()
+    if qtype == F32:
+        return rng.standard_normal(ROWS * COLS).astype("<f4").tobytes()
     per_block, _, make = BLOCKS[qtype]
     return make(rng, ROWS * COLS // per_block).tobytes()
 
@@ -116,6 +125,8 @@ def reference_weight(qtype: int, raw: bytes) -> np.ndarray:
     data = np.frombuffer(raw, dtype=np.uint8)
     if qtype == Q2_0:
         values = dequantize_q2_0(data)
+    elif qtype == F32:
+        values = data.view("<f4")
     else:
         row_bytes = data.size // ROWS
         values = dequantize(data.reshape(ROWS, row_bytes), qtype)
@@ -159,7 +170,9 @@ def checker(tmp_path_factory):
         pytest.skip(f"toolchain missing: {error}")
 
 
-def run_check(checker, tmp_path: Path, qtype: int, raw: bytes, x: np.ndarray):
+def run_check(
+    checker, tmp_path: Path, qtype: int, raw: bytes, x: np.ndarray, *flags: str
+):
     """Runs the tool; returns (y or None, stdout + stderr)."""
     command, convert, env = checker
     w_path, x_path, y_path = tmp_path / "w.gguf", tmp_path / "x.bin", tmp_path / "y.bin"
@@ -167,7 +180,7 @@ def run_check(checker, tmp_path: Path, qtype: int, raw: bytes, x: np.ndarray):
     x_path.write_bytes(x.astype("<f4").tobytes())
     result = subprocess.run(
         [*command, convert(w_path), convert(x_path), str(TOKENS), convert(y_path),
-         "--vulkan"],
+         "--vulkan", *flags],
         capture_output=True,
         text=True,
         timeout=RUN_TIMEOUT_S,
@@ -176,7 +189,7 @@ def run_check(checker, tmp_path: Path, qtype: int, raw: bytes, x: np.ndarray):
     log = result.stdout + result.stderr
     if result.returncode != 0:
         return None, log
-    return np.fromfile(y_path, dtype="<f4").reshape(TOKENS, ROWS), log
+    return np.fromfile(y_path, dtype="<f4").reshape(TOKENS, -1), log
 
 
 @pytest.mark.parametrize("qtype", list(TYPE_NAMES), ids=list(TYPE_NAMES.values()))
@@ -193,3 +206,20 @@ def test_vulkan_linear_matches_dequantized_product(checker, tmp_path, qtype):
         assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
     error = np.abs(y - expected).max() / np.abs(expected).max()
     assert error < TOLERANCE, f"{TYPE_NAMES[qtype]}: relative error {error:.3g}"
+
+
+# Types the Inkling file stores its embedding in (token_embd is IQ4_XS); Embed
+# dequantizes rows on the CPU (quants::Dequantize) and uploads them.
+EMBED_TYPES = [IQ4_XS, BF16]
+
+
+@pytest.mark.parametrize("qtype", EMBED_TYPES, ids=[TYPE_NAMES[t] for t in EMBED_TYPES])
+def test_vulkan_embed_rows_match_dequantized_rows(checker, tmp_path, qtype):
+    rng = np.random.default_rng(SEED + 100 + qtype)
+    raw = weight_bytes(rng, qtype)
+    expected = reference_weight(qtype, raw)[:TOKENS]
+
+    y, log = run_check(checker, tmp_path, qtype, raw, np.zeros((TOKENS, COLS)), "--embed")
+
+    assert y is not None, log
+    np.testing.assert_allclose(y, expected, rtol=1e-6, atol=1e-7)

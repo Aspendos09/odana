@@ -227,7 +227,8 @@ class VkBackend final : public backend::Backend {
   // Feature::kRecurrent (Qwen3.5, ARCHITECTURE 5.3.6): exact and --fast (Q5_K,
   // Q8_0 and the recurrent operations stay FP32; KV stays FP32).
   [[nodiscard]] bool Supports(backend::Feature feature) const override {
-    return feature == backend::Feature::kRecurrent;
+    return feature == backend::Feature::kRecurrent ||
+           feature == backend::Feature::kInkling;
   }
   void HeadNormRope(backend::Heads x, int64_t n, backend::Norm norm,
                     int64_t head_dim, int64_t rope_dims, backend::Tensor table,
@@ -240,6 +241,42 @@ class VkBackend final : public backend::Backend {
                        backend::Tensor v, backend::Rows v_out, int64_t n,
                        int64_t head_dim, int64_t rope_dims,
                        backend::Tensor table, int32_t first_position) override;
+  void RmsNormRows(backend::Tensor x, int64_t n, backend::Norm norm,
+                   backend::Rows out) override;
+  void DepthMix(backend::Tensor stack, int64_t blocks, int64_t stack_stride,
+                backend::Tensor cur, int64_t n, const backend::Weight& query,
+                float eps, backend::Tensor out, int64_t out_stride) override;
+  void ShortConv(backend::Tensor x, int64_t n, const backend::Weight& kernel,
+                 backend::Tensor dyn, int64_t head_size,
+                 backend::Tensor state, backend::Tensor residual,
+                 backend::Rows out) override;
+  void ClipQKV(backend::Tensor q, backend::Tensor r, backend::Tensor k,
+               backend::Tensor v, int64_t n, const backend::Weight& q_clip,
+               const backend::Weight& r_clip, const backend::ClipShape& shape,
+               int32_t first_position, backend::Tensor keys,
+               backend::Tensor values) override;
+  void RelAttention(backend::Tensor q, backend::Tensor r,
+                    backend::Tensor sinks, int64_t n, backend::Tensor keys,
+                    backend::Tensor values, const backend::Weight& rel_bias,
+                    const backend::RelAttentionShape& shape,
+                    int32_t first_position, backend::Tensor out) override;
+  void LoopControl(backend::Rows x, backend::Rows m, int64_t n,
+                   const backend::Weight& down, const backend::Weight& gain,
+                   const backend::Weight& forget, float eps,
+                   backend::Rows out) override;
+  void Softcap(backend::Tensor x, int64_t count, float cap) override;
+  /// FP32 tensors only (not an FP16 KV cache).
+  void CopyRows(backend::Tensor src, int64_t n, backend::Rows dst) override;
+  void CopyRowRange(backend::Rows src, int64_t n, backend::Rows dst) override;
+  void MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
+              const backend::Weight& router,
+              const backend::Weight& probs_bias,
+              const backend::Weight& gate_up,
+              const backend::Weight& gate_up_scale,
+              const backend::Weight& down,
+              const backend::Weight& down_scale,
+              const backend::MoeShape& shape, backend::Output mode,
+              backend::Rows out) override;
   void SigmoidGate(backend::Tensor y, int64_t n, backend::Heads gate,
                    int64_t head_dim) override;
   void CausalConvSilu(backend::Tensor x, int64_t n,
@@ -409,6 +446,18 @@ class VkBackend final : public backend::Backend {
   void DispatchLinearIq(const backend::Weight& w, size_t slot, InputBinding in,
                         int64_t n, backend::Output mode, VkBuffer dst,
                         uint32_t y_first, bool with_barrier);
+  /// t = a scratch tensor of at least rows x cols floats (reallocated when
+  /// smaller; the old one is not freed).
+  void EnsureScratch(backend::Tensor& t, int64_t rows, int64_t cols);
+  /// One MoE-stage dispatch with its bindings, push constants and stamp,
+  /// followed by a barrier.
+  void DispatchMoe(const VkPipelineObj& p, std::span<const VkBuffer> bufs,
+                   const void* pc, uint32_t pc_bytes, uint32_t gx, uint32_t gy,
+                   uint32_t gz, const Stamp& stamp);
+  /// Profile stamp of a MoE expert stage: the selected experts' bytes and
+  /// flops for n tokens.
+  [[nodiscard]] Stamp MoeStamp(const char* kernel, const backend::Weight& w,
+                               const backend::MoeShape& shape, int64_t n) const;
   void DispatchMulMm(const backend::Weight& w, InputBinding in, int64_t n,
                      backend::Output mode, VkBuffer dst_buf, uint32_t y_first,
                      bool with_barrier, VkBuffer q8_buf = VK_NULL_HANDLE);
@@ -563,8 +612,29 @@ class VkBackend final : public backend::Backend {
   // Inkling 2 Mini weight types (linear_iq.comp, ARCHITECTURE 5.3.8): one
   // matvec pipeline per type, slot from IqSlot(); the i-quant grids they read
   // (core/quants/iq_grids.h, binding 3).
-  static constexpr size_t kIqTypes = 8;
+  static constexpr size_t kIqTypes = 11;
   std::array<VkPipelineObj, kIqTypes> p_linear_iq_{};
+  // MoeFfn (moe_route.comp, moe_iq.comp per type and stage).
+  VkPipelineObj p_moe_route_{};
+  // The other Inkling 2 Mini operations (ARCHITECTURE 5.3.8 step 3).
+  VkPipelineObj p_rel_attention_{};
+  VkPipelineObj p_rel_attention_kv16_{};
+  VkPipelineObj p_clip_qkv_{};
+  VkPipelineObj p_clip_qkv_kv16_{};
+  VkPipelineObj p_depth_mix_{};
+  VkPipelineObj p_short_conv_{};
+  VkPipelineObj p_norm_pair_{};
+  VkPipelineObj p_control_mix_{};
+  VkPipelineObj p_softcap_{};
+  // LoopControl scratch: [rms(x); rms(m)] rows, the rank-64 gate, and
+  // the gain / forget projections.
+  backend::Tensor ctrl_pair_{}, ctrl_gate_{}, ctrl_gain_{}, ctrl_forget_{};
+  std::array<VkPipelineObj, kIqTypes> p_moe_gate_up_{};
+  std::array<VkPipelineObj, kIqTypes> p_moe_down_{};
+  // MoeFfn scratch, grown to the largest n seen: router logits [n x
+  // experts], ids and weights [n x used], expert activations
+  // [n * used x ff].
+  backend::Tensor moe_logits_{}, moe_ids_{}, moe_weights_{}, moe_h_{};
   VkBufferAlloc iq_grid_{};
 
   VkBufferAlloc staging_{};

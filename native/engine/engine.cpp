@@ -151,6 +151,10 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
   if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
     max_context = std::max(1, std::atoi(env));
   }
+  // Tests: small prompt chunks exercise chunk boundaries and ring caches.
+  if (const char* env = std::getenv("ODANA_MAX_BATCH")) {
+    max_batch = std::max(1, std::min(max_batch, std::atoi(env)));
+  }
   const Str arch = Architecture(file_);
   models::InitStatus init = models::InitStatus::kOk;
   if (models::SameText(arch, "qwen35"_str)) {
@@ -161,6 +165,12 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     model_ = &qwen35_;
     init = qwen35_.Init(file_, *chosen, Heap(), max_context, max_batch,
                         overrides_.view());
+  } else if (models::SameText(arch, "inkling2_loop"_str)) {
+    if (overrides_.size > 0) {
+      return "override-kv: not supported for inkling2_loop yet";
+    }
+    model_ = &inkling2_;
+    init = inkling2_.Init(file_, *chosen, Heap(), max_context, max_batch);
   } else if (models::SameText(arch, "qwen3"_str)) {
     if (overrides_.size > 0) {
       return "override-kv: not supported for qwen3 yet (ARCHITECTURE 4.1)";

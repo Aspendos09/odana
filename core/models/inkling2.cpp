@@ -1,0 +1,482 @@
+// Inkling 2 Mini graph (see inkling2.h; math: RESEARCH 13.1).
+
+#include "models/inkling2.h"
+
+#include "base/math.h"
+
+namespace odana::models {
+namespace {
+
+// RMSNorm epsilon of the depth mix and the loop controllers: a constant in
+// llama.cpp inkling2.cpp (mix_stack, control), not a hyperparameter.
+constexpr float kMixEps = 1e-6f;
+// Attention head size the Inkling kernels support (rel_attention.comp).
+constexpr int64_t kHeadDim = 128;
+// Short convolution taps the kernels support (short_conv.comp).
+constexpr int64_t kConvTaps = 4;
+// Q, K, V depth-mix queries of a full-attention layer.
+constexpr int64_t kInputs = 3;
+
+/// "<arch>.<suffix>" with arch "inkling2_loop".
+Name Key(Str suffix) {
+  Name name;
+  name.Add("inkling2_loop."_str).Add(suffix);
+  return name;
+}
+
+bool ReadInt(const gguf::File& file, Str suffix, int64_t* out) {
+  double value = 0;
+  if (!Number(file, Key(suffix).view(), &value)) return false;
+  *out = int64_t(value);
+  return true;
+}
+
+bool ReadReal(const gguf::File& file, Str suffix, double* out) {
+  return Number(file, Key(suffix).view(), out);
+}
+
+/// "blk.<layer>.<suffix>".
+Name LayerName(int64_t layer, Str suffix) {
+  Name name;
+  name.Add("blk."_str).Add(layer).Add("."_str).Add(suffix);
+  return name;
+}
+
+}  // namespace
+
+InitStatus ReadInkling2Config(const gguf::File& file, Inkling2Config* config) {
+  Inkling2Config c;
+  bool ok = ReadInt(file, "block_count"_str, &c.layers) &&
+            ReadInt(file, "embedding_length"_str, &c.dim) &&
+            ReadInt(file, "attention.key_length"_str, &c.head_dim) &&
+            ReadInt(file, "expert_count"_str, &c.experts) &&
+            ReadInt(file, "expert_used_count"_str, &c.used) &&
+            ReadInt(file, "expert_feed_forward_length"_str, &c.ff) &&
+            ReadInt(file, "vocab_size"_str, &c.vocab) &&
+            ReadInt(file, "vocab_size_unpadded"_str, &c.vocab_unpadded) &&
+            ReadInt(file, "context_length"_str, &c.context) &&
+            ReadInt(file, "loop.start"_str, &c.loop_start) &&
+            ReadInt(file, "loop.end"_str, &c.loop_end) &&
+            ReadInt(file, "loop.count"_str, &c.loop_count) &&
+            ReadInt(file, "loop.gate_rank"_str, &c.gate_rank) &&
+            ReadInt(file, "attention.sliding_window"_str, &c.window) &&
+            ReadInt(file, "shortconv.l_cache"_str, &c.conv) &&
+            ReadInt(file, "attn_res.block_size"_str, &c.block_size) &&
+            ReadInt(file, "attention.relative_length"_str, &c.n_rel) &&
+            ReadInt(file, "attention.relative_extent"_str, &c.extent) &&
+            ReadInt(file, "attention.log_scale_floor"_str, &c.log_floor) &&
+            ReadReal(file, "attention.layer_norm_rms_epsilon"_str, &c.eps) &&
+            ReadReal(file, "attention.qk_clip"_str, &c.qk_clip) &&
+            ReadReal(file, "attention.relative_clip"_str, &c.rel_clip) &&
+            ReadReal(file, "attention.log_scale_alpha"_str, &c.log_alpha) &&
+            ReadReal(file, "activation.situ_beta"_str, &c.situ_beta) &&
+            ReadReal(file, "activation.situ_linear_beta"_str,
+                     &c.situ_linear_beta);
+  if (!ok) return InitStatus::kMissingKey;
+  if (!ReadReal(file, "final_logit_softcapping"_str, &c.softcap)) c.softcap = 0;
+  if (!ReadReal(file, "expert_weights_scale"_str, &c.weights_scale)) {
+    c.weights_scale = 1;
+  }
+  double heads = 0, kv_heads = 0;
+  if (!ArrayNumber(file, Key("attention.head_count"_str).view(), 0, &heads) ||
+      !ArrayNumber(file, Key("attention.head_count_kv"_str).view(), 0,
+                   &kv_heads)) {
+    return InitStatus::kMissingKey;
+  }
+  c.heads = int64_t(heads);
+  c.kv_heads = int64_t(kv_heads);
+  if (c.layers <= 0 || c.layers > Inkling2Config::kMaxLayers) {
+    return InitStatus::kMissingKey;
+  }
+  for (int64_t i = 0; i < c.layers; ++i) {
+    double sliding = 0;
+    if (!ArrayNumber(file, Key("attention.sliding_window_pattern"_str).view(),
+                     uint64_t(i), &sliding)) {
+      return InitStatus::kMissingKey;
+    }
+    c.sliding[i] = sliding != 0;
+  }
+  const bool consistent =
+      c.dim > 0 && c.heads > 0 && c.kv_heads > 0 && c.heads % c.kv_heads == 0 &&
+      c.head_dim == kHeadDim && c.conv == kConvTaps && c.block_size > 0 &&
+      c.loop_count >= 1 && c.loop_start >= 0 && c.loop_start <= c.loop_end &&
+      c.loop_end <= c.layers && c.used > 0 && c.used <= c.experts &&
+      c.vocab_unpadded > 0 && c.vocab_unpadded <= c.vocab && c.window > 0 &&
+      c.extent > 0 && c.log_floor > 0;
+  if (!consistent) return InitStatus::kMissingKey;
+  *config = c;
+  return InitStatus::kOk;
+}
+
+InitStatus Inkling2::Init(const gguf::File& file, backend::Backend& backend,
+                          Allocator& allocator, int32_t max_context,
+                          int32_t max_batch) {
+  if (!backend.Supports(backend::Feature::kInkling)) {
+    return InitStatus::kUnsupportedBackend;
+  }
+  backend_ = &backend;
+  if (InitStatus s = ReadInkling2Config(file, &config_); s != InitStatus::kOk) {
+    return s;
+  }
+  max_context_ = int32_t(config_.context < int64_t(max_context)
+                              ? config_.context
+                              : int64_t(max_context));
+  max_batch_ = max_batch;
+  layers_ = AllocateSpan<Layer>(allocator, uint64_t(config_.layers));
+  slots_ = AllocateSpan<Slot>(allocator, uint64_t(config_.applications()));
+  if (layers_.empty() || slots_.empty()) return InitStatus::kOutOfMemory;
+  if (InitStatus s = FindWeights(file); s != InitStatus::kOk) return s;
+  return AllocateTensors(allocator);
+}
+
+InitStatus Inkling2::FindWeights(const gguf::File& file) {
+  const Inkling2Config& c = config_;
+  bool found = true;
+  const auto weight = [&](Str name) { return FindWeight(file, name, found); };
+  const auto optional = [&](Str name) {
+    bool here = true;
+    const backend::Weight w = FindWeight(file, name, here);
+    return here ? w : backend::Weight{};
+  };
+  embed_ = weight("token_embd.weight"_str);
+  embed_norm_ = weight("token_embd_norm.weight"_str);
+  output_ = weight("output.weight"_str);
+  output_norm_ = weight("output_norm.weight"_str);
+  output_res_query_ = weight("output_res_query.weight"_str);
+  static constexpr Str kCtrl[kControllers] = {"q"_str, "k"_str, "v"_str,
+                                              "ffn"_str};
+  for (int64_t i = 0; i < c.layers; ++i) {
+    Layer& l = layers_[uint64_t(i)];
+    l = Layer{};
+    l.sliding = c.sliding[i];
+    const auto w = [&](Str suffix) {
+      return weight(LayerName(i, suffix).view());
+    };
+    const auto opt = [&](Str suffix) {
+      return optional(LayerName(i, suffix).view());
+    };
+    l.q = w("attn_q.weight"_str);
+    l.k = w("attn_k.weight"_str);
+    l.v = w("attn_v.weight"_str);
+    l.out = w("attn_output.weight"_str);
+    l.gate = w("attn_gate.weight"_str);
+    l.q_clip = w("attn_q_clip.weight"_str);
+    l.sink = w("attn_sink_proj.weight"_str);
+    l.rel = w("attn_rel.weight"_str);
+    l.rel_bias = w("attn_rel_bias.weight"_str);
+    l.rel_clip = w("attn_rel_clip.weight"_str);
+    l.k_conv = w("attn_k_conv.weight"_str);
+    l.v_conv = w("attn_v_conv.weight"_str);
+    l.attn_post_conv = w("attn_post_conv.weight"_str);
+    l.ffn_post_conv = w("ffn_post_conv.weight"_str);
+    if (l.sliding) {
+      l.attn_norm = w("attn_norm.weight"_str);
+    } else {
+      l.q_norm = w("attn_q_inp_norm.weight"_str);
+      l.k_norm = w("attn_k_inp_norm.weight"_str);
+      l.v_norm = w("attn_v_inp_norm.weight"_str);
+      l.k_conv_proj = w("attn_k_conv_proj.weight"_str);
+      l.v_conv_proj = w("attn_v_conv_proj.weight"_str);
+    }
+    if (i > 0) l.attn_res_query = w("attn_res_query.weight"_str);
+    l.ffn_res_query = w("ffn_res_query.weight"_str);
+    l.ffn_norm = w("ffn_norm.weight"_str);
+    l.router = w("ffn_gate_inp.weight"_str);
+    l.probs_bias = opt("exp_probs_b.bias"_str);
+    l.gate_up = w("ffn_gate_up_exps.weight"_str);
+    l.gate_up_scale = opt("ffn_gate_up_exps.scale"_str);
+    l.down = w("ffn_down_exps.weight"_str);
+    l.down_scale = opt("ffn_down_exps.scale"_str);
+    if (i >= c.loop_start && i < c.loop_end && c.loop_count > 1) {
+      l.msg_query = w("loop_msg_query.weight"_str);
+      for (int j = 0; j < kControllers; ++j) {
+        Name down, gain, forget;
+        down.Add("loop_"_str).Add(kCtrl[j]).Add("_ctrl_down.weight"_str);
+        gain.Add("loop_"_str).Add(kCtrl[j]).Add("_ctrl_gain.weight"_str);
+        forget.Add("loop_"_str).Add(kCtrl[j]).Add("_ctrl_forget.weight"_str);
+        l.ctrl_down[j] = w(down.view());
+        l.ctrl_gain[j] = w(gain.view());
+        l.ctrl_forget[j] = w(forget.view());
+      }
+    }
+  }
+  if (!found) return InitStatus::kMissingTensor;
+  // Shapes the kernels rely on.
+  const Layer& l0 = layers_[0];
+  const bool shapes =
+      embed_.cols == c.dim && output_.cols == c.dim &&
+      output_.rows == c.vocab && l0.q.rows == c.heads * c.head_dim &&
+      l0.k.rows == c.kv_heads * c.head_dim &&
+      l0.rel.rows == c.heads * c.n_rel && l0.sink.rows == c.heads &&
+      l0.router.rows == c.experts &&
+      l0.gate_up.rows == c.experts * 2 * c.ff && l0.down.cols == c.ff;
+  return shapes ? InitStatus::kOk : InitStatus::kShapeMismatch;
+}
+
+InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
+  backend::Backend& b = *backend_;
+  const Inkling2Config& c = config_;
+  const int64_t batch = max_batch_;
+  const int64_t q_cols = c.heads * c.head_dim;
+  const int64_t kv_cols = c.kv_heads * c.head_dim;
+  bool ok = true;
+  const auto tensor = [&](int64_t rows, int64_t cols) {
+    const backend::Tensor t = b.Allocate(rows, cols);
+    ok = ok && t.valid();
+    return t;
+  };
+  const auto cache = [&](int64_t rows, int64_t cols) {
+    const backend::Tensor t = b.AllocateKv(rows, cols);
+    ok = ok && t.valid();
+    return t;
+  };
+  x_ = tensor(batch, c.dim);
+  embed_rows_ = tensor(batch, c.dim);
+  stack_ = tensor(kMaxBlocks * batch, c.dim);
+  mixed_ = tensor(kInputs * batch, c.dim);
+  ctl_ = tensor(kInputs * batch, c.dim);
+  messages_ = tensor(kControllers * batch, c.dim);
+  bank_ = tensor(kMaxBlocks * batch, c.dim);
+  bank_out_ = tensor(batch, c.dim);
+  prelude_x_ = tensor(batch, c.dim);
+  q_ = tensor(batch, q_cols);
+  k_raw_ = tensor(batch, kv_cols);
+  v_raw_ = tensor(batch, kv_cols);
+  k_ = tensor(batch, kv_cols);
+  v_ = tensor(batch, kv_cols);
+  k_dyn_ = tensor(batch, c.kv_heads * c.conv);
+  v_dyn_ = tensor(batch, c.kv_heads * c.conv);
+  r_ = tensor(batch, c.heads * c.n_rel);
+  sinks_ = tensor(batch, c.heads);
+  gate_ = tensor(batch, q_cols);
+  attention_ = tensor(batch, q_cols);
+  proj_ = tensor(batch, c.dim);
+  ffn_in_ = tensor(batch, c.dim);
+  moe_out_ = tensor(batch, c.dim);
+  logits_ = tensor(1, c.vocab);
+  // Slot s applies physical layer s (s < layers) or a loop core layer.
+  const int64_t core = c.loop_end - c.loop_start;
+  for (int64_t s = 0; s < c.applications(); ++s) {
+    const int64_t layer =
+        s < c.layers ? s : c.loop_start + (s - c.layers) % core;
+    const bool sliding = c.sliding[layer];
+    // A sliding layer keeps the window plus one chunk (ring); a full one
+    // every position.
+    const int64_t rows = sliding ? c.window + batch : int64_t(max_context_);
+    Slot& slot = slots_[uint64_t(s)];
+    slot.keys = cache(rows, kv_cols);
+    slot.values = cache(rows, kv_cols);
+    slot.k_state = tensor(c.conv - 1, kv_cols);
+    slot.v_state = tensor(c.conv - 1, kv_cols);
+    slot.attn_state = tensor(c.conv - 1, c.dim);
+    slot.ffn_state = tensor(c.conv - 1, c.dim);
+  }
+  if (!ok) return InitStatus::kOutOfMemory;
+  logits_host_ = AllocateSpan<float>(allocator, uint64_t(c.vocab_unpadded));
+  zeros_ = AllocateSpan<float>(allocator, uint64_t((c.conv - 1) * c.dim));
+  if (logits_host_.empty() || zeros_.empty()) return InitStatus::kOutOfMemory;
+  return InitStatus::kOk;
+}
+
+void Inkling2::ResetStates() {
+  // KV rows need no clearing: attention reads only positions already written.
+  for (const Slot& s : slots_) {
+    const backend::Tensor states[] = {s.k_state, s.v_state, s.attn_state,
+                                      s.ffn_state};
+    for (const backend::Tensor& t : states) {
+      backend_->Upload(t, zeros_.Sub(0, uint64_t(t.size())));
+    }
+  }
+}
+
+void Inkling2::PushBlock(int64_t n) {
+  backend_->CopyRows(x_, n, {stack_, blocks_ * max_batch_});
+  ++blocks_;
+}
+
+void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
+                          bool messages) {
+  backend::Backend& b = *backend_;
+  const Inkling2Config& c = config_;
+  const Layer& l = layers_[uint64_t(visit.layer)];
+  const Slot& s = slots_[uint64_t(visit.slot)];
+  const int64_t batch = max_batch_;
+  using backend::Output;
+  using backend::Rows;
+  using backend::Tensor;
+
+  // Cross-pass messages for the Q, K, V and FFN controllers.
+  if (messages) {
+    b.DepthMix(bank_, bank_blocks_, batch, bank_out_, n, l.msg_query, kMixEps,
+               messages_, batch);
+  }
+  // Attention inputs: the depth mix (one query, or Q/K/V on full layers).
+  Rows in[kInputs] = {{x_, 0}, {x_, 0}, {x_, 0}};
+  if (l.attn_res_query.rows != 0) {
+    b.DepthMix(stack_, blocks_, batch, x_, n, l.attn_res_query, kMixEps,
+               mixed_, batch);
+    for (int64_t j = 0; j < kInputs; ++j) {
+      in[j] = {mixed_, (l.sliding ? 0 : j) * batch};
+    }
+  }
+  if (messages) {
+    for (int j = 0; j < kInputs; ++j) {
+      const Rows out{ctl_, j * batch};
+      b.LoopControl(in[j], {messages_, j * batch}, n, l.ctrl_down[j],
+                    l.ctrl_gain[j], l.ctrl_forget[j], kMixEps, out);
+      in[j] = out;
+    }
+  }
+  const backend::Norm nq = NormOf(l.sliding ? l.attn_norm : l.q_norm);
+  const backend::Norm nk = NormOf(l.sliding ? l.attn_norm : l.k_norm);
+  const backend::Norm nv = NormOf(l.sliding ? l.attn_norm : l.v_norm);
+
+  // Projections.
+  b.Linear(l.q, in[0], n, nq, Output::kOverwrite, {q_});
+  b.Linear(l.rel, in[0], n, nq, Output::kOverwrite, {r_});
+  b.Linear(l.sink, in[0], n, nq, Output::kOverwrite, {sinks_});
+  b.Linear(l.gate, in[0], n, nq, Output::kOverwrite, {gate_});
+  b.Linear(l.k, in[1], n, nk, Output::kOverwrite, {k_raw_});
+  b.Linear(l.v, in[2], n, nv, Output::kOverwrite, {v_raw_});
+  Tensor k_dyn{}, v_dyn{};
+  if (!l.sliding) {
+    b.Linear(l.k_conv_proj, in[1], n, nk, Output::kOverwrite, {k_dyn_});
+    b.Linear(l.v_conv_proj, in[2], n, nv, Output::kOverwrite, {v_dyn_});
+    k_dyn = k_dyn_;
+    v_dyn = v_dyn_;
+  }
+  b.ShortConv(k_raw_, n, l.k_conv, k_dyn, c.head_dim, s.k_state, Tensor{},
+              {k_});
+  b.ShortConv(v_raw_, n, l.v_conv, v_dyn, c.head_dim, s.v_state, Tensor{},
+              {v_});
+
+  // Clipping, the KV cache, attention, gate, output projection.
+  const backend::ClipShape clip{c.heads,
+                                c.kv_heads,
+                                c.n_rel,
+                                float(c.qk_clip),
+                                float(c.rel_clip),
+                                float(c.eps),
+                                !l.sliding,
+                                float(c.log_alpha),
+                                float(c.log_floor)};
+  b.ClipQKV(q_, r_, k_, v_, n, l.q_clip, l.rel_clip, clip, first_position,
+            s.keys, s.values);
+  const backend::RelAttentionShape attention{
+      c.heads,
+      c.kv_heads,
+      c.n_rel,
+      l.sliding ? c.window : c.extent,
+      l.sliding ? c.window : 0,
+      float(1.0 / Sqrt(double(c.head_dim)))};
+  b.RelAttention(q_, r_, sinks_, n, s.keys, s.values, l.rel_bias, attention,
+                 first_position, attention_);
+  b.SigmoidGate(attention_, n, {gate_, 0, c.head_dim}, c.head_dim);
+  b.Linear(l.out, {attention_}, n, backend::Norm::None(), Output::kOverwrite,
+           {proj_});
+
+  // Residual, or a new block: its input joins the stack, the stream restarts.
+  if (visit.layer % c.block_size == 0) {
+    PushBlock(n);
+    b.ShortConv(proj_, n, l.attn_post_conv, Tensor{}, c.dim, s.attn_state,
+                Tensor{}, {x_});
+  } else {
+    b.ShortConv(proj_, n, l.attn_post_conv, Tensor{}, c.dim, s.attn_state, x_,
+                {x_});
+  }
+
+  // MoE FFN on the depth mix.
+  b.DepthMix(stack_, blocks_, batch, x_, n, l.ffn_res_query, kMixEps, ffn_in_,
+             batch);
+  if (messages) {
+    b.LoopControl({ffn_in_}, {messages_, kInputs * batch}, n,
+                  l.ctrl_down[kInputs], l.ctrl_gain[kInputs],
+                  l.ctrl_forget[kInputs], kMixEps, {ffn_in_});
+  }
+  const backend::MoeShape moe{c.experts,
+                              c.used,
+                              c.ff,
+                              float(c.weights_scale),
+                              float(c.situ_beta),
+                              float(c.situ_linear_beta)};
+  b.MoeFfn(ffn_in_, n, NormOf(l.ffn_norm), l.router, l.probs_bias, l.gate_up,
+           l.gate_up_scale, l.down, l.down_scale, moe, Output::kOverwrite,
+           {moe_out_});
+  b.ShortConv(moe_out_, n, l.ffn_post_conv, Tensor{}, c.dim, s.ffn_state, x_,
+              {x_});
+}
+
+void Inkling2::Chunk(Span<const int32_t> tokens, int32_t first_position) {
+  backend::Backend& b = *backend_;
+  const Inkling2Config& c = config_;
+  const int64_t n = int64_t(tokens.size);
+  b.Embed(embed_, tokens, embed_rows_);
+  b.RmsNormRows(embed_rows_, n, NormOf(embed_norm_), {x_});
+  blocks_ = 0;
+  for (int64_t i = 0; i < c.loop_start; ++i) {
+    ApplyLayer({i, i, 0}, n, first_position, false);
+  }
+  const int64_t core = c.loop_end - c.loop_start;
+  const int64_t prelude_blocks = blocks_;
+  if (core > 0) b.CopyRows(x_, n, {prelude_x_});
+  for (int64_t pass = 0; pass < c.loop_count && core > 0; ++pass) {
+    if (pass > 0) {
+      // The bank: the previous pass's blocks after its first, and its output.
+      bank_blocks_ = blocks_ - (prelude_blocks + 1);
+      for (int64_t j = 0; j < bank_blocks_; ++j) {
+        b.CopyRowRange({stack_, (prelude_blocks + 1 + j) * max_batch_}, n,
+                       {bank_, j * max_batch_});
+      }
+      b.CopyRows(x_, n, {bank_out_});
+      b.CopyRows(prelude_x_, n, {x_});
+      blocks_ = prelude_blocks;
+    }
+    for (int64_t i = c.loop_start; i < c.loop_end; ++i) {
+      const int64_t slot =
+          pass == 0 ? i : c.layers + (pass - 1) * core + (i - c.loop_start);
+      ApplyLayer({i, slot, pass}, n, first_position, pass > 0);
+    }
+  }
+  for (int64_t i = c.loop_end; i < c.layers; ++i) {
+    ApplyLayer({i, i, 0}, n, first_position, false);
+  }
+  last_row_ = int32_t(n - 1);
+}
+
+int32_t Inkling2::Forward(Span<const int32_t> tokens, int32_t first_position) {
+  if (tokens.empty() || first_position < 0 ||
+      (first_position != 0 && first_position != next_position_) ||
+      int64_t(first_position) + int64_t(tokens.size) > max_context_) {
+    return kInvalidInput;
+  }
+  for (const int32_t token : tokens) {
+    if (token < 0 || token >= config_.vocab_unpadded) return kInvalidInput;
+  }
+  if (first_position == 0) ResetStates();
+  for (uint64_t done = 0; done < tokens.size;) {
+    const uint64_t left = tokens.size - done;
+    const uint64_t count =
+        left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
+    Chunk(tokens.Sub(done, count), first_position + int32_t(done));
+    done += count;
+  }
+  next_position_ = first_position + int32_t(tokens.size);
+  backend::Backend& b = *backend_;
+  // The output depth mix of the last token only, then lm_head and softcap.
+  b.DepthMix(stack_, blocks_, max_batch_, x_, last_row_ + 1,
+             output_res_query_, kMixEps, mixed_, max_batch_);
+  b.Linear(output_, {mixed_, last_row_}, 1, NormOf(output_norm_),
+           backend::Output::kOverwrite, {logits_});
+  if (config_.softcap > 0) {
+    b.Softcap(logits_, config_.vocab_unpadded, float(config_.softcap));
+  }
+  // Only the unpadded vocabulary: padded rows are zero and could win.
+  return b.Argmax({logits_.id, 1, config_.vocab_unpadded}, 0);
+}
+
+Span<const float> Inkling2::Logits() {
+  backend_->Read({logits_.id, 1, config_.vocab_unpadded}, 0, logits_host_);
+  return logits_host_;
+}
+
+}  // namespace odana::models

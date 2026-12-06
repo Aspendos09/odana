@@ -1,0 +1,66 @@
+#version 450
+// Inkling 2 Mini short convolution with residual (llama.cpp inkling2
+// convolve; ARCHITECTURE 5.3.8 step 3; RESEARCH 13.1), for n rows of x
+// (channels values each), kernel K = 4 taps per channel (tap K-1 multiplies
+// the current input):
+//   conv[t][c] = sum_k W[c][k] * in(t - K + 1 + k)[c]
+//   dyn[t][c]  = sum_lag D[t][head(c) * K + lag] * in(t - lag)[c]   (has_dyn)
+//   out[t][c]  = residual[t][c] + (x[t][c] + conv + dyn) * out_scale
+// (residual only when has_residual; it may be the output tensor itself)
+// with in(t) = x row t for t >= 0 and state row K - 1 + t for t < 0 (state:
+// K - 1 rows, oldest first), head(c) = c / head_size, out_scale =
+// 1 / sqrt(K * (has_dyn ? 2 : 1) + 1). Afterwards the state holds the last
+// K - 1 inputs.
+//
+// One invocation per channel walks the tokens in order, keeping the last
+// K - 1 inputs in registers, so the state update has no race.
+//
+// Extending: other kernel sizes change kTaps (and the register window).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { float Wk[]; };
+layout(set = 0, binding = 2) readonly buffer BufD { float D[]; };
+layout(set = 0, binding = 3) buffer BufState { float State[]; };
+layout(set = 0, binding = 4) buffer BufOut { float Out[]; };
+layout(set = 0, binding = 5) readonly buffer BufRes { float Res[]; };
+
+layout(push_constant) uniform PC {
+  uint channels;
+  uint n;
+  uint has_dyn;
+  uint head_size;  // channels per dynamic-tap head
+  uint dyn_cols;   // D row width (heads * kTaps)
+  uint out_first;  // first output row
+  uint has_residual;
+  float out_scale;
+} pc;
+
+const uint kTaps = 4u;
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= pc.channels) return;
+  float w[kTaps];
+  for (uint k = 0u; k < kTaps; ++k) w[k] = Wk[c * kTaps + k];
+  // win[k]: input at time t - (kTaps - 1) + k; win[kTaps - 1] is the current.
+  float win[kTaps];
+  for (uint k = 0u; k + 1u < kTaps; ++k) win[k] = State[k * pc.channels + c];
+  uint head = c / pc.head_size;
+  for (uint t = 0u; t < pc.n; ++t) {
+    float x = X[t * pc.channels + c];
+    win[kTaps - 1u] = x;
+    float acc = 0.0;
+    for (uint k = 0u; k < kTaps; ++k) acc += w[k] * win[k];
+    if (pc.has_dyn != 0u) {
+      for (uint lag = 0u; lag < kTaps; ++lag) {
+        acc += D[t * pc.dyn_cols + head * kTaps + lag] * win[kTaps - 1u - lag];
+      }
+    }
+    uint o = (pc.out_first + t) * pc.channels + c;
+    float res = pc.has_residual != 0u ? Res[t * pc.channels + c] : 0.0;
+    Out[o] = res + (x + acc) * pc.out_scale;
+    for (uint k = 0u; k + 1u < kTaps; ++k) win[k] = win[k + 1u];
+  }
+  for (uint k = 0u; k + 1u < kTaps; ++k) State[k * pc.channels + c] = win[k];
+}

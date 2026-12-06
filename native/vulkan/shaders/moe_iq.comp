@@ -1,0 +1,122 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+// MoE expert matvecs, exact FP32 (ARCHITECTURE 5.3.8 steps 3-4). One source,
+// built per weight type (QTYPE_*, quant_decode.glsl) and per stage:
+//
+// MOE_GATE_UP: expert weight [2 * ff rows x cols] (gate rows first, then up
+//   rows). Workgroup (row block of 4, slot, token t); expert e = Ids[t][slot].
+//   One wave computes gate row r and up row r + ff of expert e on X[t]
+//   (cols), multiplies both by Scale[e] (per-expert weight scale, when
+//   has_scale) and writes
+//   H[t][slot][r] = beta * tanh(g / beta) * sigmoid(g) * lb * tanh(u / lb)
+//   (llama.cpp LLM_FFN_SITU; lb <= 0 skips the up clamp).
+// MOE_DOWN: expert weight [rows x cols], cols = ff. Workgroup (row block of
+//   4, 1, token t). One wave computes row r of the output:
+//   Y[t][r] (+)= sum over slots of Weights[t][slot] * Scale[e] *
+//   (W_e[r] . H[t][slot]), so no separate reduction pass is needed.
+//
+// Inputs: W (all experts, expert e at e * rows_per_expert * row bytes), X
+// (float rows, x_first offset), Ids / Weights (moe_route.comp), Scale
+// (float [experts], or ignored), Grid (i-quant tables).
+// Leaves to others: routing, the input norm, prompt-sized GEMM grouping.
+//
+// Extending: a new weight type is a quant_decode.glsl branch and build
+// entries; DP4A versions come later, measured.
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+layout(set = 0, binding = 3) readonly buffer BufGrid { uint G[]; };
+layout(set = 0, binding = 4) readonly buffer BufIds { uint Ids[]; };
+layout(set = 0, binding = 5) readonly buffer BufWeights { float Weights[]; };
+layout(set = 0, binding = 6) readonly buffer BufScale { float Scale[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;       // output rows per expert (gate_up: ff; down: model dim)
+  uint cols;       // input values per row
+  uint used;       // selected experts per token
+  uint has_scale;  // Scale[] holds per-expert weight scales
+  uint x_first;    // first X row (token 0)
+  uint y_first;    // first Y row (token 0; down only)
+  uint add;        // down: add to Y instead of overwriting
+  float beta;      // situ gate softcap (gate_up)
+  float linear_beta;  // situ up softcap (gate_up; <= 0: none)
+} pc;
+
+#include "quant_decode.glsl"
+
+shared float s_acc[4][32];
+
+/// W_row . x over cols values: row_byte is the row's first byte, x_at the
+/// first input value in X (the token's input row, or in the down stage its
+/// H row, which binding 1 then holds). Per-lane partial sum.
+float RowDot(uint row_byte, uint x_at) {
+  uint tid = gl_LocalInvocationID.x;
+  uint groups = pc.cols / 8u;
+  float acc = 0.0;
+  for (uint g = tid; g < groups; g += 32u) {
+    float v[8];
+    Decode8(row_byte + (g / kGroupsPerBlock) * kBlockBytes, g % kGroupsPerBlock, v);
+    uint at = x_at + 8u * g;
+    for (uint k = 0u; k < 8u; ++k) acc += v[k] * X[at + k];
+  }
+  return acc;
+}
+
+/// Sum of a per-lane value over the wave (subgroup or shared fallback).
+float WaveSum(float value) {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  if (gl_SubgroupSize == 32u) return subgroupAdd(value);
+  s_acc[ry][tid] = value;
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+  barrier();
+  return total;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+  uint t = gl_WorkGroupID.z;
+  uint row_bytes = (pc.cols / kBlockValues) * kBlockBytes;
+  bool valid = row < pc.rows;
+  uint safe_row = valid ? row : 0u;  // keep every lane in WaveSum
+
+#if defined(MOE_GATE_UP)
+  uint slot = gl_WorkGroupID.y;
+  uint e = Ids[t * pc.used + slot];
+  uint expert_base = e * 2u * pc.rows * row_bytes;
+  uint x_at = (pc.x_first + t) * pc.cols;
+  float g = WaveSum(RowDot(expert_base + safe_row * row_bytes, x_at));
+  float u = WaveSum(RowDot(expert_base + (safe_row + pc.rows) * row_bytes, x_at));
+  if (pc.has_scale != 0u) {
+    g *= Scale[e];
+    u *= Scale[e];
+  }
+  if (tid == 0u && valid) {
+    float act = pc.beta * tanh(g / pc.beta) * (1.0 / (1.0 + exp(-g)));
+    float up = pc.linear_beta > 0.0 ? pc.linear_beta * tanh(u / pc.linear_beta) : u;
+    Y[(t * pc.used + slot) * pc.rows + row] = act * up;
+  }
+#elif defined(MOE_DOWN)
+  float total = 0.0;
+  for (uint slot = 0u; slot < pc.used; ++slot) {
+    uint e = Ids[t * pc.used + slot];
+    float w = Weights[t * pc.used + slot];
+    if (pc.has_scale != 0u) w *= Scale[e];
+    uint expert_base = e * pc.rows * row_bytes;
+    uint h_at = (t * pc.used + slot) * pc.cols;
+    total += w * WaveSum(RowDot(expert_base + safe_row * row_bytes, h_at));
+  }
+  if (tid == 0u && valid) {
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+  }
+#else
+#error "define MOE_GATE_UP or MOE_DOWN"
+#endif
+}

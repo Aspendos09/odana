@@ -1,0 +1,92 @@
+"""Whole Inkling 2 Mini graph on Vulkan equals the float64 oracle (T1,
+ARCHITECTURE 5.3.8 step 4).
+
+What it checks: the tiny model of tests/tiny_inkling.py runs through
+`odana_eval` (prompt, then greedy decode steps); every logit row must equal
+tests/inkling_reference.py on the same tokens, and each greedy token must be
+the oracle's argmax. The prompt is longer than the sliding window (6), the
+relative extent (8) and the log-scale floor (4), so ring caches, the zero
+bias row and tau > 1 are all exercised. With ODANA_MAX_BATCH=4 the prompt runs
+as several chunks: conv states, rings and the depth-mix stack across chunk
+boundaries.
+
+Where it runs: the real GPU through the Windows build by default (WSL sees no
+hardware Vulkan), Lavapipe with ODANA_TEST_DEVICE=lavapipe (see
+tests/test_vk_quant_types.py).
+
+Extending: the --fast path (FP16 KV) gets a case with its own tolerance once
+measured.
+"""
+
+import os
+import subprocess
+
+import numpy as np
+import pytest
+
+from tests import inkling_reference as ref
+from tests import tiny_inkling as m
+from tests.test_vk_quant_types import SOFTWARE_DEVICES, _device, _windows_path
+
+PROMPT_LENGTH = 12
+STEPS = 6
+TOKEN_SEED = 5
+# max |vulkan - oracle| / max |oracle| over all logit rows. The graph has 16
+# layer applications of FP32 math with clips and top-k, and the error grows
+# along the decode steps. Measured on the RX 6700 XT (2026-12-06): 3e-6 ..
+# 6.6e-5 per row for chunk sizes 1, 4, 5, 6 and 512; the gate is ~3x that.
+TOLERANCE = 2e-4
+# Top-k and argmax ties closer than this could flip under FP32 noise.
+MIN_MARGIN = 1e-5
+RUN_TIMEOUT_S = 300
+
+
+@pytest.fixture(scope="module")
+def evaluator(tmp_path_factory):
+    """(command prefix, path converter, extra env) for odana_eval."""
+    from tools import build
+
+    out = tmp_path_factory.mktemp("eval")
+    try:
+        if _device() == "gpu":
+            return [str(build.build_vulkan_win(out)["eval"])], _windows_path, {}
+        return [str(build.build_vulkan(out)["eval"])], str, {"ODANA_VK_DEVICE": "cpu"}
+    except (build.ZigNotFoundError, build.GlslangNotFoundError) as error:
+        pytest.skip(f"toolchain missing: {error}")
+
+
+@pytest.fixture(scope="module")
+def model(tmp_path_factory):
+    return m.write(tmp_path_factory.mktemp("tiny_inkling") / "tiny.gguf")
+
+
+@pytest.mark.parametrize("max_batch", [None, "4"], ids=["one-chunk", "chunks-of-4"])
+def test_vulkan_inkling_matches_oracle(evaluator, model, tmp_path, max_batch):
+    prompt = [int(t) for t in np.random.default_rng(TOKEN_SEED).integers(0, m.VOCAB_UNPADDED, PROMPT_LENGTH)]
+    command, convert, env = evaluator
+    if max_batch is not None:
+        env = {**env, "ODANA_MAX_BATCH": max_batch}
+        # Windows processes see WSL variables only when listed in WSLENV.
+        env["WSLENV"] = os.environ.get("WSLENV", "") + ":ODANA_MAX_BATCH"
+    out = tmp_path / "logits.bin"
+    result = subprocess.run(
+        [*command, convert(model.path), ",".join(map(str, prompt)), str(STEPS), convert(out), "--vulkan"],
+        capture_output=True, text=True, timeout=RUN_TIMEOUT_S, env={**os.environ, **env},
+    )
+    log = result.stdout + result.stderr
+    assert result.returncode == 0, log
+    if _device() == "gpu":
+        assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
+    tokens = [int(t) for t in log.split("tokens:")[1].split()[0].split(",")]
+    assert len(tokens) == STEPS + 1, log
+    got = np.fromfile(out, dtype="<f4").reshape(STEPS + 1, m.VOCAB_UNPADDED)
+
+    oracle = ref.Oracle(model.weights)
+    expected = oracle.forward(prompt + tokens[:STEPS])[PROMPT_LENGTH - 1 :]
+    assert oracle.selection_margin > MIN_MARGIN
+    top2 = np.sort(expected, axis=1)[:, -2:]
+    assert (top2[:, 1] - top2[:, 0]).min() > MIN_MARGIN
+
+    rows = np.abs(got - expected).max(axis=1) / np.abs(expected).max()
+    assert rows.max() < TOLERANCE, f"relative error per row {np.array2string(rows, precision=3)}"
+    assert tokens == list(expected.argmax(axis=1))

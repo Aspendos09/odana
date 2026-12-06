@@ -665,7 +665,11 @@ Devam (2026-12-07, aynı makine, ARCHITECTURE 5.3.6 "Bariyer bütçesi"):
   | tg128 @ d16384 | **53,4** (46,2'den) | 52,15 (fa1) |
   | pp512 @ d32256 | **570,6** | 86,6 (fa1; fa0 ölçülmedi) |
   | tg128 @ d32256 | **49,3** | 46,1 (fa1) |
+  | pp512 @ d65536 | **395,5** | 43,1 (fa1), 19,6 (fa0) |
+  | tg128 @ d65536 | **42,6** | 38,5 (fa1), 23,1 (fa0) |
 
+  d65536 satırları `ODANA_MAX_CONTEXT=131072` ile (FP16 KV, `--fast`); llama-bench `-r 1`. 64K'da odana kısa bağlamdaki decode hızının
+  %71'ini, prompt hızının %40'ını koruyor; llama.cpp fa1 %65 ve %6. [D]
   d32256 satırları KV önbelleği backend biçiminde ayrıldıktan sonra (`f306f29`) alındı. llama.cpp'nin fa1 prompt
   dikkati 32K'da çok yavaş; adil kıyas için fa0 da ölçülmeli. [D]
 
@@ -779,6 +783,46 @@ loop_msg_query[4])`; denetleyici `c ∈ {Q, K, V, FFN}`:
 **Decode maliyeti (bizim tahminimiz [U], ölçülecek):** token başına 48 katman uygulaması; her biri 8 uzmanın
 `gate_up` (2304 × 2304) ve `down` (1152 × 2304) satırlarını okur (~2-4 bit); çoğu küçük matvec. Sahibinin
 llama-swap notu: llama.cpp ~38 t/s.
+
+### 13.1 Düzeltmeler ve kesinleşenler (llama.cpp master kaynağı, 2026-12-06) [D]
+
+Kaynak: `src/models/inkling2.cpp`, `inkling2-loop.cpp`, `src/llama-graph.cpp` (`build_moe_ffn`, `build_attn_mha`,
+`build_inp_mem_hybrid_iswa_rel`), `src/llama-kv-cache.cpp` (`set_input_relative_pos`), `ggml/src/ggml.c`
+(`ggml_mul_mat_id_ext`); https://github.com/ggml-org/llama.cpp/tree/master. Yukarıdaki maddeleri şunlar düzeltir:
+
+- **Dosyanın türleri (başlıktan):** `token_embd` ve `output` **IQ4_XS** (23), `[2304, 201024]`; uzman `gate_up` IQ2_XXS /
+  IQ2_XS / IQ1_S / **IQ2_S** (22); IQ3_S yok. `attn_q` 3 katmanda IQ3_XXS; geri kalan Q8_0/Q4_K/Q5_K/Q6_K; küçük
+  projeksiyonlar (`attn_k/v_conv_proj` [2304, 32], `attn_sink_proj` [2304, 24]) BF16; norm, conv, sorgu, döngü
+  denetleyicileri ve yönlendirici (`ffn_gate_inp` [2304, 128]) F32.
+- **Girdi:** gömme satırı `token_embd_norm` ile RMSNorm (eps `1e-6`).
+- **`mix(blocks, cur, Q)`:** `S = [rms(b_0) … rms(b_k), rms(cur)]` (ağırlıksız, eps 1e-6); her sorgu sütunu `q` için
+  `w = softmax(S·q / √2304)`, çıktı `Σ w_i S_i` (normlu durumların toplamı). `attn_res_query` kayan katmanda
+  `[2304, 1]`, global katmanda `[2304, 3]` (Q, K, V girdileri ayrı); katman 0'da yok, girdi `cur`.
+- **Blok sınırı:** `ip % 6 == 0` katmanında (0, 6, 12, 18; döngüde `ip` fiziksel indeks) dikkat girdisi `blocks`'a
+  eklenir ve **artık eklenmez**: `ffn_inp = attn_out`. Diğer katmanlarda `ffn_inp = girdi + attn_out`.
+- **Kayan katman normu:** döngü geçişi > 0'da Q/K/V girdileri ayrı denetlenir ve her biri ayrı `attn_norm`'lanır.
+- **`convolve(x, w, dyn)`:** kanal başına nedensel konvolüsyon, `out[t,c] = Σ_{k=0..3} w[c,k]·x[t−3+k, c]`
+  (`w[c,3]` o anki token), artı dinamik dallar `Σ_lag dyn[t, h(c), lag]·x[t−lag, c]` (`h(c) = c / 128`,
+  `dyn = conv_proj·girdi`, `[n_kv_heads, 4]`, indeks `h·4 + lag`), sonra `(x + conv) / √(4·m + 1)`, `m` dinamikte 2,
+  değilse 1. Geçmiş durum katman uygulaması (48 yuva) başına: K kanal 0, V 1024, dikkat sonrası 2048, FFN sonrası
+  4352 (son 3 girdi).
+- **Kırpma:** `clip(x, s, t) = t·(x·s) / max(‖x·s‖, t)` baş başına; Q ölçeği `attn_q_clip` [128, 24], R ölçeği
+  `attn_rel_clip` [16, 24], K ölçeksiz; V `rms_norm` (eps 1e-6, ağırlıksız).
+- **Dikkat logiti:** `q·k / √128 + B[h, idx] − t_h`; `t = attn_sink_proj·girdi_q` (baş başına), artı logiti **0** olan
+  değer-siz bir sink anahtarı (softmax paydasına `exp(0)`). Bias ölçeklenmez (maskeye eklenir). `B = pad(rel_bias)·R`:
+  `B[h, d] = Σ_j rel_bias[d, j]·R[h, j]`, `d < extent`; `B[h, extent] = 0`. İndeks `idx = d` (`0 ≤ d < extent`,
+  `d = poz_q − poz_k`), aksi hâlde `extent` (sıfır). Kayan katmanda extent = pencere = 1024 (`attn_rel_bias`
+  [16, 1024]); global katmanda extent 1024, daha uzak anahtarlar biassız. Maske ayrıca: kayan pencere 1024.
+- **MoE (`build_moe_ffn`):** `p = sigmoid(W_router·x)` (F32); seçim `top8(p + exp_probs_b)`; ağırlık seçilenlerin yansız
+  `p`'si, `w / (Σw + 1e-20) · 8`. `gate_up` çıkışının ilk 1152'si gate, sonraki 1152'si up;
+  `situ = 4·tanh(g/4)·σ(g) · 25·tanh(u/25)`; `down`; ağırlıklı toplam.
+- **Uzman ölçeği:** `ffn_gate_up_exps.scale` / `ffn_down_exps.scale` ([128], 20 katman) `ggml_mul_mat_id_ext`'e
+  uzman başına ölçek olarak gider (`src[3]`); çarpım çekirdekte. Anlamı büyük olasılıkla seçilen uzmanın çıkışı ×
+  `scale[uzman]` [U]: çekirdek okunmadı, uçtan uca llama.cpp çıktısıyla doğrulanacak.
+- **Döngü:** geçiş > 0'da `bank` = önceki geçişin prelüd + 1'den sonraki blokları (yalnız katman 12'nin girdisi),
+  `bank_out` = önceki geçişin çıktısı; mesajlar `mix(bank, bank_out, loop_msg_query [2304, 4])`. `control`:
+  `g = ctrl_down·[rms(x); rms(m)]` (eps 1e-6, 4608 → 64), `x ← x − tanh(forget·g)·x + tanh(gain·g)·m`.
+- **Çıkış:** `mix(blocks, cur, output_res_query)`, `output_norm`, `output` (IQ4_XS), `30·tanh(z/30)`, ilk 200 058.
 
 ## 14. RDNA2 (GFX10.3) Vulkan donanım optimizasyonu: NEGATIVE_RESULTS.md değerlendirmesi ve mimari kaynaklar (2026-12-06)
 

@@ -22,6 +22,7 @@
 #include "engine/tokenizer.h"
 #include "gguf/gguf.h"
 #include "models/qwen3.h"
+#include "models/inkling2.h"
 #include "models/qwen35.h"
 #ifdef ODANA_WITH_VULKAN
 #include "vulkan/vk_backend.h"
@@ -140,6 +141,7 @@ class Engine {
 #endif
   models::Qwen3 qwen3_;
   models::Qwen35 qwen35_;
+  models::Inkling2 inkling2_;
   models::Model* model_ = &qwen3_;  // the one Load chose (non-owning)
   Tokenizer tokenizer_;
   std::string backend_info_ = "cpu";

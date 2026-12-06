@@ -95,6 +95,7 @@ const core_sources: []const []const u8 = &.{
     "core/gguf/gguf_static_tests.cpp",
     "core/models/qwen3.cpp",
     "core/models/qwen35.cpp",
+    "core/models/inkling2.cpp",
     "core/quants/dequant.cpp",
 };
 
@@ -123,6 +124,8 @@ const ShaderSpec = struct {
     symbol: []const u8,
     /// Optional glslang -D option: one source built as two kernels.
     define: ?[]const u8 = null,
+    /// A second -D option (moe_iq.comp: weight type and stage).
+    define2: ?[]const u8 = null,
 };
 
 const vk_shaders: []const ShaderSpec = &.{
@@ -175,6 +178,41 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_nvfp4.h", .symbol = "kSpvLinearNvfp4", .define = "-DQTYPE_NVFP4" },
     .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_q2_0.h", .symbol = "kSpvLinearQ2_0", .define = "-DQTYPE_Q2_0" },
     .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_bf16.h", .symbol = "kSpvLinearBf16", .define = "-DQTYPE_BF16" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq2_s.h", .symbol = "kSpvLinearIq2S", .define = "-DQTYPE_IQ2_S" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq4_xs.h", .symbol = "kSpvLinearIq4Xs", .define = "-DQTYPE_IQ4_XS" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_f32.h", .symbol = "kSpvLinearF32", .define = "-DQTYPE_F32" },
+    .{ .file = "native/vulkan/shaders/moe_route.comp", .header = "spv_moe_route.h", .symbol = "kSpvMoeRoute" },
+    .{ .file = "native/vulkan/shaders/rel_attention.comp", .header = "spv_rel_attention.h", .symbol = "kSpvRelAttention" },
+    .{ .file = "native/vulkan/shaders/rel_attention.comp", .header = "spv_rel_attention_kv16.h", .symbol = "kSpvRelAttentionKv16", .define = "-DKV16" },
+    .{ .file = "native/vulkan/shaders/clip_qkv.comp", .header = "spv_clip_qkv.h", .symbol = "kSpvClipQkv" },
+    .{ .file = "native/vulkan/shaders/clip_qkv.comp", .header = "spv_clip_qkv_kv16.h", .symbol = "kSpvClipQkvKv16", .define = "-DKV16" },
+    .{ .file = "native/vulkan/shaders/depth_mix.comp", .header = "spv_depth_mix.h", .symbol = "kSpvDepthMix" },
+    .{ .file = "native/vulkan/shaders/short_conv.comp", .header = "spv_short_conv.h", .symbol = "kSpvShortConv" },
+    .{ .file = "native/vulkan/shaders/norm_pair.comp", .header = "spv_norm_pair.h", .symbol = "kSpvNormPair" },
+    .{ .file = "native/vulkan/shaders/control_mix.comp", .header = "spv_control_mix.h", .symbol = "kSpvControlMix" },
+    .{ .file = "native/vulkan/shaders/softcap.comp", .header = "spv_softcap.h", .symbol = "kSpvSoftcap" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_iq2_xxs.h", .symbol = "kSpvMoeGateUpIq2Xxs", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_iq2_xxs.h", .symbol = "kSpvMoeDownIq2Xxs", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_iq2_xs.h", .symbol = "kSpvMoeGateUpIq2Xs", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_iq2_xs.h", .symbol = "kSpvMoeDownIq2Xs", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_iq1_s.h", .symbol = "kSpvMoeGateUpIq1S", .define = "-DQTYPE_IQ1_S", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_iq1_s.h", .symbol = "kSpvMoeDownIq1S", .define = "-DQTYPE_IQ1_S", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_iq3_xxs.h", .symbol = "kSpvMoeGateUpIq3Xxs", .define = "-DQTYPE_IQ3_XXS", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_iq3_xxs.h", .symbol = "kSpvMoeDownIq3Xxs", .define = "-DQTYPE_IQ3_XXS", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_iq3_s.h", .symbol = "kSpvMoeGateUpIq3S", .define = "-DQTYPE_IQ3_S", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_iq3_s.h", .symbol = "kSpvMoeDownIq3S", .define = "-DQTYPE_IQ3_S", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_nvfp4.h", .symbol = "kSpvMoeGateUpNvfp4", .define = "-DQTYPE_NVFP4", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_nvfp4.h", .symbol = "kSpvMoeDownNvfp4", .define = "-DQTYPE_NVFP4", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_q2_0.h", .symbol = "kSpvMoeGateUpQ2_0", .define = "-DQTYPE_Q2_0", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_q2_0.h", .symbol = "kSpvMoeDownQ2_0", .define = "-DQTYPE_Q2_0", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_bf16.h", .symbol = "kSpvMoeGateUpBf16", .define = "-DQTYPE_BF16", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_bf16.h", .symbol = "kSpvMoeDownBf16", .define = "-DQTYPE_BF16", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_iq2_s.h", .symbol = "kSpvMoeGateUpIq2S", .define = "-DQTYPE_IQ2_S", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_iq2_s.h", .symbol = "kSpvMoeDownIq2S", .define = "-DQTYPE_IQ2_S", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_iq4_xs.h", .symbol = "kSpvMoeGateUpIq4Xs", .define = "-DQTYPE_IQ4_XS", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_iq4_xs.h", .symbol = "kSpvMoeDownIq4Xs", .define = "-DQTYPE_IQ4_XS", .define2 = "-DMOE_DOWN" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_gate_up_f32.h", .symbol = "kSpvMoeGateUpF32", .define = "-DQTYPE_F32", .define2 = "-DMOE_GATE_UP" },
+    .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_down_f32.h", .symbol = "kSpvMoeDownF32", .define = "-DQTYPE_F32", .define2 = "-DMOE_DOWN" },
     .{ .file = "native/vulkan/shaders/head_norm_rope.comp", .header = "spv_head_norm_rope.h", .symbol = "kSpvHeadNormRope" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv.h", .symbol = "kSpvHeadNormRopeKv" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv16.h", .symbol = "kSpvHeadNormRopeKv16", .define = "-DKV16" },
@@ -235,6 +273,9 @@ fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteF
             s.symbol,
         });
         if (s.define) |d| run.addArg(d);
+        if (s.define2) |d| run.addArg(d);
+        // Shared include (quant_decode.glsl): a change must rebuild its users.
+        run.addFileInput(b.path("native/vulkan/shaders/quant_decode.glsl"));
         run.addArg("-o");
         const out_h = run.addOutputFileArg(s.header);
         run.addFileArg(b.path(s.file));
@@ -429,6 +470,27 @@ pub fn build(b: *std.Build) void {
     });
     installFlat(b, vulkan_step, vk_check, "odana_kernel_check");
 
+    // Whole-model logits for tests (ARCHITECTURE 5.3.8 step 4).
+    const vk_eval_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    vk_eval_mod.addIncludePath(b.path("core"));
+    vk_eval_mod.addIncludePath(b.path("native"));
+    vk_eval_mod.addIncludePath(shader_dir);
+    if (vk_inc_opt) |inc| vk_eval_mod.addIncludePath(.{ .cwd_relative = inc });
+    vk_eval_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
+    vk_eval_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_vk_flags });
+    vk_eval_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/eval.cpp" }, .flags = native_vk_flags });
+    vk_eval_mod.linkSystemLibrary("dl", .{});
+    const vk_eval = b.addExecutable(.{
+        .name = "odana_eval",
+        .root_module = vk_eval_mod,
+    });
+    installFlat(b, vulkan_step, vk_eval, "odana_eval");
+
     const win_cli_mod = b.createModule(.{
         .target = win_target,
         .optimize = .ReleaseFast,
@@ -468,6 +530,26 @@ pub fn build(b: *std.Build) void {
     });
     win_check.win32_manifest = b.path("native/windows/odana.manifest");
     installFlat(b, vulkan_win_step, win_check, "odana_kernel_check.exe");
+
+    const win_eval_mod = b.createModule(.{
+        .target = win_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    win_eval_mod.addIncludePath(b.path("core"));
+    win_eval_mod.addIncludePath(b.path("native"));
+    win_eval_mod.addIncludePath(shader_dir);
+    if (vk_inc_opt) |inc| win_eval_mod.addIncludePath(.{ .cwd_relative = inc });
+    win_eval_mod.addCSourceFiles(.{ .files = core_sources, .flags = win_vk_flags });
+    win_eval_mod.addCSourceFiles(.{ .files = engine_sources, .flags = win_vk_flags });
+    win_eval_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/eval.cpp" }, .flags = win_vk_flags });
+    const win_eval = b.addExecutable(.{
+        .name = "odana_eval",
+        .root_module = win_eval_mod,
+    });
+    win_eval.win32_manifest = b.path("native/windows/odana.manifest");
+    installFlat(b, vulkan_win_step, win_eval, "odana_eval.exe");
 
     const win_server_mod = b.createModule(.{
         .target = win_target,

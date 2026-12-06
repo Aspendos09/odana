@@ -1,0 +1,106 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Inkling 2 Mini attention over depth, mix(blocks, cur, Q) (ARCHITECTURE 5.3.8
+// step 3; RESEARCH 13.1): for token t the states are the `blocks` block rows
+// (stack row b * stack_stride + t) and the cur row t, each RMS-normed without
+// weight (eps). For each query column j of Q (queries rows of dim floats):
+//   w = softmax_s(S_s . q_j / sqrt(dim)),  out_j[t] = sum_s w_s S_s,
+// written to out row j * out_stride + t.
+//
+// One workgroup (256 invocations) per token. Pass 1 reduces, per state, its
+// sum of squares and its raw dot with every query (S . q = inv_rms * x . q);
+// pass 2 writes the weighted sums. At most kMaxStates states and kMaxQueries
+// queries.
+//
+// Extending: more states or queries raise the constants (shared arrays).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufStack { float Stack[]; };
+layout(set = 0, binding = 1) readonly buffer BufCur { float Cur[]; };
+layout(set = 0, binding = 2) readonly buffer BufQuery { float Query[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint dim;
+  uint blocks;        // states before cur (0 .. kMaxStates - 1)
+  uint stack_stride;  // rows between block b and b + 1 in Stack
+  uint queries;       // columns of Query (1 .. kMaxQueries)
+  uint out_stride;    // rows between query j's outputs and j + 1's
+  float eps;
+} pc;
+
+const uint kMaxStates = 8u;
+const uint kMaxQueries = 4u;
+const uint kThreads = 256u;
+const uint kReductions = kMaxStates * (1u + kMaxQueries);
+
+shared float s_red[kReductions][8];  // per subgroup partials (<= 8 waves)
+shared float s_inv[kMaxStates];
+shared float s_w[kMaxQueries][kMaxStates];
+
+/// Value i of state s for token t.
+float State(uint s, uint t, uint i) {
+  if (s < pc.blocks) return Stack[(s * pc.stack_stride + t) * pc.dim + i];
+  return Cur[t * pc.dim + i];
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.x;
+  uint states = pc.blocks + 1u;
+
+  // Pass 1: per state, sum of squares and dots with each query.
+  for (uint s = 0u; s < states; ++s) {
+    float sq = 0.0;
+    float dots[kMaxQueries] = float[kMaxQueries](0.0, 0.0, 0.0, 0.0);
+    for (uint i = tid; i < pc.dim; i += kThreads) {
+      float x = State(s, t, i);
+      sq += x * x;
+      for (uint j = 0u; j < pc.queries; ++j) dots[j] += x * Query[j * pc.dim + i];
+    }
+    float r = subgroupAdd(sq);
+    if (gl_SubgroupInvocationID == 0u) s_red[s * (1u + kMaxQueries)][gl_SubgroupID] = r;
+    for (uint j = 0u; j < pc.queries; ++j) {
+      float d = subgroupAdd(dots[j]);
+      if (gl_SubgroupInvocationID == 0u) s_red[s * (1u + kMaxQueries) + 1u + j][gl_SubgroupID] = d;
+    }
+  }
+  barrier();
+  if (tid == 0u) {
+    float scale = inversesqrt(float(pc.dim));
+    float raw[kMaxQueries][kMaxStates];
+    for (uint s = 0u; s < states; ++s) {
+      float sq = 0.0;
+      for (uint g = 0u; g < gl_NumSubgroups; ++g) sq += s_red[s * (1u + kMaxQueries)][g];
+      float inv = inversesqrt(sq / float(pc.dim) + pc.eps);
+      s_inv[s] = inv;
+      for (uint j = 0u; j < pc.queries; ++j) {
+        float d = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) d += s_red[s * (1u + kMaxQueries) + 1u + j][g];
+        raw[j][s] = d * inv * scale;
+      }
+    }
+    for (uint j = 0u; j < pc.queries; ++j) {
+      float m = raw[j][0];
+      for (uint s = 1u; s < states; ++s) m = max(m, raw[j][s]);
+      float sum = 0.0;
+      for (uint s = 0u; s < states; ++s) {
+        float e = exp(raw[j][s] - m);
+        s_w[j][s] = e;
+        sum += e;
+      }
+      for (uint s = 0u; s < states; ++s) s_w[j][s] /= sum;
+    }
+  }
+  barrier();
+
+  // Pass 2: weighted sums of the normed states.
+  for (uint i = tid; i < pc.dim; i += kThreads) {
+    float acc[kMaxQueries] = float[kMaxQueries](0.0, 0.0, 0.0, 0.0);
+    for (uint s = 0u; s < states; ++s) {
+      float x = State(s, t, i) * s_inv[s];
+      for (uint j = 0u; j < pc.queries; ++j) acc[j] += s_w[j][s] * x;
+    }
+    for (uint j = 0u; j < pc.queries; ++j) Out[(j * pc.out_stride + t) * pc.dim + i] = acc[j];
+  }
+}
