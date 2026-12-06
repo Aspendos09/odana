@@ -1589,7 +1589,7 @@ bool VkBackend::CreatePipelines() {
   if (!route) return false;
   p_moe_route_ = std::move(*route);
   if (has_int_dot_) {
-    const std::array<Spec, 9> dp4a_specs = {{
+    const std::array<Spec, 12> dp4a_specs = {{
         {"linear_q4k_dp4a", &p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3,
          sizeof(LinearPC)},
         {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3,
@@ -1607,6 +1607,12 @@ bool VkBackend::CreatePipelines() {
          sizeof(LinearPC)},
         {"mul_mmq_q5k", &p_mul_mmq_q5k_, kSpvMulMmqQ5k, 3, sizeof(MulMmPC),
          MmqSubgroupSize()},
+        {"attention_dec_kv8", &p_attention_dec_kv8_, kSpvAttentionDecKv8, 4,
+         sizeof(AttentionDecPC), kMmqSubgroupSize},
+        {"attention_dec_kv8_d256", &p_attention_dec_kv8_d256_,
+         kSpvAttentionDecKv8D256, 4, sizeof(AttentionDecPC), kMmqSubgroupSize},
+        {"rel_attention_dec_kv8", &p_rel_attention_dec_kv8_,
+         kSpvRelAttentionDecKv8, 7, sizeof(RelAttentionDecPC), kMmqSubgroupSize},
     }};
     for (const Spec& s : dp4a_specs) {
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
@@ -1619,7 +1625,7 @@ bool VkBackend::CreatePipelines() {
     }
   }
   if (has_fp16_) {
-    const std::array<Spec, 14> f16_specs = {{
+    const std::array<Spec, 11> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
@@ -1636,18 +1642,12 @@ bool VkBackend::CreatePipelines() {
          sizeof(AttentionDecPC), kMmqSubgroupSize},
         {"attention_dec_f16_d256", &p_attention_dec_f16_d256_,
          kSpvAttentionDecF16D256, 4, sizeof(AttentionDecPC), kMmqSubgroupSize},
-        {"attention_dec_kv8", &p_attention_dec_kv8_, kSpvAttentionDecKv8, 4,
-         sizeof(AttentionDecPC), kMmqSubgroupSize},
-        {"attention_dec_kv8_d256", &p_attention_dec_kv8_d256_,
-         kSpvAttentionDecKv8D256, 4, sizeof(AttentionDecPC), kMmqSubgroupSize},
         {"rel_attention_fa_f16", &p_rel_attention_fa_f16_,
          kSpvRelAttentionFaF16, 7, sizeof(RelAttentionFaPC), kMmqSubgroupSize},
         {"rel_attention_fa_kv8", &p_rel_attention_fa_kv8_,
          kSpvRelAttentionFaKv8, 7, sizeof(RelAttentionFaPC), kMmqSubgroupSize},
         {"rel_attention_dec", &p_rel_attention_dec_, kSpvRelAttentionDec, 7,
          sizeof(RelAttentionDecPC), kMmqSubgroupSize},
-        {"rel_attention_dec_kv8", &p_rel_attention_dec_kv8_,
-         kSpvRelAttentionDecKv8, 7, sizeof(RelAttentionDecPC), kMmqSubgroupSize},
     }};
     for (const Spec& s : f16_specs) {
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
@@ -2586,7 +2586,9 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
   const bool force_serial = serial && std::strcmp(serial, "serial") == 0;
   if (kv_fmt != TensorRecord::KvFormat::kF32 && n == 1 &&
       shape.n_rel == kRelDecNRel && group <= kDecMaxGroup && !force_serial &&
-      p_rel_attention_dec_.handle() != VK_NULL_HANDLE) {
+      (kv_fmt == TensorRecord::KvFormat::kQ8
+           ? p_rel_attention_dec_kv8_.handle()
+           : p_rel_attention_dec_.handle()) != VK_NULL_HANDLE) {
     RelAttentionDecode(q, r, sinks, keys, values, rel_bias, shape,
                        first_position, out);
     return;
@@ -3333,7 +3335,11 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
   const bool is_q8 = kv_fmt == TensorRecord::KvFormat::kQ8;
   const double kv_bytes_per_elem =
       is_q8 ? 1.125 : (kv_fmt == TensorRecord::KvFormat::kF16 ? 2.0 : 4.0);
-  const bool dec = compressed_kv && UseDecodeAttention(shape, n);
+  const bool dec_pipe_ready =
+      is_q8 ? (has_int_dot_ && p_attention_dec_kv8_.handle() != VK_NULL_HANDLE)
+            : (has_fp16_ && p_attention_dec_f16_.handle() != VK_NULL_HANDLE);
+  const bool dec =
+      compressed_kv && dec_pipe_ready && UseDecodeAttention(shape, n);
   const uint32_t splits =
       dec ? DecodeSplits(total_kv, shape.kv_heads)
       : (!is_q8 && n == 1 && total_kv >= 24)

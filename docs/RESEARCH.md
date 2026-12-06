@@ -1082,4 +1082,12 @@ darboğazını (%46,6 paylaşım @ `d8192`) kaldırmak için:
 - **128K (`odana_server.exe --vulkan --fast --kv-q8 --ctx 131072`) gerçek çalışma:**
   - **Inkling-2-Mini IQ2_XXS:** FP16 KV ile sığmadığı 12 GB RX 6700 XT'de **128K bağlamla açıldı**; `36 072` token prompt
     TTFT **`118,88 s` (`303,1 t/s`) → `72,52 s` (`497,4 t/s`, +%64)**, `~67K` istekte `total-TTFT` üzerinden `~27,6 t/s` decode.
-  - **Qwen3.5-9B Q4_K_M:** 128K ile açıldı; `~102 350` token promptta **`TTFT = 207,25 s` (~494 t/s)**, 64 token üretim **`~27,4 t/s`**.
+  - **Qwen3.5-9B Q4_K_M:** 128K ile açıldı; `64 986` token (`64K`): `TTFT = 107,33 s` (`605,5 t/s`), **`33,64 t/s`**
+    decode; `102 366` token (`102K`): **`TTFT = 207,18 s` (`494,1 t/s`)**, ilk `unpackSnorm4x8` decode `~27,4 t/s` →
+    **DP4A (`dotPacked4x8EXT`) KV8 sonrası `30,24 t/s`** (`128` token üretim).
+- **DP4A (`v_dot4_i32_i8`) KV8 decode iyileştirmesi (`attention_dec_kv8`, `rel_attention_dec_kv8`):** Q başını bir kez
+  `packSnorm4x8` ile 8-bit'e çevirip (`qmax / 16129` ölçeği), Pass 1 (`q·k`) içinde FP32/FP16 açma yerine doğrudan
+  `dotPacked4x8EXT` ve Pass 2'de (`p·v`) satır-ölçek çarpımı kullandı:
+  - `attention_dec_kv8` (Qwen3.5-9B @ `d8192`): `1130,0 µs` (`134,9 GB/s`) → **`884,6 µs` (`172,3 GB/s`, %28 artış, `tg128 @ d8192 = 53,96 t/s`)**; `102K` decode `27,4 → 30,24 t/s`.
+  - `rel_attention_dec_kv8` (Inkling-2-Mini küresel @ `d8192`): `4,7–5,2 µs` (`142–155 GB/s`) → **`3,8–4,1 µs` (`182–194 GB/s`, `tg128 @ d8192 = 40,61 t/s`)**.
+  - Birim testleri ([test_vk_rel_attention.py](tests/test_vk_rel_attention.py) + `kv_q8` Qwen3.5): **16/16** geçti; gerçek modellerde açgözlü çıktılar (Inkling 25, Qwen3.5 32 token) birebir aynı kaldı.

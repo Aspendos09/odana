@@ -1,5 +1,9 @@
 #version 450
+#ifdef KV8
+#extension GL_EXT_integer_dot_product : require
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
@@ -62,12 +66,14 @@ shared float shS[kMaxGroup * kMaxSlice];  // scores, then p, then slot sums
 const uint kMaxSubgroups = kThreads / 4u;
 shared float shRed[kMaxGroup * kMaxSubgroups];
 
+#ifndef KV8
 // acc + a.x * b.x + a.y * b.y, FP16 products, FP32 sum (v_dot2_f32_f16).
 float Dot2Acc(uint a, uint b, float acc) {
   f16vec2 x = unpackFloat2x16(a);
   f16vec2 y = unpackFloat2x16(b);
   return fma(float(x.y), float(y.y), fma(float(x.x), float(y.x), acc));
 }
+#endif
 
 // Workgroup-wide max (is_max) or sum of v for query head g.
 float GroupReduce(float v, uint g, bool is_max) {
@@ -105,20 +111,28 @@ void main() {
   uint lane = tid % kLanesPerKey;
   uint key_in_round = tid / kLanesPerKey;
   float qscale = pc.scale * kLog2E;
-  uint q[kMaxGroup][kWordsPerLane];
   vec4 r[kMaxGroup];
   float sink[kMaxGroup];
+#ifdef KV8
+  uint q8[kMaxGroup][8];
+  float q_sc[kMaxGroup];
   [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
     uint h = kvh * group + min(g, group - 1u);
-    [[unroll]] for (uint w = 0u; w < kWordsPerLane / 2u; ++w) {
-      vec4 v = Q4[h * kHead4 + lane * (kWordsPerLane / 2u) + w] * qscale;
-      q[g][2u * w] = packHalf2x16(v.xy);
-      q[g][2u * w + 1u] = packHalf2x16(v.zw);
+    vec4 qv[8];
+    float qmax = 0.0;
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+      qv[w] = Q4[h * kHead4 + lane * 8u + w] * qscale;
+      vec4 av = abs(qv[w]);
+      qmax = max(qmax, max(max(av.x, av.y), max(av.z, av.w)));
     }
+    float qinv = qmax > 0.0 ? (1.0 / qmax) : 0.0;
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+      q8[g][w] = packSnorm4x8(qv[w] * qinv);
+    }
+    q_sc[g] = qmax * (1.0 / 16129.0);
     r[g] = R4[h * (kNRel / 4u) + lane] * kLog2E;
     sink[g] = Sinks[h] * kLog2E;
   }
-#ifdef KV8
   uint kv_blocks = pc.kv_cols / 128u;
   uint blk_head = kvh;
   // Two rounds per iteration: each lane handles one 32-dim sub-block (lane).
@@ -140,22 +154,29 @@ void main() {
       uint j = j0 + rr * kKeysPerRound + key_in_round;
       [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
         if (g >= group) break;
-        float acc = 0.0;
+        int isum = 0;
         [[unroll]] for (uint e = 0u; e < 4u; ++e) {
-          vec4 qv0 = vec4(unpackHalf2x16(q[g][2u * e]),
-                          unpackHalf2x16(q[g][2u * e + 1u]));
-          vec4 qv1 = vec4(unpackHalf2x16(q[g][8u + 2u * e]),
-                          unpackHalf2x16(q[g][8u + 2u * e + 1u]));
-          acc += dot(qv0, unpackSnorm4x8(k0[rr][e])) +
-                 dot(qv1, unpackSnorm4x8(k1[rr][e]));
+          isum += dotPacked4x8EXT(int(q8[g][e]), int(k0[rr][e])) +
+                  dotPacked4x8EXT(int(q8[g][4u + e]), int(k1[rr][e]));
         }
-        acc = acc * sc[rr] + dot(bias[rr], r[g]);
+        float acc = float(isum) * (q_sc[g] * sc[rr]) + dot(bias[rr], r[g]);
         acc = subgroupClusteredAdd(acc, kLanesPerKey);
         if (lane == 0u && j < count) shS[g * kMaxSlice + j] = acc - sink[g];
       }
     }
   }
 #else
+  uint q[kMaxGroup][kWordsPerLane];
+  [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+    uint h = kvh * group + min(g, group - 1u);
+    [[unroll]] for (uint w = 0u; w < kWordsPerLane / 2u; ++w) {
+      vec4 v = Q4[h * kHead4 + lane * (kWordsPerLane / 2u) + w] * qscale;
+      q[g][2u * w] = packHalf2x16(v.xy);
+      q[g][2u * w + 1u] = packHalf2x16(v.zw);
+    }
+    r[g] = R4[h * (kNRel / 4u) + lane] * kLog2E;
+    sink[g] = Sinks[h] * kLog2E;
+  }
   uint row4 = pc.kv_cols / 8u;
   uint head4 = kvh * (kDP / 4u) + lane * (kWordsPerLane / 4u);
   // Two rounds per iteration: 8 uvec4 loads in flight per lane.
@@ -236,14 +257,14 @@ void main() {
     float scb = uintBitsToFloat(V128[bb][sb_v]);
     uvec4 va = V128[ba + 1u + g_slot];
     uvec4 vb = V128[bb + 1u + g_slot];
-    vec4 a_lo = unpackSnorm4x8(half_u == 0u ? va.x : va.z) * sca;
-    vec4 a_hi = unpackSnorm4x8(half_u == 0u ? va.y : va.w) * sca;
-    vec4 b_lo = unpackSnorm4x8(half_u == 0u ? vb.x : vb.z) * scb;
-    vec4 b_hi = unpackSnorm4x8(half_u == 0u ? vb.y : vb.w) * scb;
+    vec4 a_lo = unpackSnorm4x8(half_u == 0u ? va.x : va.z);
+    vec4 a_hi = unpackSnorm4x8(half_u == 0u ? va.y : va.w);
+    vec4 b_lo = unpackSnorm4x8(half_u == 0u ? vb.x : vb.z);
+    vec4 b_hi = unpackSnorm4x8(half_u == 0u ? vb.y : vb.w);
     [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
       if (g >= group) break;
-      float pa = shS[g * kMaxSlice + ja];
-      float pb = jb < count ? shS[g * kMaxSlice + jb] : 0.0;
+      float pa = shS[g * kMaxSlice + ja] * sca;
+      float pb = (jb < count ? shS[g * kMaxSlice + jb] : 0.0) * scb;
       acc_lo[g] += pa * a_lo + pb * b_lo;
       acc_hi[g] += pa * a_hi + pb * b_hi;
     }

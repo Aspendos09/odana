@@ -44,8 +44,9 @@ F32 = 0
 # max |vulkan - reference| / max |reference|. Exact: FP32 sums over <= 300
 # keys; fast: FP16 K, V and Q (11-bit mantissa, ~5e-4 relative each).
 # Measured on the RX 6700 XT (2026-12-06): exact 8.2e-7 (sliding), 1.1e-6
-# (full); fast 2.2e-3, 2.5e-3. A flipped bias sign fails both fast cases.
-TOLERANCE = {"exact": 1e-5, "fast": 4e-3, "kv_q8": 2.5e-2}
+# (full); fast 2.2e-3, 2.5e-3; kv_q8 DP4A decode 2.85e-2, 3.06e-2. A flipped
+# bias sign fails fast and kv_q8 cases.
+TOLERANCE = {"exact": 1e-5, "fast": 4e-3, "kv_q8": 3.5e-2}
 SEED = 3
 
 CASES = {

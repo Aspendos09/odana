@@ -267,7 +267,7 @@ def test_vulkan_kv_q8_matches_serial_fp16(vk_build, tiny_model, monkeypatch):
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
     monkeypatch.setenv("ODANA_VK_FAST", "1")
     monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
-    monkeypatch.setenv("ODANA_VK_NO_INT_DOT", "1")
+    monkeypatch.delenv("ODANA_VK_NO_INT_DOT", raising=False)
 
     def run_all(attn_mode: str, kv_q8: str) -> tuple[np.ndarray, set[str]]:
         if attn_mode:
