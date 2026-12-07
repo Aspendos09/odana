@@ -31,6 +31,18 @@ enum class InitStatus : int32_t {
 /// Forward's error result: positions or tokens out of range.
 inline constexpr int32_t kInvalidInput = -1;
 
+/// Non-token input rows (e.g. an image's encoder output, ARCHITECTURE 4.8):
+/// n rows of the model's hidden width (host floats, row-major), each with a
+/// (t, h, w) RoPE position offset from the segment's start position
+/// (positions: 3 n values; text-like input uses (i, i, i)); afterwards the
+/// text position advances by advance (Qwen M-RoPE: max(grid_h, grid_w)).
+struct EmbeddingInput {
+  Span<const float> rows;
+  int64_t n = 0;
+  Span<const int32_t> positions;
+  int32_t advance = 0;
+};
+
 class Model {
  public:
   [[nodiscard]] virtual int32_t Forward(Span<const int32_t> tokens,
@@ -51,6 +63,16 @@ class Model {
                                           int32_t position) {
     (void)position;
     return src.empty();
+  }
+  /// Forward of input rows at cache rows first_position .. first_position +
+  /// n - 1 (same rules for first_position as Forward); returns the greedy
+  /// next token after the last row, or kInvalidInput (also when the model
+  /// takes no embedding input).
+  [[nodiscard]] virtual int32_t ForwardEmbeddings(const EmbeddingInput& input,
+                                                  int32_t first_position) {
+    (void)input;
+    (void)first_position;
+    return kInvalidInput;
   }
   /// Forward of one token.
   [[nodiscard]] int32_t Step(int32_t token, int32_t position) {

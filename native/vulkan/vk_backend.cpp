@@ -542,6 +542,7 @@ struct HeadNormRopeKvPC {
   uint32_t q_out_first;
   float q_eps;
   float k_eps;
+  uint32_t table_first;  // RoPE table row of token 0 (ARCHITECTURE 4.8)
 };
 
 struct SigmoidGatePC {
@@ -4215,8 +4216,8 @@ void VkBackend::HeadNormRopeQKV(backend::Heads q, backend::Norm q_norm,
                             q_heads,                 kv_heads,
                             uint32_t(head_dim),      uint32_t(rope_dims),
                             uint32_t(k_out.first),   uint32_t(q_out.first),
-                            q_norm.eps,              k_norm.eps};
-  (void)first_position;  // == k_out.first == v_out.first (the cache rows)
+                            q_norm.eps,              k_norm.eps,
+                            uint32_t(first_position)};
   DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}),
                  RowsStamp(hname, ProfileKind::kNorm, n,
                            q_out.tensor.cols + 2 * k_out.tensor.cols),

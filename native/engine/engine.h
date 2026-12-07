@@ -113,6 +113,13 @@ class Engine {
   [[nodiscard]] int32_t Step(int32_t token, int32_t position) {
     return model_->Step(token, position);
   }
+  /// Image (non-token) rows (Model::ForwardEmbeddings, ARCHITECTURE 4.8).
+  [[nodiscard]] int32_t ForwardEmbeddings(const models::EmbeddingInput& input,
+                                          int32_t first_position) {
+    return model_->ForwardEmbeddings(input, first_position);
+  }
+  /// Hidden width of the model's input rows.
+  [[nodiscard]] int64_t hidden() const { return hidden_; }
   // Chained greedy decode (Model::CanChain, ARCHITECTURE 5.3.10).
   [[nodiscard]] bool CanChain() const { return model_->CanChain(); }
   [[nodiscard]] bool ChainStep(int32_t position) {
@@ -178,6 +185,7 @@ class Engine {
   models::Qwen35 qwen35_;
   models::Inkling2 inkling2_;
   models::Model* model_ = &qwen3_;  // the one Load chose (non-owning)
+  int64_t hidden_ = 0;              // <arch>.embedding_length
   Tokenizer tokenizer_;
   std::string architecture_;
   std::string backend_info_ = "cpu";

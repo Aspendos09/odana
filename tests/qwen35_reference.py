@@ -13,7 +13,12 @@ token by token, with no code shared with core/models/qwen35:
   - Gated attention layer: attn_q gives [q | gate] per head; per-head RMSNorm of
     q and k; NEOX RoPE on the first rope_dims dims (pairs i, i + rope_dims/2);
     causal GQA softmax attention, scale 1/sqrt(head_dim); output *
-    sigmoid(gate); attn_output added to the residual.
+    sigmoid(gate); attn_output added to the residual. Image tokens (step_vector
+    with a (t, h, w) position) use interleaved M-RoPE: pair i takes h when
+    i % 3 == 1 and i < 3 * sections[1], w when i % 3 == 2 and i < 3 *
+    sections[2], else t (Qwen3-VL apply_interleaved_mrope; ARCHITECTURE 4.8).
+    The cache index and the RoPE position are separate: after an image the
+    text position continues at its start + max(grid_h, grid_w).
   - FFN: post_attention_norm, down(silu(gate) * up), added to the residual.
 
 Inputs: a GGUF path (the tiny model or a real one) and token ids. Output: a
@@ -52,6 +57,7 @@ class Config:
     state: int
     conv_kernel: int
     interval: int
+    sections: tuple = (0, 0, 0)  # M-RoPE pairs for t, h, w
 
 
 def _key(reader: GGUFReader, name: str):
@@ -73,6 +79,7 @@ def read_config(reader: GGUFReader) -> Config:
         state=_key(reader, "ssm.state_size"),
         conv_kernel=_key(reader, "ssm.conv_kernel"),
         interval=_key(reader, "full_attention_interval"),
+        sections=tuple(int(v) for v in _key(reader, "rope.dimension_sections")[:3]),
     )
 
 
@@ -201,10 +208,24 @@ def l2_norm(x: np.ndarray, eps: float) -> np.ndarray:
     return x / np.sqrt(np.sum(x * x, axis=-1, keepdims=True) + eps)
 
 
-def neox_rope(x: np.ndarray, position: int, dims: int, base: float) -> np.ndarray:
-    """x: (heads, head_dim); rotates pairs (i, i + dims/2) for i < dims/2."""
+def mrope_positions(position, dims: int, sections) -> np.ndarray:
+    """Per-pair positions (dims / 2,) of a (t, h, w) position (an int is
+    (p, p, p)), interleaved as Qwen3-VL."""
+    t, h, w = (position,) * 3 if np.isscalar(position) else position
+    out = np.full(dims // 2, float(t))
+    for i in range(dims // 2):
+        if i % 3 == 1 and i < 3 * sections[1]:
+            out[i] = h
+        elif i % 3 == 2 and i < 3 * sections[2]:
+            out[i] = w
+    return out
+
+
+def neox_rope(x: np.ndarray, position, dims: int, base: float, sections=(0, 0, 0)) -> np.ndarray:
+    """x: (heads, head_dim); rotates pairs (i, i + dims/2) for i < dims/2 at
+    position (an int, or (t, h, w) for M-RoPE)."""
     half = dims // 2
-    angles = position * base ** (-2.0 * np.arange(half) / dims)
+    angles = mrope_positions(position, dims, sections) * base ** (-2.0 * np.arange(half) / dims)
     c, s = np.cos(angles), np.sin(angles)
     out = x.copy()
     a, b = x[:, :half], x[:, half:dims]
@@ -253,7 +274,8 @@ class Qwen35Reference:
             else:
                 self.conv_state[layer] = np.zeros((c.conv_kernel - 1, channels))
                 self.state[layer] = np.zeros((c.v_heads, c.state, c.state))
-        self.position = 0
+        self.position = 0  # cache rows used
+        self.rope_position = 0  # RoPE position of the current token
 
     def full_attention(self, layer: int) -> bool:
         return (layer + 1) % self.cfg.interval == 0
@@ -292,8 +314,8 @@ class Qwen35Reference:
         v = (w[p + "attn_v.weight"] @ h).reshape(c.kv_heads, c.head_dim)
         q = rms_norm(q, w.vector(p + "attn_q_norm.weight"), c.eps)
         k = rms_norm(k, w.vector(p + "attn_k_norm.weight"), c.eps)
-        q = neox_rope(q, self.position, c.rope_dims, c.rope_base)
-        k = neox_rope(k, self.position, c.rope_dims, c.rope_base)
+        q = neox_rope(q, self.rope_position, c.rope_dims, c.rope_base, c.sections)
+        k = neox_rope(k, self.rope_position, c.rope_dims, c.rope_base, c.sections)
         if self.fp16_kv:
             k, v = k.astype(np.float16).astype(np.float64), v.astype(np.float16).astype(np.float64)
         self.keys[layer].append(k)
@@ -311,8 +333,31 @@ class Qwen35Reference:
 
     def step(self, token: int) -> np.ndarray:
         """Processes one token; returns its logits (vocab,)."""
+        base = self.position + self.text_offset
+        self.rope_position = base
+        logits = self.step_vector(self.w["token_embd.weight"][token].copy())
+        return logits
+
+    @property
+    def text_offset(self) -> int:
+        return getattr(self, "_text_offset", 0)
+
+    def image(self, rows: np.ndarray, grid_h: int, grid_w: int) -> np.ndarray:
+        """Processes image embedding rows (grid_h * grid_w, hidden), row-major
+        over the merged grid; returns the last row's logits."""
+        start = self.position + self.text_offset
+        for i, x in enumerate(rows):
+            y, xx = divmod(i, grid_w)
+            self.rope_position = (start, start + y, start + xx)
+            logits = self.step_vector(np.asarray(x, np.float64).copy())
+        # Text resumes at start + max(grid_h, grid_w).
+        self._text_offset = start + max(grid_h, grid_w) - self.position
+        return logits
+
+    def step_vector(self, x: np.ndarray) -> np.ndarray:
+        """Processes one input embedding at self.rope_position; returns
+        logits (vocab,)."""
         c, w = self.cfg, self.w
-        x = self.w["token_embd.weight"][token].copy()
         for layer in range(c.layers):
             p = f"blk.{layer}."
             h = rms_norm(x, w.vector(p + "attn_norm.weight"), c.eps)

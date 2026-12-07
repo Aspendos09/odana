@@ -164,6 +164,12 @@ InitStatus ReadQwen35Config(const gguf::File& file, Qwen35Config* config,
   if (config->rope_dims == 0) config->rope_dims = config->head_dim;
   if (config->full_attention_interval == 0)
     config->full_attention_interval = kDefaultFullAttentionInterval;
+  for (uint64_t i = 0; i < 3; ++i) {  // optional: text-only files lack it
+    double v = 0;
+    if (ArrayNumber(file, "qwen35.rope.dimension_sections"_str, i, &v)) {
+      config->sections[i] = int64_t(v);
+    }
+  }
   return Consistent(*config) ? InitStatus::kOk : InitStatus::kMissingKey;
 }
 
@@ -278,6 +284,7 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
   delta_out_ = tensor(batch, c.inner);
   logits_ = tensor(1, output_.rows);
   rope_ = tensor(max_context_, c.rope_dims);
+  mrope_ = tensor(batch, c.rope_dims);
   for (Layer& l : layers_) {
     if (l.full_attention) {
       l.keys = kv_cache(max_context_, c.kv_heads * c.head_dim);
@@ -294,7 +301,10 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
       allocator, uint64_t(conv_size > state_size ? conv_size : state_size));
   const Span<float> table =
       AllocateSpan<float>(allocator, uint64_t(max_context_ * c.rope_dims));
-  if (!ok || logits_host_.empty() || zeros_.empty() || table.empty())
+  mrope_host_ = AllocateSpan<float>(allocator, uint64_t(batch * c.rope_dims));
+  embed_host_ = AllocateSpan<float>(allocator, uint64_t(batch * c.dim));
+  if (!ok || logits_host_.empty() || zeros_.empty() || table.empty() ||
+      mrope_host_.empty() || embed_host_.empty())
     return InitStatus::kOutOfMemory;
   FillRopeTable(c.rope_base, c.rope_dims, table);
   b.Upload(rope_, table);
@@ -358,7 +368,8 @@ bool Qwen35::RestoreState(Span<const uint8_t> src, int32_t position) {
   return true;
 }
 
-void Qwen35::GatedAttention(const Layer& l, int64_t n, int32_t first_position) {
+void Qwen35::GatedAttention(const Layer& l, int64_t n, int32_t first_position,
+                            backend::Tensor table, int32_t table_first) {
   backend::Backend& b = *backend_;
   const int64_t d = config_.head_dim;
   const Norm in = NormOf(l.attn_norm);
@@ -369,8 +380,8 @@ void Qwen35::GatedAttention(const Layer& l, int64_t n, int32_t first_position) {
   // K and V enter the cache here, in the backend's cache format.
   b.HeadNormRopeQKV({q_gate_, 0, 2 * d}, NormOf(l.q_norm), {q_}, {k_, 0, d},
                     NormOf(l.k_norm), {l.keys, first_position}, v_,
-                    {l.values, first_position}, n, d, config_.rope_dims, rope_,
-                    first_position);
+                    {l.values, first_position}, n, d, config_.rope_dims, table,
+                    table_first);
   const backend::AttentionShape shape{config_.heads, config_.kv_heads, d,
                                       float(1.0 / Sqrt(double(d)))};
   b.Attention(q_, n, l.keys, l.values, shape, first_position, attention_);
@@ -401,11 +412,16 @@ void Qwen35::FeedForward(const Layer& l, int64_t n) {
 }
 
 void Qwen35::Chunk(Span<const int32_t> tokens, int32_t first_position) {
-  const int64_t n = int64_t(tokens.size);
   backend_->Embed(embed_, tokens, x_);
+  Layers(int64_t(tokens.size), first_position, rope_,
+         first_position + rope_offset_);
+}
+
+void Qwen35::Layers(int64_t n, int32_t first_position, backend::Tensor table,
+                    int32_t table_first) {
   for (const Layer& l : layers_) {
     if (l.full_attention) {
-      GatedAttention(l, n, first_position);
+      GatedAttention(l, n, first_position, table, table_first);
     } else {
       DeltaNet(l, n);
     }
@@ -414,16 +430,49 @@ void Qwen35::Chunk(Span<const int32_t> tokens, int32_t first_position) {
   last_row_ = int32_t(n - 1);
 }
 
-int32_t Qwen35::Forward(Span<const int32_t> tokens, int32_t first_position) {
-  if (tokens.empty() || first_position < 0 ||
-      (first_position != 0 && first_position != next_position_) ||
-      int64_t(first_position) + int64_t(tokens.size) > max_context_) {
-    return kInvalidInput;
+bool Qwen35::ValidStart(int64_t n, int32_t first_position) const {
+  return n > 0 && first_position >= 0 &&
+         (first_position == 0 || first_position == next_position_) &&
+         int64_t(first_position) + n <= max_context_;
+}
+
+int32_t Qwen35::Head() {
+  backend_->Linear(output_, {x_, last_row_}, 1, NormOf(output_norm_),
+                   Output::kOverwrite, {logits_});
+  return backend_->Argmax(logits_, 0);
+}
+
+void Qwen35::FillImageRope(Span<const int32_t> positions, int64_t n,
+                           int64_t start) {
+  // Interleaved M-RoPE (Qwen3-VL apply_interleaved_mrope): pair i uses h when
+  // i % 3 == 1 and i < 3 sections[1], w when i % 3 == 2 and i < 3
+  // sections[2], else t. Frequencies as FillRopeTable, so (p, p, p) gives
+  // the text table's row p exactly.
+  const Qwen35Config& c = config_;
+  const int64_t dims = c.rope_dims, half = dims / 2;
+  for (int64_t r = 0; r < n; ++r) {
+    const int32_t* p = positions.data + 3 * r;
+    for (int64_t i = 0; i < half; ++i) {
+      int64_t axis = 0;
+      if (i % 3 == 1 && i < 3 * c.sections[1]) axis = 1;
+      if (i % 3 == 2 && i < 3 * c.sections[2]) axis = 2;
+      const double frequency = Pow(c.rope_base, -2.0 * double(i) / double(dims));
+      const double angle = double(start + p[axis]) * frequency;
+      mrope_host_[uint64_t(r * dims + i)] = float(Cos(angle));
+      mrope_host_[uint64_t(r * dims + half + i)] = float(Sin(angle));
+    }
   }
+}
+
+int32_t Qwen35::Forward(Span<const int32_t> tokens, int32_t first_position) {
+  if (!ValidStart(int64_t(tokens.size), first_position)) return kInvalidInput;
   for (const int32_t token : tokens) {
     if (token < 0 || token >= embed_.rows) return kInvalidInput;
   }
-  if (first_position == 0) ResetStates();
+  if (first_position == 0) {
+    ResetStates();
+    rope_offset_ = 0;
+  }
   for (uint64_t done = 0; done < tokens.size;) {
     const uint64_t left = tokens.size - done;
     const uint64_t count =
@@ -432,9 +481,41 @@ int32_t Qwen35::Forward(Span<const int32_t> tokens, int32_t first_position) {
     done += count;
   }
   next_position_ = first_position + int32_t(tokens.size);
-  backend_->Linear(output_, {x_, last_row_}, 1, NormOf(output_norm_),
-                   Output::kOverwrite, {logits_});
-  return backend_->Argmax(logits_, 0);
+  return Head();
+}
+
+int32_t Qwen35::ForwardEmbeddings(const EmbeddingInput& input,
+                                  int32_t first_position) {
+  const int64_t n = input.n, dim = config_.dim;
+  if (!ValidStart(n, first_position) ||
+      input.rows.size != uint64_t(n * dim) ||
+      input.positions.size != uint64_t(3 * n) || input.advance < 1 ||
+      input.advance > n) {
+    return kInvalidInput;
+  }
+  for (const int32_t p : input.positions) {
+    if (p < 0 || p >= max_context_) return kInvalidInput;
+  }
+  if (first_position == 0) {
+    ResetStates();
+    rope_offset_ = 0;
+  }
+  const int64_t start = int64_t(first_position) + rope_offset_;
+  for (int64_t done = 0; done < n;) {
+    const int64_t count = n - done < max_batch_ ? n - done : max_batch_;
+    for (int64_t i = 0; i < count * dim; ++i) {
+      embed_host_[uint64_t(i)] = input.rows[uint64_t(done * dim + i)];
+    }
+    FillImageRope(input.positions.Sub(uint64_t(3 * done), uint64_t(3 * count)),
+                  count, start);
+    backend_->Upload(x_, embed_host_);
+    backend_->Upload(mrope_, mrope_host_);
+    Layers(count, first_position + int32_t(done), mrope_, 0);
+    done += count;
+  }
+  next_position_ = first_position + int32_t(n);
+  rope_offset_ += input.advance - int32_t(n);
+  return Head();
 }
 
 Span<const float> Qwen35::Logits() {

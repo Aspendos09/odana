@@ -186,6 +186,10 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     return "model init failed (" + std::to_string(int(init)) + ")";
   }
   if (!tokenizer_.Load(file_)) return "missing tokenizer";
+  models::Name key;
+  key.Add(arch).Add(".embedding_length"_str);
+  double hidden = 0;
+  if (models::Number(file_, key.view(), &hidden)) hidden_ = int64_t(hidden);
   return "";
 }
 

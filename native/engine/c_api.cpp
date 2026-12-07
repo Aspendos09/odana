@@ -11,6 +11,9 @@
 //   odana_model_step(token, position)        -> greedy next token
 //   odana_model_forward(ids, n, first_pos)   -> greedy next token after n
 //                                               tokens (prompt in one call)
+//   odana_model_forward_embeddings(rows, n, positions, advance, first_pos)
+//                                            -> greedy next token after n
+//                                               image rows (3 n positions)
 //   odana_model_eos()                        -> end-of-sequence id
 //   odana_tensor_bytes()                     -> device bytes of tensors (Vulkan)
 //   odana_model_logits(out, cap)             -> vocab size; logits of last step
@@ -126,6 +129,21 @@ int32_t odana_model_forward(const int32_t* ids, int32_t n,
                             int32_t first_position) {
   if (!g_model || n <= 0) return -1;
   return g_model->Forward({ids, size_t(n)}, first_position);
+}
+
+ODANA_EXPORT(odana_model_forward_embeddings)
+int32_t odana_model_forward_embeddings(const float* rows, int32_t n,
+                                       const int32_t* positions,
+                                       int32_t advance,
+                                       int32_t first_position) {
+  if (!g_model || n <= 0) return -1;
+  const uint64_t count = uint64_t(n);
+  const odana::models::EmbeddingInput input{
+      {rows, count * uint64_t(g_model->hidden())},
+      n,
+      {positions, 3 * count},
+      advance};
+  return g_model->ForwardEmbeddings(input, first_position);
 }
 
 ODANA_EXPORT(odana_profile_enable) void odana_profile_enable(int32_t on) {
