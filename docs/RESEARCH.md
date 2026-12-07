@@ -1431,3 +1431,59 @@ adım, önceki bölümlerdeki gibi dönüşümlü A/B ile doğrulanacak.
   gerçeğe yakın.
 - **Öneri:** önce RGP arayüzünde mevcut yakalamanın en pahalı dispatch'leri; kalıcı araç olarak fark ölçümü
   (`ODANA_VK_REPEAT=<çekirdek>:N`); SQTT çözümü araştırma olarak sonra.
+
+### 23.2 SQTT'den dispatch başına süre: kendi çözücümüz (2026-12-07) [D]
+
+Araçlar:
+- `scratch/rgp_sqtt.py`: gfx10 SQTT belirteç çözücüsü.
+- `scratch/rgp_dispatch.py`: dispatch başına süre.
+
+Biçim AMD'nin MIT lisanslı `rocprof-trace-decoder` kaynağından okundu (`source/gfx10/gfx10token.{h,cpp}`).
+
+**Yöntem:**
+- **Dispatch'i bulmak:** sürücü RGP işaretçilerini `SQ_THREAD_TRACE_USERDATA_2/3`'e dword akışı olarak yazar; bunlar REG belirteci olarak gelir, adresleri 0xc342 ve 0xc343.
+  - `api_type` = 6 olan EVENT işaretçisi bir vkCmdDispatch'tir. Komut tamponu içindeki sırası `cmd_id` alanındadır.
+  - BIND_PIPELINE işaretçisi (tanımlayıcı 12) 64 bit API PSO hash'ini taşır.
+- **Dalgayı dispatch'e bağlamak:** her dalganın başlangıcı ve bitişi, shader saatiyle zamanlanmış bir belirteçtir. Eşleştirme anahtarı (sa, wgp, simd, wid).
+  - Bir dalga, başlangıcından önceki son dispatch işaretçisine aittir.
+  - Dispatch süresi = iki SE üzerinde ilk dalga başlangıcından son dalga bitişine kadar.
+- **Çekirdek adı:** zincir şöyle: PsoCorrelation (API hash → iç hash) → COLoadEvent yükleme sırası → odana'nın pipeline oluşturma sırası.
+  - Oluşturma sırası, aynı exe `ODANA_VK_PIPELINE_STATS=1` ile çalıştırılınca basılan `[pipeline AD]` satırlarından alınır.
+- **Saat:** gerçek zaman TIMESTAMP belirteçlerinden (100 MHz) türetildi: 2.377 GHz. İki SE arasında aynı işaretçinin zaman farkı 782 saat (0.3 µs), yani ortak zaman tabanı doğrulandı.
+
+**Doğrulama:**
+- Duvar süresi 59.33 ms; SPM'in verdiği 60.66 ms ile uyumlu.
+- lm_head token başına bir kez çalışıyor; argmax ve softcap da token başına birer kez.
+- Token başına ~1972 dispatch; profil sayımı 1949.
+
+**İlk sonuç** (`E:\odana_tmp\rgp_now\dec.rgp`):
+- Kapsam: Inkling decode, derinlik ~7.4k, `--fast`, zincirleme öncesi exe, 5917 dispatch, ~3 token.
+
+| Ölçü | Değer |
+|---|---|
+| Dispatch sürelerinin toplamı | 49.3 ms |
+| Dispatch'ler arası boşta | 10.0 ms (%17; token başına ~3.3 ms) |
+
+| Çekirdek | Sayı | Toplam (ms) | Ortalama (µs) | Pay |
+|---|---|---|---|---|
+| linear_q8_0 | 620 | 9.98 | 16.1 | %20.2 |
+| linear_f32 | 1010 | 4.68 | 4.6 | %9.5 |
+| rel_attention_dec_kv8 | 146 | 3.57 | 24.5 | %7.2 |
+| moe_down_dp4a (iki varyant) | 146 | 6.06 | – | %12.3 |
+| moe_gate_up_dp4a (dört varyant) | 146 | 7.71 | – | %15.6 |
+| linear_q6k_dp4a | 155 | 2.82 | 18.2 | %5.7 |
+| depth_mix_partial + apply | 728 | 3.72 | ~5 | %7.5 |
+| linear_iq4_xs_dp4a (lm_head) | 3 | 1.97 | 657 | %4.0 |
+
+**Okuma:**
+1. **Q8_0 matvec en büyük tek kalem**, MoE'den de önce geliyor; token başına ~3.3 ms. DP4A Q8_0 matvec en yüksek getirili iş.
+2. **F32 kontrol matrisleri (`linear_f32`)**: token başına ~337 dispatch, ~1.6 ms. Plandaki BF16 geçişi ve birleştirme doğrulanıyor.
+3. **Dispatch'ler arası boşluk**: ~3.3 ms/token. 23. bölümdeki ~1.4 ms tahmininden büyük. Ancak SQTT açıkken bu yakalamada token ~19.8 ms sürdü; normalde 17.4 ms. Boşluğun bir kısmı izleme yükü olabilir.
+
+**Sınırlar:**
+- Engel (barrier) olmayan ardışık dispatch'ler örtüşebilir. Bu durumda toplam süre örtüşen kısmı iki kez sayar; boşluk ise sıfırdan aşağı sayılmaz.
+- Varyant numaraları (`#2`…) oluşturma sırasıdır.
+
+Kullanım:
+
+    .venv/bin/python -I scratch/rgp_dispatch.py X.rgp NAMES.txt
