@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 
+#include "engine/image_file.h"
 #include "server/chat_template.h"
 #include "server/sampler.h"
 #include "server/text.h"
@@ -307,7 +308,7 @@ std::string ChatApi::AddImage(const std::string& url, int32_t* id) {
   const size_t comma = url.find(',');
   if (url.rfind("data:", 0) != 0 || comma == std::string::npos ||
       url.substr(0, comma).find(";base64") == std::string::npos) {
-    return "image_url must be a data: URL with base64 (PNG or PPM)";
+    return "image_url must be a data: URL with base64 (PNG, JPEG, or PPM)";
   }
   std::vector<uint8_t> file;
   if (!Base64Decode(std::string_view(url).substr(comma + 1), &file)) {
@@ -317,25 +318,19 @@ std::string ChatApi::AddImage(const std::string& url, int32_t* id) {
   for (const uint8_t b : file) hash = (hash ^ b) * 16777619u;
   *id = -1 - int32_t(hash & 0x3fffffffu);
   if (images_.count(*id) != 0) return "";
-  vision::ImageInfo info;
-  if (!vision::ReadImageInfo({file.data(), file.size()}, &info)) {
-    return "cannot read the image (PNG or PPM)";
-  }
-  std::vector<uint8_t> scratch(info.scratch_bytes);
-  std::vector<uint8_t> rgb(size_t(info.size.width) * info.size.height * 3);
-  if (!vision::DecodeImage({file.data(), file.size()}, info,
-                           {scratch.data(), scratch.size()},
-                           {rgb.data(), rgb.size()})) {
-    return "corrupt or unsupported image";
+  vision::ImageSize size;
+  std::vector<uint8_t> rgb;
+  if (!engine::DecodeImageFile({file.data(), file.size()}, &size, &rgb)) {
+    return "cannot read the image (PNG, JPEG, or PPM)";
   }
   const auto& c = vision_->config();
   const int64_t px = c.factor() * c.factor();
-  const int64_t tokens = vision_->ImageTokens(info.size, kMinImageTokens * px,
-                                              kMaxImageTokens * px);
+  const int64_t tokens =
+      vision_->ImageTokens(size, kMinImageTokens * px, kMaxImageTokens * px);
   if (tokens <= 0) return "image too large or empty";
   Image image;
   image.rows.resize(size_t(tokens * c.projection));
-  if (vision_->EncodeImage({rgb.data(), rgb.size()}, info.size,
+  if (vision_->EncodeImage({rgb.data(), rgb.size()}, size,
                            kMinImageTokens * px, kMaxImageTokens * px,
                            {image.rows.data(), image.rows.size()}) < 0) {
     return "image encoding failed";

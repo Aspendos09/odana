@@ -864,8 +864,7 @@ tanıtıcıdır.
 - Görüntü tokenleri dil modelinde nedensel (Qwen; llama.cpp da öyle). Gemma 4 görüntü bloğunda çift yönlü dikkat
   ister (ayrı iş).
 
-**Görüntü dosyası çözme.** CLI ve testler önce PPM (P6) okur. Sunucu (OpenAI `image_url`, base64 PNG/JPEG) için bir
-çözücü gerekir: `stb_image` (kamu malı, tek başlık) eklemek sahibin kararı.
+**Görüntü dosyası çözme.** `core/vision/image_decode` PNG ve ikili PPM (P6) dosyalarını WASM/yerel ortak olarak libc'siz çözer. Yerel CLI ve sunucuda (`native/engine/image_file`, `native/third_party/stb_image.h`, yalnızca `STBI_ONLY_JPEG`) buna ek olarak JPEG de çözülür.
 
 **Ses (sonra, Gemma 4).** Ön uç `core/audio/mel`: 16 kHz mono PCM, 320 örneklik pencere, 160 adım, FFT 512, 128 HTK
 mel, büyüklük, `log(max(x, 0.001))`. WAV (PCM16) okuyucu. Kodlayıcı (Conformer, 12 katman) Gemma 4 görüntüsünden
@@ -912,7 +911,7 @@ sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
   (görüntünün satırları ve ızgara konumları). `rope_offset_` anlık görüntüde artık saklanıyor (commit 290b8e4).
 - Sunucu bayrağı `--mmproj`. Kodlayıcı dil modeliyle aynı arka uç türünde çalışır, ikinci bir `VkBackend` açılır;
   iki Vulkan arka ucunun aynı süreçte çalıştığı Lavapipe'ta denendi.
-- JPEG: `stb_image` (kamu malı) eklemek sahibin onayını bekliyor. PNG çözücümüz hazır.
+- JPEG: `native/engine/image_file` (`native/third_party/stb_image.h`, `STBI_ONLY_JPEG`) ile eklendi (`tests/test_server_image.py`, `tests/test_qwen35_vision.py`). PNG ve PPM çözücümüz `core/vision/image_decode`'da.
 
 **B. Kodlayıcı hızı (4.8 "Hız planı"nın ayrıntısı — tamamlananlar, 2026-12-07).** Gerçek GPU (RX 6700 XT) ölçümleri ve doğrulaması tamamlandı (`RESEARCH.md` 26):
 - **Çekirdek güvenlik düzeltmeleri:** `bias_gelu.comp`'ta `tanh` girdisi `[-15, 15]` aralığına kırpıldı (AMD sürücüsünde `exp(2x)` kaynaklı `Inf/Inf = NaN` taşmasını önler), `full_attention.comp`'ta ilk bloktaki `-Inf` aritmetiği kaldırıldı, `head_norm_rope.comp` `-DNO_NORM` dalında kullanılmayan RMS toplamı atlandı.

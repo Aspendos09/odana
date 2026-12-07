@@ -169,16 +169,24 @@ def test_cli_with_image(tmp_path):
         + chunk(b"IEND", b"")
     )
 
-    def run(proj_file):
+    def run(proj_file, img_path=image):
         return subprocess.run(
             [str(paths["cli"]), str(model), "describe", "4", "--mmproj", str(proj_file),
-             "--image", str(image), "--image-tokens", "64"],
+             "--image", str(img_path), "--image-tokens", "64"],
             capture_output=True, text=True, errors="replace", timeout=300,
         )
 
     ok = run(mmproj)
     assert ok.returncode == 0, ok.stderr
     assert "[image " in ok.stderr and "tokens, encoded" in ok.stderr
+    import base64
+    from tests.test_server_image import _jpeg
+
+    jpg = tmp_path / "img.jpg"
+    jpg.write_bytes(base64.b64decode(_jpeg(3).split(",", 1)[1]))
+    ok_jpg = run(mmproj, jpg)
+    assert ok_jpg.returncode == 0, ok_jpg.stderr
+    assert "[image " in ok_jpg.stderr and "tokens, encoded" in ok_jpg.stderr
     bad = run(wrong)
     assert bad.returncode == 1 and "model's width" in bad.stderr
 

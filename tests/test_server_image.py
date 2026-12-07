@@ -124,6 +124,45 @@ def _png(seed, h=40, w=72):
     return "data:image/png;base64," + base64.b64encode(data).decode()
 
 
+def _jpeg(seed, h=40, w=72):
+    """Minimal valid baseline 4:4:4 JPEG (w, h multiples of 8) for tests."""
+    assert w % 8 == 0 and h % 8 == 0
+    bits_dc = bytes([1, 1] + [0] * 14)
+    bits_ac = bytes([1] + [0] * 15)
+    dqt = b"\xff\xdb" + struct.pack(">HB", 67, 0) + bytes([8] * 64)
+    sof0 = b"\xff\xc0" + struct.pack(">HBHHB", 17, 8, h, w, 3) + bytes([1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0])
+    dht_dc = b"\xff\xc4" + struct.pack(">HB", 21, 0x00) + bits_dc + bytes([0x00, 0x04])
+    dht_ac = b"\xff\xc4" + struct.pack(">HB", 20, 0x10) + bits_ac + bytes([0x00])
+    sos = b"\xff\xda" + struct.pack(">HB", 12, 3) + bytes([1, 0, 2, 0, 3, 0, 0, 63, 0])
+    # Encode first MCU with seed-dependent 4-bit DC diffs (Y, Cb, Cr) and the
+    # rest with DC diff 0 + AC EOB (0).
+    stream = bytearray()
+    acc, nbits = 0, 0
+
+    def push(val, n):
+        nonlocal acc, nbits
+        acc = (acc << n) | (val & ((1 << n) - 1))
+        nbits += n
+        while nbits >= 8:
+            nbits -= 8
+            b = (acc >> nbits) & 0xFF
+            stream.append(b)
+            if b == 0xFF:
+                stream.append(0x00)
+
+    for c in range(3):
+        push(0b10, 2)  # DC category 4
+        push((seed * 5 + c * 3) & 0xF, 4)
+        push(0, 1)  # AC EOB
+    for _ in range((w // 8) * (h // 8) - 1):
+        for _ in range(3):
+            push(0, 2)  # DC diff 0 + AC EOB
+    if nbits > 0:
+        push((1 << (8 - nbits)) - 1, 8 - nbits)
+    data = b"\xff\xd8" + dqt + sof0 + dht_dc + dht_ac + sos + bytes(stream) + b"\xff\xd9"
+    return "data:image/jpeg;base64," + base64.b64encode(data).decode()
+
+
 def _body(url, turns=()):
     messages = [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": url}},
@@ -142,6 +181,8 @@ def test_image_reply_and_prefix_reuse(server):
     assert status == 200, second
     status, other = _post(server, _body(_png(2), [(text, "more")]))
     assert status == 200, other
+    status, jpg_reply = _post(server, _body(_jpeg(1)))
+    assert status == 200, jpg_reply
 
 
 def test_image_errors(server, plain_server):
@@ -150,4 +191,7 @@ def test_image_errors(server, plain_server):
     status, reply = _post(server, _body("https://example.com/a.png"))
     assert status == 400 and "data:" in reply["error"]["message"]
     status, reply = _post(server, _body("data:image/png;base64,!!!notbase64"))
+    assert status == 400 and "image" in reply["error"]["message"]
+    bad_jpg = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\x00").decode()
+    status, reply = _post(server, _body(bad_jpg))
     assert status == 400 and "image" in reply["error"]["message"]

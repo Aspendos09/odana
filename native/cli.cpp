@@ -29,8 +29,8 @@
 #include <vector>
 
 #include "engine/engine.h"
+#include "engine/image_file.h"
 #include "engine/vision.h"
-#include "vision/image_decode.h"
 
 namespace {
 constexpr int kDefaultNewTokens = 64;
@@ -68,17 +68,11 @@ std::string EncodeImageFile(const char* mmproj, const char* image_path,
                             int64_t max_tokens, int64_t hidden,
                             ImageInput* image) {
   const std::vector<uint8_t> file = ReadFile(image_path);
-  odana::vision::ImageInfo info;
-  if (file.empty() ||
-      !odana::vision::ReadImageInfo({file.data(), file.size()}, &info)) {
-    return "cannot read image (PNG or PPM)";
-  }
-  std::vector<uint8_t> scratch(info.scratch_bytes);
-  std::vector<uint8_t> rgb(size_t(info.size.width) * info.size.height * 3);
-  if (!odana::vision::DecodeImage({file.data(), file.size()}, info,
-                                  {scratch.data(), scratch.size()},
-                                  {rgb.data(), rgb.size()})) {
-    return "corrupt or unsupported image";
+  odana::vision::ImageSize size;
+  std::vector<uint8_t> rgb;
+  if (!odana::engine::DecodeImageFile({file.data(), file.size()}, &size,
+                                      &rgb)) {
+    return "cannot read image (PNG, JPEG, or PPM)";
   }
   odana::engine::VisionEngine vision;
   const auto load_start = std::chrono::steady_clock::now();
@@ -96,13 +90,13 @@ std::string EncodeImageFile(const char* mmproj, const char* image_path,
   const int64_t token_pixels = c.factor() * c.factor();
   const int64_t min_pixels = kMinImageTokens * token_pixels;
   const int64_t max_pixels = max_tokens * token_pixels;
-  const int64_t tokens = vision.ImageTokens(info.size, min_pixels, max_pixels);
+  const int64_t tokens = vision.ImageTokens(size, min_pixels, max_pixels);
   if (tokens <= 0) return "image too large or empty";
   image->rows.resize(size_t(tokens * c.projection));
   if (profile) vision.EnableProfiling(true);
   const auto encode_start = std::chrono::steady_clock::now();
   const int64_t floats = vision.EncodeImage(
-      {rgb.data(), rgb.size()}, info.size, min_pixels, max_pixels,
+      {rgb.data(), rgb.size()}, size, min_pixels, max_pixels,
       {image->rows.data(), image->rows.size()});
   image->encode_seconds = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - encode_start).count();

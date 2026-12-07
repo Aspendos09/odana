@@ -116,6 +116,7 @@ const server_sources: []const []const u8 = &.{
 const engine_sources: []const []const u8 = &.{
     "native/engine/c_api.cpp",
     "native/engine/engine.cpp",
+    "native/engine/image_file.cpp",
     "native/engine/tokenizer.cpp",
     "native/engine/vision.cpp",
     "native/server/chat_template.cpp",
