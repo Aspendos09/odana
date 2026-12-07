@@ -896,6 +896,80 @@ Kodlayıcı GEMM'leri prompt GEMM yolunu (BF16/F16 ağırlık, satır blokları)
 çekirdeğinin nedensel olmayan sürümüyle yapılır. Hedef: GEMM tavanının en az %80'i. Çekirdek parametreleri (karo,
 iş grubu) sabit değil, ayarlanabilir tutulur (taşınabilir ayar hedefi).
 
+### 4.9 Yeni modeller ve mimari: devir notları (2026-12-07)
+
+Bağlam bitmeden alınmış notlar. Sıra sahibin kararı: önce mevcut modellerin bütün özellikleri donanım tavanında,
+sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
+
+**A. Yarım kalan iş: sunucuda görüntü (`image_url`).** Kod yazılmadı, tasarım şöyle:
+- `server/chat_template` `RenderContent` bugün görüntü parçasını reddediyor. `{"type": "image_url", "image_url":
+  {"url": "data:image/png;base64,..."}}` parçası istemde `<|vision_start|><|image_pad|><|vision_end|>` olur;
+  görüntünün baytları ayrı bir listeye çözülür (base64 çözücü gerekli).
+- `ChatApi` tokenizasyondan sonra her `<|image_pad|>` (id 248056) tokenini kodlayıcının n çıktısıyla değiştirir.
+  Önek önbelleği token dizilerini karşılaştırdığı için bu n konum negatif sahte id'lerle doldurulur:
+  `-(1 + hash(görüntü baytları) mod 2^30)`. Böylece farklı görüntüler önbellekte ayrışır.
+- `Prefill` diziyi parçalara böler: normal tokenler `Forward`, negatif id'lerin oluşturduğu blok `ForwardEmbeddings`
+  (görüntünün satırları ve ızgara konumları). `rope_offset_` anlık görüntüde artık saklanıyor (commit 290b8e4).
+- Sunucu bayrağı `--mmproj`. Kodlayıcı dil modeliyle aynı arka uç türünde çalışır, ikinci bir `VkBackend` açılır;
+  iki Vulkan arka ucunun aynı süreçte çalıştığı Lavapipe'ta denendi.
+- JPEG: `stb_image` (kamu malı) eklemek sahibin onayını bekliyor. PNG çözücümüz hazır.
+
+**B. Kodlayıcı hızı (4.8 "Hız planı"nın ayrıntısı).** Bugünkü Vulkan yolu doğruluk için yazıldı:
+- `linear_bf16` satır başına bir matvec. 3072 yamada GEMM'e göre çok yavaş. Çözüm: `mul_mm` ailesine BF16 (ve F32)
+  ağırlık okuyan bir döşeme (`mul_mm_bf16`). `--fast`'ta F16 aktivasyon ve FP16 birikim.
+- `full_attention.comp` sorgu × baş başına bir iş grubu ve anahtar başına seri. `attention_fa_f16`'nın nedensel
+  olmayan bir türevi gerekli (maske yok, KV kendi n satırı).
+- Her `Encode` 16384 yamalık tensörün tamamını yüklüyor (`Upload` tüm tensörü kopyalar). Yalnız n satırı yükleyen
+  `UploadRows` eklenmeli. Çıktı da satır satır okunuyor (her satırda bekleme var); tek bir `ReadRows` yeterli.
+- `EmbedBlend` hostta hesaplanıyor; 16K × 1024 × 4 dokunuş ≈ 67 M MAC, yaklaşık 50 ms. Küçük bir GPU çekirdeği
+  yapılabilir.
+- Hedef: GEMM tavanının en az %80'i. Ölçüm, çekirdek başına profil ve RGP ayrıştırıcısıyla (RESEARCH 23.2).
+
+**C. Gemma 4 ve Inkling kodlayıcıları (RESEARCH 25'teki başlık bilgileri).**
+- E2B görüntü (`gemma4v`): 16 blok, 768 gizli, RMSNorm, q/k normu, 3 × 3 havuzlama, 2D RoPE θ 100, mean 0 / std 1,
+  `mm.input_projection` 768 → 1536. Her doğrusal katmanda giriş ve çıkışa skaler kırpma uygulanıyor
+  (`input_min/max`, `output_min/max`): yeni `ClampLinear` işlemi ya da `Linear`'a seçenek. Dil modelinde görüntü
+  bloğu çift yönlü dikkat ister: `Attention`'a blok maskesi gerekli.
+- E2B ses (`gemma4a`): log-mel hazır (`core/audio/audio_input`). `conv1d.0/1` 3 × 3 alt örnekleme (128 → 32 kanal),
+  12 Conformer bloğu (FFN yarım adım × 2, parça başına dikkat 12 / sol 13, `attn_k_rel` göreli konum,
+  `per_dim_scale`, derinlemesine konvolüsyon 5, `conv_pw1/pw2` GLU), `mm.a.input_projection`. 25 token/s, en çok
+  30 s.
+- 12B (`gemma4uv` / `gemma4ua`): blok yok. 48 × 48 piksellik yama → tek matmul (3840) + X/Y konum gömmesi; ses 640
+  örneklik çerçeve → doğrusal izdüşüm. En ucuz kodlayıcı; llama.cpp kaynağından birebir okunmalı.
+- Inkling (`inkling2v`): 23 blok, yama 20, sınıf tokeni, LayerScale; LayerNorm ε 1e-5.
+- Her biri için aynı yol: başlıktan tensör listesi, HF `modeling_*.py`'dan numpy oracle, küçük rastgele mmproj
+  yazıcı, CPU, Lavapipe, gerçek model.
+
+**D. Yeni model adayları (RESEARCH 24) ve gereken yeni işler.**
+- Qwen3.6-35B-A3B: Gated DeltaNet ve gated attention bizde var. MoE 256 uzman, 8 + 1 paylaşılan, ara boyut 512;
+  Inkling MoE çekirdeklerine yakın. IQ2 ile VRAM'e sığar, IQ4'te katman bölmesi (VRAM + RAM) gerekir.
+- Qwen4-35B-A3B: 1'in üstüne Qwen Sparse Attention (indexer MQA + blok seçimi, 512 blok ya da 2048 token bütçe)
+  ve 2. katmanda 10 M girdili n-gram gömme tablosu. Tablo RAM'de ya da SSD'de tutulur, token başına birkaç satır
+  okunur. GGUF mimari adı `qwen4exp`, 2 B'lik MTP başı.
+- Gemma 4 26B-A4B: 128 uzman, kayan pencere + global; IQ3_S 11,3 GB.
+- Ortak eksikler: VRAM'e sığmayan modeller için katman ya da uzman bölmesi ("ReBAR / uzman katmanlama" borcu: sıcak
+  uzmanlar VRAM'de, ılıklar RAM'de, soğuklar SSD'de, önden getirme ile); MTP / spekülatif çözme; GPU örnekleme.
+
+**E. Hızlı model ekleme yöntemi (sahibin hedefi: günler değil saatler).**
+- Mimari başına bildirimsel tablo: GGUF anahtarı → yapılandırma alanı (`Qwen35Config` deseni) ve tensör adı →
+  katman alanı. Yeni bir model çoğunlukla yeni bir tablo olur, yeni kod az olur.
+- İşlem kataloğu: her işlemin CPU referansı ve Vulkan çekirdeği bir kez yazılır (`backend.h`). Yeni model önce
+  eksik işlemlerin listesini çıkarır (başlık + llama.cpp `src/models/<arch>.cpp`), sadece onları ekler.
+- Oracle üretimi: HF `modeling_*.py` ya da llama.cpp grafiğinden numpy oracle, küçük rastgele GGUF yazıcı
+  (`tests/tiny_*.py` deseni), sonra gerçek ağırlıklarla dilim testi (8.0.1 T2). Bu üçlü için şablon dosyalar
+  yazılmalı.
+- Kontrol listesi: başlık, işlem farkı, oracle, küçük GGUF, CPU testi, Lavapipe testi, gerçek model doğruluğu (KL),
+  hız (tavanın %80'i).
+
+**F. Başka GPU mimarileri (en son).**
+- Cihaz profili: wave boyutu, LDS, int8 dot, cooperative matrix, ölçülen bant genişliği ve FLOPS tavanı
+  (`--roofline`).
+- Çekirdek parametreleri (karo, iş grubu başına satır, wave32/64) sabit değil, özelleştirme sabiti olur. İlk
+  açılışta kısa bir otomatik ayar çalışır, sonuç cihaz kimliğine göre önbelleğe yazılır.
+- Ölçüm: Vulkan zaman damgası profili her yerde; RGP yalnız AMD için. Üreticiden bağımsız bir dispatch zamanlama
+  özeti gerekli.
+- Yeni çekirdekler şimdiden parametreli yazılıyor (sahibin isteği).
+
 ## 5. Arka uçlar
 
 ### 5.1 CPU (tarayıcıda çok çalışanlı)
