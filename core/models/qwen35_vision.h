@@ -70,7 +70,8 @@ class Qwen35Vision {
   [[nodiscard]] InitStatus FindWeights(const gguf::File& file,
                                        Allocator& allocator);
   [[nodiscard]] InitStatus CheckShapes() const;
-  void Embed(int64_t n, int32_t grid_h, int32_t grid_w);
+  void Embed(Span<const float> patches, int64_t n, int32_t grid_h,
+             int32_t grid_w);
   void RunBlock(const Block& b, int64_t n);
   void Merge(int64_t n);
 
@@ -83,8 +84,8 @@ class Qwen35Vision {
   // Activations, max_patches rows (merged ones: max_patches / merge^2 rows).
   backend::Tensor patches_{}, x_{}, h_{}, qkv_{}, q_{}, k_{}, attention_{};
   backend::Tensor ffn_{}, rope_{}, merged_{}, out_{};
-  // Host staging (Upload copies whole tensors) and position taps.
-  Span<float> patch_host_, rope_host_, tap_weight_;
+  // Host staging for the current image's RoPE angles and position taps.
+  Span<float> rope_host_, tap_weight_;
   Span<int32_t> rows_, cols_, tap_index_;
 };
 

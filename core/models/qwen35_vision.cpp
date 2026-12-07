@@ -94,7 +94,6 @@ InitStatus Qwen35Vision::Init(const gguf::File& file,
   merged_ = tensor(m / group, group * c.hidden);
   out_ = tensor(m / group, c.projection);
   if (!ok) return InitStatus::kOutOfMemory;
-  patch_host_ = AllocateSpan<float>(allocator, uint64_t(m * c.patch_values()));
   rope_host_ = AllocateSpan<float>(allocator, uint64_t(m * d));
   rows_ = AllocateSpan<int32_t>(allocator, uint64_t(m));
   cols_ = AllocateSpan<int32_t>(allocator, uint64_t(m));
@@ -102,8 +101,8 @@ InitStatus Qwen35Vision::Init(const gguf::File& file,
       AllocateSpan<int32_t>(allocator, uint64_t(m * vision::kPositionTaps));
   tap_weight_ =
       AllocateSpan<float>(allocator, uint64_t(m * vision::kPositionTaps));
-  if (patch_host_.empty() || rope_host_.empty() || rows_.empty() ||
-      cols_.empty() || tap_index_.empty() || tap_weight_.empty()) {
+  if (rope_host_.empty() || rows_.empty() || cols_.empty() ||
+      tap_index_.empty() || tap_weight_.empty()) {
     return InitStatus::kOutOfMemory;
   }
   return InitStatus::kOk;
@@ -199,18 +198,15 @@ bool Qwen35Vision::Encode(Span<const float> patches, int32_t grid_h,
       out.size != uint64_t(tokens * c.projection)) {
     return false;
   }
-  for (uint64_t i = 0; i < patches.size; ++i) patch_host_[i] = patches[i];
-  Embed(n, grid_h, grid_w);
+  Embed(patches, n, grid_h, grid_w);
   for (const Block& b : blocks_) RunBlock(b, n);
   Merge(n);
-  for (int64_t t = 0; t < tokens; ++t) {
-    backend_->Read(out_, t, out.Sub(uint64_t(t * c.projection),
-                                    uint64_t(c.projection)));
-  }
+  backend_->ReadRows(out_, 0, tokens, out);
   return true;
 }
 
-void Qwen35Vision::Embed(int64_t n, int32_t grid_h, int32_t grid_w) {
+void Qwen35Vision::Embed(Span<const float> patches, int64_t n, int32_t grid_h,
+                         int32_t grid_w) {
   backend::Backend& b = *backend_;
   const Qwen35VisionConfig& c = config_;
   const uint64_t taps = uint64_t(n) * vision::kPositionTaps;
@@ -226,8 +222,8 @@ void Qwen35Vision::Embed(int64_t n, int32_t grid_h, int32_t grid_w) {
       rope_host_[uint64_t(p * d + half + i)] = float(Sin(a));
     }
   }
-  b.Upload(rope_, rope_host_);
-  b.Upload(patches_, patch_host_);
+  b.UploadRows(rope_, 0, rope_host_.Sub(0, uint64_t(n * d)));
+  b.UploadRows(patches_, 0, patches);
   // x = position table taps, then += (W0 + W1) p + bias (Conv3d over two
   // equal frames).
   b.EmbedBlend(position_, tap_index_.Sub(0, taps), tap_weight_.Sub(0, taps),

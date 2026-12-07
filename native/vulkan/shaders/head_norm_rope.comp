@@ -36,6 +36,10 @@ void main() {
   uint xbase = t * pc.x_cols + pc.x_offset + head * pc.x_stride;
   uint obase = (pc.out_first + t) * pc.out_cols + head * pc.head_dim;
 
+#ifdef NO_NORM
+  float inv = 1.0;
+#define GAIN(j) 1.0
+#else
   float sum = 0.0;
   for (uint i = tid; i < pc.head_dim; i += 32u) {
     float v = X[xbase + i];
@@ -48,10 +52,6 @@ void main() {
     total = 0.0;
     for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
   }
-#ifdef NO_NORM
-  float inv = 1.0;
-#define GAIN(j) 1.0
-#else
   float inv = inversesqrt(total / float(pc.head_dim) + pc.eps);
 #define GAIN(j) G[j]
 #endif

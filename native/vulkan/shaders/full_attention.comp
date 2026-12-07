@@ -1,18 +1,18 @@
 #version 450
-// Backend::FullAttention (vision encoders, ARCHITECTURE 4.8): non-causal
-// softmax attention among n tokens. Workgroup (head h, query row r); its 64
-// threads own head dims j = tid, tid + 64 (head_dim <= 128). Keys go in
-// blocks of 64: thread i scores key (block + i) against q (shared), then
-// every thread folds the block into an online softmax (running max m and
-// sum l) and its output dims. K and V head g = h / (heads / kv_heads) at
-// column offset + g * stride of their rows; Q head h likewise; Out row r,
-// columns h * head_dim.
+// Backend::FullAttention (vision encoders, ARCHITECTURE 4.8): tiled FP32
+// FlashAttention-2 (non-causal softmax attention among n tokens).
 //
-// A first, simple kernel for correctness (ARCHITECTURE 4.8 "Hız planı": a
-// tiled FlashAttention form replaces it).
+// Workgroup (head h, query tile q0..q0 + kBq - 1) of 128 threads
+// (rg = tid >> 3 in 0..15, kg = tid & 7 in 0..7):
+//   - Q tile [kBq][d] is staged in shared memory once;
+//   - keys/values advance in tiles of kBk = 32 across K/V chunks of kDc = 64
+//     dims (so head_dim <= 128 fits within 32 KB LDS with no subgroup ext);
+//   - each thread keeps 2 query rows (rg, rg + 16) x 4 keys for S = Q K^T and
+//     2 query rows x 16 output dims for O = P V, with online softmax.
 //
-// Extending: head_dim > 128 needs more dims per thread (kDimsPerThread).
-layout(local_size_x = 64) in;
+// Extending: head_dim > 128 needs larger kMaxDim or a chunked Q stage; a --fast
+// FP16 dot2 variant can follow the same tiling.
+layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
 layout(set = 0, binding = 1) readonly buffer BufK { float K[]; };
@@ -30,60 +30,172 @@ layout(push_constant) uniform PC {
   float scale;
 } pc;
 
-const uint kThreads = 64u;
-const uint kDimsPerThread = 2u;
-const uint kMaxDim = kThreads * kDimsPerThread;
+const uint kThreads = 128u;
+const uint kBq = 32u;
+const uint kBk = 32u;
+const uint kDc = 64u;
+const uint kMaxDim = 128u;
+const uint kLanes = 8u;
+const uint kRowGroups = 16u;
+const uint kRowsPerThread = kBq / kRowGroups;  // 2
+const uint kKeysPerThread = kBk / kLanes;      // 4
+const uint kDimsPerChunk = kDc / kLanes;       // 8
+const uint kMaxDimsPerThread = kMaxDim / kLanes;  // 16
 
-shared float s_q[kMaxDim];
-shared float s_score[kThreads];
+shared float shQ[kBq][kMaxDim + 1u];
+shared float shKV[kBk][kDc + 1u];
+shared float shP[kBq][kBk + 1u];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint h = gl_WorkGroupID.x;
-  uint r = gl_WorkGroupID.y;
+  uint q0 = gl_WorkGroupID.y * kBq;
   uint g = h / pc.group;
   uint d = pc.head_dim;
-  uint q_at = r * pc.q_cols + pc.q_offset + h * pc.q_stride;
-  for (uint j = tid; j < d; j += kThreads) s_q[j] = Q[q_at + j];
+  uint rg = tid >> 3u;
+  uint kg = tid & 7u;
+
+  for (uint idx = tid; idx < kBq * d; idx += kThreads) {
+    uint r = idx / d;
+    uint c = idx % d;
+    uint qrow = q0 + r;
+    shQ[r][c] = (qrow < pc.n)
+                    ? Q[qrow * pc.q_cols + pc.q_offset + h * pc.q_stride + c]
+                    : 0.0;
+  }
   barrier();
 
-  float m = -1.0 / 0.0;  // running max
-  float l = 0.0;         // running sum of exp(score - m)
-  float acc[kDimsPerThread];
-  for (uint k = 0u; k < kDimsPerThread; ++k) acc[k] = 0.0;
+  float m[kRowsPerThread];
+  float l[kRowsPerThread];
+  float acc[kRowsPerThread][kMaxDimsPerThread];
+  for (uint i = 0u; i < kRowsPerThread; ++i) {
+    m[i] = 0.0;
+    l[i] = 0.0;
+    for (uint dd = 0u; dd < kMaxDimsPerThread; ++dd) acc[i][dd] = 0.0;
+  }
 
-  for (uint block = 0u; block < pc.n; block += kThreads) {
-    uint key = block + tid;
-    float score = -1.0 / 0.0;
-    if (key < pc.n) {
-      uint k_at = key * pc.k_cols + pc.k_offset + g * pc.k_stride;
-      float dot = 0.0;
-      for (uint j = 0u; j < d; ++j) dot += s_q[j] * K[k_at + j];
-      score = dot * pc.scale;
+  for (uint k0 = 0u; k0 < pc.n; k0 += kBk) {
+    uint count = min(kBk, pc.n - k0);
+    float s[kRowsPerThread][kKeysPerThread];
+    for (uint i = 0u; i < kRowsPerThread; ++i) {
+      for (uint jj = 0u; jj < kKeysPerThread; ++jj) s[i][jj] = 0.0;
     }
-    s_score[tid] = score;
-    barrier();
-    uint count = min(kThreads, pc.n - block);
-    float block_max = m;
-    for (uint i = 0u; i < count; ++i) block_max = max(block_max, s_score[i]);
-    float rescale = exp(m - block_max);
-    l *= rescale;
-    for (uint k = 0u; k < kDimsPerThread; ++k) acc[k] *= rescale;
-    for (uint i = 0u; i < count; ++i) {
-      float p = exp(s_score[i] - block_max);
-      l += p;
-      uint v_at = (block + i) * pc.v_cols + pc.v_offset + g * pc.v_stride;
-      for (uint k = 0u; k < kDimsPerThread; ++k) {
-        uint j = tid + k * kThreads;
-        if (j < d) acc[k] += p * V[v_at + j];
+
+    for (uint c0 = 0u; c0 < d; c0 += kDc) {
+      uint c_len = min(kDc, d - c0);
+      for (uint idx = tid; idx < count * c_len; idx += kThreads) {
+        uint k = idx / c_len;
+        uint c = idx % c_len;
+        shKV[k][c] =
+            K[(k0 + k) * pc.k_cols + pc.k_offset + g * pc.k_stride + c0 + c];
+      }
+      barrier();
+
+      for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        uint k = kg + jj * kLanes;
+        if (k < count) {
+          float s0 = s[0][jj];
+          float s1 = s[1][jj];
+          for (uint c = 0u; c < c_len; ++c) {
+            float kv = shKV[k][c];
+            s0 = fma(shQ[rg][c0 + c], kv, s0);
+            s1 = fma(shQ[rg + kRowGroups][c0 + c], kv, s1);
+          }
+          s[0][jj] = s0;
+          s[1][jj] = s1;
+        }
+      }
+      barrier();
+    }
+
+    for (uint i = 0u; i < kRowsPerThread; ++i) {
+      uint r = rg + i * kRowGroups;
+      for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        uint k = kg + jj * kLanes;
+        shP[r][k] = (k < count) ? (s[i][jj] * pc.scale) : 0.0;
       }
     }
-    m = block_max;
-    barrier();  // s_score is rewritten by the next block
+    barrier();
+
+    float m_new[kRowsPerThread];
+    float rescale[kRowsPerThread];
+    float pv[kRowsPerThread][kKeysPerThread];
+    for (uint i = 0u; i < kRowsPerThread; ++i) {
+      uint r = rg + i * kRowGroups;
+      float bmax = shP[r][0];
+      for (uint k = 1u; k < count; ++k) bmax = max(bmax, shP[r][k]);
+      m_new[i] = (k0 == 0u) ? bmax : max(m[i], bmax);
+      rescale[i] = (k0 == 0u) ? 0.0 : exp(m[i] - m_new[i]);
+      for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        uint k = kg + jj * kLanes;
+        pv[i][jj] = (k < count) ? exp(shP[r][k] - m_new[i]) : 0.0;
+      }
+    }
+    barrier();
+
+    for (uint i = 0u; i < kRowsPerThread; ++i) {
+      uint r = rg + i * kRowGroups;
+      for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        uint k = kg + jj * kLanes;
+        shP[r][k] = pv[i][jj];
+      }
+    }
+    barrier();
+
+    for (uint i = 0u; i < kRowsPerThread; ++i) {
+      uint r = rg + i * kRowGroups;
+      float row_sum = 0.0;
+      for (uint k = 0u; k < count; ++k) row_sum += shP[r][k];
+      l[i] = l[i] * rescale[i] + row_sum;
+      m[i] = m_new[i];
+      for (uint dd = 0u; dd < kMaxDimsPerThread; ++dd) acc[i][dd] *= rescale[i];
+    }
+
+    for (uint ch = 0u; ch * kDc < d; ++ch) {
+      uint c0 = ch * kDc;
+      uint c_len = min(kDc, d - c0);
+      for (uint idx = tid; idx < count * c_len; idx += kThreads) {
+        uint k = idx / c_len;
+        uint c = idx % c_len;
+        shKV[k][c] =
+            V[(k0 + k) * pc.v_cols + pc.v_offset + g * pc.v_stride + c0 + c];
+      }
+      barrier();
+
+      for (uint dd = 0u; dd < kDimsPerChunk; ++dd) {
+        uint c = kg + dd * kLanes;
+        if (c < c_len) {
+          float o0 = acc[0][ch * kDimsPerChunk + dd];
+          float o1 = acc[1][ch * kDimsPerChunk + dd];
+          for (uint k = 0u; k < count; ++k) {
+            float vk = shKV[k][c];
+            o0 = fma(shP[rg][k], vk, o0);
+            o1 = fma(shP[rg + kRowGroups][k], vk, o1);
+          }
+          acc[0][ch * kDimsPerChunk + dd] = o0;
+          acc[1][ch * kDimsPerChunk + dd] = o1;
+        }
+      }
+      barrier();
+    }
   }
-  uint out_at = r * pc.out_cols + h * d;
-  for (uint k = 0u; k < kDimsPerThread; ++k) {
-    uint j = tid + k * kThreads;
-    if (j < d) Out[out_at + j] = acc[k] / l;
+
+  for (uint i = 0u; i < kRowsPerThread; ++i) {
+    uint r = rg + i * kRowGroups;
+    uint qrow = q0 + r;
+    if (qrow < pc.n) {
+      float inv_l = 1.0 / l[i];
+      uint out_base = qrow * pc.out_cols + h * d;
+      for (uint ch = 0u; ch * kDc < d; ++ch) {
+        uint c0 = ch * kDc;
+        uint c_len = min(kDc, d - c0);
+        for (uint dd = 0u; dd < kDimsPerChunk; ++dd) {
+          uint c = kg + dd * kLanes;
+          if (c < c_len) {
+            Out[out_base + c0 + c] = acc[i][ch * kDimsPerChunk + dd] * inv_l;
+          }
+        }
+      }
+    }
   }
 }

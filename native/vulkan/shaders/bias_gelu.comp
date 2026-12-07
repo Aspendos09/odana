@@ -28,6 +28,8 @@ const uint kMaxGroupsX = 65535u;
 const float kSqrtTwoOverPi = 0.7978845608;
 const float kCubic = 0.044715;
 const float kInvSqrtTwo = 0.7071067812;
+// tanh(15) == 1.0 in FP32; clamping avoids exp(2x) Inf/Inf=NaN on AMD drivers.
+const float kTanhClamp = 15.0;
 
 /// erf(x), Abramowitz-Stegun 7.1.26.
 float Erf(float x) {
@@ -53,8 +55,10 @@ void main() {
 #endif
 #ifdef GELU
   float v = Y[at];
-  float inner = pc.cols == 0u ? tanh(kSqrtTwoOverPi * (v + kCubic * v * v * v))
-                              : Erf(v * kInvSqrtTwo);
+  float inner = pc.cols == 0u
+                    ? tanh(clamp(kSqrtTwoOverPi * (v + kCubic * v * v * v),
+                                 -kTanhClamp, kTanhClamp))
+                    : Erf(v * kInvSqrtTwo);
   Y[at] = 0.5 * v * (1.0 + inner);
 #endif
 }

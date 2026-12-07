@@ -183,8 +183,22 @@ class Backend {
   }
   /// Copies t.size() host floats into t.
   virtual void Upload(Tensor t, Span<const float> values) = 0;
+  /// Copies host floats into rows of t starting at `first_row`
+  /// (first_row * t.cols + values.size <= t.size()).
+  virtual void UploadRows(Tensor t, int64_t first_row,
+                          Span<const float> values) {
+    if (first_row == 0 && values.size == uint64_t(t.size())) Upload(t, values);
+  }
   /// Copies row `row` of t to the host (out.size == t.cols).
   virtual void Read(Tensor t, int64_t row, Span<float> out) = 0;
+  /// Copies `rows` contiguous rows starting at `first_row` to host `out`
+  /// (out.size == rows * t.cols).
+  virtual void ReadRows(Tensor t, int64_t first_row, int64_t rows,
+                        Span<float> out) {
+    for (int64_t r = 0; r < rows; ++r) {
+      Read(t, first_row + r, out.Sub(uint64_t(r * t.cols), uint64_t(t.cols)));
+    }
+  }
   /// Raw backing bytes of t (state snapshots).
   [[nodiscard]] virtual int64_t TensorBytes(Tensor t) const {
     return t.size() * int64_t(sizeof(float));

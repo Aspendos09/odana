@@ -366,8 +366,9 @@ struct FullAttentionPC {
   uint32_t out_cols;
   float scale;
 };
-// full_attention.comp: 64 threads x 2 dims per thread.
+// full_attention.comp: 128 threads x 32 query rows per workgroup.
 constexpr int64_t kFullAttentionMaxDim = 128;
+constexpr int64_t kFullAttentionBq = 32;
 // bias_gelu.comp: threads per workgroup and workgroups per grid row.
 constexpr int64_t kElementThreads = 256;
 constexpr int64_t kMaxGroupsX = 65535;
@@ -755,7 +756,11 @@ VkBackend::~VkBackend() {
     p_add_bias_.Reset();
     p_gelu_.Reset();
     p_full_attention_.Reset();
+    p_full_attention_f16_.Reset();
+    p_full_attention_f16_d64_.Reset();
     p_mul_mm_bf16_.Reset();
+    p_mul_mm_bf16_f16_.Reset();
+    p_mul_mm_f32_f16_.Reset();
     p_rms_norm_.Reset();
     p_rms_norm_q8_1_.Reset();
     p_quantize_q8_1_.Reset();
@@ -1705,7 +1710,7 @@ bool VkBackend::CreatePipelines() {
        sizeof(FullAttentionPC), 0},
   }};
   if (const char* env = std::getenv("ODANA_VK_BF16_GEMM")) {
-    bf16_gemm_ = env[0] == '1';
+    bf16_gemm_ = env[0] != '0';
   }
   for (const Spec& s : vision_specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
@@ -1763,11 +1768,19 @@ bool VkBackend::CreatePipelines() {
     if (has_int_dot_ && !CreateMoeDecPipelines()) has_int_dot_ = false;
   }
   if (has_fp16_) {
-    const std::array<Spec, 11> f16_specs = {{
+    const std::array<Spec, 15> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
          sizeof(MulMmPC)},
+        {"mul_mm_bf16_f16", &p_mul_mm_bf16_f16_, kSpvMulMmBf16F16, 3,
+         sizeof(MulMmBf16PC)},
+        {"mul_mm_f32_f16", &p_mul_mm_f32_f16_, kSpvMulMmF32F16, 3,
+         sizeof(MulMmBf16PC)},
+        {"full_attention_f16", &p_full_attention_f16_, kSpvFullAttentionF16, 4,
+         sizeof(FullAttentionPC), kMmqSubgroupSize},
+        {"full_attention_f16_d64", &p_full_attention_f16_d64_,
+         kSpvFullAttentionF16D64, 4, sizeof(FullAttentionPC), kMmqSubgroupSize},
         {"attention_fa_f16", &p_attention_fa_f16_, kSpvAttentionFaF16, 4,
          sizeof(AttentionFaPC), kMmqSubgroupSize},
         {"attention_fa_f16_d256", &p_attention_fa_f16_d256_,
@@ -2264,12 +2277,23 @@ backend::Tensor VkBackend::AllocateBytes(int64_t rows, int64_t cols,
 }
 
 void VkBackend::Upload(backend::Tensor t, Span<const float> values) {
+  UploadRows(t, 0, values);
+}
+
+void VkBackend::UploadRows(backend::Tensor t, int64_t first_row,
+                           Span<const float> values) {
+  if (values.empty()) return;
+  if (first_row < 0 ||
+      uint64_t(first_row * t.cols) + values.size > uint64_t(t.size())) {
+    return;
+  }
   const VkDeviceSize bytes = VkDeviceSize(values.size) * sizeof(float);
+  const VkDeviceSize offset = VkDeviceSize(first_row * t.cols) * sizeof(float);
   EnsureStaging(bytes);
   Flush();  // recorded copies may still read the staging buffer
   std::memcpy(staging_.mapped().data(), values.data, size_t(bytes));
   BeginCmd();
-  const VkBufferCopy region{0, 0, bytes};
+  const VkBufferCopy region{0, offset, bytes};
   g_vk.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[t.id].buf.handle(), 1,
                        &region);
   TransferBarrier();
@@ -2278,8 +2302,17 @@ void VkBackend::Upload(backend::Tensor t, Span<const float> values) {
 }
 
 void VkBackend::Read(backend::Tensor t, int64_t row, Span<float> out) {
+  ReadRows(t, row, 1, out);
+}
+
+void VkBackend::ReadRows(backend::Tensor t, int64_t first_row, int64_t rows,
+                         Span<float> out) {
+  if (rows <= 0 || first_row < 0 || first_row + rows > t.rows ||
+      out.size != uint64_t(rows * t.cols)) {
+    return;
+  }
   const VkDeviceSize bytes = VkDeviceSize(out.size) * sizeof(float);
-  const VkDeviceSize offset = VkDeviceSize(row * t.cols) * sizeof(float);
+  const VkDeviceSize offset = VkDeviceSize(first_row * t.cols) * sizeof(float);
   EnsureStaging(bytes);
   BeginCmd();
   TransferBarrier();
@@ -2581,17 +2614,26 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }
-  if (bf16_gemm_ && w.type == kIqGgmlTypes[7] && n >= kBf16GemmMinRows &&
-      w.cols % 2 == 0) {
-    // BF16 tiled GEMM (ARCHITECTURE 4.9 B), opt-in until measured.
+  const bool f32_gemm =
+      fast_math_ && has_fp16_ && w.type == kGgmlF32 && n >= kBf16GemmMinRows &&
+      w.cols % 4 == 0;
+  if (f32_gemm || (bf16_gemm_ && w.type == kIqGgmlTypes[7] &&
+                   n >= kBf16GemmMinRows && w.cols % 2 == 0)) {
+    const bool f16 = fast_math_ && has_fp16_ && (w.cols % 4 == 0);
     const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(),
                                           in.buffer, dst_buf};
     const MulMmBf16PC pc{uint32_t(w.rows), uint32_t(w.cols), in.x_first,
                          uint32_t(y.first),
                          mode == backend::Output::kAdd ? 1u : 0u,
                          uint32_t(n)};
-    DispatchSimple(p_mul_mm_bf16_, bufs, std::as_bytes(std::span{&pc, 1}),
-                   MatmulStamp("mul_mm_bf16", w, n),
+    const VkPipelineObj& pipe =
+        f32_gemm ? p_mul_mm_f32_f16_
+                 : (f16 ? p_mul_mm_bf16_f16_ : p_mul_mm_bf16_);
+    const char* name =
+        f32_gemm ? "mul_mm_f32_f16"
+                 : (f16 ? "mul_mm_bf16_f16" : "mul_mm_bf16");
+    DispatchSimple(pipe, bufs, std::as_bytes(std::span{&pc, 1}),
+                   MatmulStamp(name, w, n),
                    uint32_t((w.rows + kBf16GemmTile - 1) / kBf16GemmTile),
                    uint32_t((n + kBf16GemmTile - 1) / kBf16GemmTile), 1,
                    with_barrier);
@@ -4543,10 +4585,20 @@ void VkBackend::FullAttention(backend::Heads q, backend::Heads k,
       uint32_t(v.tensor.cols), uint32_t(v.offset), uint32_t(v.stride),
       uint32_t(out.cols),
       shape.scale};
-  Stamp stamp = RowsStamp("full_attention", ProfileKind::kAttention, n,
-                          out.cols);
-  DispatchSimple(p_full_attention_, bufs, std::as_bytes(std::span{&pc, 1}),
-                 stamp, uint32_t(shape.heads), uint32_t(n), 1);
+  const bool f16 = fast_math_ && has_fp16_ && shape.head_dim % 8 == 0;
+  const bool d64 = f16 && shape.head_dim == 64;
+  const char* name =
+      d64 ? "full_attention_f16_d64"
+          : (f16 ? "full_attention_f16" : "full_attention");
+  Stamp stamp = RowsStamp(name, ProfileKind::kAttention, n, out.cols);
+  stamp.flops = 4.0 * double(shape.heads) * double(n) * double(n) *
+                double(shape.head_dim);
+  const VkPipelineObj& pipe =
+      d64 ? p_full_attention_f16_d64_
+          : (f16 ? p_full_attention_f16_ : p_full_attention_);
+  DispatchSimple(pipe, bufs, std::as_bytes(std::span{&pc, 1}), stamp,
+                 uint32_t(shape.heads),
+                 uint32_t((n + kFullAttentionBq - 1) / kFullAttentionBq), 1);
   ++tensors_[out.id].version;
 }
 

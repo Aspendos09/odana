@@ -1,0 +1,127 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// 2x-rate FP16 tiled GEMM for BF16 weights (or F32 weights with -DW_F32) in
+// vision encoders (--fast, ARCHITECTURE 4.9 B):
+//   - BM=64, BN=64, BK=32, 128 threads/WG, 8x4 contiguous register tile
+//   - 8.7 KB FP16 LDS + packed v_pk_fma_f16 with FP32 outer accumulation per
+//     BK=32 tile (no overflow). Contiguous per-thread tiles (8 rows x 4 tokens)
+//     allow wide LDS vector loads.
+// Requires cols % 4 == 0 (BF16 two per uint, even element in low half; X4 vec4
+// aligned along rows).
+layout(local_size_x = 128) in;
+
+#ifdef W_F32
+layout(set = 0, binding = 0) readonly buffer BufW { vec4 W4[]; };
+#else
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+#endif
+layout(set = 0, binding = 1) readonly buffer BufX { vec4 X4[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint x_first;
+  uint y_first;
+  uint add;
+  uint n;
+} pc;
+
+shared float16_t shW[32][68];
+shared float16_t shX[32][68];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint r_base = gl_WorkGroupID.x * 64u;
+  uint t_base = gl_WorkGroupID.y * 64u;
+  uint cols2 = pc.cols >> 1u;
+  uint cols4 = pc.cols >> 2u;
+
+  uint load_row = tid >> 3u;
+  uint lane = tid & 7u;
+
+  uint ty = tid >> 4u;
+  uint tx = tid & 15u;
+  uint r0 = ty * 8u;
+  uint t0 = tx * 4u;
+
+  vec4 acc[8];
+  for (uint i = 0u; i < 8u; ++i) acc[i] = vec4(0.0);
+
+  for (uint k_base = 0u; k_base < pc.cols; k_base += 32u) {
+    uint k2 = k_base >> 1u;
+    uint k4 = k_base >> 2u;
+    bool k_ok = (k_base + lane * 4u) < pc.cols;
+
+    for (uint iter = 0u; iter < 4u; ++iter) {
+      uint r_loc = load_row + iter * 16u;
+      uint r_glob = r_base + r_loc;
+      f16vec4 wv = f16vec4(0.0);
+      if (r_glob < pc.rows && k_ok) {
+#ifdef W_F32
+        wv = f16vec4(W4[r_glob * cols4 + k4 + lane]);
+#else
+        uint w_at = r_glob * cols2 + k2 + lane * 2u;
+        uint w0 = W[w_at];
+        uint w1 = W[w_at + 1u];
+        wv = f16vec4(uintBitsToFloat(w0 << 16u),
+                     uintBitsToFloat(w0 & 0xffff0000u),
+                     uintBitsToFloat(w1 << 16u),
+                     uintBitsToFloat(w1 & 0xffff0000u));
+#endif
+      }
+      shW[lane * 4u + 0u][r_loc] = wv.x;
+      shW[lane * 4u + 1u][r_loc] = wv.y;
+      shW[lane * 4u + 2u][r_loc] = wv.z;
+      shW[lane * 4u + 3u][r_loc] = wv.w;
+
+      uint t_loc = load_row + iter * 16u;
+      uint t_glob = t_base + t_loc;
+      f16vec4 xv = (t_glob < pc.n && k_ok)
+                       ? f16vec4(X4[(pc.x_first + t_glob) * cols4 + k4 + lane])
+                       : f16vec4(0.0);
+      shX[lane * 4u + 0u][t_loc] = xv.x;
+      shX[lane * 4u + 1u][t_loc] = xv.y;
+      shX[lane * 4u + 2u][t_loc] = xv.z;
+      shX[lane * 4u + 3u][t_loc] = xv.w;
+    }
+
+    barrier();
+
+    f16vec4 hacc[8];
+    for (uint i = 0u; i < 8u; ++i) hacc[i] = f16vec4(0.0);
+
+    for (uint k = 0u; k < 32u; ++k) {
+      f16vec4 b = f16vec4(shX[k][t0 + 0u], shX[k][t0 + 1u],
+                          shX[k][t0 + 2u], shX[k][t0 + 3u]);
+      f16vec4 w0 = f16vec4(shW[k][r0 + 0u], shW[k][r0 + 1u],
+                           shW[k][r0 + 2u], shW[k][r0 + 3u]);
+      f16vec4 w1 = f16vec4(shW[k][r0 + 4u], shW[k][r0 + 5u],
+                           shW[k][r0 + 6u], shW[k][r0 + 7u]);
+      hacc[0] += w0.x * b;
+      hacc[1] += w0.y * b;
+      hacc[2] += w0.z * b;
+      hacc[3] += w0.w * b;
+      hacc[4] += w1.x * b;
+      hacc[5] += w1.y * b;
+      hacc[6] += w1.z * b;
+      hacc[7] += w1.w * b;
+    }
+
+    for (uint i = 0u; i < 8u; ++i) acc[i] += vec4(hacc[i]);
+
+    barrier();
+  }
+
+  for (uint i = 0u; i < 8u; ++i) {
+    uint r_glob = r_base + r0 + i;
+    if (r_glob >= pc.rows) continue;
+    for (uint j = 0u; j < 4u; ++j) {
+      uint t_glob = t_base + t0 + j;
+      if (t_glob < pc.n) {
+        uint yi = (pc.y_first + t_glob) * pc.rows + r_glob;
+        Y[yi] = (pc.add != 0u) ? (Y[yi] + acc[i][j]) : acc[i][j];
+      }
+    }
+  }
+}

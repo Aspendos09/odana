@@ -29,7 +29,11 @@ class CpuBackend final : public Backend {
 
   [[nodiscard]] Tensor Allocate(int64_t rows, int64_t cols) override;
   void Upload(Tensor t, Span<const float> values) override;
+  void UploadRows(Tensor t, int64_t first_row,
+                  Span<const float> values) override;
   void Read(Tensor t, int64_t row, Span<float> out) override;
+  void ReadRows(Tensor t, int64_t first_row, int64_t rows,
+                Span<float> out) override;
   [[nodiscard]] bool ReadBytes(Tensor t, Span<uint8_t> out) override;
   [[nodiscard]] bool UploadBytes(Tensor t, Span<const uint8_t> src) override;
   [[nodiscard]] int32_t Argmax(Tensor t, int64_t row) override;

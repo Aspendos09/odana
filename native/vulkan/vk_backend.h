@@ -197,7 +197,11 @@ class VkBackend final : public backend::Backend {
   /// Device bytes of all tensors (activations, caches; not weights).
   [[nodiscard]] int64_t tensor_bytes() const { return tensor_bytes_; }
   void Upload(backend::Tensor t, Span<const float> values) override;
+  void UploadRows(backend::Tensor t, int64_t first_row,
+                  Span<const float> values) override;
   void Read(backend::Tensor t, int64_t row, Span<float> out) override;
+  void ReadRows(backend::Tensor t, int64_t first_row, int64_t rows,
+                Span<float> out) override;
   [[nodiscard]] int64_t TensorBytes(backend::Tensor t) const override;
   [[nodiscard]] bool ReadBytes(backend::Tensor t, Span<uint8_t> out) override;
   [[nodiscard]] bool UploadBytes(backend::Tensor t,
@@ -788,8 +792,12 @@ class VkBackend final : public backend::Backend {
   // Vision encoder kernels (ARCHITECTURE 4.8).
   VkPipelineObj p_rope_only_{}, p_layer_norm_{}, p_add_bias_{}, p_gelu_{};
   VkPipelineObj p_full_attention_{};
-  VkPipelineObj p_mul_mm_bf16_{};  // opt-in: ODANA_VK_BF16_GEMM=1
-  bool bf16_gemm_ = false;
+  VkPipelineObj p_full_attention_f16_{};
+  VkPipelineObj p_full_attention_f16_d64_{};
+  VkPipelineObj p_mul_mm_bf16_{};  // opt-out: ODANA_VK_BF16_GEMM=0
+  VkPipelineObj p_mul_mm_bf16_f16_{};
+  VkPipelineObj p_mul_mm_f32_f16_{};
+  bool bf16_gemm_ = true;
   // LoopControl scratch: the rank-64 gate g per token.
   backend::Tensor ctrl_gate_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_gate_up_{};

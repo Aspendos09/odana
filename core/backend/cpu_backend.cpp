@@ -95,13 +95,33 @@ Tensor CpuBackend::Allocate(int64_t rows, int64_t cols) {
 }
 
 void CpuBackend::Upload(Tensor t, Span<const float> values) {
+  UploadRows(t, 0, values);
+}
+
+void CpuBackend::UploadRows(Tensor t, int64_t first_row,
+                            Span<const float> values) {
+  if (first_row < 0 ||
+      uint64_t(first_row * t.cols) + values.size > uint64_t(t.size())) {
+    return;
+  }
   const Span<float> data = tensors_[t.id];
-  for (uint64_t i = 0; i < data.size; ++i) data[i] = values[i];
+  const uint64_t base = uint64_t(first_row * t.cols);
+  for (uint64_t i = 0; i < values.size; ++i) data[base + i] = values[i];
 }
 
 void CpuBackend::Read(Tensor t, int64_t row, Span<float> out) {
-  const Span<float> data = Row(t, row);
-  for (uint64_t i = 0; i < data.size; ++i) out[i] = data[i];
+  ReadRows(t, row, 1, out);
+}
+
+void CpuBackend::ReadRows(Tensor t, int64_t first_row, int64_t rows,
+                          Span<float> out) {
+  if (rows <= 0 || first_row < 0 || first_row + rows > t.rows ||
+      out.size != uint64_t(rows * t.cols)) {
+    return;
+  }
+  const Span<float> data = tensors_[t.id];
+  const uint64_t base = uint64_t(first_row * t.cols);
+  for (uint64_t i = 0; i < out.size; ++i) out[i] = data[base + i];
 }
 
 bool CpuBackend::ReadBytes(Tensor t, Span<uint8_t> out) {

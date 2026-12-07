@@ -1,0 +1,236 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+// Backend::FullAttention (--fast, vision encoders): FP16 dot2 FlashAttention-2
+// for non-causal attention among n tokens (mirrors attention_fa_f16.comp).
+// Requires head_dim % 8 == 0 && head_dim <= 128; -DHEAD_DIM=64 specializes
+// for Qwen3.5-4B / Gemma 4 / Inkling (16.9 KB LDS for 2x+ occupancy).
+// Workgroup (head h, query tile q0..q0+31) of 128 threads:
+//   - Q staged as FP16 pairs pre-scaled by scale * log2(e);
+//   - K and V^T staged as FP16 pairs per 32-key tile;
+//   - Q.K^T and P.V use FP16 dot2 into FP32 accumulators (v_dot2_f32_f16),
+//     online softmax via 8-lane clustered subgroup reductions and exp2.
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { float K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { float V[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint n;
+  uint group;  // heads / kv_heads
+  uint head_dim;
+  uint q_cols, q_offset, q_stride;
+  uint k_cols, k_offset, k_stride;
+  uint v_cols, v_offset, v_stride;
+  uint out_cols;
+  float scale;
+} pc;
+
+const uint kThreads = 128u;
+const uint kRows = 32u;
+const uint kBk = 32u;
+#ifdef HEAD_DIM
+const uint kMaxDim = uint(HEAD_DIM);
+#else
+const uint kMaxDim = 128u;
+#endif
+const uint kKeyPairs = kBk / 2u;                  // 16
+const uint kMaxPairs = kMaxDim / 2u;
+const uint kRowGroups = 16u;
+const uint kLanesPerRow = 8u;
+const uint kRowsPerThread = kRows / kRowGroups;   // 2
+const uint kKeysPerThread = kBk / kLanesPerRow;   // 4
+const uint kMaxDimsPerThread = kMaxDim / kLanesPerRow;
+const uint kQStride = kMaxPairs + 4u;
+const uint kKStride = kMaxPairs + 4u;
+const uint kVtStride = kKeyPairs + 4u;            // 20
+const uint kPStride = kKeyPairs + 4u;             // 20
+const float kLog2E = 1.4426950408889634;
+const float kNegInf = -1.0 / 0.0;
+
+shared uint shQ[kRows * kQStride];
+shared uint shK[kBk * kKStride];
+shared uint shVt[kMaxDim * kVtStride];
+shared uint shP[kRows * kPStride];
+
+float Dot2Acc(uint a, uint b, float acc) {
+  f16vec2 x = unpackFloat2x16(a);
+  f16vec2 y = unpackFloat2x16(b);
+  return fma(float(x.y), float(y.y), fma(float(x.x), float(y.x), acc));
+}
+
+uint PairFirst(uint jp) { return jp < 8u ? jp : jp + 8u; }
+uint PairSecond(uint jp) { return PairFirst(jp) + 8u; }
+
+void LoadQ(uint h, uint q0, uint dp) {
+  uint tid = gl_LocalInvocationID.x;
+  float qscale = pc.scale * kLog2E;
+  for (uint idx = tid; idx < kRows * dp; idx += kThreads) {
+    uint r = idx / dp;
+    uint p = idx % dp;
+    uint qrow = q0 + r;
+    vec2 qv = vec2(0.0);
+    if (qrow < pc.n) {
+      uint at = qrow * pc.q_cols + pc.q_offset + h * pc.q_stride + 2u * p;
+      qv = vec2(Q[at], Q[at + 1u]) * qscale;
+    }
+    shQ[r * kQStride + p] = packHalf2x16(qv);
+  }
+}
+
+void LoadK(uint g, uint k0, uint count, uint dp) {
+  uint tid = gl_LocalInvocationID.x;
+  for (uint idx = tid; idx < kBk * dp; idx += kThreads) {
+    uint j = idx / dp;
+    uint p = idx % dp;
+    uint val = 0u;
+    if (j < count) {
+      uint at = (k0 + j) * pc.k_cols + pc.k_offset + g * pc.k_stride + 2u * p;
+      val = packHalf2x16(vec2(K[at], K[at + 1u]));
+    }
+    shK[j * kKStride + p] = val;
+  }
+}
+
+void LoadV(uint g, uint k0, uint count, uint d) {
+  uint tid = gl_LocalInvocationID.x;
+  for (uint idx = tid; idx < kKeyPairs * d; idx += kThreads) {
+    uint jp = idx / d;
+    uint dim = idx % d;
+    uint ka = PairFirst(jp);
+    uint kb = PairSecond(jp);
+    float va = (ka < count)
+                   ? V[(k0 + ka) * pc.v_cols + pc.v_offset + g * pc.v_stride + dim]
+                   : 0.0;
+    float vb = (kb < count)
+                   ? V[(k0 + kb) * pc.v_cols + pc.v_offset + g * pc.v_stride + dim]
+                   : 0.0;
+    shVt[dim * kVtStride + jp] = packHalf2x16(vec2(va, vb));
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x;
+  uint q0 = gl_WorkGroupID.y * kRows;
+  uint g = h / pc.group;
+#ifdef HEAD_DIM
+  uint d = uint(HEAD_DIM);
+  uint dp = uint(HEAD_DIM) / 2u;
+  uint d_blocks = uint(HEAD_DIM) / kLanesPerRow;
+#else
+  uint d = pc.head_dim;
+  uint dp = d / 2u;
+  uint d_blocks = d / kLanesPerRow;
+#endif
+  uint rg = tid / kLanesPerRow;
+  uint kg = tid % kLanesPerRow;
+
+  LoadQ(h, q0, dp);
+
+  float m[kRowsPerThread];
+  float l[kRowsPerThread];
+  float o[kRowsPerThread][kMaxDimsPerThread];
+  [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+    m[i] = 0.0;
+    l[i] = 0.0;
+    [[unroll]] for (uint dd = 0u; dd < kMaxDimsPerThread; ++dd) o[i][dd] = 0.0;
+  }
+
+  for (uint k0 = 0u; k0 < pc.n; k0 += kBk) {
+    uint count = min(kBk, pc.n - k0);
+    LoadK(g, k0, count, dp);
+    LoadV(g, k0, count, d);
+    barrier();
+
+    float s[kRowsPerThread][kKeysPerThread];
+    [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+      [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) s[i][jj] = 0.0;
+    }
+
+    for (uint p = 0u; p < dp; p += 4u) {
+      uvec4 q[kRowsPerThread];
+      uvec4 k[kKeysPerThread];
+      [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+        uint b = (i * kRowGroups + rg) * kQStride + p;
+        q[i] = uvec4(shQ[b], shQ[b + 1u], shQ[b + 2u], shQ[b + 3u]);
+      }
+      [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        uint b = (kg + 8u * jj) * kKStride + p;
+        k[jj] = uvec4(shK[b], shK[b + 1u], shK[b + 2u], shK[b + 3u]);
+      }
+      [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+        [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+          float acc = s[i][jj];
+          acc = Dot2Acc(q[i].x, k[jj].x, acc);
+          acc = Dot2Acc(q[i].y, k[jj].y, acc);
+          acc = Dot2Acc(q[i].z, k[jj].z, acc);
+          acc = Dot2Acc(q[i].w, k[jj].w, acc);
+          s[i][jj] = acc;
+        }
+      }
+    }
+
+    [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+      float row_max = kNegInf;
+      [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        uint pos = kg + 8u * jj;
+        if (pos >= count) s[i][jj] = kNegInf;
+        row_max = max(row_max, s[i][jj]);
+      }
+      row_max = subgroupClusteredMax(row_max, kLanesPerRow);
+      float m_new = (k0 == 0u) ? row_max : max(m[i], row_max);
+      float alpha = (k0 == 0u) ? 0.0 : exp2(m[i] - m_new);
+      float p[kKeysPerThread];
+      float row_sum = 0.0;
+      [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) {
+        uint pos = kg + 8u * jj;
+        p[jj] = (pos < count) ? exp2(s[i][jj] - m_new) : 0.0;
+        row_sum += p[jj];
+      }
+      row_sum = subgroupClusteredAdd(row_sum, kLanesPerRow);
+      l[i] = l[i] * alpha + row_sum;
+      m[i] = m_new;
+      [[unroll]] for (uint dd = 0u; dd < kMaxDimsPerThread; ++dd) o[i][dd] *= alpha;
+      uint r = i * kRowGroups + rg;
+      shP[r * kPStride + kg] = packHalf2x16(vec2(p[0], p[1]));
+      shP[r * kPStride + kg + 8u] = packHalf2x16(vec2(p[2], p[3]));
+    }
+    barrier();
+
+    for (uint jp = 0u; jp < kKeyPairs; jp += 4u) {
+      uvec4 pr[kRowsPerThread];
+      [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+        uint b = (i * kRowGroups + rg) * kPStride + jp;
+        pr[i] = uvec4(shP[b], shP[b + 1u], shP[b + 2u], shP[b + 3u]);
+      }
+      for (uint dd = 0u; dd < d_blocks; ++dd) {
+        uint b = (dd * kLanesPerRow + kg) * kVtStride + jp;
+        uvec4 v = uvec4(shVt[b], shVt[b + 1u], shVt[b + 2u], shVt[b + 3u]);
+        [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+          float acc = o[i][dd];
+          acc = Dot2Acc(pr[i].x, v.x, acc);
+          acc = Dot2Acc(pr[i].y, v.y, acc);
+          acc = Dot2Acc(pr[i].z, v.z, acc);
+          acc = Dot2Acc(pr[i].w, v.w, acc);
+          o[i][dd] = acc;
+        }
+      }
+    }
+    barrier();
+  }
+
+  [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+    uint r = i * kRowGroups + rg;
+    uint qrow = q0 + r;
+    if (qrow >= pc.n) continue;
+    uint base = qrow * pc.out_cols + h * d;
+    float inv_l = 1.0 / l[i];
+    for (uint dd = 0u; dd < d_blocks; ++dd) {
+      Out[base + dd * kLanesPerRow + kg] = o[i][dd] * inv_l;
+    }
+  }
+}
