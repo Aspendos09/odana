@@ -88,6 +88,8 @@ const win_vk_flags: []const []const u8 = &.{
 };
 
 const core_sources: []const []const u8 = &.{
+    "core/audio/audio_c_api.cpp",
+    "core/audio/audio_input.cpp",
     "core/backend/cpu_backend.cpp",
     "core/base/heap.cpp",
     "core/gguf/gguf.cpp",
