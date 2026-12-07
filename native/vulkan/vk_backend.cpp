@@ -322,19 +322,14 @@ struct ShortConvPC {
   float out_scale;
 };
 
-struct NormPairPC {
+// loop_ctrl.comp push constants (both passes).
+struct LoopCtrlPC {
   uint32_t dim;
-  uint32_t a_first;
-  uint32_t b_first;
-  float eps;
-};
-
-struct ControlMixPC {
-  uint32_t dim;
-  uint32_t n;
+  uint32_t rank;
   uint32_t x_first;
   uint32_t m_first;
   uint32_t out_first;
+  float eps;
 };
 
 struct SoftcapPC {
@@ -352,7 +347,10 @@ constexpr int64_t kDepthMixValues =         // depth_mix.comp kValues
 constexpr int64_t kShortConvTaps = 4;       // short_conv.comp kTaps
 constexpr int64_t kInklingHeadDim = 128;    // rel_attention / clip_qkv
 constexpr uint32_t kShortConvThreads = 64;  // short_conv.comp local size
-constexpr uint32_t kRowThreads = 256;       // norm_pair, softcap
+constexpr uint32_t kRowThreads = 256;       // softcap
+// loop_ctrl.comp -DCTRL_APPLY: output columns per workgroup (256 threads,
+// 16 lanes per column).
+constexpr int64_t kLoopCtrlColumns = 16;
 
 /// moe_route.comp's workgroup size: the most experts it can rank.
 constexpr int64_t kMaxMoeExperts = 128;
@@ -704,8 +702,8 @@ VkBackend::~VkBackend() {
     p_depth_mix_partial_.Reset();
     p_depth_mix_apply_.Reset();
     p_short_conv_.Reset();
-    p_norm_pair_.Reset();
-    p_control_mix_.Reset();
+    p_loop_ctrl_down_.Reset();
+    p_loop_ctrl_apply_.Reset();
     p_softcap_.Reset();
     p_rms_norm_.Reset();
     p_rms_norm_q8_1_.Reset();
@@ -1633,8 +1631,10 @@ bool VkBackend::CreatePipelines() {
       {"depth_mix_apply", &p_depth_mix_apply_, kSpvDepthMixApply, 5,
        sizeof(DepthMixPC), 0},
       {"short_conv", &p_short_conv_, kSpvShortConv, 6, sizeof(ShortConvPC), 0},
-      {"norm_pair", &p_norm_pair_, kSpvNormPair, 3, sizeof(NormPairPC), 0},
-      {"control_mix", &p_control_mix_, kSpvControlMix, 5, sizeof(ControlMixPC), 0},
+      {"loop_ctrl_down", &p_loop_ctrl_down_, kSpvLoopCtrlDown, 4,
+       sizeof(LoopCtrlPC), 0},
+      {"loop_ctrl_apply", &p_loop_ctrl_apply_, kSpvLoopCtrlApply, 6,
+       sizeof(LoopCtrlPC), 0},
       {"softcap", &p_softcap_, kSpvSoftcap, 1, sizeof(SoftcapPC), 0},
   }};
   for (const Spec& s : inkling_specs) {
@@ -2994,44 +2994,35 @@ void VkBackend::LoopControl(backend::Rows x, backend::Rows m, int64_t n,
                             const backend::Weight& gain,
                             const backend::Weight& forget, float eps,
                             backend::Rows out) {
-  const int64_t dim = x.tensor.cols;
-  EnsureScratch(ctrl_pair_, n, 2 * dim);
-  EnsureScratch(ctrl_gate_, n, down.rows);
-  EnsureScratch(ctrl_gain_, n, dim);
-  EnsureScratch(ctrl_forget_, n, dim);
+  const int64_t dim = x.tensor.cols, rank = down.rows;
+  EnsureScratch(ctrl_gate_, n, rank);
+  const VkBuffer x_buf = tensors_[x.tensor.id].buf.handle();
+  const VkBuffer m_buf = tensors_[m.tensor.id].buf.handle();
+  const VkBuffer gate_buf = tensors_[ctrl_gate_.id].buf.handle();
+  const LoopCtrlPC pc{uint32_t(dim),     uint32_t(rank),
+                      uint32_t(x.first), uint32_t(m.first),
+                      uint32_t(out.first), eps};
+  const auto pc_bytes = std::as_bytes(std::span{&pc, 1});
   {
-    const std::array<VkBuffer, 3> bufs = {
-        tensors_[x.tensor.id].buf.handle(), tensors_[m.tensor.id].buf.handle(),
-        tensors_[ctrl_pair_.id].buf.handle()};
-    const NormPairPC pc{uint32_t(dim), uint32_t(x.first), uint32_t(m.first),
-                        eps};
-    DispatchSimple(p_norm_pair_, bufs, std::as_bytes(std::span{&pc, 1}),
-                   RowsStamp("norm_pair", ProfileKind::kNorm, n, 2 * dim),
-                   uint32_t(n), 1, 1);
-    ++tensors_[ctrl_pair_.id].version;
+    // g = down [rms(x); rms(m)]: workgroup (rank row, token).
+    const std::array<VkBuffer, 4> bufs = {x_buf, m_buf,
+                                          weights_[down.index].buf.handle(),
+                                          gate_buf};
+    DispatchSimple(p_loop_ctrl_down_, bufs, pc_bytes,
+                   MatmulStamp("loop_ctrl_down", down, n), uint32_t(rank),
+                   uint32_t(n), 1);
+    ++tensors_[ctrl_gate_.id].version;
   }
-  // ctrl_pair_ is wider than n x 2 dim rows when it grew earlier: Linear
-  // reads rows of its own cols, so give it the exact width.
-  const backend::Tensor pair{ctrl_pair_.id, n, 2 * dim};
-  Linear(down, {pair, 0}, n, backend::Norm::None(), backend::Output::kOverwrite,
-         {backend::Tensor{ctrl_gate_.id, n, down.rows}, 0});
-  const backend::Tensor gate{ctrl_gate_.id, n, down.rows};
-  Linear(gain, {gate, 0}, n, backend::Norm::None(), backend::Output::kOverwrite,
-         {backend::Tensor{ctrl_gain_.id, n, dim}, 0});
-  Linear(forget, {gate, 0}, n, backend::Norm::None(),
-         backend::Output::kOverwrite,
-         {backend::Tensor{ctrl_forget_.id, n, dim}, 0});
   {
-    const std::array<VkBuffer, 5> bufs = {
-        tensors_[x.tensor.id].buf.handle(), tensors_[m.tensor.id].buf.handle(),
-        tensors_[ctrl_gain_.id].buf.handle(),
-        tensors_[ctrl_forget_.id].buf.handle(),
+    // out = x - tanh(forget g) x + tanh(gain g) m: workgroup (columns, token).
+    const std::array<VkBuffer, 6> bufs = {
+        x_buf, m_buf, gate_buf, weights_[gain.index].buf.handle(),
+        weights_[forget.index].buf.handle(),
         tensors_[out.tensor.id].buf.handle()};
-    const ControlMixPC pc{uint32_t(dim), uint32_t(n), uint32_t(x.first),
-                          uint32_t(m.first), uint32_t(out.first)};
-    DispatchSimple(p_control_mix_, bufs, std::as_bytes(std::span{&pc, 1}),
-                   RowsStamp("control_mix", ProfileKind::kOther, n, dim),
-                   uint32_t((n * dim + kRowThreads - 1) / kRowThreads), 1, 1);
+    DispatchSimple(p_loop_ctrl_apply_, bufs, pc_bytes,
+                   RowsStamp("loop_ctrl_apply", ProfileKind::kOther, n, dim),
+                   uint32_t((dim + kLoopCtrlColumns - 1) / kLoopCtrlColumns),
+                   uint32_t(n), 1);
     ++tensors_[out.tensor.id].version;
   }
 }

@@ -1355,6 +1355,18 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
   kendi dilimini yazar. Tek token için tek CU yerine ~dim / 256 CU çalışır (RESEARCH 21: çağrı başına 22 → 13 µs tek
   iş grubuyla; iki geçişle Inkling decode 52,73 → 53,54 tok/s). Test: `tests/test_vk_depth_mix.py`
   (`odana_kernel_check --depth-mix`, dim 1100 = 5 dilim, son dilim yarım).
+- **`LoopControl` iki dispatch:** eskiden beş dispatch vardı: `norm_pair`, `down` / `gain` / `forget` için üç F32 `Linear` ve `control_mix`. Bunlar ikiye iner (RESEARCH 23.2: token başına ~96 denetleyici çağrısı, ~480 dispatch, ~2,2 ms):
+  - `loop_ctrl.comp -DCTRL_DOWN`
+    - Izgara: (rank satırı, token), 256 iş parçacığı.
+    - `down` satırını x ve m ile çarparken kare toplamlarını aynı geçişte toplar. RMS normu ölçek olarak dışarı çıkar: `g = (d_x·x)/rms(x) + (d_m·m)/rms(m)`. Ara `[rms(x); rms(m)]` satırı yazılmaz.
+  - `loop_ctrl.comp -DCTRL_APPLY`
+    - Izgara: (dim / 16 satır, token).
+    - 16 şeritlik grup bir çıkış sütununun `gain` ve `forget` satırlarını `g` ile çarpar, sonra `out = x − tanh(F)·x + tanh(G)·m` yazar.
+    - `out = x` güvenli: her eleman yalnız kendi iş parçacığınca okunup yazılır.
+  - Rank sınırı yok: `g` küresel bellekten okunur.
+  - Exact yol: aynı FP32 aritmetik, yalnız toplama sırası değişir.
+  - Test: `tests/test_vk_loop_control.py`, şu komutla: `odana_kernel_check --loop-control [--profile]`. Test hem değerleri hem çağrı başına dispatch sayısını (2) denetler.
+  - Sonuç (dönüşümlü A/B, 5 tur): Inkling decode 59,54 → 62,04 tok/s (+%4,2). Üretilen metin aynı.
 - **lm_head DP4A (`--fast`, IQ4_XS):** `linear_iq4_xs_dp4a.comp`, `linear_q6k_dp4a` ile aynı dağılım (iş grubu başına
   4 satır, satır başına bir wave32, token = iş grubu z) ve Q8_1 aktivasyon. Süper blok (256 değer, 136 B) başına her
   şerit bir alt bloğun (32 değer) bir `qs` kelimesini alır: 8 nibble → iki paketli int8 dörtlüsü (düşük nibble'lar

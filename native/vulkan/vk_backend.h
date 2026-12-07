@@ -748,12 +748,10 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_clip_qkv_kv8_{};
   VkPipelineObj p_depth_mix_partial_{}, p_depth_mix_apply_{};
   VkPipelineObj p_short_conv_{};
-  VkPipelineObj p_norm_pair_{};
-  VkPipelineObj p_control_mix_{};
+  VkPipelineObj p_loop_ctrl_down_{}, p_loop_ctrl_apply_{};
   VkPipelineObj p_softcap_{};
-  // LoopControl scratch: [rms(x); rms(m)] rows, the rank-64 gate, and
-  // the gain / forget projections.
-  backend::Tensor ctrl_pair_{}, ctrl_gate_{}, ctrl_gain_{}, ctrl_forget_{};
+  // LoopControl scratch: the rank-64 gate g per token.
+  backend::Tensor ctrl_gate_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_gate_up_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_down_{};
   // --fast decode with DP4A (moe_dec.comp, ARCHITECTURE 5.3.9); handle 0

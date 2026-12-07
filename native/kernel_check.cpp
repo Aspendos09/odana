@@ -4,7 +4,8 @@
 //
 // Usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast]
 //                           [--embed | --moe [--decode-loop R] [--profile]
-//                            | --rel-attention | --depth-mix] [--batch B]
+//                            | --rel-attention | --depth-mix | --loop-control]
+//                           [--batch B]
 //   W.gguf  weights by name (cols = ne[0], rows = the other dims multiplied)
 //   X.bin   N x cols float32 input rows, row-major (little-endian)
 //   Y.bin   written, float32:
@@ -37,6 +38,12 @@
 //              stacked states plus the current one, eps kDepthEps. X row t:
 //              the blocks stacked states then the current state (dim each).
 //              Y: N x queries x dim. Runs B tokens per call (--batch).
+//     --loop-control  LoopControl (Inkling 2 Mini loop controller) of F32
+//              tensors "down" (rank rows, 2 dim cols), "gain" and "forget"
+//              (dim rows, rank cols), eps kCtrlEps. X row t: x then m (dim
+//              each). Y: N x dim. B tokens per call; x, m and out sit at
+//              row offsets (kCtrlXFirst, kCtrlMFirst, kCtrlOutFirst) x B, or
+//              out is x when u32 key "ctrl.in_place" is 1.
 // Without --vulkan the CPU backend runs; with it the Vulkan device that
 // ODANA_VK_DEVICE selects (the real GPU by default). Prints "ok on DEVICE", or
 // an error and exits 1 (e.g. "Vulkan: unsupported ggml tensor type ..." for a
@@ -86,7 +93,14 @@ constexpr float kRelLogFloor = 64.0f;
 // --depth-mix: Inkling 2 Mini's RMS norm epsilon for the depth states.
 constexpr float kDepthEps = 1e-6f;
 
-enum class Op { kLinear, kEmbed, kMoe, kRelAttention, kDepthMix };
+// --loop-control: Inkling 2 Mini's controller epsilon, and nonzero row
+// offsets (in batches) so the kernels' first-row arguments are exercised.
+constexpr float kCtrlEps = 1e-6f;
+constexpr int64_t kCtrlXFirst = 1;
+constexpr int64_t kCtrlMFirst = 2;
+constexpr int64_t kCtrlOutFirst = 1;
+
+enum class Op { kLinear, kEmbed, kMoe, kRelAttention, kDepthMix, kLoopControl };
 
 /// The whole file; empty when it cannot be read.
 std::vector<uint8_t> ReadFile(const char* path) {
@@ -310,6 +324,44 @@ std::vector<float> RunDepthMix(backend::Backend& be, const gguf::File& file,
   return y;
 }
 
+/// LoopControl in chunks of `batch` tokens at the kCtrl* row offsets.
+/// Returns N x dim floats.
+std::vector<float> RunLoopControl(backend::Backend& be, const gguf::File& file,
+                                  const std::vector<float>& x, int64_t n,
+                                  int64_t batch) {
+  const backend::Weight down = Optional(file, "down"_str);
+  const backend::Weight gain = Optional(file, "gain"_str);
+  const backend::Weight forget = Optional(file, "forget"_str);
+  const bool in_place = KeyInt(file, "ctrl.in_place"_str) == 1;
+  const int64_t dim = gain.rows, cols = 2 * dim;
+  const backend::Tensor xs = be.Allocate((kCtrlXFirst + 1) * batch, dim);
+  const backend::Tensor ms = be.Allocate((kCtrlMFirst + 1) * batch, dim);
+  const backend::Tensor outs = be.Allocate((kCtrlOutFirst + 1) * batch, dim);
+  const backend::Rows xr{xs, kCtrlXFirst * batch};
+  const backend::Rows out = in_place ? xr : backend::Rows{outs, kCtrlOutFirst * batch};
+  std::vector<float> y(size_t(n * dim));
+  for (int64_t pos = 0; pos < n; pos += batch) {
+    const int64_t m = std::min(batch, n - pos);
+    // Rows before the offset stay zero; the chunk's rows follow them.
+    std::vector<float> xb(size_t(xs.size())), mb(size_t(ms.size()));
+    for (int64_t t = 0; t < m; ++t) {
+      std::memcpy(xb.data() + (xr.first + t) * dim, x.data() + (pos + t) * cols,
+                  size_t(dim) * sizeof(float));
+      std::memcpy(mb.data() + (kCtrlMFirst * batch + t) * dim,
+                  x.data() + (pos + t) * cols + dim, size_t(dim) * sizeof(float));
+    }
+    be.Upload(xs, {xb.data(), uint64_t(xb.size())});
+    be.Upload(ms, {mb.data(), uint64_t(mb.size())});
+    be.LoopControl(xr, {ms, kCtrlMFirst * batch}, m, down, gain, forget,
+                   kCtrlEps, out);
+    for (int64_t t = 0; t < m; ++t) {
+      be.Read(out.tensor, out.first + t,
+              {y.data() + (pos + t) * dim, uint64_t(dim)});
+    }
+  }
+  return y;
+}
+
 /// Runs the chosen operation on a backend.
 std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
                        const std::vector<float>& x, int64_t n, int64_t batch,
@@ -326,6 +378,8 @@ std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
       return RunRelAttention(be, file, x, n, batch);
     case Op::kDepthMix:
       return RunDepthMix(be, file, x, n, batch);
+    case Op::kLoopControl:
+      return RunLoopControl(be, file, x, n, batch);
     case Op::kLinear:
       break;
   }
@@ -343,6 +397,7 @@ int64_t InputCols(Op op, const gguf::File& file) {
     return (KeyInt(file, "depth.blocks"_str) + 1) *
            Optional(file, "query"_str).cols;
   }
+  if (op == Op::kLoopControl) return Optional(file, "down"_str).cols;
   return Optional(file, op == Op::kMoe ? "router"_str : "w"_str).cols;
 }
 
@@ -353,7 +408,7 @@ int main(int argc, char** argv) {
     return Fail(
         "usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast] "
         "[--embed | --moe [--decode-loop R] [--profile] | --rel-attention | "
-        "--depth-mix] [--batch B]");
+        "--depth-mix | --loop-control] [--batch B]");
   }
   bool use_vulkan = false, fast = false, profile = false;
   int64_t batch = 1, loop = 0;
@@ -363,6 +418,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[i], "--moe") == 0) op = Op::kMoe;
     if (std::strcmp(argv[i], "--rel-attention") == 0) op = Op::kRelAttention;
     if (std::strcmp(argv[i], "--depth-mix") == 0) op = Op::kDepthMix;
+    if (std::strcmp(argv[i], "--loop-control") == 0) op = Op::kLoopControl;
     if (std::strcmp(argv[i], "--decode-loop") == 0 && i + 1 < argc) {
       loop = std::max<int64_t>(1, std::atoll(argv[++i]));
     }

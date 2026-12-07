@@ -1487,3 +1487,11 @@ Biçim AMD'nin MIT lisanslı `rocprof-trace-decoder` kaynağından okundu (`sour
 Kullanım:
 
     .venv/bin/python -I scratch/rgp_dispatch.py X.rgp NAMES.txt
+
+**Q8_0 ve F32 üzerine sonraki ölçüm (aynı gün):**
+- **Q8_0 matvec zaten tavana yakın.** Büyük matrisler (3072×2304, 2304×3072) 290–325 GB/s ile çalışıyor; k/v 260 GB/s, rel 126 GB/s.
+  - Q8_0 token başına ~933 MB okuyor; tavanda bu 2,55 ms eder, ölçülen 3,33 ms.
+  - DP4A en çok ~0,8 ms kazandırabilir. 23.2'deki "en yüksek getiri" değerlendirmesi yanlıştı: Q8_0 verimsiz olduğu için değil, en çok veriyi okuduğu için en büyük kalem.
+- **Denetleyiciler (`LoopControl`) 5 dispatch'ten 2'ye indi** (ARCHITECTURE 5.3.8).
+  - Token başına ~290 dispatch eksildi.
+  - Inkling decode 59,54 → 62,04 tok/s (+%4,2). Dönüşümlü A/B, 5 tur, 5/5 kazandı; dizi açıktı ama aralıklar ayrık.
