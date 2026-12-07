@@ -901,7 +901,7 @@ iş grubu) sabit değil, ayarlanabilir tutulur (taşınabilir ayar hedefi).
 Bağlam bitmeden alınmış notlar. Sıra sahibin kararı: önce mevcut modellerin bütün özellikleri donanım tavanında,
 sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
 
-**A. Yarım kalan iş: sunucuda görüntü (`image_url`).** Kod yazılmadı, tasarım şöyle:
+**A. Sunucuda görüntü (`image_url`): yapıldı (commit 4c82a5f, `tests/test_server_image.py`).** Tasarım aşağıda. Fark: yer tutucu token yerine metinde bir işaretçi (`kImageMarker`) kullanılıyor; istem işaretçilerden bölünüp parça parça tokenize ediliyor. Base64 çözücü `chat_api.cpp` içinde. Bir önbellek noktası görüntünün ortasına düşerse istek 500 ile reddediliyor (bugünkü sabit noktalarda olmaz):
 - `server/chat_template` `RenderContent` bugün görüntü parçasını reddediyor. `{"type": "image_url", "image_url":
   {"url": "data:image/png;base64,..."}}` parçası istemde `<|vision_start|><|image_pad|><|vision_end|>` olur;
   görüntünün baytları ayrı bir listeye çözülür (base64 çözücü gerekli).
@@ -960,6 +960,11 @@ sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
   yazılmalı.
 - Kontrol listesi: başlık, işlem farkı, oracle, küçük GGUF, CPU testi, Lavapipe testi, gerçek model doğruluğu (KL),
   hız (tavanın %80'i).
+
+**Neden şimdi yapılmadı (2026-12-07):**
+- B (hız): hız kararları yalnız gerçek GPU'da dönüşümlü A/B ile verilir; sahip oyundayken yapılamaz.
+- C (Gemma 4 kodlayıcıları): motorda henüz Gemma 4 dil modeli yok; önce o gerekir.
+- C (Inkling `inkling2v`): llama.cpp kaynağından grafik ve istem düzeni araştırması gerekir.
 
 **F. Başka GPU mimarileri (en son).**
 - Cihaz profili: wave boyutu, LDS, int8 dot, cooperative matrix, ölçülen bant genişliği ve FLOPS tavanı
