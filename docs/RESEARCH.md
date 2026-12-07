@@ -1610,3 +1610,36 @@ büyüklüğü (güç değil). 128 HTK mel (0–8000 Hz, normalizasyonsuz üçge
 Ardından `ln(mel + 0,001)`, kanal başına normalizasyon yok. Çerçeve sayısı `(dolu + 160 − 321) // 160 + 1`. Bir
 çerçevenin 321. örneği dolgudaysa o çerçeve sıfırlanır. En fazla 30 s (480 000 örnek). Kodumuz:
 `core/audio/audio_input`.
+
+## 26. Gerçek GPU'da Qwen3.5 görüntü doğrulaması ve standart hız ölçümü (2026-12-07)
+
+Donanım: RX 6700 XT 12 GB, Windows Vulkan (`odana_vk_vision.exe` ile `llama.cpp b12628` `llama-mtmd-cli.exe` karşılaştırması).
+
+### 26.1 Doğruluk ve sayısal güvenlik
+- İlk gerçek GPU denemesinde (`vision_shapes.png`, `exact`) `bias_gelu.comp`'taki sınırlanmamış `tanh` argümanı AMD RDNA2 sürücüsünde `exp(2x)` taşmasıyla `Inf/Inf = NaN` üretti; `argmax` 248320 döndürdüğünden çıktı boş kaldı.
+- Çözüm: `bias_gelu.comp`'ta `tanh` girdisi `[-15, 15]`'e kırpıldı (`kTanhClamp = 15.0`); `full_attention.comp`'ta ilk blokta `-Inf` aritmetiği kaldırıldı.
+- Doğrulama (`vision_shapes.png`: beyaz zeminde kırmızı daire, mavi kare, yeşil üçgen):
+  - **Qwen3.5-4B (`exact` ve `--fast`)**: üç şekli ve konumlarını ("Kırmızı daire (solda), Mavi kare (orta), Yeşil üçgen (sağda)") doğru açıkladı.
+  - **Qwen3.5-9B (`exact` ve `--fast`, `head_dim = 72`, `ffn = 4304`)**: `exact` ve `--fast` bit bit aynı Türkçe yanıtı üretti ("Resimde üç geometrik şekil var: kırmızı bir daire, mavi bir kare ve yeşil bir üçgen.").
+  - **Birim / entegrasyon testi:** `tests/test_qwen35_vision.py` (`cpu`, `vulkan`, `vulkan_bf16_gemm`, `vulkan_fast` @ 5e-3 tolerans) + `tests/test_server_image.py` **19/19 yeşil**.
+
+### 26.2 Hız basamakları (Qwen3.5-4B `mmproj-BF16`, RX 6700 XT)
+- `ODANA_VK_BF16_GEMM` dönüşümlü A/B (`vision_shapes.png`, 3 tur): `0` → 1,631 / 1,623 / 1,624 s (medyan 1,624 s); `1` → 1,441 / 1,439 / 1,441 s (medyan 1,441 s, -%11,3). Varsayılan yapıldı.
+- `1024×768` (3072 yama / 768 token) kodlama süresi gelişimi:
+  - İlk sürüm (seri `full_attention` + WDDM duraksamaları): **51,5–52,5 s**
+  - `UploadRows`/`ReadRows` + döşemeli FP32 FlashAttention-2 (`exact`): **1,984 s** (GPU 1901,5 ms)
+  - İlk `--fast` (`mul_mm_bf16_f16` + `full_attention_f16` 30,2 KB LDS): **0,716 s** (GPU 638,6 ms)
+  - `full_attention_f16_d64` (16,9 KB LDS, 71 VGPR) + bitişik kayıt döşemeli `mul_mm_bf16_f16` + `mul_mm_f32_f16`: **0,543 s** (GPU **465,2 ms**, 1024×768: `full_attention_f16_d64` 204,1 ms @ 4,55 TFLOPS, `mul_mm_bf16_f16` 7,48–8,66 TFLOPS, `mul_mm_f32_f16` 4,42 ms @ 2,18 TFLOPS).
+
+### 26.3 Standart görüntü benchmark'ı: `odana --bench --mmproj` vs `llama.cpp b12628`
+
+VLM standardına uygun olarak (bkz. `llama-mtmd-cli` / vLLM TTFT kırılımı) üç sabit çözünürlük kovasında `encode` (ViT kodlayıcı), `prefill` (dil modelinde görüntü + istem) ve toplam `TTFT` (ms) ölçüldü. `odana` ısınma sonrası 5 tekrar (`mean ± sd`); `llama-mtmd-cli.exe -ngl 99` her çözünürlükte `-fa on` ve `-fa off` ayarlarının iyisi (`mtmd batch encoding done` ve `prompt eval time`).
+
+| Çözünürlük (token) | `odana exact` (enc / ttft ms) | `odana --fast` (enc / ttft ms) | `llama.cpp` en iyi (`-fa`) (enc / ttft ms) | `--fast` / `llama.cpp` |
+|---|---:|---:|---:|---|
+| `512×512` (256, 16×16) | 387,8 / 939,1 | **147,2 / 387,9** | 435 / 810,0 (`-fa off`) | **2,96× enc / 2,09× ttft** |
+| `1024×768` (768, 32×24) | 1978,3 / 3192,6 | **542,9 / 1081,8** | 2206 / 3698,6 (`-fa on`) | **4,06× enc / 3,42× ttft** |
+| `1024×1024` (1024, 32×32) | 3132,8 / 4651,2 | **797,7 / 1478,0** | 3082 / 4028,9 (`-fa on`) | **3,86× enc / 2,73× ttft** |
+
+(Not: `llama-mtmd-cli` `-fa on`'da 512×512 için 748 / 1036,9 ms; `-fa off`'ta 1024×768 ve 1024×1024 için 3825 / 4439,8 ms ve 5241 / 6033,2 ms verdi. Tabloda her çözünürlükte en iyi ayarı alındı.)
+

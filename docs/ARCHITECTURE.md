@@ -914,17 +914,13 @@ sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
   iki Vulkan arka ucunun aynı süreçte çalıştığı Lavapipe'ta denendi.
 - JPEG: `stb_image` (kamu malı) eklemek sahibin onayını bekliyor. PNG çözücümüz hazır.
 
-**B. Kodlayıcı hızı (4.8 "Hız planı"nın ayrıntısı).** Bugünkü Vulkan yolu doğruluk için yazıldı:
-- `linear_bf16` satır başına bir matvec. 3072 yamada GEMM'e göre çok yavaş. Çözüm: `mul_mm` ailesine BF16 (ve F32)
-  ağırlık okuyan bir döşeme (`mul_mm_bf16`). `--fast`'ta F16 aktivasyon ve FP16 birikim.
-  **Durum (commit 9a6c2d2):** `mul_mm_bf16.comp` yazıldı (64×64 döşeme, BK 16, iş parçacığı başına 4×4, FP32 birikim), Lavapipe'ta numpy kahinine karşı doğru (`tests/test_qwen35_vision.py`, `vulkan_bf16_gemm`; BF16 yarı sırası mutasyonu yakalanıyor). Yalnız `ODANA_VK_BF16_GEMM=1` ile açılır (n ≥ 8, cols çift); varsayılan olması gerçek GPU'da `linear_bf16`'ya karşı dönüşümlü A/B'ye bağlı.
-- `full_attention.comp` sorgu × baş başına bir iş grubu ve anahtar başına seri. `attention_fa_f16`'nın nedensel
-  olmayan bir türevi gerekli (maske yok, KV kendi n satırı).
-- Her `Encode` 16384 yamalık tensörün tamamını yüklüyor (`Upload` tüm tensörü kopyalar). Yalnız n satırı yükleyen
-  `UploadRows` eklenmeli. Çıktı da satır satır okunuyor (her satırda bekleme var); tek bir `ReadRows` yeterli.
-- `EmbedBlend` hostta hesaplanıyor; 16K × 1024 × 4 dokunuş ≈ 67 M MAC, yaklaşık 50 ms. Küçük bir GPU çekirdeği
-  yapılabilir.
-- Hedef: GEMM tavanının en az %80'i. Ölçüm, çekirdek başına profil ve RGP ayrıştırıcısıyla (RESEARCH 23.2).
+**B. Kodlayıcı hızı (4.8 "Hız planı"nın ayrıntısı — tamamlananlar, 2026-12-07).** Gerçek GPU (RX 6700 XT) ölçümleri ve doğrulaması tamamlandı (`RESEARCH.md` 26):
+- **Çekirdek güvenlik düzeltmeleri:** `bias_gelu.comp`'ta `tanh` girdisi `[-15, 15]` aralığına kırpıldı (AMD sürücüsünde `exp(2x)` kaynaklı `Inf/Inf = NaN` taşmasını önler), `full_attention.comp`'ta ilk bloktaki `-Inf` aritmetiği kaldırıldı, `head_norm_rope.comp` `-DNO_NORM` dalında kullanılmayan RMS toplamı atlandı.
+- **BF16 GEMM varsayılan:** `mul_mm_bf16.comp` (FP32 birikimli 64×64 döşeme) RX 6700 XT'de `linear_bf16`'ya karşı dönüşümlü A/B'yi kazandı ve varsayılan oldu (`ODANA_VK_BF16_GEMM=0` ile kapatılabilir). `--fast`'ta `mul_mm_bf16_f16.comp` (8×4 bitişik kayıt döşemesi, 8,7 KB FP16 LDS, `v_pk_fma_f16`) ve `patch0`/`patch1` F32 ağırlıkları için aynı çekirdeğin `-DW_F32` türevi (`mul_mm_f32_f16`) çalışır.
+- **Döşemeli FlashAttention-2 (`full_attention.comp` ve `full_attention_f16[_d64].comp`):** nedensel olmayan tam dikkat için 32×32 döşeme (`kBq=32, kBk=32`). `--fast`'ta `dot2` + altgrup indirgemesi; `HEAD_DIM=64` özelleştirmesi (`full_attention_f16_d64`, 16,9 KB LDS) RDNA2'de doluluğu artırır.
+- **Satır aktarımları (`UploadRows` / `ReadRows`):** `Backend::UploadRows` ve `ReadRows` eklendi; `Qwen35Vision::Encode` artık tüm 16384 satır yerine yalnız `n` satır (`patches` doğrudan, `patch_host_` kaldırıldı) yükler ve `tokens` çıkış satırını tek `Flush` ile okur.
+- **Standart görüntü ölçümü (`--bench --mmproj FILE [--profile]`):** metindeki `--bench` gibi sabit çözünürlük kovalarında (`512x512`, `1024x768`, `1024x1024`, 5 tekrar) ayrı ayrı `encode ms`, `prefill ms` ve `ttft ms` basar.
+- **Kalan küçük iyileştirmeler:** `EmbedBlend` hâlâ hostta hesaplanıyor (1024×768'de ~78 ms toplam host işi içinde; ileride GPU çekirdeği yapılabilir). `full_attention_f16_d64` 4,55 TFLOPS, `mul_mm_bf16_f16` 7,5–8,7 TFLOPS ölçüyor (`RESEARCH.md` 26).
 
 **C. Gemma 4 ve Inkling kodlayıcıları (RESEARCH 25'teki başlık bilgileri).**
 - E2B görüntü (`gemma4v`): 16 blok, 768 gizli, RMSNorm, q/k normu, 3 × 3 havuzlama, 2D RoPE θ 100, mean 0 / std 1,
