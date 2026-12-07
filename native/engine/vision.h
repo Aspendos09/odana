@@ -39,7 +39,8 @@ inline constexpr int64_t kMaxVisionPatches = 16384;
 
 class VisionEngine {
  public:
-  [[nodiscard]] std::string Load(const char* path, bool use_vulkan = false);
+  [[nodiscard]] std::string Load(const char* path, bool use_vulkan = false,
+                                 bool fast_math = false);
   [[nodiscard]] const models::Qwen35VisionConfig& config() const {
     return encoder_.config();
   }
@@ -56,6 +57,21 @@ class VisionEngine {
                                     int64_t max_pixels) const;
   /// Merged-token grid (columns x rows) of the last EncodeImage.
   [[nodiscard]] vision::ImageSize last_grid() const { return last_grid_; }
+  /// Vulkan per-kernel timestamp profiling (no-op on the CPU backend).
+  void EnableProfiling(bool enable) {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) vk_backend_->EnableProfiling(enable);
+#else
+    (void)enable;
+#endif
+  }
+  void PrintProfile(int steps) const {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) vk_backend_->PrintProfile(steps);
+#else
+    (void)steps;
+#endif
+  }
 
  private:
   MappedFile map_;

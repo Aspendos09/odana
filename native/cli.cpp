@@ -41,10 +41,12 @@ constexpr int32_t kImEnd = 151645;            // <|im_end|> in Qwen vocabularies
 constexpr int64_t kMinImageTokens = 64;
 constexpr int64_t kDefaultImageTokens = 1024;
 
-/// An image's encoder output and its merged-token grid.
+/// An image's encoder output, its merged-token grid, and load/encode timings.
 struct ImageInput {
   std::vector<float> rows;  // tokens x hidden
   odana::vision::ImageSize grid;
+  double load_seconds = 0;
+  double encode_seconds = 0;
 };
 
 /// Reads a whole file; empty on error.
@@ -62,8 +64,9 @@ std::vector<uint8_t> ReadFile(const char* path) {
 
 /// Decodes image_path and runs the mmproj encoder on it; "" or the error.
 std::string EncodeImageFile(const char* mmproj, const char* image_path,
-                            bool use_vulkan, int64_t max_tokens,
-                            int64_t hidden, ImageInput* image) {
+                            bool use_vulkan, bool fast_math, bool profile,
+                            int64_t max_tokens, int64_t hidden,
+                            ImageInput* image) {
   const std::vector<uint8_t> file = ReadFile(image_path);
   odana::vision::ImageInfo info;
   if (file.empty() ||
@@ -78,9 +81,13 @@ std::string EncodeImageFile(const char* mmproj, const char* image_path,
     return "corrupt or unsupported image";
   }
   odana::engine::VisionEngine vision;
-  if (std::string err = vision.Load(mmproj, use_vulkan); !err.empty()) {
+  const auto load_start = std::chrono::steady_clock::now();
+  if (std::string err = vision.Load(mmproj, use_vulkan, fast_math);
+      !err.empty()) {
     return "mmproj: " + err;
   }
+  image->load_seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - load_start).count();
   const auto& c = vision.config();
   if (c.projection != hidden) {
     return "mmproj projects to " + std::to_string(c.projection) +
@@ -92,9 +99,17 @@ std::string EncodeImageFile(const char* mmproj, const char* image_path,
   const int64_t tokens = vision.ImageTokens(info.size, min_pixels, max_pixels);
   if (tokens <= 0) return "image too large or empty";
   image->rows.resize(size_t(tokens * c.projection));
+  if (profile) vision.EnableProfiling(true);
+  const auto encode_start = std::chrono::steady_clock::now();
   const int64_t floats = vision.EncodeImage(
       {rgb.data(), rgb.size()}, info.size, min_pixels, max_pixels,
       {image->rows.data(), image->rows.size()});
+  image->encode_seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - encode_start).count();
+  if (profile && floats >= 0) {
+    std::fprintf(stderr, "\n== profile: vision encoder ==\n");
+    vision.PrintProfile(1);
+  }
   if (floats < 0) return "image encoding failed";
   image->rows.resize(size_t(floats));
   image->grid = vision.last_grid();
@@ -295,6 +310,134 @@ void RunStandardBench(odana::engine::Engine& model, bool profile,
   std::fflush(stdout);
   if (profile) PrintBenchProfiles(model, prompt_ids, depth_ids, kGenN);
 }
+
+/// Standard VLM benchmark across fixed resolution buckets (512x512, 1024x768,
+/// 1024x1024): reports vision encode, LLM prefill, and combined TTFT (ms).
+void RunVisionBench(odana::engine::Engine& model, const char* mmproj,
+                    bool use_vulkan, bool fast_math, bool profile) {
+  constexpr int kReps = 5;
+  struct Bucket {
+    int32_t width, height;
+  };
+  constexpr std::array<Bucket, 3> kBuckets = {
+      {{512, 512}, {1024, 768}, {1024, 1024}}};
+
+  odana::engine::VisionEngine vision;
+  const auto load_start = std::chrono::steady_clock::now();
+  if (const std::string err = vision.Load(mmproj, use_vulkan, fast_math);
+      !err.empty()) {
+    std::fprintf(stderr, "error: mmproj: %s\n", err.c_str());
+    return;
+  }
+  const auto& c = vision.config();
+  if (c.projection != model.hidden()) {
+    std::fprintf(stderr,
+                 "error: mmproj projects to %lld values, model width is %lld\n",
+                 static_cast<long long>(c.projection),
+                 static_cast<long long>(model.hidden()));
+    return;
+  }
+  std::fprintf(stderr, "[mmproj load %.2f s]\n", Seconds(load_start));
+  std::fflush(stderr);
+
+  const int64_t token_pixels = c.factor() * c.factor();
+  const int64_t min_pixels = kMinImageTokens * token_pixels;
+  const int64_t max_pixels = kDefaultImageTokens * token_pixels;
+  const std::string prefix = "<|im_start|>user\n<|vision_start|>";
+  const std::string suffix =
+      "<|vision_end|>x<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+  auto make_rgb = [](int32_t w, int32_t h) {
+    std::vector<uint8_t> rgb(size_t(w) * size_t(h) * 3);
+    for (int32_t y = 0; y < h; ++y) {
+      for (int32_t x = 0; x < w; ++x) {
+        const size_t at = (size_t(y) * size_t(w) + size_t(x)) * 3;
+        rgb[at + 0] = uint8_t((x * 255) / std::max(1, w - 1));
+        rgb[at + 1] = uint8_t((y * 255) / std::max(1, h - 1));
+        rgb[at + 2] = uint8_t(((x + y) * 127) / std::max(1, w + h - 2));
+      }
+    }
+    return rgb;
+  };
+  auto stats = [](const std::vector<double>& vals) {
+    double mean = 0.0;
+    for (double v : vals) mean += v;
+    mean /= double(vals.size());
+    double var = 0.0;
+    for (double v : vals) var += (v - mean) * (v - mean);
+    return std::pair<double, double>{mean,
+                                     std::sqrt(var / double(vals.size()))};
+  };
+
+  // Warm-up (unmeasured): stabilize GPU clocks and shader caches.
+  {
+    const auto rgb = make_rgb(512, 512);
+    const odana::vision::ImageSize sz{512, 512};
+    const int64_t toks = vision.ImageTokens(sz, min_pixels, max_pixels);
+    ImageInput img;
+    img.rows.resize(size_t(toks * c.projection));
+    (void)vision.EncodeImage({rgb.data(), rgb.size()}, sz, min_pixels,
+                             max_pixels, {img.rows.data(), img.rows.size()});
+    img.grid = vision.last_grid();
+    int32_t pos = 0;
+    (void)ForwardWithImage(model, img, prefix, suffix, &pos);
+  }
+
+  std::printf(
+      "| test | tokens (grid) | encode ms (mean +/- sd) | "
+      "prefill ms (mean +/- sd) | ttft ms (mean +/- sd) |\n");
+  std::printf("|---|---:|---:|---:|---:|\n");
+
+  for (const Bucket b : kBuckets) {
+    const auto rgb = make_rgb(b.width, b.height);
+    const odana::vision::ImageSize sz{b.width, b.height};
+    const int64_t toks = vision.ImageTokens(sz, min_pixels, max_pixels);
+    ImageInput img;
+    img.rows.resize(size_t(toks * c.projection));
+    std::vector<double> enc_ms, pre_ms, ttft_ms;
+    for (int r = 0; r < kReps; ++r) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const int64_t floats = vision.EncodeImage(
+          {rgb.data(), rgb.size()}, sz, min_pixels, max_pixels,
+          {img.rows.data(), img.rows.size()});
+      const double e_ms = Seconds(t0) * 1000.0;
+      if (floats < 0) {
+        std::fprintf(stderr, "error: encode failed for %dx%d\n", b.width,
+                     b.height);
+        return;
+      }
+      img.grid = vision.last_grid();
+      const auto t1 = std::chrono::steady_clock::now();
+      int32_t pos = 0;
+      (void)ForwardWithImage(model, img, prefix, suffix, &pos);
+      const double p_ms = Seconds(t1) * 1000.0;
+      enc_ms.push_back(e_ms);
+      pre_ms.push_back(p_ms);
+      ttft_ms.push_back(e_ms + p_ms);
+    }
+    const auto [em, esd] = stats(enc_ms);
+    const auto [pm, psd] = stats(pre_ms);
+    const auto [tm, tsd] = stats(ttft_ms);
+    std::printf(
+        "| %dx%d | %lld (%dx%d) | %7.2f +/- %5.2f | %7.2f +/- %5.2f | "
+        "%7.2f +/- %5.2f |\n",
+        b.width, b.height, static_cast<long long>(toks), img.grid.width,
+        img.grid.height, em, esd, pm, psd, tm, tsd);
+  }
+  std::fflush(stdout);
+
+  if (profile) {
+    const auto rgb = make_rgb(1024, 768);
+    const odana::vision::ImageSize sz{1024, 768};
+    const int64_t toks = vision.ImageTokens(sz, min_pixels, max_pixels);
+    std::vector<float> rows(size_t(toks * c.projection));
+    vision.EnableProfiling(true);
+    (void)vision.EncodeImage({rgb.data(), rgb.size()}, sz, min_pixels,
+                             max_pixels, {rows.data(), rows.size()});
+    std::fprintf(stderr, "\n== profile: vision 1024x768 ==\n");
+    vision.PrintProfile(1);
+  }
+}
 // Prints the device ceilings (Engine::RooflineCsv) as a table: GB/s for the
 // read bandwidth, TFLOPS/TOPS for the compute peaks, us per tiny dispatch.
 void PrintRoofline(odana::engine::Engine& model) {
@@ -377,7 +520,8 @@ int main(int argc, char** argv) {
       depth = std::max(1, std::atoi(argv[i + 1]));
     }
   }
-  if ((mmproj == nullptr) != (image_path == nullptr)) {
+  if ((mmproj == nullptr && image_path != nullptr) ||
+      (!bench && mmproj != nullptr && image_path == nullptr)) {
     std::fprintf(stderr, "error: --mmproj and --image go together\n");
     return 2;
   }
@@ -409,20 +553,26 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (bench) {
-    RunStandardBench(model, profile, depth);
+    if (mmproj != nullptr) {
+      RunVisionBench(model, mmproj, use_vulkan, fast_math, profile);
+    } else {
+      RunStandardBench(model, profile, depth);
+    }
     return 0;
   }
   ImageInput image;
   if (image_path != nullptr) {
-    const auto encode_start = std::chrono::steady_clock::now();
-    const std::string err = EncodeImageFile(
-        mmproj, image_path, use_vulkan, image_tokens, model.hidden(), &image);
+    const std::string err =
+        EncodeImageFile(mmproj, image_path, use_vulkan, fast_math, profile,
+                        image_tokens, model.hidden(), &image);
     if (!err.empty()) {
       std::fprintf(stderr, "error: %s\n", err.c_str());
       return 1;
     }
-    std::fprintf(stderr, "[image %dx%d tokens, encoded in %.2f s]\n",
-                 image.grid.width, image.grid.height, Seconds(encode_start));
+    std::fprintf(stderr,
+                 "[image %dx%d tokens, encoded in %.3f s (mmproj load %.2f s)]\n",
+                 image.grid.width, image.grid.height, image.encode_seconds,
+                 image.load_seconds);
   }
   const auto ids = model.tokenizer().Encode(prompt);
   if (ids_only) {  // for web/demo.html, which has no tokenizer yet

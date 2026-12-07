@@ -273,7 +273,8 @@ double odana_chat_error(uint8_t* out, double capacity) {
 ODANA_EXPORT(odana_vision_load)
 int32_t odana_vision_load(const char* path, int32_t use_vulkan) {
   g_vision.emplace();
-  g_vision_error = g_vision->Load(path, use_vulkan != 0);
+  g_vision_error =
+      g_vision->Load(path, use_vulkan != 0, /*fast_math=*/use_vulkan == 2);
   if (g_vision_error.empty()) return 0;
   g_vision.reset();
   return 1;

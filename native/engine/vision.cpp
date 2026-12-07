@@ -20,7 +20,8 @@ Str ProjectorType(const gguf::File& file) {
 
 }  // namespace
 
-std::string VisionEngine::Load(const char* path, bool use_vulkan) {
+std::string VisionEngine::Load(const char* path, bool use_vulkan,
+                               bool fast_math) {
   if (!map_.Open(path)) return "cannot open or map mmproj file";
   const Bytes bytes = map_.bytes();
   const auto status = gguf::Parse(bytes, bytes.size, Heap(), &file_);
@@ -39,16 +40,18 @@ std::string VisionEngine::Load(const char* path, bool use_vulkan) {
 #ifdef ODANA_WITH_VULKAN
     vk_backend_.emplace();
     const std::string err =
-        vk_backend_->Init(file_, tensor_data, /*fast_math=*/false);
+        vk_backend_->Init(file_, tensor_data, fast_math);
     if (!err.empty()) {
       vk_backend_.reset();
       return "Vulkan: " + err;
     }
     chosen = &*vk_backend_;
 #else
+    (void)fast_math;
     return "built without Vulkan support";
 #endif
   } else {
+    (void)fast_math;
     cpu_backend_.Attach(file_, tensor_data, Heap());
   }
   const models::InitStatus init =

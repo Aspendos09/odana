@@ -89,7 +89,8 @@ int main(int argc, char** argv) {
   odana::server::ChatApi api(engine, alias, engine.max_context());
   static odana::engine::VisionEngine vision;  // --mmproj (ARCHITECTURE 4.9 A)
   if (!mmproj.empty()) {
-    if (const std::string error = vision.Load(mmproj.c_str(), use_vulkan);
+    if (const std::string error =
+            vision.Load(mmproj.c_str(), use_vulkan, fast);
         !error.empty()) {
       std::fprintf(stderr, "mmproj load failed: %s\n", error.c_str());
       return 1;

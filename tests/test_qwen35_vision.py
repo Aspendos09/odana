@@ -16,8 +16,8 @@ What it checks, through the native library (ctypes):
     is reported) and text is generated; a width mismatch is refused.
 
 Backends: the CPU reference and Vulkan exact on Lavapipe (ODANA_VK_DEVICE=cpu,
-never the real GPU), with the BF16 matvec and with the opt-in tiled GEMM
-(ODANA_VK_BF16_GEMM=1, mul_mm_bf16.comp).
+never the real GPU), with the BF16 matvec (ODANA_VK_BF16_GEMM=0) and the
+default tiled GEMM (mul_mm_bf16.comp).
 
 Extending: Vulkan --fast vision kernels get their own rounding-aware cases.
 """
@@ -34,17 +34,21 @@ from tests.qwen35_vision_reference import Qwen35VisionReference
 
 # max |engine - oracle| / max |oracle|; float32 sums over <= 128 values.
 TOLERANCE = 1e-5
+FAST_TOLERANCE = 5e-3  # FP16 products in mul_mm_bf16_f16 / full_attention_f16
 F32P = ctypes.POINTER(ctypes.c_float)
 I32 = ctypes.c_int32
 U8P = ctypes.POINTER(ctypes.c_uint8)
 
 
-@pytest.fixture(scope="module", params=["cpu", "vulkan", "vulkan_bf16_gemm"])
+@pytest.fixture(
+    scope="module", params=["cpu", "vulkan", "vulkan_bf16_gemm", "vulkan_fast"]
+)
 def setup(tmp_path_factory, request):
     from tools import build
 
     vulkan = request.param.startswith("vulkan")
-    gemm = request.param == "vulkan_bf16_gemm"  # mul_mm_bf16 (opt-in)
+    fast = request.param == "vulkan_fast"
+    gemm = request.param != "vulkan"  # mul_mm_bf16 (default) or --fast FP16
     try:
         if vulkan:
             paths = build.build_vulkan(tmp_path_factory.mktemp("vision_vk"))
@@ -70,7 +74,9 @@ def setup(tmp_path_factory, request):
     os.environ["ODANA_VK_DEVICE"] = "cpu"  # Lavapipe, never the real GPU
     os.environ["ODANA_VK_BF16_GEMM"] = "1" if gemm else "0"
     try:
-        status = lib.odana_vision_load(str(path).encode(), 1 if vulkan else 0)
+        status = lib.odana_vision_load(
+            str(path).encode(), 2 if fast else (1 if vulkan else 0)
+        )
     finally:
         if saved is None:
             del os.environ["ODANA_VK_DEVICE"]
@@ -80,17 +86,18 @@ def setup(tmp_path_factory, request):
         message = ctypes.create_string_buffer(512)
         lib.odana_vision_error(message, 512)
         pytest.fail(f"vision load failed: {message.value.decode()}")
-    return lib, Qwen35VisionReference(str(path))
+    tol = FAST_TOLERANCE if fast else TOLERANCE
+    return lib, Qwen35VisionReference(str(path)), tol
 
 
-def close(actual, expected):
+def close(actual, expected, tol):
     err = np.abs(actual - expected).max() / np.abs(expected).max()
-    assert err < TOLERANCE, f"relative error {err:.3g}"
+    assert err < tol, f"relative error {err:.3g}"
 
 
 @pytest.mark.parametrize("gh, gw", [(4, 6), (6, 2)])
 def test_encode_patches(setup, gh, gw):
-    lib, oracle = setup
+    lib, oracle, tol = setup
     rng = np.random.default_rng(gh * 10 + gw)
     rgb = rng.integers(0, 256, (gh * tiny.PATCH, gw * tiny.PATCH, 3), dtype=np.uint8)
     patches = image_reference.merged_patches(rgb, tiny.PATCH, tiny.MERGE, tiny.MEAN, tiny.STD)
@@ -100,11 +107,11 @@ def test_encode_patches(setup, gh, gw):
         patches.ctypes.data_as(F32P), gh, gw, out.ctypes.data_as(F32P), out.size
     )
     assert got == out.size
-    close(out, oracle.encode(patches, gh, gw))
+    close(out, oracle.encode(patches, gh, gw), tol)
 
 
 def test_encode_image(setup):
-    lib, oracle = setup
+    lib, oracle, tol = setup
     h, w, min_px, max_px = 27, 45, 256, 1024
     rgb = np.random.default_rng(9).integers(0, 256, (h, w, 3), dtype=np.uint8)
     factor = tiny.PATCH * tiny.MERGE
@@ -121,11 +128,11 @@ def test_encode_image(setup):
         rgb.ctypes.data_as(U8P), w, h, min_px, max_px, out.ctypes.data_as(F32P), out.size
     )
     assert got == out.size
-    close(out, expected)
+    close(out, expected, tol)
 
 
 def test_refuses_odd_grid(setup):
-    lib, _ = setup
+    lib, _, _ = setup
     patches = np.zeros((3 * 4, 3 * tiny.PATCH * tiny.PATCH), np.float32)
     out = np.zeros(64, np.float32)
     assert lib.odana_vision_encode(patches.ctypes.data_as(F32P), 3, 4, out.ctypes.data_as(F32P), 64) < 0
