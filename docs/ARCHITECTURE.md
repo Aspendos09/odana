@@ -1367,6 +1367,15 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
   - Exact yol: aynı FP32 aritmetik, yalnız toplama sırası değişir.
   - Test: `tests/test_vk_loop_control.py`, şu komutla: `odana_kernel_check --loop-control [--profile]`. Test hem değerleri hem çağrı başına dispatch sayısını (2) denetler.
   - Sonuç (dönüşümlü A/B, 5 tur): Inkling decode 59,54 → 62,04 tok/s (+%4,2). Üretilen metin aynı.
+  - **`--fast`'ta BF16 ağırlık:** `LoopControl` F32 `down` / `gain` / `forget` ağırlığını ilk kullanımda GPU'da bir kez BF16'ya çevirir (`f32_to_bf16.comp`, en yakına yuvarlama, çift sayı). Kopya `ctrl_bf16_` önbelleğinde ağırlık indeksiyle tutulur.
+    - Arka uç modelin adlarını bilmez: çeviriyi işlem ister.
+    - F32 asıl kalır (exact yol ve diğer okuyucular için). Inkling'de bu ~57 MB ek VRAM demek.
+    - Çekirdek: `loop_ctrl.comp -DCTRL_BF16`. Değişen tek şey ağırlık yüklemeleri: kelime başına iki BF16, düşük yarı çift indeks.
+    - Token başına okunan denetleyici verisi ~265 MB'den ~133 MB'ye iner.
+    - Eleman sayısı tek olan ağırlık F32 yolda kalır.
+    - Test: `--fast` durumu. Referans, ağırlıkları numpy'da aynı yuvarlamayla BF16'ya indirir, böylece tolerans dar kalır (`1e-5`).
+    - Sonuç: Inkling decode 63,10 → 64,56 tok/s (+%2,3; dönüşümlü A/B, 5/5).
+    - Inkling'de dönüşüm kayıpsız: GGUF'taki F32 kontrol ağırlıklarının alt 16 biti hep sıfır, yani değerler zaten BF16. Logit'ler bit bit aynı (KL 0).
 - **lm_head DP4A (`--fast`, IQ4_XS):** `linear_iq4_xs_dp4a.comp`, `linear_q6k_dp4a` ile aynı dağılım (iş grubu başına
   4 satır, satır başına bir wave32, token = iş grubu z) ve Q8_1 aktivasyon. Süper blok (256 değer, 136 B) başına her
   şerit bir alt bloğun (32 değer) bir `qs` kelimesini alır: 8 nibble → iki paketli int8 dörtlüsü (düşük nibble'lar

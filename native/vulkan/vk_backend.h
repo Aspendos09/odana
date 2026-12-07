@@ -749,6 +749,14 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_depth_mix_partial_{}, p_depth_mix_apply_{};
   VkPipelineObj p_short_conv_{};
   VkPipelineObj p_loop_ctrl_down_{}, p_loop_ctrl_apply_{};
+  VkPipelineObj p_loop_ctrl_down_bf16_{}, p_loop_ctrl_apply_bf16_{};
+  VkPipelineObj p_f32_to_bf16_{};
+  // --fast BF16 copies of F32 controller weights, by weight index, made on
+  // first use (Bf16Copy); empty until then.
+  std::vector<VkBufferAlloc> ctrl_bf16_;
+  /// The BF16 copy of F32 weight w (made now on first use), or
+  /// VK_NULL_HANDLE when w is not F32 or has an odd element count.
+  VkBuffer Bf16Copy(const backend::Weight& w);
   VkPipelineObj p_softcap_{};
   // LoopControl scratch: the rank-64 gate g per token.
   backend::Tensor ctrl_gate_{};

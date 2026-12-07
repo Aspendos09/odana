@@ -1,0 +1,30 @@
+#version 450
+// F32 -> BF16 conversion of a weight, once, for --fast (ARCHITECTURE 5.3.8,
+// LoopControl BF16): Dst word i = bf16(Src[2i]) | bf16(Src[2i + 1]) << 16,
+// rounded to nearest, ties to even (the high 16 bits of the float after
+// adding 0x7fff plus the kept lowest bit). Inputs: Src float[2 * words].
+// Output: Dst uint[words]. NaN payloads are not preserved (weights have none).
+//
+// Extending: another reduced format is another packing function here.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufSrc { float Src[]; };
+layout(set = 0, binding = 1) writeonly buffer BufDst { uint Dst[]; };
+
+layout(push_constant) uniform PC {
+  uint words;  // output words = elements / 2
+} pc;
+
+const uint kRoundBias = 0x7fffu;  // round-to-nearest bias below the kept bits
+
+/// The BF16 bits (low 16) of f, rounded to nearest even.
+uint Bf16(float f) {
+  uint u = floatBitsToUint(f);
+  return (u + kRoundBias + ((u >> 16u) & 1u)) >> 16u;
+}
+
+void main() {
+  uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 256u;
+  if (i >= pc.words) return;
+  Dst[i] = Bf16(Src[2u * i]) | (Bf16(Src[2u * i + 1u]) << 16u);
+}

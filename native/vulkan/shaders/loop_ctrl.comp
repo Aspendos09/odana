@@ -19,7 +19,11 @@
 // (GGUF row-major). Cross-thread sums go through shared memory (lavapipe
 // subgroups are narrower than 32).
 //
-// Extending: BF16 weights (--fast) would change only the weight loads.
+// -DCTRL_BF16 (with either pass, --fast): the weights are BF16, two per
+// word, the even element in the low half (f32_to_bf16.comp); only the
+// weight loads change.
+//
+// Extending: another weight format is another WeightAt definition.
 layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
@@ -33,10 +37,22 @@ layout(push_constant) uniform PC {
 
 const uint kThreads = 256u;
 
+#ifdef CTRL_BF16
+#define WEIGHT uint
+/// Element e of a BF16 weight whose word e / 2 is w.
+float Bf16At(uint w, uint e) {
+  return uintBitsToFloat((e & 1u) == 0u ? w << 16u : w & 0xffff0000u);
+}
+#define WEIGHT_AT(buf, e) Bf16At(buf[(e) >> 1u], (e))
+#else
+#define WEIGHT float
+#define WEIGHT_AT(buf, e) buf[(e)]
+#endif
+
 #ifdef CTRL_DOWN
 layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
 layout(set = 0, binding = 1) readonly buffer BufM { float M[]; };
-layout(set = 0, binding = 2) readonly buffer BufDown { float Down[]; };
+layout(set = 0, binding = 2) readonly buffer BufDown { WEIGHT Down[]; };
 layout(set = 0, binding = 3) writeonly buffer BufGate { float Gate[]; };
 
 shared vec4 s_sum[kThreads];  // (d_x . x, d_m . m, |x|^2, |m|^2) partials
@@ -51,7 +67,8 @@ void main() {
   vec4 acc = vec4(0.0);
   for (uint i = tid; i < pc.dim; i += kThreads) {
     float x = X[x_at + i], m = M[m_at + i];
-    acc += vec4(Down[w_at + i] * x, Down[w_at + pc.dim + i] * m, x * x, m * m);
+    acc += vec4(WEIGHT_AT(Down, w_at + i) * x,
+                WEIGHT_AT(Down, w_at + pc.dim + i) * m, x * x, m * m);
   }
   s_sum[tid] = acc;
   barrier();
@@ -72,8 +89,8 @@ void main() {
 layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
 layout(set = 0, binding = 1) readonly buffer BufM { float M[]; };
 layout(set = 0, binding = 2) readonly buffer BufGate { float Gate[]; };
-layout(set = 0, binding = 3) readonly buffer BufGain { float Gain[]; };
-layout(set = 0, binding = 4) readonly buffer BufForget { float Forget[]; };
+layout(set = 0, binding = 3) readonly buffer BufGain { WEIGHT Gain[]; };
+layout(set = 0, binding = 4) readonly buffer BufForget { WEIGHT Forget[]; };
 layout(set = 0, binding = 5) buffer BufOut { float Out[]; };
 
 const uint kLanes = 16u;                 // lanes per output column
@@ -92,7 +109,7 @@ void main() {
     uint g_at = t * pc.rank;
     for (uint k = lane; k < pc.rank; k += kLanes) {
       float g = Gate[g_at + k];
-      acc += vec2(Gain[w_at + k], Forget[w_at + k]) * g;
+      acc += vec2(WEIGHT_AT(Gain, w_at + k), WEIGHT_AT(Forget, w_at + k)) * g;
     }
   }
   s_sum[tid] = acc;

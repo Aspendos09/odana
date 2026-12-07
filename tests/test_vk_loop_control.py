@@ -14,7 +14,11 @@ Linear, control_mix; RESEARCH 23.2).
 
 Where it runs: like tests/test_vk_quant_types.py.
 
-Extending: a --fast (BF16 weights) case once the controllers get one.
+With --fast the weights are BF16 (round to nearest even, converted once on
+the GPU); the reference rounds them the same way, so the tolerance stays
+the FP32 one.
+
+Extending: other weight formats need their own rounding in bf16().
 """
 
 import os
@@ -37,10 +41,18 @@ EPS = 1e-6  # native/kernel_check.cpp kCtrlEps
 F32 = 0
 SEED = 23
 DISPATCHES_PER_CALL = 2
+CONVERT_KERNEL = "f32_to_bf16"  # --fast weight conversion
 # max |vulkan - reference| / max |reference|: FP32 sums over 2200 values.
 TOLERANCE = 1e-5
 # A profile row: kernel kind rows cols n calls us/step share TFLOPS GB/s.
 PROFILE_ROW = re.compile(r"^(\S+)\s+\S+\s+\d+\s+\d+\s+\d+\s+([\d.]+)\s", re.M)
+
+
+def bf16(a: np.ndarray) -> np.ndarray:
+    """float32 values rounded to BF16 (nearest, ties to even), as float32."""
+    u = a.astype(np.float32).view(np.uint32).astype(np.uint64)
+    u = (u + 0x7FFF + ((u >> 16) & 1)) >> 16 << 16
+    return u.astype(np.uint32).view(np.float32)
 
 
 def reference(x, m, down, gain, forget):
@@ -90,21 +102,33 @@ def run_tool(checker, tmp_path, rank, batch, in_place, *flags):
     return x, m, down, gain, forget, y, log
 
 
+@pytest.mark.parametrize("fast", [False, True], ids=["exact", "fast"])
 @pytest.mark.parametrize("in_place", [False, True], ids=["out", "in_place"])
 @pytest.mark.parametrize("batch", [1, 5], ids=["decode", "prefill"])
 @pytest.mark.parametrize("rank", [64, 40])
-def test_vulkan_loop_control_matches_reference(checker, tmp_path, rank, batch, in_place):
-    x, m, down, gain, forget, got, _ = run_tool(checker, tmp_path, rank, batch, in_place)
+def test_vulkan_loop_control_matches_reference(checker, tmp_path, rank, batch, in_place, fast):
+    flags = ["--fast"] if fast else []
+    x, m, down, gain, forget, got, _ = run_tool(checker, tmp_path, rank, batch, in_place, *flags)
+    if fast:
+        down, gain, forget = bf16(down), bf16(gain), bf16(forget)
     f64 = [a.astype(np.float64) for a in (x, m, down, gain, forget)]
     expected = reference(*f64)
     error = np.abs(got - expected).max() / np.abs(expected).max()
     assert error < TOLERANCE, f"relative error {error:.3g}"
 
 
-def test_vulkan_loop_control_is_two_dispatches(checker, tmp_path):
+@pytest.mark.parametrize("fast", [False, True], ids=["exact", "fast"])
+def test_vulkan_loop_control_is_two_dispatches(checker, tmp_path, fast):
     batch = TOKENS  # one LoopControl call
-    *_, log = run_tool(checker, tmp_path, 64, batch, False, "--profile")
+    flags = ["--profile"] + (["--fast"] if fast else [])
+    *_, log = run_tool(checker, tmp_path, 64, batch, False, *flags)
     # One row per (kernel, shape): a kernel may appear more than once.
     calls = [(name, float(n)) for name, n in PROFILE_ROW.findall(log)]
     assert calls, log
-    assert sum(n for _, n in calls) == DISPATCHES_PER_CALL, calls
+    # --fast converts each weight once on first use (CONVERT_KERNEL); that
+    # is setup, not part of a call.
+    work = [(name, n) for name, n in calls if name != CONVERT_KERNEL]
+    assert sum(n for _, n in work) == DISPATCHES_PER_CALL, calls
+    if fast:
+        assert all(name.endswith("_bf16") for name, _ in work), calls
+        assert sum(n for name, n in calls if name == CONVERT_KERNEL) == 3, calls

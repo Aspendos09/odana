@@ -1495,3 +1495,9 @@ Kullanım:
 - **Denetleyiciler (`LoopControl`) 5 dispatch'ten 2'ye indi** (ARCHITECTURE 5.3.8).
   - Token başına ~290 dispatch eksildi.
   - Inkling decode 59,54 → 62,04 tok/s (+%4,2). Dönüşümlü A/B, 5 tur, 5/5 kazandı; dizi açıktı ama aralıklar ayrık.
+- **`--fast`'ta denetleyici ağırlıkları BF16** (ilk kullanımda GPU'da bir kez çevrilir).
+  - Inkling decode 63,10 → 64,56 tok/s (+%2,3). Dönüşümlü A/B, 5/5 kazandı, ama turlar boyunca iki exe birlikte yükseldi (gürültü).
+  - **Kayıpsız:** Inkling GGUF'unda F32 saklanan kontrol ağırlıklarının alt 16 biti sıfır (örnek: `blk.6.loop_q_ctrl_*`, 589 824 değerde 0); değerler eğitimden BF16.
+    `odana_eval` logit'leri F32 ve BF16 denetleyiciyle bit bit aynı (64 adım, KL 0). `--fast`'ın exact'a göre KL'si değişmedi: ortalama 2,3e-3, en çok 1,1e-2.
+  - Profil: denetleyici adım başına 96 çağrı. `loop_ctrl_down_bf16` ~4,6 µs/çağrı (258 GB/s), `loop_ctrl_apply_bf16` ~4,0 µs/çağrı; token başına ~0,83 ms.
+    Bayt tavanı ~0,36 ms. Kalan fark küçük dispatch gecikmesi; Q/K/V denetleyicilerini tek çağrıda birleştirmek sıradaki adım.
