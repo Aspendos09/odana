@@ -1413,3 +1413,21 @@ hedef tek bir hamleyle değil, beşinin birlikteliğiyle ulaşılabilir; en büy
 
 **Belirsizlik:** çekirdek başına gerçek süre SQTT (komut düzeyi iz) olmadan tahmin; profil damgaları şişkin. Her
 adım, önceki bölümlerdeki gibi dönüşümlü A/B ile doğrulanacak.
+
+### 23.1 Çekirdek başına gerçek süre: yöntemler (2026-12-07) [U]
+
+- **RGP arayüzü, Event timing:** dispatch süreleri SQTT verisinden ve shader saatinden hesaplanır (damgasız).
+  Yakalamalarımız SQTT içeriyor (`--rgp-sqtt-buffer-size high`); komut satırından CSV dışa aktarma bulunamadı.
+  https://radeon-gpuprofiler.readthedocs.io , https://gpuopen.com/?p=62146
+- **SQTT çözümü:** AMD `rocprof-trace-decoder`'ı ve iz biçimi belirtimini Mart 2026'da MIT lisansıyla açtı
+  (https://phoronix.com/news/amd-rocprof-trace-decoder). ROCm belgesi gfx1030'u yalnız "iz" desteğiyle listeliyor,
+  gfx1031 (RX 6700 XT) listede yok (https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-thread-trace.html).
+  Windows RGP'nin SQTT parçalarını okuyup okumadığı doğrulanmadı. RGP'nin dispatch başına olay işaretçileri Mesa
+  `ac_sqtt.h`'de belgeli (https://fuchsia.googlesource.com/third_party/mesa/+/main/src/amd/common/ac_sqtt.h).
+- **Fark ölçümü (araçsız):** bir çekirdeği adımda tekrar ettirip ya da atlayıp tam modeli dönüşümlü A/B ölçmek;
+  marjinal gerçek maliyeti verir (dispatch maliyeti dahil). Tekrarlanan kopya önbellekten okur, bant genişliği
+  çekirdeklerini olduğundan az gösterir; küçük, gecikme sınırlı çekirdeklerde doğru.
+- **Seyrek damga:** dispatch yerine bölüm başına damga; şişme damga sayısıyla orantılı olduğu için grup süreleri
+  gerçeğe yakın.
+- **Öneri:** önce RGP arayüzünde mevcut yakalamanın en pahalı dispatch'leri; kalıcı araç olarak fark ölçümü
+  (`ODANA_VK_REPEAT=<çekirdek>:N`); SQTT çözümü araştırma olarak sonra.
