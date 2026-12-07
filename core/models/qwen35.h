@@ -135,7 +135,8 @@ class Qwen35 final : public Model {
   int32_t max_context_ = 0, max_batch_ = 0;
   int32_t next_position_ = 0;  // the only first_position > 0 Forward accepts
   // RoPE position of cache row p for text tokens is p + rope_offset_ (<= 0;
-  // images use fewer positions than rows, ARCHITECTURE 4.8).
+  // images use fewer positions than rows, ARCHITECTURE 4.8). Saved with
+  // the state snapshot.
   int32_t rope_offset_ = 0;
   // Activations on the backend, max_batch rows each.
   backend::Tensor x_{}, ffn_hidden_{};

@@ -14,6 +14,9 @@
 //   odana_model_forward_embeddings(rows, n, positions, advance, first_pos)
 //                                            -> greedy next token after n
 //                                               image rows (3 n positions)
+//   odana_model_state_bytes()                -> bytes of a state snapshot
+//   odana_model_state_save(out, cap)         -> 0 ok, 1 error
+//   odana_model_state_restore(src, n, pos)   -> 0 ok, 1 error (next pos)
 //   odana_model_eos()                        -> end-of-sequence id
 //   odana_tensor_bytes()                     -> device bytes of tensors (Vulkan)
 //   odana_model_logits(out, cap)             -> vocab size; logits of last step
@@ -144,6 +147,23 @@ int32_t odana_model_forward_embeddings(const float* rows, int32_t n,
       {positions, 3 * count},
       advance};
   return g_model->ForwardEmbeddings(input, first_position);
+}
+
+ODANA_EXPORT(odana_model_state_bytes) double odana_model_state_bytes() {
+  return g_model ? double(g_model->StateBytes()) : -1;
+}
+
+ODANA_EXPORT(odana_model_state_save)
+int32_t odana_model_state_save(uint8_t* out, double capacity) {
+  if (!g_model || double(g_model->StateBytes()) != capacity) return 1;
+  return g_model->SaveState({out, size_t(capacity)}) ? 0 : 1;
+}
+
+ODANA_EXPORT(odana_model_state_restore)
+int32_t odana_model_state_restore(const uint8_t* src, double bytes,
+                                  int32_t position) {
+  if (!g_model) return 1;
+  return g_model->RestoreState({src, size_t(bytes)}, position) ? 0 : 1;
 }
 
 ODANA_EXPORT(odana_profile_enable) void odana_profile_enable(int32_t on) {

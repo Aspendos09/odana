@@ -329,8 +329,12 @@ bool Qwen35::VisitStateTensors(Fn&& fn) const {
   return true;
 }
 
+// Snapshots end with the text RoPE offset (ARCHITECTURE 4.8), so a prefix
+// restored after an image resumes text at the right position.
+constexpr uint64_t kOffsetBytes = sizeof(int64_t);
+
 int64_t Qwen35::StateBytes() const {
-  int64_t total = 0;
+  int64_t total = int64_t(kOffsetBytes);
   VisitStateTensors([&](backend::Tensor t) {
     total += backend_->TensorBytes(t);
     return true;
@@ -348,7 +352,11 @@ bool Qwen35::SaveState(Span<uint8_t> dst) {
     off += bytes;
     return true;
   });
-  return ok && off == dst.size;
+  if (!ok || off + kOffsetBytes != dst.size) return false;
+  const int64_t offset = rope_offset_;
+  const auto* from = reinterpret_cast<const uint8_t*>(&offset);
+  for (uint64_t i = 0; i < kOffsetBytes; ++i) dst[off + i] = from[i];
+  return true;
 }
 
 bool Qwen35::RestoreState(Span<const uint8_t> src, int32_t position) {
@@ -363,7 +371,12 @@ bool Qwen35::RestoreState(Span<const uint8_t> src, int32_t position) {
     off += bytes;
     return true;
   });
-  if (!ok || off != src.size) return false;
+  if (!ok || off + kOffsetBytes != src.size) return false;
+  int64_t offset = 0;
+  auto* to = reinterpret_cast<uint8_t*>(&offset);
+  for (uint64_t i = 0; i < kOffsetBytes; ++i) to[i] = src[off + i];
+  if (offset > 0 || -offset > position) return false;
+  rope_offset_ = int32_t(offset);
   next_position_ = position;
   return true;
 }

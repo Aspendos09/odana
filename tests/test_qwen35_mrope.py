@@ -10,6 +10,9 @@ What it checks, on the tiny random qwen35 model (tests/tiny_qwen35.py):
   - Embedding rows equal to token embeddings at text positions give the same
     logits as Forward on those tokens (the input path itself adds nothing).
   - Bad calls are refused: a position gap, n = 0.
+  - A state snapshot taken after an image keeps the text RoPE offset: restored
+    after an unrelated sequence (offset 0), the text after the image gives
+    the same logits (the server's prefix cache relies on this).
 
 Backends: the CPU reference and Vulkan exact on Lavapipe (ODANA_VK_DEVICE=cpu,
 never the real GPU), whose KV RoPE kernel reads the table row separately
@@ -59,6 +62,11 @@ def lib_and_model(tmp_path_factory, request):
     lib.odana_model_forward.argtypes = [I32P, I32, I32]
     lib.odana_model_forward_embeddings.restype = I32
     lib.odana_model_forward_embeddings.argtypes = [F32P, I32, I32P, I32, I32]
+    lib.odana_model_state_bytes.restype = ctypes.c_double
+    lib.odana_model_state_save.restype = I32
+    lib.odana_model_state_save.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_model_state_restore.restype = I32
+    lib.odana_model_state_restore.argtypes = [ctypes.c_void_p, ctypes.c_double, I32]
     lib.odana_model_logits.restype = ctypes.c_double
     lib.odana_model_logits.argtypes = [F32P, ctypes.c_double]
     model = tiny_qwen35.write(tmp_path_factory.mktemp("tiny35") / "tiny.gguf")
@@ -149,3 +157,21 @@ def test_refuses_bad_calls(lib_and_model):
     forward(lib, PROMPT, 0)
     assert forward_embeddings(lib, rows, pos, 2, len(PROMPT) + 3) == -1  # gap
     assert forward_embeddings(lib, rows[:0], pos[:0], 0, len(PROMPT)) == -1  # empty
+
+
+def test_snapshot_keeps_rope_offset(lib_and_model):
+    lib, _ = lib_and_model
+    rows = np.random.default_rng(8).standard_normal((GRID_H * GRID_W, tiny_qwen35.HIDDEN))
+    rows = (rows * 0.5).astype(np.float32)
+    forward(lib, PROMPT, 0)
+    forward_embeddings(lib, rows, grid_positions(GRID_H, GRID_W), max(GRID_H, GRID_W), len(PROMPT))
+    position = len(PROMPT) + len(rows)
+    size = int(lib.odana_model_state_bytes())
+    state = np.zeros(size, np.uint8)
+    assert lib.odana_model_state_save(state.ctypes.data, size) == 0
+    forward(lib, AFTER, position)
+    expected = logits(lib)
+    forward(lib, PROMPT, 0)  # another sequence: offset back to 0
+    assert lib.odana_model_state_restore(state.ctypes.data, size, position) == 0
+    forward(lib, AFTER, position)
+    np.testing.assert_array_equal(logits(lib), expected)
