@@ -21,6 +21,9 @@
 #include <vector>
 
 #include "engine/engine.h"
+#include "engine/vision.h"
+#include "vision/image_decode.h"
+#include <map>
 #include "server/http.h"
 #include "server/json.h"
 
@@ -31,6 +34,10 @@ class ChatApi {
   /// engine: loaded model; model_id: the name /v1/models reports;
   /// max_context: the engine's context length in tokens.
   ChatApi(engine::Engine& engine, std::string model_id, int64_t max_context);
+
+  /// Accepts image_url parts, encoded by vision (non-owning; it must
+  /// project to the model's width). ARCHITECTURE 4.9 A.
+  void SetVision(engine::VisionEngine* vision) { vision_ = vision; }
 
   /// Routes one request and writes its reply.
   void Handle(const http::Request& request, http::Responder& out);
@@ -48,6 +55,19 @@ class ChatApi {
   /// and a rolling checkpoint at prompt.size().
   bool Prefill(const std::vector<int32_t>& prompt, size_t sticky_prefix_tokens);
   bool SaveCheckpoint(std::vector<int32_t> tokens, Checkpoint* out);
+  /// One encoded image: rows (tokens x hidden) and its merged-token grid.
+  struct Image {
+    std::vector<float> rows;
+    vision::ImageSize grid;
+  };
+  /// Decodes a data: URL and encodes it into images_ under a pseudo id
+  /// (negative, from the bytes' hash); "" or the reason.
+  std::string AddImage(const std::string& url, int32_t* id);
+  /// Feeds prompt[start, end) at position start: token runs through
+  /// Forward, pseudo-id runs (whole images) through ForwardEmbeddings.
+  /// The greedy token after the last one, or -1.
+  int32_t FeedRange(const std::vector<int32_t>& prompt, size_t start,
+                    size_t end);
 
   engine::Engine& engine_;
   std::string model_id_;
@@ -58,6 +78,8 @@ class ChatApi {
   std::vector<Checkpoint> rolling_cps_;  // recent pre-generation checkpoints
   std::vector<int32_t> stop_ids_;  // EOS and end-of-turn specials
   uint64_t request_count_ = 0;
+  engine::VisionEngine* vision_ = nullptr;
+  std::map<int32_t, Image> images_;  // by pseudo id (kept for the cache)
 };
 
 }  // namespace odana::server

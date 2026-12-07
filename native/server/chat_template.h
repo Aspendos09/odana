@@ -19,6 +19,8 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "server/json.h"
 
@@ -27,9 +29,18 @@ namespace odana::server {
 /// Qwen3.5's template (qwen35 GGUF chat_template). nullopt on error, with
 /// the reason in *error. When prefix_bytes is non-null, sets it to the byte
 /// length of the static system+tools prefix.
-std::optional<std::string> RenderQwen35(const json::Value& request,
-                                        std::string* error,
-                                        size_t* prefix_bytes = nullptr);
+/// Marker RenderQwen35 writes for each image part (between
+/// <|vision_start|> and <|vision_end|>) when image_urls is non-null; the
+/// caller replaces it by the image's tokens. Text containing it is refused.
+inline constexpr std::string_view kImageMarker = "\x1dodana-image\x1d";
+
+/// image_urls: when non-null, image_url parts are accepted and their URLs
+/// appended in prompt order (ARCHITECTURE 4.9 A); otherwise they are an
+/// error.
+std::optional<std::string> RenderQwen35(
+    const json::Value& request, std::string* error,
+    size_t* prefix_bytes = nullptr,
+    std::vector<std::string>* image_urls = nullptr);
 
 /// Inkling-2-Mini's template (inkling2_loop GGUF chat_template). nullopt on
 /// error, with the reason in *error. When prefix_bytes is non-null, sets it to

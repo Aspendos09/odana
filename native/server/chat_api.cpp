@@ -272,6 +272,120 @@ void ChatApi::Handle(const http::Request& request, http::Responder& out) {
   }
 }
 
+namespace {
+
+/// Bytes of standard base64 text (padding optional); false on other chars.
+bool Base64Decode(std::string_view text, std::vector<uint8_t>* out) {
+  uint32_t acc = 0;
+  int bits = 0;
+  for (const char c : text) {
+    int v = -1;
+    if (c >= 'A' && c <= 'Z') v = c - 'A';
+    if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+    if (c >= '0' && c <= '9') v = c - '0' + 52;
+    if (c == '+') v = 62;
+    if (c == '/') v = 63;
+    if (c == '=') break;
+    if (v < 0) return false;
+    acc = (acc << 6) | uint32_t(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out->push_back(uint8_t(acc >> bits));
+    }
+  }
+  return true;
+}
+
+// Image token budget, as the CLI (native/cli.cpp).
+constexpr int64_t kMinImageTokens = 64;
+constexpr int64_t kMaxImageTokens = 1024;
+
+}  // namespace
+
+std::string ChatApi::AddImage(const std::string& url, int32_t* id) {
+  const size_t comma = url.find(',');
+  if (url.rfind("data:", 0) != 0 || comma == std::string::npos ||
+      url.substr(0, comma).find(";base64") == std::string::npos) {
+    return "image_url must be a data: URL with base64 (PNG or PPM)";
+  }
+  std::vector<uint8_t> file;
+  if (!Base64Decode(std::string_view(url).substr(comma + 1), &file)) {
+    return "image_url: bad base64";
+  }
+  uint32_t hash = 2166136261u;  // FNV-1a: distinct images, distinct ids
+  for (const uint8_t b : file) hash = (hash ^ b) * 16777619u;
+  *id = -1 - int32_t(hash & 0x3fffffffu);
+  if (images_.count(*id) != 0) return "";
+  vision::ImageInfo info;
+  if (!vision::ReadImageInfo({file.data(), file.size()}, &info)) {
+    return "cannot read the image (PNG or PPM)";
+  }
+  std::vector<uint8_t> scratch(info.scratch_bytes);
+  std::vector<uint8_t> rgb(size_t(info.size.width) * info.size.height * 3);
+  if (!vision::DecodeImage({file.data(), file.size()}, info,
+                           {scratch.data(), scratch.size()},
+                           {rgb.data(), rgb.size()})) {
+    return "corrupt or unsupported image";
+  }
+  const auto& c = vision_->config();
+  const int64_t px = c.factor() * c.factor();
+  const int64_t tokens = vision_->ImageTokens(info.size, kMinImageTokens * px,
+                                              kMaxImageTokens * px);
+  if (tokens <= 0) return "image too large or empty";
+  Image image;
+  image.rows.resize(size_t(tokens * c.projection));
+  if (vision_->EncodeImage({rgb.data(), rgb.size()}, info.size,
+                           kMinImageTokens * px, kMaxImageTokens * px,
+                           {image.rows.data(), image.rows.size()}) < 0) {
+    return "image encoding failed";
+  }
+  image.grid = vision_->last_grid();
+  images_[*id] = std::move(image);
+  return "";
+}
+
+int32_t ChatApi::FeedRange(const std::vector<int32_t>& prompt, size_t start,
+                           size_t end) {
+  int32_t next = -1;
+  for (size_t at = start; at < end;) {
+    size_t stop = at;
+    if (prompt[at] >= 0) {
+      while (stop < end && prompt[stop] >= 0) ++stop;
+      next = engine_.Forward({prompt.data() + at, stop - at}, int32_t(at));
+    } else {
+      const int32_t id = prompt[at];
+      while (stop < end && prompt[stop] == id) ++stop;
+      const auto found = images_.find(id);
+      const size_t n = found == images_.end()
+                           ? 0
+                           : size_t(found->second.grid.width) *
+                                 size_t(found->second.grid.height);
+      // A run must be a whole image (cache points never split one).
+      if (n == 0 || stop - at != n || (at > 0 && prompt[at - 1] == id)) {
+        return -1;
+      }
+      const Image& img = found->second;
+      std::vector<int32_t> positions;
+      positions.reserve(3 * n);
+      for (int32_t y = 0; y < img.grid.height; ++y) {
+        for (int32_t x = 0; x < img.grid.width; ++x) {
+          positions.insert(positions.end(), {0, y, x});
+        }
+      }
+      const models::EmbeddingInput input{
+          {img.rows.data(), img.rows.size()},
+          int64_t(n),
+          {positions.data(), positions.size()},
+          std::max(img.grid.width, img.grid.height)};
+      next = engine_.ForwardEmbeddings(input, int32_t(at));
+    }
+    if (next < 0) return -1;
+    at = stop;
+  }
+  return next;
+}
+
 bool ChatApi::SaveCheckpoint(std::vector<int32_t> tokens, Checkpoint* out) {
   const int64_t bytes = engine_.StateBytes();
   if (bytes < 0) return false;
@@ -313,7 +427,8 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
                    prompt.begin()))) {
     const std::span<const int32_t> prefix(prompt.data() + start,
                                           sticky_prefix_tokens - start);
-    if (engine_.Forward(prefix, int32_t(start)) < 0) {
+    (void)prefix;
+    if (FeedRange(prompt, start, sticky_prefix_tokens) < 0) {
       consumed_.clear();
       return false;
     }
@@ -324,9 +439,7 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
         &sticky_cp_);
   }
 
-  const std::span<const int32_t> rest(prompt.data() + start,
-                                      prompt.size() - start);
-  if (engine_.Forward(rest, int32_t(start)) < 0) {
+  if (FeedRange(prompt, start, prompt.size()) < 0) {
     consumed_.clear();
     return false;
   }
@@ -377,11 +490,36 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
     }());
   }
   size_t prefix_bytes = 0;
+  std::vector<std::string> image_urls;
   std::optional<std::string> prompt_text =
       is_inkling_ ? RenderInkling2(render, &error, &prefix_bytes)
-                  : RenderQwen35(render, &error, &prefix_bytes);
+                  : RenderQwen35(render, &error, &prefix_bytes, &image_urls);
   if (!prompt_text) return bad(error);
-  const std::vector<int32_t> prompt = engine_.tokenizer().Encode(*prompt_text);
+  if (!image_urls.empty() && vision_ == nullptr) {
+    return bad("images need the server to run with --mmproj");
+  }
+  // Text pieces between image markers are tokenized one by one; each image
+  // becomes a run of its pseudo id (one per image token).
+  std::vector<int32_t> prompt;
+  {
+    size_t from = 0, image = 0;
+    for (;;) {
+      const size_t at = prompt_text->find(kImageMarker, from);
+      const auto piece = engine_.tokenizer().Encode(
+          std::string_view(*prompt_text).substr(from, at - from));
+      prompt.insert(prompt.end(), piece.begin(), piece.end());
+      if (at == std::string::npos) break;
+      int32_t id = 0;
+      if (std::string why = AddImage(image_urls[image++], &id); !why.empty()) {
+        return bad(why);
+      }
+      const Image& img = images_.at(id);
+      prompt.insert(prompt.end(),
+                    size_t(img.grid.width) * size_t(img.grid.height), id);
+      from = at + kImageMarker.size();
+    }
+  }
+  if (!image_urls.empty()) prefix_bytes = 0;  // images are not in the prefix
   if (prompt.empty()) return bad("empty prompt");
   if (int64_t(prompt.size()) >= max_context_) {
     return bad("prompt of " + std::to_string(prompt.size()) +

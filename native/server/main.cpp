@@ -1,11 +1,12 @@
 // odana_server: the local OpenAI-compatible server (ARCHITECTURE 4.7).
 //
 // Usage: odana_server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--vulkan]
-//        [--fast] [--ctx N] [--alias NAME]
+//        [--fast] [--ctx N] [--alias NAME] [--mmproj FILE]
 // Loads the model, prints "listening on http://HOST:PORT" when ready (tests
 // and scripts wait for that line) and serves until killed.
 // --ctx sets the context length (ODANA_MAX_CONTEXT); --alias the model id
-// clients see (default: the file name without .gguf).
+// clients see (default: the file name without .gguf); --mmproj loads a vision
+// encoder so image_url parts work (ARCHITECTURE 4.9 A).
 // Leaves to others: everything per request (chat_api), sockets (http).
 //
 // Extending: options that llama-server has (--threads, -np) map here.
@@ -60,6 +61,7 @@ int main(int argc, char** argv) {
   uint16_t port = kDefaultPort;
   bool use_vulkan = false, fast = false;
   std::string alias = ModelName(model_path);
+  std::string mmproj;  // --mmproj: vision encoder for image_url parts
   for (int i = 2; i < argc; ++i) {
     const auto value = [&]() -> std::string {
       return i + 1 < argc ? argv[++i] : std::string();
@@ -71,6 +73,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--kv-q8") == 0) SetEnv("ODANA_KV_Q8", "1");
     else if (std::strcmp(argv[i], "--ctx") == 0) SetEnv("ODANA_MAX_CONTEXT", value());
     else if (std::strcmp(argv[i], "--alias") == 0) alias = value();
+    else if (std::strcmp(argv[i], "--mmproj") == 0) mmproj = value();
     else {
       std::fprintf(stderr, "unknown option %s\n", argv[i]);
       return 2;
@@ -84,6 +87,19 @@ int main(int argc, char** argv) {
     return 1;
   }
   odana::server::ChatApi api(engine, alias, engine.max_context());
+  static odana::engine::VisionEngine vision;  // --mmproj (ARCHITECTURE 4.9 A)
+  if (!mmproj.empty()) {
+    if (const std::string error = vision.Load(mmproj.c_str(), use_vulkan);
+        !error.empty()) {
+      std::fprintf(stderr, "mmproj load failed: %s\n", error.c_str());
+      return 1;
+    }
+    if (vision.config().projection != engine.hidden()) {
+      std::fprintf(stderr, "mmproj width does not match the model\n");
+      return 1;
+    }
+    api.SetVision(&vision);
+  }
   odana::server::http::Server server;
   if (const std::string error = server.Listen(host, port); !error.empty()) {
     std::fprintf(stderr, "%s\n", error.c_str());

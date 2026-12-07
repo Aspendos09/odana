@@ -54,8 +54,13 @@ const Value* Member(const Value& object, std::string_view key) {
   return object.Find(key);
 }
 
+// Image URLs of the request being rendered (RenderQwen35's image_urls), or
+// null when images are refused. One render at a time (the server is serial).
+std::vector<std::string>* g_image_urls = nullptr;
+
 /// The template's render_content macro: a string, a list of text parts, or
-/// nothing. Images and video are not supported by this engine.
+/// nothing. Image parts are markers when g_image_urls is set; video is not
+/// supported.
 bool RenderContent(const Value* content, std::string& out, std::string* error) {
   out.clear();
   if (content == nullptr || content->IsNull()) return true;
@@ -76,7 +81,21 @@ bool RenderContent(const Value* content, std::string& out, std::string* error) {
       *error = "Unexpected item type in content.";
       return false;
     }
-    if (Member(item, "image") || Member(item, "image_url") ||
+    const Value* image_url = Member(item, "image_url");
+    if (g_image_urls != nullptr && image_url != nullptr) {
+      const Value* url =
+          image_url->IsObject() ? Member(*image_url, "url") : image_url;
+      if (url == nullptr || !url->IsString()) {
+        *error = "image_url needs a url string";
+        return false;
+      }
+      g_image_urls->push_back(url->text);
+      out += "<|vision_start|>";
+      out += kImageMarker;
+      out += "<|vision_end|>";
+      continue;
+    }
+    if (Member(item, "image") || image_url != nullptr ||
         type_is("image") || Member(item, "video") || type_is("video")) {
       *error = "images and video are not supported";
       return false;
@@ -86,7 +105,12 @@ bool RenderContent(const Value* content, std::string& out, std::string* error) {
       *error = "Unexpected item type in content.";
       return false;
     }
-    out += json::PythonStr(*text);
+    const std::string piece = json::PythonStr(*text);
+    if (piece.find(kImageMarker) != std::string::npos) {
+      *error = "text contains the reserved image marker";
+      return false;
+    }
+    out += piece;
   }
   return true;
 }
@@ -245,9 +269,24 @@ bool RenderMessages(const Value& messages, size_t last_query, std::string& out,
 
 }  // namespace
 
+std::optional<std::string> RenderQwen35Text(const json::Value& request,
+                                            std::string* error,
+                                            size_t* prefix_bytes);
+
 std::optional<std::string> RenderQwen35(const json::Value& request,
                                         std::string* error,
-                                        size_t* prefix_bytes) {
+                                        size_t* prefix_bytes,
+                                        std::vector<std::string>* image_urls) {
+  g_image_urls = image_urls;
+  std::optional<std::string> out =
+      RenderQwen35Text(request, error, prefix_bytes);
+  g_image_urls = nullptr;
+  return out;
+}
+
+std::optional<std::string> RenderQwen35Text(const json::Value& request,
+                                            std::string* error,
+                                            size_t* prefix_bytes) {
   const Value* messages = request.Find("messages");
   if (!messages || !messages->IsArray()) {
     *error = "request has no messages array";
