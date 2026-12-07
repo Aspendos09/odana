@@ -97,6 +97,8 @@ const core_sources: []const []const u8 = &.{
     "core/models/qwen35.cpp",
     "core/models/inkling2.cpp",
     "core/quants/dequant.cpp",
+    "core/vision/image_prep.cpp",
+    "core/vision/vision_c_api.cpp",
 };
 
 // The server executable's own files (the shared server pieces are in

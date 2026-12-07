@@ -781,6 +781,106 @@ flowchart LR
   eşleşmesi), `tests/test_server_tool_parser.py` ve `tests/test_server_http.py` (44/44; düşünme soyulmuş çoklu tur
   checkpoint geri yükleme dahil).
 
+### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
+
+Karar (sahip, 2026-12-07): yeni model ailelerinden önce elimizdeki modellerin görüntü ve ses yetenekleri, donanım
+tavanında. Önce görüntü (Qwen3.5 4B / 9B ve ince ayarları), sonra Gemma 4 görüntü ve ses, Inkling ve Bonsai görüntü.
+Kodlayıcı bilgileri: RESEARCH 25.
+
+**Dosyalar.** Kodlayıcı ağırlıkları ayrı bir GGUF'ta (`mmproj`, `general.architecture = clip`), dil modelinin
+yanında aynı klasörde durur. `clip.projector_type` hangi kodlayıcı grafiğinin çalışacağını söyler (Qwen3.5:
+`qwen3vl_merger`).
+
+```mermaid
+flowchart LR
+  img[RGB8 görüntü] --> prep[core/vision/image_prep<br/>yeniden boyut, normalize, yama sırası]
+  prep --> enc[core/models/qwen35_vision<br/>ViT + birleştirici]
+  mm[(mmproj GGUF)] --> enc
+  enc -->|n × dim float, host| llm[Qwen35::ForwardEmbeddings<br/>M-RoPE konumları]
+  txt[metin tokenleri] --> llm2[Qwen35::Forward]
+  llm --> kv[(KV + durumlar)]
+  llm2 --> kv
+```
+
+**Kodlayıcı kendi arka uç örneğinde çalışır.** `Backend::Weight` bir GGUF dosyasının tensör tablosuna işaret eder,
+mmproj ise ayrı bir dosya. Bu yüzden kodlayıcı için ikinci bir arka uç örneği açılır (CPU ya da Vulkan, dil modeliyle
+aynı tür). Kodlayıcının çıktısı (`n × dim` float, 4B'de 768 token için 7,9 MB) bir kez hosta okunur ve dil modeline
+yüklenir. Görüntü başına bir kopya, kodlayıcının işine göre önemsiz. İleride aynı Vulkan cihazında paylaşılan bir
+tampon bunu da kaldırabilir.
+
+**Görüntü ön işleme** (`core/vision/image_prep`, modelden bağımsız; Qwen için HF `Qwen2VLImageProcessor` ile aynı):
+1. `SmartResize`: yükseklik ve genişlik `factor = patch × merge = 32`'nin katına yuvarlanır, alan
+   `[min_pixels, max_pixels]` aralığına ölçeklenir (en-boy oranı korunur). `max_pixels` motor ayarıdır; varsayılan
+   1024 birleşik token (1 048 576 piksel), bellek ve süre sınırı için.
+2. Yeniden boyut: PIL tarzı ayrılabilir bikübik (a = -0,5), küçültmede çekirdek ölçek kadar genişler (antialias).
+   Değerler float, [0, 255].
+3. Normalize: `(v / 255 − mean) / std` (Qwen: 0,5 / 0,5, GGUF `clip.vision.image_mean/std`).
+4. Yama sırası: yamalar 2 × 2 birleştirme bloklarına göre sıralanır (blok satır sırası, blok içi satır sırası),
+   her yama `[c][y][x]` sırasında `3 × 16 × 16 = 768` değer. Böylece birleştirici art arda 4 satırı tek satır olarak
+   okur.
+5. Her yama için `(satır, sütun)` (RoPE için) ve konum gömmesinin 4 komşu indeksi ve ağırlığı (aşağıda).
+
+**Qwen3.5 ViT** (`clip.projector_type = qwen3vl_merger`; HF `modeling_qwen3_5.py` ve gerçek mmproj başlığı):
+- Yama gömmesi: Conv3d (2 × 16 × 16, adım aynı). Tek görüntüde iki zaman dilimi aynı olduğundan
+  `x = W₀ p + W₁ p + b` (`v.patch_embd.weight`, `.weight.1`, `.bias`). İki `Linear` (ikincisi `kAdd`) ve `AddBias`.
+- Konum gömmesi: `v.position_embd.weight` 48 × 48 ızgara (2304 satır). Yama ızgarasına (h × w) çift doğrusal
+  aradeğerleme, `linspace(0, 47, h)` ile (align_corners = True). Her yama 4 tablo satırının ağırlıklı toplamı:
+  yeni işlem `EmbedBlend`.
+- 24 blok: `x += out(Attn(LN1(x)))`, `x += down(gelu_tanh(up(LN2(x))))`. LayerNorm ağırlık ve bias'lı, ε 1e-6.
+  Dikkat: birleşik `attn_qkv` (bias'lı; satır `[q | k | v]`, 16 baş × 64), q ve k'ye 2D RoPE, nedensel olmayan tam
+  dikkat, ölçek 1/8, sonra `attn_out` + bias.
+- 2D RoPE (baş boyutunun tamamı, NEOX çiftleri i ile i + 32): `f_k = 10000^(−2k/32)`, k < 16. Çift i < 16'nın açısı
+  `satır · f_i`, i ≥ 16'nın açısı `sütun · f_{i−16}`. Token başına bir açı satırı (`cos 32 | sin 32`).
+- Birleştirici: `v.post_ln` (LayerNorm, 1024), art arda 4 satır tek satır (4096), `mm.0` + bias, GELU (erf),
+  `mm.2` + bias → 2560 (dil modelinin gizli boyutu).
+
+**Yeni arka uç işlemleri** (`Feature::kVision`; önce CPU referansı, sonra Vulkan):
+
+| İşlem | Anlamı |
+|---|---|
+| `LayerNorm(x, n, w, b, eps, out)` | satır başına `(x − ort) / sqrt(var + eps) · w + b` |
+| `AddBias(y, n, bias)` | `y[r] += bias` |
+| `Gelu(x, n, kind)` | yerinde GELU, `kTanh` ya da `kErf` |
+| `EmbedBlend(table, idx, wts, taps, out)` | `out[r] = Σₖ wts[r·taps+k] · table[idx[r·taps+k]]` |
+| `Rope(x, n, head_dim, rope_dims, table, table_first, out)` | normsuz `HeadNormRope` |
+| `FullAttention(q, k, v, n, shape, out)` | n satır içinde nedensel olmayan dikkat (q, k, v `Heads`) |
+
+`Reshape(t, rows, cols)` (aynı boyut) yeni bir işlem değil: tensörler satır sıralı tutulduğundan aynı kimlikli bir
+tanıtıcıdır.
+
+**Dil modelinde görüntü tokenleri** (`Qwen35::ForwardEmbeddings`, `Model` arayüzünde sanal, varsayılanı
+`kInvalidInput`):
+- İstem `… <|vision_start|> <|image_pad|> × n <|vision_end|> …` (id 248053, 248056, 248054). Motor istemi parçalara
+  böler: metin `Forward`, görüntü `ForwardEmbeddings`, metin `Forward`.
+- KV önbelleğinde her görüntü tokeni bir satır alır. RoPE konumu ise ayrı: M-RoPE (`mrope_section [11, 11, 10]`,
+  iç içe). 64 döndürülen boyutun 32 çiftinden i'ninci çift `i mod 3`'e göre t, h ya da w bileşenini kullanır
+  (`i < 3 · section`), kalanlar t'yi. Metinde üç bileşen eşit, bu yüzden bugünkü tablo aynen geçerli.
+- Görüntü tokenleri: `t = p₀`, `h = p₀ + y`, `w = p₀ + x` (birleşik ızgarada). Görüntüden sonra metin
+  `p₀ + max(gh, gw)`'den devam eder. Model `rope_offset_ = RoPE konumu − önbellek satırı` tutar (anlık görüntüye
+  dahil, `Forward(…, 0)` sıfırlar). Metin tokenleri tablonun `satır + rope_offset_` satırını kullanır.
+- Görüntü parçasında model token başına açı satırlarını hostta hesaplar ve `max_batch × rope_dims`'lik bir tabloya
+  yükler; `HeadNormRopeQKV` tablonun `first_position`'ından okur, önbelleğe `k_out.first`'e yazar.
+  Bugün Vulkan çekirdeği tablo satırını `k_out.first`'ten alıyor; ayrı bir `table_first` itme sabiti eklenecek.
+- Görüntü tokenleri dil modelinde nedensel (Qwen; llama.cpp da öyle). Gemma 4 görüntü bloğunda çift yönlü dikkat
+  ister (ayrı iş).
+
+**Görüntü dosyası çözme.** CLI ve testler önce PPM (P6) okur. Sunucu (OpenAI `image_url`, base64 PNG/JPEG) için bir
+çözücü gerekir: `stb_image` (kamu malı, tek başlık) eklemek sahibin kararı.
+
+**Ses (sonra, Gemma 4).** Ön uç `core/audio/mel`: 16 kHz mono PCM, 320 örneklik pencere, 160 adım, FFT 512, 128 HTK
+mel, büyüklük, `log(max(x, 0.001))`. WAV (PCM16) okuyucu. Kodlayıcı (Conformer, 12 katman) Gemma 4 görüntüsünden
+sonra.
+
+**Testler.** Önişleme: numpy referansıyla karşılaştırma (yeniden boyut, normalize, sıra, konum indeksleri). Kodlayıcı:
+küçük rastgele bir mmproj (`tests/tiny_qwen35_vision.py`, 2 blok, küçük boyutlar) ve float64 numpy referansı
+(`tests/qwen35_vision_reference.py`). M-RoPE: küçük `qwen35` modelinde gömme girdisi ve konumlar, oracle ile.
+Gerçek model testi (bir resim hakkında soru) GPU'da.
+
+**Hız planı.** 1024 × 768 görüntü: 3072 yama, 4B'de ~2,8 TFLOP. Bu, 768 tokenlik bir prompt'un yarısı kadar iş.
+Kodlayıcı GEMM'leri prompt GEMM yolunu (BF16/F16 ağırlık, satır blokları) kullanır. Tam dikkat FlashAttention
+çekirdeğinin nedensel olmayan sürümüyle yapılır. Hedef: GEMM tavanının en az %80'i. Çekirdek parametreleri (karo,
+iş grubu) sabit değil, ayarlanabilir tutulur (taşınabilir ayar hedefi).
+
 ## 5. Arka uçlar
 
 ### 5.1 CPU (tarayıcıda çok çalışanlı)

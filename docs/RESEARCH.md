@@ -1547,3 +1547,49 @@ Donanım: RX 6700 XT 12 GB (~366 GB/s), Ryzen 7 5700X, 32 GB DDR4-3600 (~40-45 G
 3. Qwen3.8-27B ya da Gemma 4 26B-A4B.
 
 **Karar (sahip, 2026-12-07):** yeni modellerden önce mevcut modellerin tüm özellikleri donanım tavanında desteklenecek. Sıra: önce görüntü, sonra ses.
+
+## 25. Elimizdeki modellerin görüntü ve ses kodlayıcıları (2026-12-07)
+
+[D] işaretli olanlar birincil sayfadan okundu; [U] ikincil kaynak ya da hesap. llama.cpp `clip.cpp` /
+`mtmd` kaynağı GitHub'dan okunamadı (404 / 401), eski bir HF ayna kopyasından okundu.
+
+**Qwen3.5-4B / 9B (görüntü var, ses yok)**
+- 4B kodlayıcı: 24 blok, gizli 1024, 16 baş, MLP 4096, gelu_tanh, yama 16, zaman yaması 2, birleştirme 2, çıkış
+  2560, deepstack yok. Bu değerler gerçek `mmproj-BF16.gguf` başlığıyla doğrulandı: `clip.projector_type`
+  `qwen3vl_merger`, `is_deepstack_layers` hepsi false. [D]
+  https://huggingface.co/Qwen/Qwen3.5-4B/raw/main/config.json
+- 9B kodlayıcı: 27 blok, gizli 1152, çıkış 4096. [D] https://huggingface.co/Qwen/Qwen3.5-9B/raw/main/config.json
+- Katmanlar: Conv3d yama gömmesi (bias'lı); öğrenilmiş 48 × 48 konum tablosu, çift doğrusal (align_corners) ve 2D
+  RoPE; LayerNorm ε 1e-6; birleşik qkv (bias'lı); pencere dikkati yok. Birleştirici: LayerNorm → 4 yama → fc1 → GELU
+  → fc2. [D] transformers `models/qwen3_5/modeling_qwen3_5.py`.
+- Ön işleme: ortalama ve std 0,5; `min_pixels` 65 536, `max_pixels` 16,7 M, 32'nin katları. Token ≈ H·W/1024
+  (1024 × 768 → 768 token). [D] https://huggingface.co/Qwen/Qwen3.5-4B/raw/main/preprocessor_config.json
+- Dil modeline giriş: id'ler `vision_start` 248053, `vision_end` 248054, `image` 248056, `video` 248057;
+  `mrope_section [11, 11, 10]` iç içe. Görüntüden sonra metin konumu `+max(gh, gw)` ilerler. [D] config.json,
+  transformers `get_rope_index`.
+- mmproj (unsloth): 4B BF16 675 569 344 bayt, 9B BF16 921 705 024 bayt. [D] HF API.
+
+**Gemma 4**
+- E2B görüntü: 16 katman, gizli 768, 12 baş, MLP 3072, RMSNorm; yama 16, 3 × 3 havuzlama (token başına 48 px),
+  2D RoPE θ 100, "kırpılmış doğrusal" katmanlar. Token bütçesi 280 (70 – 1120 arası seçilebilir). Ön işleme 0..1, mean
+  ve std yok. Görüntü bloğu dil modelinde çift yönlü dikkat ister. [D]
+  https://huggingface.co/google/gemma-4-E2B-it/raw/main/config.json
+- E2B ses: Conformer 12 katman, gizli 1024, 8 baş, parça başına dikkat (12, sol 13), 16 kHz, 128 mel, pencere 320,
+  adım 160, FFT 512; 25 token/s, parça en çok 30 s. [D] aynı config ve processor_config.json.
+- 12B'de ayrı kodlayıcı yok: 48 × 48 piksellik yamalar tek matris çarpımıyla 3840'a, ses 40 ms'lik çerçeveler
+  halinde. [D] https://developers.googleblog.com/en/gemma-4-12b-the-developer-guide/
+- mmproj (ggml-org): E2B BF16 986 833 696 bayt (görüntü + ses), 12B BF16 175 115 648 bayt. Aynı depoda 12B için MTP
+  dosyaları da var (Q4_0 253 708 960 bayt). [D] HF API.
+
+**Inkling 2 Mini (görüntü var, ses yok)**
+- 23 katman, gizli 1024, 16 baş, MLP ×4, LayerNorm ε 1e-5, yama 20, birleştirme 2, sınıf tokeni, LayerScale;
+  token başına 40 × 40 px. [D] https://huggingface.co/thinkingmachines/Inkling-2-Mini/raw/main/config.json; [U]
+  ailenin blog yazısı.
+- mmproj (ggml-org) BF16 641 805 984 bayt. [D] HF API.
+
+**Ternary Bonsai 2.5 27B (görüntü var)**
+- mmproj (prism-ml) BF16 931 145 856 bayt. Kodlayıcının Qwen3.x ViT'si olduğu tahmin ediliyor [U]; başlıktan
+  doğrulanacak.
+
+**İş miktarı [U, hesap]:** 1024 × 768 görüntü Qwen3.5-4B'de ~2,8 TFLOP, Gemma E2B'de ~1,1 TFLOP, Inkling'de
+~1,5 TFLOP. 4B'nin 768 tokenlik prefill'i ~6 TFLOP. Yeni bir darboğaz sınıfı değil, aynı GEMM yolu.
