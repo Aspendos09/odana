@@ -1344,7 +1344,72 @@ llama.cpp sütunu her satırda `-fa 0` ve `-fa 1`'in iyisidir. Birim token/s.
 - llama.cpp'de `-fa 1` derin prefill'de çok yavaş (Qwen3.5-4B pp512 @ d8192: 304 t/s, `-fa 0` ile 1154). Tablo
   ikisinin iyisini aldığı için bu, oranları odana lehine şişirmiyor.
 - Tavana göre: Qwen3.5-4B decode büyük-okuma tavanının (~129 t/s, RESEARCH 11.12) %81'i. Inkling d≈7,4K'da token
-  başına ~2,8 GB → tavan ~131 t/s; ölçülen ~60, %46. Hedef (%80) Inkling'de henüz uzak; kalan fazlalıklar RESEARCH
+  başına ~2,9–3,0 GB → tavan ~123 t/s; ölçülen ~60, %49 (RESEARCH 23; önceki ~131 / %46 tahmini fazlaydı). Hedef (%80) Inkling'de henüz uzak; kalan fazlalıklar RESEARCH
   21'in sonunda.
 - Bu bölümdeki Inkling decode artışının kaynağı RESEARCH 21'deki düzeltmeler ve lm_head DP4A IQ4_XS matvec'i
   (`linear_iq4_xs_dp4a.comp`, lm_head 1,42 → 0,67 ms, 369 GB/s; A/B 57,38 → 59,95 tok/s).
+
+## 23. Inkling decode: tavanın %46'sı nereye gidiyor? (2026-12-07) [D]
+
+Durum: `71f6b07`, Inkling 2 Mini `--fast --kv-q8`, ~7,4K derinlik, 60,2 tok/s = **16,6 ms/token**. Ölçümler:
+RGP yakalaması (`scratch/rgp_capture.ps1`, 6000 dispatch ≈ 3,3 token, `scratch/rgp_analyze.py`) ve `--profile`
+(`scratch/profile_classes.py` ile sınıflara ayrıldı).
+
+**Tavanın kendisi (yeniden hesap):** damga baytları token başına 2,98 GB; RGP'de ölçülen L2-miss trafiği
+9518 MB / 3,33 token = 2,86 GB. 366 GB/s'te taban **8,15 ms → ~123 tok/s** (RESEARCH 22'deki ~131 tahmini fazlaydı).
+%80 hedefi ≈ 98 tok/s = **≤ 10,2 ms/token**; bugünkü fark ~6,4 ms. Şu an tavanın **%49**'u.
+
+**RGP: GPU meşgul ama bant genişliği yarıda.**
+- 3 ms'lik dilimlerde GPU %96–98 aktif; bu sürede L2-miss trafiği yalnız **175–213 GB/s** (tavanın ~%52'si).
+- Token başına bir boşluk: kararlı hâlde ~1,4 ms (aktiflik %54'e düşen dilim; pencerenin başındaki ~5 ms'lik
+  boşluk yakalamanın başlangıcına ait). Yakalama altında token ~18,2 ms (yakalamasız 16,6).
+
+**Baytlar ve dispatch'ler, sınıf sınıf** (`--profile`, token başına; "küçük" = 512 KB'tan az taşıyan dispatch,
+süresi bant genişliği değil sabit maliyet):
+
+| Sınıf | Dispatch | Küçük | MB | Tavanda ms | Profil ms |
+|---|---|---|---|---|---|
+| Yoğun matvec (Q8_0, K-quant, lm_head dahil) | 289 | 3 | 1480 | 4,04 | 6,57 |
+| MoE uzmanları | 96 | 0 | 921 | 2,51 | 5,95 |
+| F32/BF16 matvec (döngü kontrolcüleri) | 400 | 64 | 296 | 0,81 | 2,19 |
+| Dikkat | 142 | 88 | 251 | 0,69 | 1,86 |
+| `depth_mix` | 240 | 240 | 14 | 0,04 | 1,67 |
+| Norm / niceleme | 397 | 396 | 13 | 0,04 | 1,48 |
+| Yönlendirme / konvolüsyon / diğer | 385 | 384 | 7 | 0,02 | 1,31 |
+| **Toplam** | **1949** | **1175** | **2981** | **8,15** | **21,04** |
+
+`--profile` toplamı (21,0 ms) gerçek meşgul süreden (~15,2 ms) büyük: damgalar şişiriyor (RESEARCH 20). Satırlar
+mutlak değil, oransal okunmalı.
+
+**16,6 ms'nin yaklaşık dağılımı** (RGP toplamları + profil oranları; MoE için RESEARCH 20'deki ~0,7 damga katsayısı):
+
+| Kalem | ~ms | Tavandaki karşılığı |
+|---|---|---|
+| Token arası boşluk (host) | 1,4 | 0 |
+| 1175 küçük dispatch (norm, `depth_mix`, yönlendirme, konvolüsyon, küçük dikkat) | ~2,5 | ~0,1 |
+| Yoğun matvec | ~5,5 | 4,04 |
+| MoE uzmanları | ~4,2 | 2,51 |
+| F32/BF16 matvec | ~1,5 | 0,81 |
+| Dikkat (büyükler) | ~1,3 | 0,69 |
+
+Toplam ≈ 16,4 ms (ölçülen 16,6). **Sonuç:** fark üç parçaya bölünüyor. Kabaca 1/4'ü boşluk ve sabit dispatch
+maliyeti (~3,9 ms; 1949 × 1,02 µs `roof_dispatch` tek başına ~2 ms), kalanı büyük çekirdeklerin tavan altında
+çalışması (~4,4 ms: MoE ~%60, yoğun ~%73, F32 ~%55). Bayt tarafı zaten küçük: 1175 küçük dispatch toplam baytın %1'i.
+
+**%80 için gereken (tahmini kazançlarla, toplamı ~5,5–6 ms):**
+1. **Token arası boşluk ve kayıt:** grafik her adımda aynı; komut tamponunu bir kez kaydedip konum/argmax'ı GPU
+   tamponundan okuyarak yeniden oynatmak (GPU'da kalan döngü: argmax → gömme satırı → sonraki adım). Boşluk ~1,4 →
+   ~0,2 ms, CPU kaydı (~0,6 ms) da kalkar. **~1,2 ms.**
+2. **Küçük dispatch birleştirme:** norm ve niceleme komşu matvec'in girişine (`rms_norm_q8_1` örneği var),
+   `depth_mix` geçişleri ve yönlendirme/konvolüsyon zincirleri tek çekirdeğe. Hedef 1175 → ~300 küçük dispatch.
+   **~1,5–2 ms.**
+3. **Q8_0 yoğun matvec'i DP4A** (203 çağrı, en büyük bayt sınıfı; lm_head'deki gibi tavana yakın): **~1 ms.**
+4. **MoE %60 → %85:** %25 fazla okuma (RESEARCH 20) ve dispatch rampası. **~1 ms.**
+5. **F32 döngü kontrolcüleri `--fast`'ta BF16/FP16** (0,28 GB → 0,14 GB, KL ile doğrulanarak): **~0,5 ms**
+   (tavanı da yükseltir).
+
+Hepsiyle ~10,5–11 ms → ~91–95 tok/s (%74–77). %80 için üstüne büyük çekirdeklerde %90 verim gerekiyor. Yani
+hedef tek bir hamleyle değil, beşinin birlikteliğiyle ulaşılabilir; en büyük tek kalemler 1 ve 2.
+
+**Belirsizlik:** çekirdek başına gerçek süre SQTT (komut düzeyi iz) olmadan tahmin; profil damgaları şişkin. Her
+adım, önceki bölümlerdeki gibi dönüşümlü A/B ile doğrulanacak.
