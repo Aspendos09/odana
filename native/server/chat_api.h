@@ -26,14 +26,25 @@
 #include <map>
 #include "server/http.h"
 #include "server/json.h"
+#include "server/sampler.h"
 
 namespace odana::server {
 
 class ChatApi {
  public:
+  /// Profile defaults applied when a chat request omits those fields.
+  struct Defaults {
+    SamplingParams sampling{0.8f, 40, 0.95f, 0.05f};
+    bool thinking = true;
+    int64_t reasoning_budget = -1;  // -1: unlimited, 0: off, >0: token cap
+  };
+
   /// engine: loaded model; model_id: the name /v1/models reports;
   /// max_context: the engine's context length in tokens.
   ChatApi(engine::Engine& engine, std::string model_id, int64_t max_context);
+
+  /// Overrides per-request sampling/thinking defaults (CLI flags).
+  void SetDefaults(Defaults defaults) { defaults_ = defaults; }
 
   /// Accepts image_url parts, encoded by vision (non-owning; it must
   /// project to the model's width). ARCHITECTURE 4.9 A.
@@ -80,6 +91,7 @@ class ChatApi {
   uint64_t request_count_ = 0;
   engine::VisionEngine* vision_ = nullptr;
   std::map<int32_t, Image> images_;  // by pseudo id (kept for the cache)
+  Defaults defaults_;
 };
 
 }  // namespace odana::server

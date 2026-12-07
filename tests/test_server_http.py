@@ -17,6 +17,7 @@ byte_vocab=True), started as a subprocess on a free port:
 Extending: the Anthropic Messages endpoint gets its own tests here.
 """
 
+import contextlib
 import ctypes
 import json
 import socket
@@ -59,12 +60,12 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-@pytest.fixture()
-def server(native, model):
-    """A running server; yields its base URL and stops it afterwards."""
+@contextlib.contextmanager
+def _run_server(native, model, extra_args=()):
+    """Starts odana_server with extra CLI args on a free port and stops it on exit."""
     port = _free_port()
     proc = subprocess.Popen(
-        [str(native["server"]), str(model), "--port", str(port), "--alias", "tiny"],
+        [str(native["server"]), str(model), "--port", str(port), "--alias", "tiny", *extra_args],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -83,9 +84,18 @@ def server(native, model):
         pytest.fail("server did not start: " + "".join(lines))
     if proc.poll() is not None:
         pytest.fail("server exited: " + "".join(lines))
-    yield f"http://127.0.0.1:{port}"
-    proc.terminate()
-    proc.wait(timeout=10)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+@pytest.fixture()
+def server(native, model):
+    """A running server; yields its base URL and stops it afterwards."""
+    with _run_server(native, model) as url:
+        yield url
 
 
 def _get(url: str) -> dict:
@@ -300,3 +310,48 @@ def test_checkpoint_restore_with_stripped_thinking_matches_fresh_run(server, ref
     assert status == 200, body3
     ref3, *_ = reference(turn3)
     assert _message_fields(json.loads(body3)["choices"][0]["message"]) == _message_fields(ref3)
+
+
+def test_cli_sampling_defaults(native, model, reference):
+    """--temp/--top-p/--top-k/--min-p set the per-profile defaults when omitted."""
+    body_no_sampling = {
+        "model": "tiny",
+        "messages": [{"role": "user", "content": "Write a sort function."}],
+        "max_tokens": MAX_TOKENS,
+    }
+    with _run_server(
+        native, model, ["--temp", "0", "--top-k", "1", "--top-p", "1.0", "--min-p", "0.0"]
+    ) as url:
+        s1, b1 = _post(url + "/v1/chat/completions", body_no_sampling)
+        s2, b2 = _post(url + "/v1/chat/completions", body_no_sampling)
+    assert s1 == 200 and s2 == 200
+    msg1 = json.loads(b1)["choices"][0]["message"]
+    msg2 = json.loads(b2)["choices"][0]["message"]
+    ref_msg, *_ = reference(_request())
+    assert _message_fields(msg1) == _message_fields(ref_msg)
+    assert _message_fields(msg2) == _message_fields(ref_msg)
+
+
+@pytest.mark.parametrize("flag", [["--no-thinking"], ["--reasoning-budget", "0"]])
+def test_cli_no_thinking_and_zero_budget(native, model, reference, flag):
+    """--no-thinking and --reasoning-budget 0 disable thinking by default."""
+    with _run_server(native, model, ["--temp", "0", *flag]) as url:
+        status, body = _post(url + "/v1/chat/completions", _request())
+    assert status == 200, body
+    msg = json.loads(body)["choices"][0]["message"]
+    assert "reasoning_content" not in msg
+    ref_msg, *_ = reference(_request(chat_template_kwargs={"enable_thinking": False}))
+    assert _message_fields(msg) == _message_fields(ref_msg)
+
+
+def test_cli_reasoning_budget_closes_thinking(native, model, reference):
+    """--reasoning-budget N injects </think> after N thinking tokens so content starts."""
+    with _run_server(native, model, ["--temp", "0", "--reasoning-budget", "2"]) as url:
+        status, body = _post(url + "/v1/chat/completions", _request(max_tokens=16))
+    assert status == 200, body
+    reply = json.loads(body)
+    msg = reply["choices"][0]["message"]
+    ref2, *_ = reference(_request(max_tokens=2))
+    assert msg.get("reasoning_content") == ref2.get("reasoning_content")
+    assert msg.get("content")
+    assert reply["usage"]["completion_tokens"] > 3

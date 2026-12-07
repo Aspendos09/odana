@@ -1,7 +1,9 @@
 // odana_server: the local OpenAI-compatible server (ARCHITECTURE 4.7).
 //
 // Usage: odana_server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--vulkan]
-//        [--fast] [--ctx N] [--alias NAME] [--mmproj FILE]
+//        [--fast] [--kv-q8] [--ctx N] [--alias NAME] [--mmproj FILE]
+//        [--temp F] [--top-p F] [--top-k K] [--min-p F]
+//        [--no-thinking] [--reasoning-budget N]
 // Loads the model, prints "listening on http://HOST:PORT" when ready (tests
 // and scripts wait for that line) and serves until killed.
 // --ctx sets the context length (ODANA_MAX_CONTEXT); --alias the model id
@@ -52,7 +54,9 @@ int main(int argc, char** argv) {
   if (argc < 2 || argv[1][0] == '-') {
     std::fprintf(stderr,
                  "usage: %s MODEL.gguf [--host H] [--port P] [--vulkan] "
-                 "[--fast] [--kv-q8] [--ctx N] [--alias NAME]\n",
+                 "[--fast] [--kv-q8] [--ctx N] [--alias NAME] [--mmproj FILE] "
+                 "[--temp F] [--top-p F] [--top-k K] [--min-p F] "
+                 "[--no-thinking] [--reasoning-budget N]\n",
                  argv[0]);
     return 2;
   }
@@ -62,6 +66,7 @@ int main(int argc, char** argv) {
   bool use_vulkan = false, fast = false;
   std::string alias = ModelName(model_path);
   std::string mmproj;  // --mmproj: vision encoder for image_url parts
+  odana::server::ChatApi::Defaults defaults;
   for (int i = 2; i < argc; ++i) {
     const auto value = [&]() -> std::string {
       return i + 1 < argc ? argv[++i] : std::string();
@@ -74,7 +79,20 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--ctx") == 0) SetEnv("ODANA_MAX_CONTEXT", value());
     else if (std::strcmp(argv[i], "--alias") == 0) alias = value();
     else if (std::strcmp(argv[i], "--mmproj") == 0) mmproj = value();
-    else {
+    else if (std::strcmp(argv[i], "--temp") == 0)
+      defaults.sampling.temperature = std::strtof(value().c_str(), nullptr);
+    else if (std::strcmp(argv[i], "--top-p") == 0)
+      defaults.sampling.top_p = std::strtof(value().c_str(), nullptr);
+    else if (std::strcmp(argv[i], "--top-k") == 0)
+      defaults.sampling.top_k = std::atoi(value().c_str());
+    else if (std::strcmp(argv[i], "--min-p") == 0)
+      defaults.sampling.min_p = std::strtof(value().c_str(), nullptr);
+    else if (std::strcmp(argv[i], "--no-thinking") == 0)
+      defaults.thinking = false;
+    else if (std::strcmp(argv[i], "--reasoning-budget") == 0) {
+      defaults.reasoning_budget = std::atoll(value().c_str());
+      if (defaults.reasoning_budget == 0) defaults.thinking = false;
+    } else {
       std::fprintf(stderr, "unknown option %s\n", argv[i]);
       return 2;
     }
@@ -87,6 +105,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   odana::server::ChatApi api(engine, alias, engine.max_context());
+  api.SetDefaults(defaults);
   static odana::engine::VisionEngine vision;  // --mmproj (ARCHITECTURE 4.9 A)
   if (!mmproj.empty()) {
     if (const std::string error = vision.Load(mmproj.c_str(), use_vulkan);

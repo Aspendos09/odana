@@ -109,11 +109,12 @@ Value* MutableField(Value& object, std::string_view key) {
 
 }  // namespace
 
-// The request's generation settings.
+// The request's generation settings (defaults come from ChatApi::defaults_).
 struct ChatApi::Options {
   bool stream = false;
   bool include_usage = false;
   bool thinking = true;
+  int64_t reasoning_budget = -1;
   int64_t max_tokens = kNoLimit;
   SamplingParams sampling{kDefaultTemperature, kDefaultTopK, kDefaultTopP,
                           kDefaultMinP};
@@ -474,6 +475,9 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   std::optional<Value> req = json::Parse(body, &error);
   if (!req || !req->IsObject()) return bad("invalid JSON: " + error);
   Options opt;
+  opt.sampling = defaults_.sampling;
+  opt.thinking = defaults_.thinking && defaults_.reasoning_budget != 0;
+  opt.reasoning_budget = defaults_.reasoning_budget;
   if (std::string why = ReadOptions(*req, &opt); !why.empty()) return bad(why);
 
   Value render = *req;
@@ -582,6 +586,21 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
                        : ParseQwen35Reply(text, opt.tools, opt.thinking);
   };
   const auto logits = [&] { return engine_.Logits(); };
+  bool in_thinking = !is_inkling_ && opt.thinking;
+  int64_t thinking_tokens = 0;
+  const auto emit_stream_delta = [&] {
+    if (!opt.stream || !out.alive()) return;
+    std::string_view visible(raw.data(), text::CompleteUtf8Prefix(raw));
+    visible.remove_suffix(PartialMarkerTail(visible, markers));
+    if (!is_inkling_) {
+      if (const size_t at = visible.find(kToolCall); at != std::string::npos) {
+        visible = visible.substr(0, at);
+      }
+    }
+    const Value partial = parse_reply(text::ReplaceInvalidUtf8(visible));
+    Value delta = tracker.Next(partial);
+    if (!delta.members.empty()) out.Event(json::Dump(chunk(std::move(delta), Null())));
+  };
   while (generated < budget) {
     const int32_t token = sampler.Sample(logits(), opt.sampling);
     if (std::ranges::find(stop_ids_, token) != stop_ids_.end()) {
@@ -590,6 +609,17 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
     }
     ++generated;
     raw += engine_.tokenizer().Decode(token);
+    if (is_inkling_) {
+      const bool saw_think =
+          raw.find("<|content_thinking|>") != std::string::npos;
+      const bool saw_body =
+          raw.find("<|content_text|>") != std::string::npos ||
+          raw.find("<|content_invoke_tool_json|>") != std::string::npos;
+      in_thinking = opt.thinking && saw_think && !saw_body;
+    } else if (in_thinking && raw.find(kThinkEnd) != std::string::npos) {
+      in_thinking = false;
+    }
+    if (in_thinking) ++thinking_tokens;
     bool stopped = false;
     for (const std::string& s : opt.stop) {
       if (const size_t at = raw.find(s); at != std::string::npos) {
@@ -601,24 +631,35 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
       finish = "stop";
       break;
     }
-    if (opt.stream && out.alive()) {
-      std::string_view visible(raw.data(), text::CompleteUtf8Prefix(raw));
-      visible.remove_suffix(PartialMarkerTail(visible, markers));
-      if (!is_inkling_) {
-        if (const size_t at = visible.find(kToolCall); at != std::string::npos) {
-          visible = visible.substr(0, at);
-        }
-      }
-      const Value partial = parse_reply(text::ReplaceInvalidUtf8(visible));
-      Value delta = tracker.Next(partial);
-      if (!delta.members.empty()) out.Event(json::Dump(chunk(std::move(delta), Null())));
-    }
+    emit_stream_delta();
     if (generated == budget) break;  // not fed: its logits are not needed
     if (engine_.Step(token, int32_t(consumed_.size())) < 0) {
       finish = "error";
       break;
     }
     consumed_.push_back(token);
+    if (opt.reasoning_budget > 0 && in_thinking &&
+        thinking_tokens >= opt.reasoning_budget) {
+      const std::string_view close_text =
+          is_inkling_ ? "<|end_message|><|message_model|><|content_text|>"
+                      : "</think>";
+      const std::vector<int32_t> close_ids =
+          engine_.tokenizer().Encode(close_text);
+      for (const int32_t ct : close_ids) {
+        if (generated >= budget) break;
+        ++generated;
+        raw += engine_.tokenizer().Decode(ct);
+        emit_stream_delta();
+        if (generated == budget) break;
+        if (engine_.Step(ct, int32_t(consumed_.size())) < 0) {
+          finish = "error";
+          break;
+        }
+        consumed_.push_back(ct);
+      }
+      in_thinking = false;
+      if (finish == "error") break;
+    }
   }
 
   Value message = parse_reply(text::ReplaceInvalidUtf8(raw));

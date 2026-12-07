@@ -757,7 +757,9 @@ flowchart LR
 |---|---|
 | `http.h/.cpp` | `HttpServer::Listen(host, port)`, `Serve(handler)`: tek iş parçacığı, istek başına bir bağlantı (`Connection: close`), `Content-Length` gövdesi; `Responder` ile düz yanıt ya da SSE (`text/event-stream`, `data: …\n\n`). POSIX ve Winsock. Tüm yanıtlarda `Access-Control-Allow-Origin: *`; `OPTIONS` → 204. |
 | `chat_api.h/.cpp` | `ChatApi(Engine&, model_id)`: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`. Şablon → `Encode` → önek önbelleği → `Forward` → döngü (`Sampler`, `Step`) → `ParseQwen35Reply`. |
-| `main.cpp` | `odana_server MODEL.gguf [--host H] [--port P] [--vulkan] [--fast] [--ctx N] [--alias AD]`; hazır olunca `listening on http://H:P` yazar. |
+| `main.cpp` | `odana_server MODEL.gguf [--host H] [--port P] [--vulkan] [--fast] [--kv-q8] [--ctx N] [--alias AD] [--mmproj DOSYA] [--temp F] [--top-p F] [--top-k K] [--min-p F] [--no-thinking] [--reasoning-budget N]`; hazır olunca `listening on http://H:P` yazar. |
+
+- **Profil varsayılanları ve düşünme bütçesi (`llama-swap` entegrasyonu):** `--temp`, `--top-p`, `--top-k`, `--min-p` istekte alan verilmediğinde kullanılan profil varsayılanlarını belirler (istek alanları her zaman önceliklidir). `--no-thinking` ve `--reasoning-budget 0` varsayılan olarak düşünmeyi kapatır. `--reasoning-budget N` (`N > 0`) iken düşünme bloğu `N` tokeni aştığında sunucu mimariye uygun kapatma etiketini (`</think>` veya `<|end_message|><|message_model|><|content_text|>`) modele enjekte ederek normal yanıt üretimine geçirir. Ev ağı (`llama-swap` + Pi 5 Open WebUI) kurulum dosyaları ve hibrit yapılandırma ayrı proje olan `../ocak` altındadır.
 
 - **İstek alanları:** `messages`, `tools`, `stream`, `stream_options.include_usage`, `max_tokens` /
   `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop` (metin ya da dizi),
