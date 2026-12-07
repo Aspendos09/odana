@@ -192,11 +192,11 @@ def _norm(rng, n: int) -> np.ndarray:
     return rng.uniform(0.8, 1.2, size=n).astype(np.float32)
 
 
-def _metadata(g: gb.GgufBytes) -> None:
+def _metadata(g: gb.GgufBytes, context: int = CONTEXT) -> None:
     g.kv("general.architecture", gb.STRING, ARCH)
     for key, value in [
         ("block_count", LAYERS),
-        ("context_length", CONTEXT),
+        ("context_length", context),
         ("embedding_length", DIM),
         ("feed_forward_length", FF),
         ("expert_count", EXPERTS),
@@ -307,10 +307,10 @@ def _loop(w: _Writer, i: int) -> None:
         w.f32(p + f"loop_{c}_ctrl_forget.weight", rng.standard_normal((DIM, GATE_RANK)) * 0.2)
 
 
-def write(path: Path, seed: int = 20261206) -> TinyInkling:
+def write(path: Path, seed: int = 20261206, context: int = CONTEXT) -> TinyInkling:
     """Writes the tiny model to path; returns the path and its weights."""
     w = _Writer(np.random.default_rng(seed))
-    _metadata(w.g)
+    _metadata(w.g, context=context)
     w.matrix("token_embd.weight", IQ4_XS, VOCAB, DIM, scale=EMBED_SCALE_RANGE)
     w.f32("token_embd_norm.weight", _norm(w.rng, DIM))
     w.matrix("output.weight", IQ4_XS, VOCAB, DIM, scale=OUTPUT_SCALE_RANGE)

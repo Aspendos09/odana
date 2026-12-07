@@ -494,6 +494,11 @@ class Backend {
   virtual void AddBias(Rows y, int64_t n, const Weight& bias) {
     (void)y, (void)n, (void)bias;
   }
+  /// y row y.first + r += scale * x row r (scale: F32, y.tensor.cols values)
+  /// for r < n (LayerScale residual add, ARCHITECTURE 4.9 C).
+  virtual void AddScaled(Tensor x, int64_t n, const Weight& scale, Rows y) {
+    (void)x, (void)n, (void)scale, (void)y;
+  }
   /// In place, the first n rows of x: v = gelu(v) of the given kind.
   virtual void Gelu(Tensor x, int64_t n, GeluKind kind) {
     (void)x, (void)n, (void)kind;
@@ -508,12 +513,14 @@ class Backend {
   }
   /// HeadNormRope without the norm: for r < n and each head h of out
   /// (out.tensor.cols / head_dim heads), read head_dim values of x row r at
-  /// x.offset + h * x.stride, rotate the first rope_dims NEOX-style with the
-  /// angles of table row table_first + r, write out row out.first + r.
+  /// x.offset + h * x.stride, rotate the first rope_dims NEOX-style (or
+  /// adjacent pairs (2i, 2i+1) when normal_pairs is true) with the angles of
+  /// table row table_first + r, write out row out.first + r.
   virtual void Rope(Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
-                    Tensor table, int64_t table_first, Rows out) {
+                    Tensor table, int64_t table_first, Rows out,
+                    bool normal_pairs = false) {
     (void)x, (void)n, (void)head_dim, (void)rope_dims, (void)table;
-    (void)table_first, (void)out;
+    (void)table_first, (void)out, (void)normal_pairs;
   }
   /// Non-causal attention among n tokens: query row r, head h (q.offset +
   /// h * q.stride) attends to all n rows of k and v (head h / (heads /

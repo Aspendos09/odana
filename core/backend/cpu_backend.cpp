@@ -462,6 +462,15 @@ void CpuBackend::AddBias(Rows y, int64_t n, const Weight& bias) {
   }
 }
 
+void CpuBackend::AddScaled(Tensor x, int64_t n, const Weight& scale, Rows y) {
+  const Span<const float> s = F32(scale);
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<const float> src = Row(x, r);
+    const Span<float> dst = Row(y.tensor, y.first + r);
+    for (uint64_t i = 0; i < dst.size; ++i) dst[i] += s[i] * src[i];
+  }
+}
+
 void CpuBackend::Gelu(Tensor x, int64_t n, GeluKind kind) {
   // gelu_tanh: 0.5 v (1 + tanh(sqrt(2/pi) (v + 0.044715 v^3)));
   // gelu_erf: 0.5 v (1 + erf(v / sqrt 2)).
@@ -495,7 +504,8 @@ void CpuBackend::EmbedBlend(const Weight& table, Span<const int32_t> index,
 }
 
 void CpuBackend::Rope(Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
-                      Tensor table, int64_t table_first, Rows out) {
+                      Tensor table, int64_t table_first, Rows out,
+                      bool normal_pairs) {
   const uint64_t d = uint64_t(head_dim), half = uint64_t(rope_dims) / 2;
   const int64_t heads = out.tensor.cols / head_dim;
   for (int64_t r = 0; r < n; ++r) {
@@ -508,9 +518,11 @@ void CpuBackend::Rope(Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
       for (uint64_t i = 0; i < d; ++i) head[i] = in[i];
       for (uint64_t i = 0; i < half; ++i) {
         const float c = angles[i], s = angles[half + i];
-        const float a = head[i], b = head[i + half];
-        head[i] = a * c - b * s;
-        head[i + half] = a * s + b * c;
+        const uint64_t i0 = normal_pairs ? 2 * i : i;
+        const uint64_t i1 = normal_pairs ? 2 * i + 1 : i + half;
+        const float a = head[i0], b = head[i1];
+        head[i0] = a * c - b * s;
+        head[i1] = a * s + b * c;
       }
     }
   }

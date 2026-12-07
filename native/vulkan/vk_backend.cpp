@@ -752,8 +752,10 @@ VkBackend::~VkBackend() {
     ctrl_bf16_.clear();
     p_softcap_.Reset();
     p_rope_only_.Reset();
+    p_rope_only_normal_.Reset();
     p_layer_norm_.Reset();
     p_add_bias_.Reset();
+    p_add_scaled_.Reset();
     p_gelu_.Reset();
     p_full_attention_.Reset();
     p_full_attention_f16_.Reset();
@@ -1698,13 +1700,16 @@ bool VkBackend::CreatePipelines() {
       {"f32_to_bf16", &p_f32_to_bf16_, kSpvF32ToBf16, 2, sizeof(uint32_t), 0},
       {"softcap", &p_softcap_, kSpvSoftcap, 1, sizeof(SoftcapPC), 0},
   }};
-  const std::array<Spec, 6> vision_specs = {{
+  const std::array<Spec, 8> vision_specs = {{
       {"mul_mm_bf16", &p_mul_mm_bf16_, kSpvMulMmBf16, 3, sizeof(MulMmBf16PC),
        0},
       {"rope_only", &p_rope_only_, kSpvRopeOnly, 4, sizeof(HeadNormRopePC),
        0},
+      {"rope_only_normal", &p_rope_only_normal_, kSpvRopeOnlyNormal, 4,
+       sizeof(HeadNormRopePC), 0},
       {"layer_norm", &p_layer_norm_, kSpvLayerNorm, 4, sizeof(LayerNormPC), 0},
       {"add_bias", &p_add_bias_, kSpvAddBias, 2, sizeof(BiasGeluPC), 0},
+      {"add_scaled", &p_add_scaled_, kSpvAddScaled, 3, sizeof(BiasGeluPC), 0},
       {"gelu", &p_gelu_, kSpvGelu, 1, sizeof(BiasGeluPC), 0},
       {"full_attention", &p_full_attention_, kSpvFullAttention, 4,
        sizeof(FullAttentionPC), 0},
@@ -4500,6 +4505,21 @@ void VkBackend::AddBias(backend::Rows y, int64_t n,
   ++tensors_[y.tensor.id].version;
 }
 
+void VkBackend::AddScaled(backend::Tensor x, int64_t n,
+                          const backend::Weight& scale, backend::Rows y) {
+  const int64_t cols = y.tensor.cols, count = n * cols;
+  const std::array<VkBuffer, 3> bufs = {tensors_[y.tensor.id].buf.handle(),
+                                        tensors_[x.id].buf.handle(),
+                                        weights_[scale.index].buf.handle()};
+  const BiasGeluPC pc{uint32_t(y.first * cols), uint32_t(count),
+                      uint32_t(cols)};
+  const auto grid = ElementGrid(count);
+  DispatchSimple(p_add_scaled_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("add_scaled", ProfileKind::kOther, n, cols), grid[0],
+                 grid[1], 1);
+  ++tensors_[y.tensor.id].version;
+}
+
 void VkBackend::Gelu(backend::Tensor x, int64_t n, backend::GeluKind kind) {
   const int64_t count = n * x.cols;
   const std::array<VkBuffer, 1> bufs = {tensors_[x.id].buf.handle()};
@@ -4547,7 +4567,8 @@ void VkBackend::EmbedBlend(const backend::Weight& table,
 
 void VkBackend::Rope(backend::Heads x, int64_t n, int64_t head_dim,
                      int64_t rope_dims, backend::Tensor table,
-                     int64_t table_first, backend::Rows out) {
+                     int64_t table_first, backend::Rows out,
+                     bool normal_pairs) {
   // head_norm_rope.comp -DNO_NORM: binding 1 (the norm weight) is not read;
   // the table is bound in its place.
   const std::array<VkBuffer, 4> bufs = {
@@ -4558,8 +4579,10 @@ void VkBackend::Rope(backend::Heads x, int64_t n, int64_t head_dim,
       uint32_t(head_dim),      uint32_t(rope_dims),    uint32_t(table_first),
       uint32_t(out.tensor.cols), uint32_t(out.first), 0.0f};
   const int64_t heads = out.tensor.cols / head_dim;
-  DispatchSimple(p_rope_only_, bufs, std::as_bytes(std::span{&pc, 1}),
-                 RowsStamp("rope", ProfileKind::kNorm, n, out.tensor.cols),
+  DispatchSimple(normal_pairs ? p_rope_only_normal_ : p_rope_only_, bufs,
+                 std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp(normal_pairs ? "rope_normal" : "rope",
+                           ProfileKind::kNorm, n, out.tensor.cols),
                  uint32_t(heads), uint32_t(n), 1);
   ++tensors_[out.tensor.id].version;
 }

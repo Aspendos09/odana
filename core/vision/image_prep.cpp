@@ -173,10 +173,17 @@ void MergedPatches(Span<const uint8_t> rgb, ImageSize size, int32_t patch,
 
 void PatchPositions(int32_t grid_h, int32_t grid_w, int32_t side,
                     int32_t merge, Span<int32_t> rows, Span<int32_t> cols,
-                    Span<int32_t> tap_index, Span<float> tap_weight) {
-  // torch.linspace(0, side - 1, n) in float32: from the start for the first
-  // half, from the end for the rest (its CPU kernel), so the taps match HF.
-  const auto grid_at = [side](int32_t i, int32_t n) {
+                    Span<int32_t> tap_index, Span<float> tap_weight,
+                    bool align_corners) {
+  // align_corners: torch.linspace(0, side - 1, n) in float32.
+  // !align_corners: (i + 0.5) * side / n - 0.5 clamped to [0, side - 1].
+  const auto grid_at = [side, align_corners](int32_t i, int32_t n) {
+    if (!align_corners) {
+      float coord = (float(i) + 0.5f) * float(side) / float(n) - 0.5f;
+      if (coord < 0.0f) return 0.0f;
+      const float end = float(side - 1);
+      return coord > end ? end : coord;
+    }
     if (n == 1) return 0.0f;
     const float end = float(side - 1);
     const float step = end / float(n - 1);

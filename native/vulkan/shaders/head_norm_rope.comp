@@ -59,12 +59,19 @@ void main() {
   uint angle_base = (pc.first_pos + t) * pc.rope_dims;
 
   for (uint j = tid; j < half_rot; j += 32u) {
-    float a = X[xbase + j] * inv * GAIN(j);
-    float b = X[xbase + j + half_rot] * inv * GAIN(j + half_rot);
+#ifdef ROPE_NORMAL
+    uint i0 = 2u * j;
+    uint i1 = 2u * j + 1u;
+#else
+    uint i0 = j;
+    uint i1 = j + half_rot;
+#endif
+    float a = X[xbase + i0] * inv * GAIN(i0);
+    float b = X[xbase + i1] * inv * GAIN(i1);
     float co = Table[angle_base + j];
     float si = Table[angle_base + half_rot + j];
-    Out[obase + j] = a * co - b * si;
-    Out[obase + half_rot + j] = a * si + b * co;
+    Out[obase + i0] = a * co - b * si;
+    Out[obase + i1] = a * si + b * co;
   }
   for (uint j = pc.rope_dims + tid; j < pc.head_dim; j += 32u) {
     Out[obase + j] = X[xbase + j] * inv * GAIN(j);

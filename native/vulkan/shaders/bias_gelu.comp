@@ -2,10 +2,11 @@
 // Element-wise vision encoder operations (ARCHITECTURE 4.8) over `count`
 // floats starting at Y[first], one thread each, on a 2D grid (x: up to
 // 65535 workgroups of 256, y: further slices) so counts above 16M fit:
-//   -DADD_BIAS  Backend::AddBias: Y[i] += Bias[(i - first) % cols]
-//   -DGELU      Backend::Gelu: Y[i] = gelu(Y[i]), kind 0 = tanh form
-//               (gelu_pytorch_tanh), 1 = erf form (nn.GELU), erf by
-//               Abramowitz-Stegun 7.1.26 (|error| < 1.5e-7).
+//   -DADD_BIAS   Backend::AddBias: Y[i] += Bias[(i - first) % cols]
+//   -DADD_SCALED Backend::AddScaled: Y[first + i] += Scale[i % cols] * X[i]
+//   -DGELU       Backend::Gelu: Y[i] = gelu(Y[i]), kind 0 = tanh form
+//                (gelu_pytorch_tanh), 1 = erf form (nn.GELU), erf by
+//                Abramowitz-Stegun 7.1.26 (|error| < 1.5e-7).
 //
 // Extending: a fused bias + GELU is both blocks in one pass.
 layout(local_size_x = 256) in;
@@ -14,11 +15,15 @@ layout(set = 0, binding = 0) buffer BufY { float Y[]; };
 #ifdef ADD_BIAS
 layout(set = 0, binding = 1) readonly buffer BufBias { float Bias[]; };
 #endif
+#ifdef ADD_SCALED
+layout(set = 0, binding = 1) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 2) readonly buffer BufScale { float Scale[]; };
+#endif
 
 layout(push_constant) uniform PC {
   uint first;
   uint count;
-  uint cols;  // ADD_BIAS: row width; GELU: kind
+  uint cols;  // ADD_BIAS / ADD_SCALED: row width; GELU: kind
 } pc;
 
 const uint kThreads = 256u;
@@ -52,6 +57,9 @@ void main() {
   uint at = pc.first + i;
 #ifdef ADD_BIAS
   Y[at] += Bias[i % pc.cols];
+#endif
+#ifdef ADD_SCALED
+  Y[at] += Scale[i % pc.cols] * X[i];
 #endif
 #ifdef GELU
   float v = Y[at];

@@ -7,9 +7,10 @@
 namespace odana::engine {
 namespace {
 
-/// The clip.projector_type value, or an empty slice.
+/// The clip.projector_type or clip.vision.projector_type value, or empty.
 Str ProjectorType(const gguf::File& file) {
   const gguf::Kv* kv = gguf::FindKey(file, "clip.projector_type"_str);
+  if (kv == nullptr) kv = gguf::FindKey(file, "clip.vision.projector_type"_str);
   uint64_t at = 0, size = 0;
   if (kv == nullptr ||
       !gguf::ReadString(file.bytes, kv->type, kv->value_offset, &at, &size)) {
@@ -29,7 +30,8 @@ std::string VisionEngine::Load(const char* path, bool use_vulkan,
     return std::string("GGUF: ") + gguf::StatusName(status);
   }
   const Str projector = ProjectorType(file_);
-  if (!models::SameText(projector, "qwen3vl_merger"_str)) {
+  is_inkling_ = models::SameText(projector, "inkling2v"_str);
+  if (!is_inkling_ && !models::SameText(projector, "qwen3vl_merger"_str)) {
     return "unsupported projector type \"" +
            std::string(projector.data, projector.size) + "\"";
   }
@@ -55,7 +57,8 @@ std::string VisionEngine::Load(const char* path, bool use_vulkan,
     cpu_backend_.Attach(file_, tensor_data, Heap());
   }
   const models::InitStatus init =
-      encoder_.Init(file_, *chosen, Heap(), kMaxVisionPatches);
+      is_inkling_ ? inkling2_.Init(file_, *chosen, Heap(), kMaxVisionPatches)
+                  : encoder_.Init(file_, *chosen, Heap(), kMaxVisionPatches);
   if (init != models::InitStatus::kOk) {
     return "vision encoder init failed (" + std::to_string(int(init)) + ")";
   }
@@ -64,8 +67,10 @@ std::string VisionEngine::Load(const char* path, bool use_vulkan,
 
 int64_t VisionEngine::EncodePatches(Span<const float> patches, int32_t grid_h,
                                     int32_t grid_w, Span<float> out) {
-  return encoder_.Encode(patches, grid_h, grid_w, out) ? int64_t(out.size)
-                                                       : -1;
+  const bool ok =
+      is_inkling_ ? inkling2_.Encode(patches, grid_h, grid_w, out)
+                  : encoder_.Encode(patches, grid_h, grid_w, out);
+  return ok ? int64_t(out.size) : -1;
 }
 
 /// SmartResize with the encoder's factor, max_pixels capped by what the
@@ -80,9 +85,9 @@ static vision::ImageSize Target(const models::Qwen35VisionConfig& c,
 
 int64_t VisionEngine::ImageTokens(vision::ImageSize size, int64_t min_pixels,
                                   int64_t max_pixels) const {
-  const models::Qwen35VisionConfig& c = encoder_.config();
-  const vision::ImageSize t =
-      Target(c, encoder_.max_patches(), size, min_pixels, max_pixels);
+  const models::Qwen35VisionConfig& c = config();
+  const int64_t cap = is_inkling_ ? inkling2_.max_patches() : encoder_.max_patches();
+  const vision::ImageSize t = Target(c, cap, size, min_pixels, max_pixels);
   if (t.width == 0) return -1;
   return int64_t(t.width / c.factor()) * (t.height / c.factor());
 }
@@ -90,12 +95,13 @@ int64_t VisionEngine::ImageTokens(vision::ImageSize size, int64_t min_pixels,
 int64_t VisionEngine::EncodeImage(Span<const uint8_t> rgb,
                                   vision::ImageSize size, int64_t min_pixels,
                                   int64_t max_pixels, Span<float> out) {
-  const models::Qwen35VisionConfig& c = encoder_.config();
+  const models::Qwen35VisionConfig& c = config();
+  const int64_t max_p =
+      is_inkling_ ? inkling2_.max_patches() : encoder_.max_patches();
   const vision::ImageSize target =
-      Target(c, encoder_.max_patches(), size, min_pixels, max_pixels);
+      Target(c, max_p, size, min_pixels, max_pixels);
   if (target.width == 0 ||
-      int64_t(target.width) * target.height >
-          encoder_.max_patches() * c.patch * c.patch ||
+      int64_t(target.width) * target.height > max_p * c.patch * c.patch ||
       rgb.size != uint64_t(size.width) * uint64_t(size.height) * 3) {
     return -1;
   }

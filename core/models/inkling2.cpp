@@ -464,13 +464,18 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
 void Inkling2::Chunk(Span<const int32_t> tokens, int64_t n,
                      int32_t first_position) {
   backend::Backend& b = *backend_;
-  const Inkling2Config& c = config_;
   if (tokens.empty()) {
     b.EmbedFromDevice(embed_, embed_rows_);
   } else {
     b.Embed(embed_, tokens, embed_rows_);
   }
   b.RmsNormRows(embed_rows_, n, NormOf(embed_norm_), {x_});
+  Layers(n, first_position);
+}
+
+void Inkling2::Layers(int64_t n, int32_t first_position) {
+  backend::Backend& b = *backend_;
+  const Inkling2Config& c = config_;
   blocks_ = 0;
   for (int64_t i = 0; i < c.loop_start; ++i) {
     ApplyLayer({i, i, 0}, n, first_position, false);
@@ -527,6 +532,36 @@ int32_t Inkling2::Forward(Span<const int32_t> tokens, int32_t first_position) {
   const backend::Tensor row{logits_.id, 1, config_.vocab_unpadded};
   if (b.Supports(backend::Feature::kDeviceTokens)) {
     // The token also stays on the device for a following ChainStep.
+    b.ArgmaxToDevice(row, 0);
+    return b.WaitToken(b.SubmitStep());
+  }
+  return b.Argmax(row, 0);
+}
+
+int32_t Inkling2::ForwardEmbeddings(const EmbeddingInput& input,
+                                    int32_t first_position) {
+  const int64_t n = input.n, dim = config_.dim;
+  if (n <= 0 || first_position < 0 ||
+      (first_position != 0 && first_position != next_position_) ||
+      int64_t(first_position) + n > max_context_ ||
+      input.rows.size != uint64_t(n * dim)) {
+    return kInvalidInput;
+  }
+  if (first_position == 0) ResetStates();
+  for (int64_t done = 0; done < n;) {
+    const int64_t count = n - done < max_batch_ ? n - done : max_batch_;
+    backend_->UploadRows(x_, 0,
+                         input.rows.Sub(uint64_t(done * dim),
+                                        uint64_t(count * dim)));
+    Layers(count, first_position + int32_t(done));
+    done += count;
+  }
+  next_position_ = first_position + int32_t(n);
+  chain_head_ = chain_count_ = 0;
+  Head();
+  backend::Backend& b = *backend_;
+  const backend::Tensor row{logits_.id, 1, config_.vocab_unpadded};
+  if (b.Supports(backend::Feature::kDeviceTokens)) {
     b.ArgmaxToDevice(row, 0);
     return b.WaitToken(b.SubmitStep());
   }

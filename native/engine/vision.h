@@ -28,6 +28,7 @@
 #include "backend/cpu_backend.h"
 #include "engine/engine.h"
 #include "gguf/gguf.h"
+#include "models/inkling2_vision.h"
 #include "models/qwen35_vision.h"
 #include "vision/image_prep.h"
 
@@ -42,7 +43,7 @@ class VisionEngine {
   [[nodiscard]] std::string Load(const char* path, bool use_vulkan = false,
                                  bool fast_math = false);
   [[nodiscard]] const models::Qwen35VisionConfig& config() const {
-    return encoder_.config();
+    return is_inkling_ ? inkling2_.config() : encoder_.config();
   }
   [[nodiscard]] int64_t EncodePatches(Span<const float> patches,
                                       int32_t grid_h, int32_t grid_w,
@@ -81,6 +82,8 @@ class VisionEngine {
   std::optional<vulkan::VkBackend> vk_backend_;
 #endif
   models::Qwen35Vision encoder_;
+  models::Inkling2Vision inkling2_;
+  bool is_inkling_ = false;
   std::vector<uint8_t> resized_, scratch_;
   std::vector<float> patches_;
   vision::ImageSize last_grid_;

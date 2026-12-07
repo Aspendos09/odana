@@ -63,11 +63,13 @@ void MergedPatches(Span<const uint8_t> rgb, ImageSize size, int32_t patch,
 /// For each patch of a grid_h x grid_w patch grid, in merge-block order:
 /// its grid row and column (2D RoPE), and the 4 bilinear taps (indices into a
 /// side x side table, row-major, and weights) of the learned position table
-/// interpolated to the grid with align_corners (Qwen3-VL
-/// fast_pos_embed_interpolate). Taps: (r0, c0), (r0, c1), (r1, c0), (r1, c1).
+/// interpolated to the grid. `align_corners` true matches Qwen3-VL's
+/// fast_pos_embed_interpolate; false matches PyTorch/ggml bilinear resize
+/// (Inkling 2). Taps: (r0, c0), (r0, c1), (r1, c0), (r1, c1).
 void PatchPositions(int32_t grid_h, int32_t grid_w, int32_t side,
                     int32_t merge, Span<int32_t> rows, Span<int32_t> cols,
-                    Span<int32_t> tap_index, Span<float> tap_weight);
+                    Span<int32_t> tap_index, Span<float> tap_weight,
+                    bool align_corners = true);
 
 /// Number of position-table taps per patch.
 inline constexpr int32_t kPositionTaps = 4;

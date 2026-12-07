@@ -69,12 +69,14 @@ class CpuBackend final : public Backend {
   void LayerNorm(Tensor x, int64_t n, const Weight& w, const Weight& b,
                  float eps, Rows out) override;
   void AddBias(Rows y, int64_t n, const Weight& bias) override;
+  void AddScaled(Tensor x, int64_t n, const Weight& scale, Rows y) override;
   void Gelu(Tensor x, int64_t n, GeluKind kind) override;
   void EmbedBlend(const Weight& table, Span<const int32_t> index,
                   Span<const float> weights, int64_t taps,
                   Tensor out) override;
   void Rope(Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
-            Tensor table, int64_t table_first, Rows out) override;
+            Tensor table, int64_t table_first, Rows out,
+            bool normal_pairs = false) override;
   void FullAttention(Heads q, Heads k, Heads v, int64_t n,
                      const AttentionShape& shape, Tensor out) override;
 

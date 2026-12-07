@@ -305,13 +305,15 @@ class VkBackend final : public backend::Backend {
                  backend::Rows out) override;
   void AddBias(backend::Rows y, int64_t n,
                const backend::Weight& bias) override;
+  void AddScaled(backend::Tensor x, int64_t n, const backend::Weight& scale,
+                 backend::Rows y) override;
   void Gelu(backend::Tensor x, int64_t n, backend::GeluKind kind) override;
   void EmbedBlend(const backend::Weight& table, Span<const int32_t> index,
                   Span<const float> weights, int64_t taps,
                   backend::Tensor out) override;
   void Rope(backend::Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
             backend::Tensor table, int64_t table_first,
-            backend::Rows out) override;
+            backend::Rows out, bool normal_pairs = false) override;
   void FullAttention(backend::Heads q, backend::Heads k, backend::Heads v,
                      int64_t n, const backend::AttentionShape& shape,
                      backend::Tensor out) override;
@@ -790,7 +792,8 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] bool CanMergeControls(Span<const ControlJob> jobs) const;
   VkPipelineObj p_softcap_{};
   // Vision encoder kernels (ARCHITECTURE 4.8).
-  VkPipelineObj p_rope_only_{}, p_layer_norm_{}, p_add_bias_{}, p_gelu_{};
+  VkPipelineObj p_rope_only_{}, p_rope_only_normal_{}, p_layer_norm_{};
+  VkPipelineObj p_add_bias_{}, p_add_scaled_{}, p_gelu_{};
   VkPipelineObj p_full_attention_{};
   VkPipelineObj p_full_attention_f16_{};
   VkPipelineObj p_full_attention_f16_d64_{};

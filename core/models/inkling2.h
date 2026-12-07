@@ -74,6 +74,8 @@ class Inkling2 final : public Model {
                                 int32_t max_context, int32_t max_batch);
   [[nodiscard]] int32_t Forward(Span<const int32_t> tokens,
                                 int32_t first_position) override;
+  [[nodiscard]] int32_t ForwardEmbeddings(const EmbeddingInput& input,
+                                          int32_t first_position) override;
   [[nodiscard]] Span<const float> Logits() override;
   [[nodiscard]] int64_t vocab() const override {
     return config_.vocab_unpadded;
@@ -129,6 +131,8 @@ class Inkling2 final : public Model {
   /// Embeds tokens (or, when tokens is empty, one row from the device
   /// token) and runs all layer applications on n rows.
   void Chunk(Span<const int32_t> tokens, int64_t n, int32_t first_position);
+  /// Runs all layer applications (prelude, loop core passes, epilogue) on x_.
+  void Layers(int64_t n, int32_t first_position);
   /// Output head of the last chunk's last row: depth mix, lm_head, softcap.
   void Head();
   /// One layer application on x_ (n rows); `messages` when pass > 0.

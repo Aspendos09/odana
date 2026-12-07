@@ -305,6 +305,41 @@ void RunStandardBench(odana::engine::Engine& model, bool profile,
   if (profile) PrintBenchProfiles(model, prompt_ids, depth_ids, kGenN);
 }
 
+/// Splits user_text into (prefix, prompt) around an image, matching the model's
+/// chat template (Qwen3.5 ChatML or Inkling 2 message tokens).
+void WrapPrompt(const std::string& arch, bool raw, bool has_image,
+                const std::string& user_text, std::string* prefix,
+                std::string* prompt) {
+  prefix->clear();
+  *prompt = user_text;
+  if (arch == "inkling2_loop") {
+    if (raw) return;
+    const std::string sys =
+        "<|message_system|><|content_text|>Thinking effort level: "
+        "0<|end_message|>";
+    if (has_image) {
+      *prefix = sys + "<|message_user|><|content_image|>";
+      *prompt = "<|end_message|><|message_user|><|content_text|>" + user_text +
+                "<|end_message|><|message_model|><|content_text|>";
+    } else {
+      *prompt = sys + "<|message_user|><|content_text|>" + user_text +
+                "<|end_message|><|message_model|><|content_text|>";
+    }
+    return;
+  }
+  if (!raw) {
+    *prefix = "<|im_start|>user\n";
+    *prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  }
+  if (has_image) {
+    *prefix += "<|vision_start|>";
+    *prompt = "<|vision_end|>" + *prompt;
+  } else {
+    *prompt = *prefix + *prompt;
+    prefix->clear();
+  }
+}
+
 /// Standard VLM benchmark across fixed resolution buckets (512x512, 1024x768,
 /// 1024x1024): reports vision encode, LLM prefill, and combined TTFT (ms).
 void RunVisionBench(odana::engine::Engine& model, const char* mmproj,
@@ -337,9 +372,9 @@ void RunVisionBench(odana::engine::Engine& model, const char* mmproj,
   const int64_t token_pixels = c.factor() * c.factor();
   const int64_t min_pixels = kMinImageTokens * token_pixels;
   const int64_t max_pixels = kDefaultImageTokens * token_pixels;
-  const std::string prefix = "<|im_start|>user\n<|vision_start|>";
-  const std::string suffix =
-      "<|vision_end|>x<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  std::string prefix, suffix;
+  WrapPrompt(model.architecture(), /*raw=*/false, /*has_image=*/true, "x",
+             &prefix, &suffix);
 
   auto make_rgb = [](int32_t w, int32_t h) {
     std::vector<uint8_t> rgb(size_t(w) * size_t(h) * 3);
@@ -519,19 +554,6 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "error: --mmproj and --image go together\n");
     return 2;
   }
-  // With an image the prompt is split around it: prefix, image, suffix.
-  std::string prefix, prompt = argv[2];
-  if (!raw) {
-    prefix = "<|im_start|>user\n";
-    prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-  }
-  if (image_path != nullptr) {
-    prefix += "<|vision_start|>";
-    prompt = "<|vision_end|>" + prompt;
-  } else {
-    prompt = prefix + prompt;
-    prefix.clear();
-  }
   odana::engine::Engine model;
   auto load_start = std::chrono::steady_clock::now();
   const std::string error = model.Load(argv[1], use_vulkan, fast_math);
@@ -554,6 +576,10 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  // With an image the prompt is split around it: prefix, image, suffix.
+  std::string prefix, prompt;
+  WrapPrompt(model.architecture(), raw, image_path != nullptr, argv[2], &prefix,
+             &prompt);
   ImageInput image;
   if (image_path != nullptr) {
     const std::string err =
