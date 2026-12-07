@@ -932,7 +932,15 @@ sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
   30 s.
 - 12B (`gemma4uv` / `gemma4ua`): blok yok. 48 × 48 piksellik yama → tek matmul (3840) + X/Y konum gömmesi; ses 640
   örneklik çerçeve → doğrusal izdüşüm. En ucuz kodlayıcı; llama.cpp kaynağından birebir okunmalı.
-- Inkling (`inkling2v`): 23 blok, yama 20, sınıf tokeni, LayerScale; LayerNorm ε 1e-5.
+- **Inkling (`inkling2v`, 2026-12-07; kaynak `ggml-org/llama.cpp` `tools/mtmd/models/inkling2v.cpp`, `mtmd-model.cpp`, `mtmd-subcontext.cpp`, `mtmd-graph.cpp`):**
+  - Ön işleme: yama 20, birleştirme 2 (`factor = 40`), ortalama/std `0,5`, `MergedPatches` sırası.
+  - Konum gömmesi: 32 × 32 `v.position_embd.weight` tablosuna `align_corners = false` çift doğrusal aradeğerleme (`src = (dst + 0,5) · side / n − 0,5`, `[0, side − 1]`'e kırpılmış).
+  - Sınıf tokeni: `v.class_embd + v.class_position_embd.weight` yamaların sonuna (`n_patches` satırına) konur (nedensel olmayan `FullAttention` satır sırasından bağımsızdır; böylece 23 bloktan sonra CLS'i atmak kopyasızdır).
+  - Giriş ve 23 blok: `v.pre_ln` (LayerNorm, ε 1e-5) → bloklarda `LN1` → ayrı `attn_q`/`k`/`v` (+ bias) → normal çiftli 2D RoPE (`(2j, 2j+1)`: ilk yarı `pos_w`, ikinci yarı `pos_h`; CLS `(0,0)`, yamalar `(x+1, y+1)`, θ = 10000) → `FullAttention` (16 baş × 64) → `attn_out` (+ bias) → LayerScale `ls1` artık toplamı (`x += ls1 · h`, `AddScaled`) → `LN2` → `ffn_up` (+ bias) → `Gelu(kErf)` → `ffn_down` (+ bias) → LayerScale `ls2` artık toplamı.
+  - Projektör: 2 × 2 birleşik satır (`4096`) → `mm.1` (`4096`, biassız) → `Gelu(kErf)` → `mm.2` (`2304`, biassız).
+  - Yeni `Feature::kVision` işlemleri: `AddScaled(x, n, scale, y)` (`y[r][c] += scale[c] * x[r][c]`) ve `Rope(..., bool normal_pairs = false)` (normal çiftler `(2j, 2j+1)`).
+  - Dil modeli (`Inkling2::ForwardEmbeddings`): gömmeleri `max_batch_` parçalarıyla `UploadRows(x_, 0, ...)` ile yükler ve `Layers(...)` çalıştırır (konumlar 1B göreceli önyargı kullandığından 3D M-RoPE tablosu gerekmez).
+  - İstem biçimi (`chat_template.jinja` / `processor_config.json`): `<|message_user|><|content_image|>` + görüntü gömmeleri + `<|end_message|><|message_user|><|content_text|>` + metin + `<|end_message|><|message_model|>`.
 - Her biri için aynı yol: başlıktan tensör listesi, HF `modeling_*.py`'dan numpy oracle, küçük rastgele mmproj
   yazıcı, CPU, Lavapipe, gerçek model.
 

@@ -1586,6 +1586,11 @@ Donanım: RX 6700 XT 12 GB (~366 GB/s), Ryzen 7 5700X, 32 GB DDR4-3600 (~40-45 G
   token başına 40 × 40 px. [D] https://huggingface.co/thinkingmachines/Inkling-2-Mini/raw/main/config.json; [U]
   ailenin blog yazısı.
 - mmproj (ggml-org) BF16 641 805 984 bayt. [D] HF API.
+- `inkling2v` ayrıntıları (`config.json`, `processor_config.json`, `llama.cpp` `tools/mtmd/models/inkling2v.cpp`, `mtmd-model.cpp`, `mtmd-subcontext.cpp`, `mtmd-graph.cpp`) [D]:
+  - Konum tablosu 32 × 32 (`posemb_grid_size: 32`), `align_corners = false` çift doğrusal (`GGML_SCALE_MODE_BILINEAR`); yama 20, birleştirme 2 (`adapter_merge_size: 2`), `temporal_patch_size: 2`, `projection_hidden_dim: 4096`, `projector_bias: false`, `text_hidden_size: 2304`, ortalama/std `[0.5, 0.5, 0.5]`.
+  - `v.class_embd + v.class_position_embd.weight` (konum `(0, 0)`), yamalar 1-tabanlı `(x + 1, y + 1)`; 2D normal-çift RoPE (`ggml_rope_ext` mode 0, ilk yarı `pos_w`, ikinci yarı `pos_h`, `freq_base = 10000.0`, `interleave_freq = false`).
+  - `v.pre_ln` bloklardan önce; bloklarda ayrı `attn_q/k/v`, `ls1`/`ls2` LayerScale, `FFN_GELU_ERF`; projektörde `mm.1` → `GELU_ERF` → `mm.2` (biassız).
+  - İstem: `<|content_image|>` (id 200005), `chat_template.jinja` içinde `<|message_user|><|content_image|>...<|end_message|>`.
 
 **Ternary Bonsai 2.5 27B (görüntü var)**
 - mmproj (prism-ml) BF16 931 145 856 bayt. Kodlayıcının Qwen3.x ViT'si olduğu tahmin ediliyor [U]; başlıktan
@@ -1642,4 +1647,26 @@ VLM standardına uygun olarak (bkz. `llama-mtmd-cli` / vLLM TTFT kırılımı) �
 | `1024×1024` (1024, 32×32) | 3132,8 / 4651,2 | **797,7 / 1478,0** | 3082 / 4028,9 (`-fa on`) | **3,86× enc / 2,73× ttft** |
 
 (Not: `llama-mtmd-cli` `-fa on`'da 512×512 için 748 / 1036,9 ms; `-fa off`'ta 1024×768 ve 1024×1024 için 3825 / 4439,8 ms ve 5241 / 6033,2 ms verdi. Tabloda her çözünürlükte en iyi ayarı alındı.)
+
+### 26.4 Inkling 2 Mini (`inkling2v`) gerçek GPU doğrulaması ve hız ölçümü (2026-12-08)
+
+Model: `Inkling-2-Mini-UD-IQ2_XXS.gguf` + `mmproj-Inkling-2-Mini-BF16.gguf` (23 blok, gizli 1024, yama 20, birleştirme 2, `clip.vision.projector_type = inkling2v`, çıkış 2304). RX 6700 XT, `odana_vk_vision.exe --vulkan --fast --kv-q8`:
+
+- **Doğruluk (`vision_shapes.png`, `13×10` = 130 token):**
+  - İngilizce (`"What is in this image?"`): `"The image shows three shapes arranged horizontally on a white background: a red circle on the left, a blue square in the middle, and a green triangle on the right.<|end_message|>"` (kodlama **0,122 s**, üretim **63,83 tok/s**).
+  - Türkçe (`"Bu resimde ne var?"`): `"Bu resimde üç farklı geometrik şekil var: solda kırmızı bir daire, ortada mavi bir kare ve sağda yeşil bir üçgen."` (kodlama **0,125 s**, üretim **67,22 tok/s**).
+- **Birim / entegrasyon testleri:** `tests/test_inkling2_vision.py` (`cpu`, `vulkan`, `vulkan_bf16_gemm`, `vulkan_fast` + `test_cli_with_inkling2_image` Windows GPU), `tests/test_qwen35_vision.py`, `tests/test_server_image.py` ve `tests/test_vk_inkling.py` **35/35 yeşil**.
+- **Standart görüntü benchmark'ı (`--bench --profile --mmproj`):**
+
+| Çözünürlük (token, ızgara) | `encode` ms (mean ± sd) | `prefill` ms (mean ± sd) | `ttft` ms (mean ± sd) |
+|---|---:|---:|---:|
+| `512×512` (169, 13×13) | 94,65 ± 2,16 | 683,18 ± 11,28 | 777,84 ± 12,78 |
+| `1024×768` (494, 26×19) | 326,31 ± 10,11 | 1104,72 ± 45,16 | 1431,03 ± 54,91 |
+| `1024×1024` (676, 26×26) | 459,08 ± 17,97 | 1569,29 ± 28,19 | 2028,37 ± 38,99 |
+
+- **Çekirdek profili (`1024×768`, GPU etkin = 274,52 ms):**
+  - `full_attention_f16_d64` (23 çağrı, 1977 satır): **90,30 ms (%32,9)** @ 4,08 TFLOPS
+  - `mul_mm_bf16_f16` (138 çağrı: Q/K/V/out + FFN up/down): **157,30 ms (%57,3)** @ 6,41–8,02 TFLOPS; `mm.1/mm.2` (2 çağrı, 494 satır): 3,45 ms (%1,3) @ 7,08–7,78 TFLOPS
+  - `add_bias` %4,1, `layer_norm` %1,5, `add_scaled` %0,8, `gelu` %0,7, `rope_normal` %0,7, `mul_mm_f32_f16` (yama conv) %0,6.
+
 
