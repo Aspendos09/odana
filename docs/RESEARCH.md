@@ -1504,4 +1504,46 @@ Kullanım:
 - **Q/K/V denetleyicileri tek çağrıda (`LoopControlMany`):**
   - Profilde denetleyici GPU süresi adım başına 1,50 → 0,98 ms, dispatch 192 → 96. Aynı oturumda, iki çalıştırmada ölçüldü; profil damgaları süreleri şişirir.
   - Uçtan uca A/B **sonuçsuz:** 61,53 → 61,26 tok/s (medyan). Dizi açıktı; iki exe de turlar boyunca 65'ten 60'a kaydı, yani gürültü beklenen ~%1–2 kazançtan büyük.
-  - Temiz ölçüm bekliyor. Üretilen metin aynı.
+  - Temiz ölçüm aşağıda. Üretilen metin aynı.
+
+**Temiz merdiven (2026-12-07):**
+- Koşullar: dizi kapalı, arka planda yük yok. Beş exe dönüşümlü çalıştı, 5 tur, Inkling decode `--fast --kv-q8`, 7441 token prompt, 300 token üretim.
+
+| Adım | exe | Medyan tok/s | Öncekine göre |
+|---|---|---|---|
+| lm_head DP4A (zincir öncesi) | `odana_vk_iq4d` | 59,16 | – |
+| Zincirleme greedy decode (5.3.10) | `odana_vk_chain` | 60,78 | +%2,7 |
+| `LoopControl` 5 → 2 dispatch | `odana_vk_ctrl` | 63,53 | +%4,5 |
+| Denetleyici BF16 (`--fast`) | `odana_vk_bf16` | 64,69 | +%1,8 |
+| Q/K/V denetleyicileri tek çağrıda | `odana_vk_many` | 66,06 | +%2,1 |
+
+- Toplam: 59,16 → 66,06 tok/s (+%11,7). Tavanın (~123 tok/s) ~%54'ü.
+- Her turda sıra korundu, aralıklar örtüşmüyor. Yukarıdaki gürültülü ölçümlerin yerine bu tablo geçerli.
+
+## 24. Bu donanımda çalışabilecek güncel açık modeller (2026-12-07)
+
+Donanım: RX 6700 XT 12 GB (~366 GB/s), Ryzen 7 5700X, 32 GB DDR4-3600 (~40-45 GB/s pratik), PCIe 4.0.
+- Hız tahmini = 0,8 × bant genişliği ÷ token başına okunan bayt. VRAM'e sığmayan MoE için katman bölmesi: `t = VRAM baytı / 293 GB/s + RAM baytı / 42 GB/s`.
+- Tahminler ölçülmedi [U]. Benchmark sürümleri kartlar arasında farklı (Terminal-Bench 2.0 ile 4.1 gibi), skorlar modeller arasında doğrudan karşılaştırılamaz.
+
+| Model | Bilgi | İşaret | Kaynak |
+|---|---|---|---|
+| Qwen4-35B-A3B (Aralık 2026) | 35B toplam / 3B aktif + 20B n-gram gömme (2. katmanda 10M bigram/trigram) + 2B MTP; Hub'da 57B | [D] | https://huggingface.co/Qwen/Qwen4-35B-A3B |
+| | 40 katman: 10 × (3 × Gated DeltaNet → MoE, 1 × Qwen Sparse Attention → MoE), gizli boyut 2048 | [D] | aynı |
+| | Sparse Attention: 16 Q, 2 KV başı, baş boyutu 256, RoPE 64; indexer MQA 4 sorgu + 1 paylaşılan anahtar başı (128); bütçe 512 blok ya da 2048 token | [D] | aynı |
+| | 256 uzman, 8 yönlendirilen + 1 paylaşılan, uzman ara boyutu 512; gated residual (4 dal, rank 256); 1 048 576 doğal bağlam; Apache-2.0 | [D] | aynı |
+| | Kartın metninde benchmark sayısı yok. Kenar çubuğundaki üçüncü taraf ölçümleri: GPQA-D 86,9, Deep SWE 61,8, Terminal-Bench 4.1 21,2 | [D] | aynı |
+| | Unsloth GGUF (n-gram tablosu dahil): UD-IQ2_XXS 23,4 GB, UD-IQ4_XS 32 GB, UD-Q4_K_M 35,2 GB, Q8_0 60 GB, MTP Q8_0 2,01 GB; GGUF mimarisi `qwen4exp` | [D] | https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF |
+| | Gerekli yeni işler: Sparse Attention (indexer + blok seçimi), n-gram tablosu (RAM / SSD'de). Tahmin Q4'te ~40 tok/s, IQ2'de 100+ | [U] | — |
+| Qwen3.6-35B-A3B | 35B / 3B; 40 katman, 10 × (3 × Gated DeltaNet → MoE, 1 × Gated Attention → MoE); 256 uzman (8 + 1), uzman ara boyutu 512 | [D] | https://huggingface.co/Qwen/Qwen3.6-35B-A3B |
+| | 262 144 doğal bağlam, 1 010 000'e uzatılabilir; Apache-2.0; SWE-bench Verified 73,4, Terminal-Bench 2.0 51,5 (kartın kendi tablosu) | [D] | aynı |
+| | Unsloth GGUF: IQ2_XXS 10,8 GB, IQ4_XS 17,7 GB, Q4_K_M 22,1 GB. Tahmin IQ2 VRAM'de ~120-150 tok/s, IQ4 + RAM ~50 tok/s | [D] / [U] | https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF |
+| Qwen3.8-27B (yoğun, Ağustos 2026) | 64 katman hibrit (DeltaNet + gated attention), MTP; 12 GB'a yalnız 2-bit (IQ2_XS 7,63 GB, Q2_K_XL 9,95 GB); tahmin ~30-38 tok/s | [U] (alt ajan raporu, doğrulanmadı) | https://huggingface.co/Qwen/Qwen3.8-27B |
+| Gemma 4 26B-A4B | 25,2B / 3,8B; 128 uzman (8 + 1), kayan pencere + global; IQ3_S 11,3 GB VRAM'e sığar; tahmin ~100+ tok/s | [U] (alt ajan raporu, doğrulanmadı) | https://huggingface.co/google/gemma-4-26B-A4B-it |
+
+**Sıralama (yetenek / GB ve mimarinin bize uzaklığı):**
+1. Qwen3.6-35B-A3B. Qwen4'ün sparse attention ve n-gram'sız hali; DeltaNet ve gated attention bizde var, MoE düzeni Inkling çekirdeklerine yakın.
+2. Qwen4-35B-A3B. 1'in üstüne sparse attention ve n-gram tablosu.
+3. Qwen3.8-27B ya da Gemma 4 26B-A4B.
+
+**Karar (sahip, 2026-12-07):** yeni modellerden önce mevcut modellerin tüm özellikleri donanım tavanında desteklenecek. Sıra: önce görüntü, sonra ses.
