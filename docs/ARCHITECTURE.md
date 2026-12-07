@@ -917,6 +917,7 @@ sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
 **B. Kodlayıcı hızı (4.8 "Hız planı"nın ayrıntısı).** Bugünkü Vulkan yolu doğruluk için yazıldı:
 - `linear_bf16` satır başına bir matvec. 3072 yamada GEMM'e göre çok yavaş. Çözüm: `mul_mm` ailesine BF16 (ve F32)
   ağırlık okuyan bir döşeme (`mul_mm_bf16`). `--fast`'ta F16 aktivasyon ve FP16 birikim.
+  **Durum (commit 9a6c2d2):** `mul_mm_bf16.comp` yazıldı (64×64 döşeme, BK 16, iş parçacığı başına 4×4, FP32 birikim), Lavapipe'ta numpy kahinine karşı doğru (`tests/test_qwen35_vision.py`, `vulkan_bf16_gemm`; BF16 yarı sırası mutasyonu yakalanıyor). Yalnız `ODANA_VK_BF16_GEMM=1` ile açılır (n ≥ 8, cols çift); varsayılan olması gerçek GPU'da `linear_bf16`'ya karşı dönüşümlü A/B'ye bağlı.
 - `full_attention.comp` sorgu × baş başına bir iş grubu ve anahtar başına seri. `attention_fa_f16`'nın nedensel
   olmayan bir türevi gerekli (maske yok, KV kendi n satırı).
 - Her `Encode` 16384 yamalık tensörün tamamını yüklüyor (`Upload` tüm tensörü kopyalar). Yalnız n satırı yükleyen
