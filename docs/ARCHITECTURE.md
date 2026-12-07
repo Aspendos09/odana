@@ -877,17 +877,17 @@ küçük rastgele bir mmproj (`tests/tiny_qwen35_vision.py`, 2 blok, küçük bo
 Gerçek model testi (bir resim hakkında soru) GPU'da.
 
 **Durum (2026-12-07).** Hepsi testli (CPU ve Lavapipe), gerçek GPU'da henüz denenmedi:
-- ,  (PNG / PPM);
--  ve  (, C API );
--  (CPU + Vulkan exact; Vulkan çekirdekleri , , ,
-  );
--  (Vulkan'da  );
-- CLI ;
--  (WAV, Gemma 4 log-mel).
+- `core/vision/image_prep`, `image_decode` (PNG / PPM);
+- `core/models/qwen35_vision` ve `native/engine/vision` (`VisionEngine`, C API `odana_vision_*`);
+- `Feature::kVision` (CPU + Vulkan exact; Vulkan çekirdekleri `layer_norm`, `bias_gelu`, `full_attention`,
+  `head_norm_rope -DNO_NORM`);
+- `Qwen35::ForwardEmbeddings` (Vulkan'da `head_norm_rope_kv` `table_first`);
+- CLI `--mmproj --image`;
+- `core/audio/audio_input` (WAV, Gemma 4 log-mel).
 
 Eksikler:
--  anlık görüntüye girmiyor;
-- sunucu , JPEG;
+- `rope_offset_` anlık görüntüye girmiyor;
+- sunucu `image_url`, JPEG;
 - kodlayıcı hızı;
 - Gemma 4, Inkling kodlayıcıları.
 
