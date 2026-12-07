@@ -146,6 +146,16 @@ enum class Feature : uint8_t {
   kRecurrent,  // HeadNormRope, SigmoidGate, CausalConvSilu, GatedDeltaNet,
                // GatedRmsNorm (Qwen3.5, ARCHITECTURE 4.6)
   kInkling,    // MoeFfn and the Inkling 2 Mini operations (ARCHITECTURE 5.3.8)
+  kDeviceTokens,  // ArgmaxToDevice, EmbedFromDevice, SubmitStep, WaitToken
+                  // (chained greedy decode, ARCHITECTURE 5.3.10)
+};
+
+/// A submitted decode step (Feature::kDeviceTokens): its command slot, the
+/// submission's serial number and the device token ring slot it writes.
+struct StepTicket {
+  uint32_t cmd_slot;
+  uint64_t serial;
+  uint32_t token_slot;
 };
 
 class Backend {
@@ -185,6 +195,32 @@ class Backend {
   /// Row r of out = row tokens[r] of w as float32.
   virtual void Embed(const Weight& w, Span<const int32_t> tokens,
                      Tensor out) = 0;
+
+  // Feature::kDeviceTokens (ARCHITECTURE 5.3.10): the greedy token stays on
+  // the device, so a decode step can be queued before the previous one ends.
+  /// Records the argmax of row `row` of t into the next slot of the device
+  /// token ring; does not wait.
+  virtual void ArgmaxToDevice(Tensor t, int64_t row) {
+    (void)t;
+    (void)row;
+  }
+  /// Whether EmbedFromDevice handles weights of ggml type `type`.
+  [[nodiscard]] virtual bool CanEmbedFromDevice(uint32_t type) const {
+    (void)type;
+    return false;
+  }
+  /// Row 0 of out = the row of w named by the token ArgmaxToDevice wrote last.
+  virtual void EmbedFromDevice(const Weight& w, Tensor out) {
+    (void)w;
+    (void)out;
+  }
+  /// Submits what was recorded without waiting; the ticket names the step.
+  [[nodiscard]] virtual StepTicket SubmitStep() { return {}; }
+  /// Waits for the step and returns its token (-1 when unsupported).
+  [[nodiscard]] virtual int32_t WaitToken(StepTicket ticket) {
+    (void)ticket;
+    return -1;
+  }
   /// For r < n: y row (y.first + r) = (or +=) W norm(x row (x.first + r)).
   virtual void Linear(const Weight& w, Rows x, int64_t n, Norm norm,
                       Output mode, Rows y) = 0;

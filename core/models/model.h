@@ -57,6 +57,21 @@ class Model {
     return Forward({&token, 1}, position);
   }
 
+  // Chained greedy decode (ARCHITECTURE 5.3.10): the token Forward or the
+  // last ChainStep picked stays on the device and feeds the next step, so the
+  // host queues step i + 1 before it waits for step i. A queued step writes
+  // its position's caches and states even if its token is not used.
+  /// Whether ChainStep / ChainWait work on this model and backend.
+  [[nodiscard]] virtual bool CanChain() const { return false; }
+  /// Queues one greedy step at `position` (the next position) whose input is
+  /// the last picked token; false when unsupported, out of range or full.
+  [[nodiscard]] virtual bool ChainStep(int32_t position) {
+    (void)position;
+    return false;
+  }
+  /// Waits for the oldest queued step; its token, or kInvalidInput.
+  [[nodiscard]] virtual int32_t ChainWait() { return kInvalidInput; }
+
  protected:
   ~Model() = default;
 };

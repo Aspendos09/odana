@@ -83,8 +83,15 @@ class Inkling2 final : public Model {
   [[nodiscard]] bool SaveState(Span<uint8_t> dst) override;
   [[nodiscard]] bool RestoreState(Span<const uint8_t> src,
                                   int32_t position) override;
+  [[nodiscard]] bool CanChain() const override;
+  [[nodiscard]] bool ChainStep(int32_t position) override;
+  [[nodiscard]] int32_t ChainWait() override;
 
  private:
+  // Decode steps queued at once by ChainStep (ARCHITECTURE 5.3.10): fewer
+  // than the backend's device token ring (4 slots).
+  static constexpr int kMaxChain = 3;
+
   static constexpr int kControllers = 4;  // Q, K, V, FFN (llama.cpp order)
   static constexpr int kMaxBlocks = 8;    // depth_mix states - 1
 
@@ -119,7 +126,11 @@ class Inkling2 final : public Model {
   template <class Fn>
   bool VisitStateTensors(Fn&& fn) const;
   void ResetStates();
-  void Chunk(Span<const int32_t> tokens, int32_t first_position);
+  /// Embeds tokens (or, when tokens is empty, one row from the device
+  /// token) and runs all layer applications on n rows.
+  void Chunk(Span<const int32_t> tokens, int64_t n, int32_t first_position);
+  /// Output head of the last chunk's last row: depth mix, lm_head, softcap.
+  void Head();
   /// One layer application on x_ (n rows); `messages` when pass > 0.
   void ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
                   bool messages);
@@ -153,6 +164,9 @@ class Inkling2 final : public Model {
   Span<float> logits_host_;
   Span<const float> zeros_;  // host zeros for the convolution states
   int32_t last_row_ = 0;
+  // Queued chained steps, oldest at chain_head_ (a ring of kMaxChain).
+  backend::StepTicket chain_[kMaxChain] = {};
+  int chain_head_ = 0, chain_count_ = 0;
 };
 
 }  // namespace odana::models

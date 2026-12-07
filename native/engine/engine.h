@@ -113,6 +113,28 @@ class Engine {
   [[nodiscard]] int32_t Step(int32_t token, int32_t position) {
     return model_->Step(token, position);
   }
+  // Chained greedy decode (Model::CanChain, ARCHITECTURE 5.3.10).
+  [[nodiscard]] bool CanChain() const { return model_->CanChain(); }
+  [[nodiscard]] bool ChainStep(int32_t position) {
+    return model_->ChainStep(position);
+  }
+  [[nodiscard]] int32_t ChainWait() { return model_->ChainWait(); }
+  /// Vulkan host waits since ResetHostWaits: {waits, overlapped} (zeros on
+  /// the CPU backend).
+  [[nodiscard]] std::pair<int64_t, int64_t> HostWaits() const {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) {
+      const auto w = vk_backend_->host_waits();
+      return {w.waits, w.overlapped};
+    }
+#endif
+    return {0, 0};
+  }
+  void ResetHostWaits() {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) vk_backend_->ResetHostWaits();
+#endif
+  }
   [[nodiscard]] std::span<const float> Logits() {
     const Span<const float> logits = model_->Logits();
     return {logits.data, logits.size};

@@ -493,6 +493,19 @@ struct ArgmaxPC {
   uint32_t size;
 };
 
+// argmax_final.comp push constants (ARCHITECTURE 5.3.10).
+struct ArgmaxFinalPC {
+  uint32_t groups;
+  uint32_t slot;
+};
+
+// embed_iq.comp push constants.
+struct EmbedPC {
+  uint32_t cols;
+  uint32_t slot;
+  uint32_t row_bytes;
+};
+
 // Push constants of the Qwen3.5 operations (ARCHITECTURE 5.3.6); field order
 // matches each shader's PC block.
 struct HeadNormRopePC {
@@ -663,6 +676,7 @@ VkBackend::~VkBackend() {
     q8_shadow_.Reset();
     v_scratch_.Reset();
     argmax_out_.Reset();
+    device_tokens_.Reset();
     iq_grid_.Reset();
     for (VkPipelineObj& p : p_linear_iq_) p.Reset();
     for (VkPipelineObj& p : p_moe_gate_up_) p.Reset();
@@ -730,6 +744,8 @@ VkBackend::~VkBackend() {
     p_attention_split_f16_.Reset();
     p_attention_reduce_.Reset();
     p_argmax_.Reset();
+    p_argmax_final_.Reset();
+    p_embed_iq4_xs_.Reset();
     p_linear_q5k_.Reset();
     p_mul_mm_q5k_.Reset();
     p_linear_q5k_dp4a_.Reset();
@@ -1502,7 +1518,7 @@ bool VkBackend::CreatePipelines() {
     uint32_t push_bytes;
     uint32_t subgroup_size = 0;  // 0: driver's choice
   };
-  const std::array<Spec, 31> specs = {{
+  const std::array<Spec, 33> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -1532,6 +1548,10 @@ bool VkBackend::CreatePipelines() {
       {"attention_reduce_sink", &p_attention_reduce_sink_,
        kSpvAttentionReduceSink, 2, sizeof(AttentionReducePC)},
       {"argmax", &p_argmax_, kSpvArgmax, 2, sizeof(ArgmaxPC)},
+      {"argmax_final", &p_argmax_final_, kSpvArgmaxFinal, 2,
+       sizeof(ArgmaxFinalPC)},
+      {"embed_iq4_xs", &p_embed_iq4_xs_, kSpvEmbedIq4Xs, 4,
+       sizeof(EmbedPC)},
       {"linear_q5k", &p_linear_q5k_, kSpvLinearQ5k, 3, sizeof(LinearPC)},
       {"mul_mm_q5k", &p_mul_mm_q5k_, kSpvMulMmQ5k, 3, sizeof(MulMmPC)},
       {"linear_q8_0", &p_linear_q8_0_, kSpvLinearQ8_0, 3, sizeof(LinearPC)},
@@ -1746,6 +1766,14 @@ std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
                    true);
   if (!argmax) return "failed to allocate argmax buffer";
   argmax_out_ = std::move(*argmax);
+  auto tokens = CreateBuffer(
+      kTokenRing * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      (rebar_active_ ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0) |
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      true);
+  if (!tokens) return "failed to allocate the device token ring";
+  device_tokens_ = std::move(*tokens);
 
   const std::vector<uint32_t> grid = IqGridWords();
   auto grid_buf = UploadBytes(std::as_bytes(std::span(grid)));
@@ -1976,6 +2004,7 @@ void VkBackend::SubmitCurrent() {
     ++host_timing_.submits;
   }
   in_flight_[cmd_slot_] = true;
+  slot_serial_[cmd_slot_] = ++submit_serial_;
   recording_ = false;
 }
 
@@ -2014,6 +2043,7 @@ void VkBackend::Flush() {
     any = true;
     g_vk.vkWaitForFences(device_, 1, &fences_[i], VK_TRUE, UINT64_MAX);
   }
+  if (any) ++host_waits_.waits;
   if (host_timing_.on && any) {
     host_timing_.wait_us += std::chrono::duration<double, std::micro>(
                                 std::chrono::steady_clock::now() - wait_start)
@@ -2223,7 +2253,7 @@ bool VkBackend::UploadBytes(backend::Tensor t, Span<const uint8_t> src) {
   return true;
 }
 
-int32_t VkBackend::Argmax(backend::Tensor t, int64_t row) {
+uint32_t VkBackend::RecordArgmaxPartials(backend::Tensor t, int64_t row) {
   BeginCmd();
   const std::array<VkBuffer, 2> bufs = {tensors_[t.id].buf.handle(),
                                         argmax_out_.handle()};
@@ -2240,6 +2270,11 @@ int32_t VkBackend::Argmax(backend::Tensor t, int64_t row) {
   StampBegin(RowsStamp("argmax", ProfileKind::kOther, 1, t.cols));
   g_vk.vkCmdDispatch(cmd_, groups, 1, 1);
   StampEnd();
+  return groups;
+}
+
+int32_t VkBackend::Argmax(backend::Tensor t, int64_t row) {
+  const uint32_t groups = RecordArgmaxPartials(t, row);
   Flush();
   struct ArgmaxPair {
     float val;
@@ -2258,6 +2293,79 @@ int32_t VkBackend::Argmax(backend::Tensor t, int64_t row) {
     }
   }
   return int32_t(best_i);
+}
+
+void VkBackend::HostReadBarrier() {
+  VkMemoryBarrier mb{};
+  mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+  g_vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr,
+                            0, nullptr);
+}
+
+void VkBackend::ArgmaxToDevice(backend::Tensor t, int64_t row) {
+  const uint32_t groups = RecordArgmaxPartials(t, row);
+  Barrier();
+  const uint32_t slot = uint32_t(token_serial_ % kTokenRing);
+  const std::array<VkBuffer, 2> bufs = {argmax_out_.handle(),
+                                        device_tokens_.handle()};
+  const ArgmaxFinalPC pc{groups, slot};
+  DispatchSimple(p_argmax_final_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("argmax_final", ProfileKind::kOther, 1, groups), 1,
+                 1, 1, /*with_barrier=*/true);
+  HostReadBarrier();
+  last_token_slot_ = slot;
+  ++token_serial_;
+}
+
+bool VkBackend::CanEmbedFromDevice(uint32_t type) const {
+  return type == kGgmlIq4Xs &&
+         p_embed_iq4_xs_.handle() != VK_NULL_HANDLE;
+}
+
+void VkBackend::EmbedFromDevice(const backend::Weight& w, backend::Tensor out) {
+  const gguf::TensorInfo& ti = tensor_infos_[w.index];
+  const uint32_t row_bytes = uint32_t(ti.nbytes / uint64_t(w.rows));
+  const std::array<VkBuffer, 4> bufs = {
+      weights_[w.index].buf.handle(), device_tokens_.handle(),
+      tensors_[out.id].buf.handle(), iq_grid_.handle()};
+  const EmbedPC pc{uint32_t(w.cols), last_token_slot_, row_bytes};
+  DispatchSimple(p_embed_iq4_xs_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("embed_iq4_xs", ProfileKind::kOther, 1, w.cols), 1,
+                 1, 1, /*with_barrier=*/true);
+  ++tensors_[out.id].version;
+}
+
+backend::StepTicket VkBackend::SubmitStep() {
+  const uint32_t token_slot = last_token_slot_;
+  if (profiling_) {
+    // Timestamps are read per Flush (5.3.10): no overlap while profiling.
+    Flush();
+    return {uint32_t(cmd_slot_), 0, token_slot};
+  }
+  first_submitted_ = false;  // the next step may submit early again
+  if (recording_) SubmitCurrent();
+  const backend::StepTicket ticket{uint32_t(cmd_slot_), submit_serial_,
+                                   token_slot};
+  NextCmdSlot();
+  return ticket;
+}
+
+int32_t VkBackend::WaitToken(backend::StepTicket ticket) {
+  const int slot = int(ticket.cmd_slot);
+  if (ticket.serial != 0 && in_flight_[slot] &&
+      slot_serial_[slot] == ticket.serial) {
+    ++host_waits_.waits;
+    if (submit_serial_ > ticket.serial) ++host_waits_.overlapped;
+    g_vk.vkWaitForFences(device_, 1, &fences_[slot], VK_TRUE, UINT64_MAX);
+  }
+  uint32_t token = 0;
+  std::memcpy(&token,
+              device_tokens_.mapped().data() + ticket.token_slot * sizeof(uint32_t),
+              sizeof(token));
+  return int32_t(token);
 }
 
 void VkBackend::Embed(const backend::Weight& w, Span<const int32_t> tokens,

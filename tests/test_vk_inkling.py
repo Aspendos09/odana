@@ -96,3 +96,37 @@ def test_vulkan_inkling_matches_oracle(evaluator, model, tmp_path, max_batch):
     rows = np.abs(got - expected).max(axis=1) / np.abs(expected).max()
     assert rows.max() < TOLERANCE, f"relative error per row {np.array2string(rows, precision=3)}"
     assert tokens == list(expected.argmax(axis=1))
+
+
+# Chained decode (ARCHITECTURE 5.3.10): more steps than the device token ring
+# (4 slots), so the ring wraps.
+CHAIN_STEPS = 9
+
+
+def test_vulkan_inkling_chained_decode_matches_oracle(evaluator, model, tmp_path):
+    """odana_eval --chain: the token stays on the GPU and the host queues the
+    next step before waiting. Tokens equal the oracle's greedy tokens; the
+    decode waits once per step (no hidden Flush) and all but the last wait
+    find a later step already submitted."""
+    prompt = [int(t) for t in np.random.default_rng(TOKEN_SEED).integers(0, m.VOCAB_UNPADDED, PROMPT_LENGTH)]
+    command, convert, env = evaluator
+    out = tmp_path / "logits.bin"
+    result = subprocess.run(
+        [*command, convert(model.path), ",".join(map(str, prompt)), str(CHAIN_STEPS), convert(out),
+         "--vulkan", "--chain"],
+        capture_output=True, text=True, timeout=RUN_TIMEOUT_S, env={**os.environ, **env},
+    )
+    log = result.stdout + result.stderr
+    assert result.returncode == 0, log
+    tokens = [int(t) for t in log.split("tokens:")[1].split()[0].split(",")]
+    assert len(tokens) == CHAIN_STEPS + 1, log
+    waits = int(log.split("host waits:")[1].split()[0])
+    overlapped = int(log.split("overlapped:")[1].split()[0])
+
+    oracle = ref.Oracle(model.weights)
+    expected = oracle.forward(prompt + tokens[:CHAIN_STEPS])[PROMPT_LENGTH - 1 :]
+    top2 = np.sort(expected, axis=1)[:, -2:]
+    assert (top2[:, 1] - top2[:, 0]).min() > MIN_MARGIN
+    assert tokens == list(expected.argmax(axis=1))
+    assert waits == CHAIN_STEPS, log
+    assert overlapped >= CHAIN_STEPS - 1, log

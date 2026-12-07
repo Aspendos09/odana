@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Embedding row of a device-resident token, for chained decode (ARCHITECTURE
+// 5.3.10): Out[0 .. cols) = row Tokens[slot] of W, dequantized to float32
+// with the same Decode8 formulas as linear_iq.comp (quant_decode.glsl).
+//
+// Inputs: W (packed rows, row_bytes each), Tokens (the device token ring,
+// written by argmax_final.comp), Grid (i-quant tables, as linear_iq.comp).
+// Output: Out, one row of cols floats. One SPIR-V per QTYPE_* define; one
+// workgroup does the whole row (a few thousand values).
+//
+// Extending: K-quant embeddings (Qwen3.5) need their Decode8 branches in
+// quant_decode.glsl, then a build entry here.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufTokens { uint Tokens[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float Out[]; };
+layout(set = 0, binding = 3) readonly buffer BufGrid { uint G[]; };
+
+layout(push_constant) uniform PC {
+  uint cols;
+  uint slot;       // token ring slot holding the row index
+  uint row_bytes;  // bytes per row of W
+} pc;
+
+#include "quant_decode.glsl"
+
+const uint kThreads = 256u;
+
+void main() {
+  uint row_base = Tokens[pc.slot] * pc.row_bytes;
+  uint groups = pc.cols / 8u;
+  for (uint g = gl_LocalInvocationID.x; g < groups; g += kThreads) {
+    float v[8];
+    Decode8(row_base + (g / kGroupsPerBlock) * kBlockBytes, g % kGroupsPerBlock, v);
+    for (uint k = 0u; k < 8u; ++k) Out[8u * g + k] = v[k];
+  }
+}

@@ -39,6 +39,40 @@ double Seconds(std::chrono::steady_clock::time_point since) {
 /// After the timed runs: one profiled run of each bench test, printed per
 /// kernel and shape (ARCHITECTURE 5.3.1). Separate so the two timestamps per
 /// dispatch do not touch the timed numbers. Context fill runs unprofiled.
+/// Greedy decode after `next` (the token the last Forward picked) from
+/// `position`: at most max_steps steps, each fed the previous token.
+/// keep(token) runs for every token before it is fed (print it there) and
+/// returns false to stop; itl_ms, when given, gets each step's latency.
+/// Chained (ARCHITECTURE 5.3.10) when the model can: the step after the one
+/// being waited for is already queued, so one extra step may run at the end.
+/// Returns the steps run.
+template <class Keep>
+int DecodeGreedy(odana::engine::Engine& model, int32_t next, int32_t position,
+                 int max_steps, Keep&& keep,
+                 std::vector<double>* itl_ms = nullptr) {
+  const bool chain = model.CanChain();
+  int steps = 0, queued = 0;
+  auto last = std::chrono::steady_clock::now();
+  while (steps < max_steps && next >= 0 && keep(next)) {
+    if (chain) {
+      // Queue this step and the following one, then wait for this one.
+      while (queued < max_steps && queued <= steps + 1 &&
+             model.ChainStep(position + queued)) {
+        ++queued;
+      }
+      next = queued > steps ? model.ChainWait() : -1;
+    } else {
+      next = model.Step(next, position + steps);
+    }
+    ++steps;
+    if (itl_ms != nullptr) {
+      itl_ms->push_back(Seconds(last) * 1000.0);
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  return steps;
+}
+
 void PrintBenchProfiles(odana::engine::Engine& model,
                         const std::vector<int32_t>& prompt_ids,
                         const std::vector<int32_t>& depth_ids, int gen_n) {
@@ -106,14 +140,13 @@ void RunStandardBench(odana::engine::Engine& model, bool profile,
   std::vector<double> tg_ts;
   std::vector<double> itl_ms;
   itl_ms.reserve(size_t(kReps * kGenN));
+  const auto always = [](int32_t) { return true; };
   for (int r = 0; r < kReps; ++r) {
-    int32_t cur = 100;
+    // Token 100 at position 0, then kGenN - 1 greedy steps.
     const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kGenN; ++i) {
-      const auto s0 = std::chrono::steady_clock::now();
-      cur = model.Step(cur, i);
-      itl_ms.push_back(Seconds(s0) * 1000.0);
-    }
+    const int32_t first = model.Forward(std::vector<int32_t>{100}, 0);
+    itl_ms.push_back(Seconds(t0) * 1000.0);
+    (void)DecodeGreedy(model, first, 1, kGenN - 1, always, &itl_ms);
     tg_ts.push_back(double(kGenN) / Seconds(t0));
   }
   const auto [tg_mean, tg_sd] = stats(tg_ts);
@@ -136,9 +169,11 @@ void RunStandardBench(odana::engine::Engine& model, bool profile,
   std::vector<double> tg_d_ts;
   for (int r = 0; r < kReps; ++r) {
     (void)model.Forward(depth_ids, 0);
-    int32_t cur = 100;
     const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kGenN; ++i) cur = model.Step(cur, bench_depth + i);
+    const int32_t first =
+        model.Forward(std::vector<int32_t>{100}, int32_t(bench_depth));
+    (void)DecodeGreedy(model, first, int32_t(bench_depth) + 1, kGenN - 1,
+                       always);
     tg_d_ts.push_back(double(kGenN) / Seconds(t0));
   }
   const auto [tgd_mean, tgd_sd] = stats(tg_d_ts);
@@ -262,14 +297,13 @@ int main(int argc, char** argv) {
   const double prompt_s = Seconds(start);
   if (profile) model.EnableProfiling(true);
   start = std::chrono::steady_clock::now();
-  int generated = 0;
-  while (generated < max_new && next != model.tokenizer().eos() &&
-         next != kImEnd && next >= 0) {
-    std::fputs(model.tokenizer().Decode(next).c_str(), stdout);
-    std::fflush(stdout);
-    next = model.Step(next, position++);
-    ++generated;
-  }
+  const int generated = DecodeGreedy(
+      model, next, position, max_new, [&](int32_t token) {
+        if (token == model.tokenizer().eos() || token == kImEnd) return false;
+        std::fputs(model.tokenizer().Decode(token).c_str(), stdout);
+        std::fflush(stdout);
+        return true;
+      });
   std::fprintf(stderr,
                "\n[prompt %zu tok, %.2f tok/s; generated %d tok, %.2f tok/s]\n",
                ids.size(), double(ids.size()) / prompt_s, generated,

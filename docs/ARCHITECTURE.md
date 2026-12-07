@@ -1413,6 +1413,73 @@ doğrulanır.
 **Ölçüm:** gerçek Inkling'de üretim kipi `--profile` (`moe_gate_up`/`moe_down` µs ve GB/s), `roof_read`'e oranla. RGP
 yakalaması yalnız hedef süreç ayaktayken alınır (RESEARCH 19).
 
+### 5.3.10 Zincirli greedy decode: token GPU'da kalır (2026-12-07)
+
+**Sorun (RESEARCH 23):** Inkling decode'da token başına ~1,4 ms GPU boş. Sıra şöyle:
+
+1. Adım t argmax ile biter, host `Flush` ile bekler.
+2. Host argmax parçalarını indirger.
+3. Host gömme satırını CPU'da çözer.
+4. `Embed`'in kendi `Flush`'ı çalışır.
+5. Host adım t+1'in ilk 64 bariyerini kaydedip gönderir.
+
+Bu sürenin tamamında GPU boştur.
+
+**Neden komut tamponu yeniden oynatma değil:** adımlar arasında grid boyutları (dikkatin dilim sayısı derinlikle
+büyür) ve push constant'lar (konum) değişiyor. Tam yeniden oynatma, indirect dispatch ve GPU'da tutulan konum
+sayaçları gerektirir. Burada aynı boşluğu daha küçük bir değişiklikle kapatıyoruz. Yeniden oynatma, CPU kayıt yükünü
+de kaldırmak için ileride üstüne kurulabilir.
+
+**Tasarım:** greedy decode'da token hiç host'a gitmeden bir sonraki adımın girdisi olur. Host bir adım önden kaydeder.
+
+```mermaid
+sequenceDiagram
+  participant H as Host
+  participant G as GPU
+  H->>G: adım t (gömme ← jeton[t-1] GPU'da, …, argmax → jeton[t])
+  H->>G: adım t+1 kuyrukta (gömme ← jeton[t], henüz hesaplanmadı)
+  G-->>H: fence(t): host jeton[t]'yi okur, yazar, durmayı denetler
+  H->>G: adım t+2 kuyrukta
+  Note over G: adımlar arası boşluk yok: t+1 zaten kuyrukta
+```
+
+- **Arka uç (`core/backend/backend.h`, `Feature::kDeviceTokens`):**
+  - `ArgmaxToDevice(t, row)`: argmax parçaları, ardından `argmax_final.comp` (tek iş grubu) seçilen indeksi cihazdaki
+    jeton halkasına yazar (`kTokenRing = 4` yuva, host-görünür).
+  - `EmbedFromDevice(w, out)`: son yazılan jetonun satırını GPU'da çözüp `out` satır 0'a yazar
+    (`embed_iq.comp`, `quant_decode.glsl`'in `Decode8`'i; şimdilik IQ4_XS: Inkling `token_embd`).
+    `CanEmbedFromDevice(type)` türü sorar.
+  - `SubmitStep()`: kaydedileni beklemeden gönderir, bir bilet döner (komut yuvası + gönderim seri numarası).
+  - `WaitToken(bilet)`: yalnız o gönderimin fence'ini bekler ve jetonu okur. Yuva bu arada yeniden kullanıldıysa
+    gönderim zaten tamamdır.
+  - `HostWaitStats()`: gerçekten bekleyen host beklemeleri ve bunların kaçında daha sonraki bir adımın zaten
+    gönderilmiş olduğu ("örtüşen"). Testler zincirin gerçekten örtüştüğünü bununla doğrular.
+  - Komut halkası 3 → 6 yuva: adım başına 2 tampon (erken gönderim) × 2 adım uçuşta.
+- **Model (`core/models/model.h`):**
+  - `CanChain()`, `ChainStep(position)`: girdisi son seçilen cihaz jetonu olan bir decode adımını kuyruğa koyar,
+    beklemez.
+  - `ChainWait()`: en eski kuyruktaki adımın jetonunu döner.
+  - `Forward` da sonunda `ArgmaxToDevice` ile biter, böylece prompt'un seçtiği jeton GPU'da kalır.
+  - İlk uygulayan Inkling2; diğer modeller `CanChain() = false` ile eski yolda kalır.
+- **Döngü:**
+  - Ortak yardımcı `GenerateGreedy` (`native/engine`), CLI üretimi ve `--bench` tg için. Host jeton i'yi
+    beklemeden önce i+1'in adımını kuyruğa koyar; en fazla 2 adım uçuşta.
+  - Durma koşulu (EOS, sınır) en fazla bir fazladan adıma mal olur. Bu adımın KV ve özyinelemeli durum yazımı
+    sonraki konuma aittir ve kullanılmaz. Bu yüzden zincir yalnız durumu yeniden kullanmayan yollarda açılır: CLI,
+    bench, `odana_eval --chain`. Sunucu (örnekleme ve durum yeniden kullanımı) eski yolda kalır. Sunucuda GPU
+    örneklemesi ayrı iş.
+- **Doğruluk:**
+  - Aynı kuyrukta gönderim sırası ve bariyerler adımlar arası bağımlılığı korur (5.3.7).
+  - Adım sırasında host'un GPU tamponuna yazdığı bir şey yok. Gömme artık GPU'da; prompt ve `Upload` yolları
+    `Flush`'lı kalır.
+  - `argmax_final` host okuması için compute → host bariyeri kaydeder.
+  - Profil açıkken `SubmitStep` tam `Flush` yapar (zaman damgaları gönderim başına okunur), yani zincir örtüşmez.
+- **Test:** `tests/test_vk_inkling.py`'de zincir durumu (`odana_eval --chain`).
+  - Jetonlar oracle'ın argmax'ına eşit olmalı.
+  - Host bekleme sayısı adım sayısına eşit olmalı (gizli `Flush` yok).
+  - Bekleme halkayı dolaşmalı (adım sayısı > `kTokenRing`).
+  - Bekleme sayısı ≥ adım − 1 olmalı (zincir gerçekten önden kaydediyor).
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.

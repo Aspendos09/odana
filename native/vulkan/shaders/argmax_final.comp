@@ -1,0 +1,47 @@
+#version 450
+// Second argmax stage for chained decode (ARCHITECTURE 5.3.10): reduces the
+// per-workgroup (value bits, index) pairs of argmax.comp to one index and
+// writes it to slot `slot` of the device token ring, so the next decode step
+// can read its input token without the host.
+//
+// Inputs: Pairs uvec2[groups] (floatBitsToUint(value), index), from
+// argmax.comp. Output: Tokens[slot] (uint). Ties go to the smaller index,
+// as in argmax.comp and the host reduction of VkBackend::Argmax.
+//
+// Extending: sampling (temperature, top-k) on the device would replace this
+// stage; the ring stays.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufPairs { uvec2 Pairs[]; };
+layout(set = 0, binding = 1) writeonly buffer BufTokens { uint Tokens[]; };
+
+layout(push_constant) uniform PC {
+  uint groups;  // pairs written by argmax.comp (<= 256)
+  uint slot;    // token ring slot to write
+} pc;
+
+const uint kThreads = 256u;
+const float kLowest = -3.4e38;  // finite: the driver may assume no infinities
+
+shared float s_val[kThreads];
+shared uint s_idx[kThreads];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  bool have = tid < pc.groups;
+  s_val[tid] = have ? uintBitsToFloat(Pairs[tid].x) : kLowest;
+  s_idx[tid] = have ? Pairs[tid].y : 0xffffffffu;
+  barrier();
+  for (uint s = kThreads / 2u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      float ov = s_val[tid + s];
+      uint oi = s_idx[tid + s];
+      if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+        s_val[tid] = ov;
+        s_idx[tid] = oi;
+      }
+    }
+    barrier();
+  }
+  if (tid == 0u) Tokens[pc.slot] = s_idx[0];
+}

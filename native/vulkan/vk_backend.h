@@ -233,8 +233,25 @@ class VkBackend final : public backend::Backend {
   // Q8_0 and the recurrent operations stay FP32; KV stays FP32).
   [[nodiscard]] bool Supports(backend::Feature feature) const override {
     return feature == backend::Feature::kRecurrent ||
-           feature == backend::Feature::kInkling;
+           feature == backend::Feature::kInkling ||
+           feature == backend::Feature::kDeviceTokens;
   }
+
+  // Feature::kDeviceTokens: chained greedy decode (ARCHITECTURE 5.3.10).
+  void ArgmaxToDevice(backend::Tensor t, int64_t row) override;
+  [[nodiscard]] bool CanEmbedFromDevice(uint32_t type) const override;
+  void EmbedFromDevice(const backend::Weight& w, backend::Tensor out) override;
+  [[nodiscard]] backend::StepTicket SubmitStep() override;
+  [[nodiscard]] int32_t WaitToken(backend::StepTicket ticket) override;
+  /// Host waits on submitted work since the last reset (Flush with work in
+  /// flight, WaitToken on a step not yet reclaimed), and how many WaitToken
+  /// calls found a later step already submitted (chained decode overlaps).
+  struct HostWaits {
+    int64_t waits = 0;
+    int64_t overlapped = 0;
+  };
+  [[nodiscard]] HostWaits host_waits() const { return host_waits_; }
+  void ResetHostWaits() { host_waits_ = {}; }
   void HeadNormRope(backend::Heads x, int64_t n, backend::Norm norm,
                     int64_t head_dim, int64_t rope_dims, backend::Tensor table,
                     int32_t first_position, backend::Rows out) override;
@@ -580,7 +597,25 @@ class VkBackend final : public backend::Backend {
   // Command buffer ring (ARCHITECTURE 5.3.7): Barrier() submits the current
   // buffer every submit_every_ barriers without waiting, so the GPU runs while
   // the CPU records the rest of the step; Flush() waits for all of them.
-  static constexpr int kCmdRing = 3;
+  // Command buffer ring: two per decode step (early submit, 5.3.7) times two
+  // chained steps in flight (5.3.10), plus one being recorded.
+  static constexpr int kCmdRing = 6;
+  // Serial number of the last submission from each slot (SubmitCurrent),
+  // so a StepTicket can tell whether its slot was reused (then it is done).
+  std::array<uint64_t, kCmdRing> slot_serial_{};
+  uint64_t submit_serial_ = 0;
+  // Device token ring (ARCHITECTURE 5.3.10): argmax_final writes slot
+  // token_serial_ % kTokenRing; EmbedFromDevice reads last_token_slot_.
+  static constexpr uint32_t kTokenRing = 4;
+  uint64_t token_serial_ = 0;
+  uint32_t last_token_slot_ = 0;
+  HostWaits host_waits_{};
+  /// argmax.comp partial (value, index) pairs of row `row` of t into
+  /// argmax_out_; returns the number of pairs (workgroups).
+  uint32_t RecordArgmaxPartials(backend::Tensor t, int64_t row);
+  /// Compute-to-host barrier: shader writes visible to host reads after the
+  /// fence (the device token ring).
+  void HostReadBarrier();
   std::array<VkCommandPool, kCmdRing> cmd_pools_{};
   std::array<VkCommandBuffer, kCmdRing> cmds_{};
   std::array<VkFence, kCmdRing> fences_{};
@@ -677,6 +712,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_attention_split_f16_{};
   VkPipelineObj p_attention_reduce_{};
   VkPipelineObj p_argmax_{};
+  VkPipelineObj p_argmax_final_{}, p_embed_iq4_xs_{};
   // Qwen3.5 (ARCHITECTURE 5.3.6).
   VkPipelineObj p_linear_q5k_{};
   VkPipelineObj p_mul_mm_q5k_{};
@@ -751,6 +787,7 @@ class VkBackend final : public backend::Backend {
   VkBufferAlloc q8_scratch_{};
   VkBufferAlloc v_scratch_{};
   VkBufferAlloc argmax_out_{};
+  VkBufferAlloc device_tokens_{};  // kTokenRing uint32, host-visible
   NormCache norm_cache_{};
   // What q8_scratch_ holds when rms_norm_q8_1 wrote it (PrepareInputQ8).
   NormCache q8_norm_cache_{};

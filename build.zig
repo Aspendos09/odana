@@ -175,6 +175,8 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/attention_reduce.comp", .header = "spv_attention_reduce.h", .symbol = "kSpvAttentionReduce" },
     .{ .file = "native/vulkan/shaders/attention_reduce.comp", .header = "spv_attention_reduce_sink.h", .symbol = "kSpvAttentionReduceSink", .define = "-DWITH_SINK" },
     .{ .file = "native/vulkan/shaders/argmax.comp", .header = "spv_argmax.h", .symbol = "kSpvArgmax" },
+    .{ .file = "native/vulkan/shaders/argmax_final.comp", .header = "spv_argmax_final.h", .symbol = "kSpvArgmaxFinal" },
+    .{ .file = "native/vulkan/shaders/embed_iq.comp", .header = "spv_embed_iq4_xs.h", .symbol = "kSpvEmbedIq4Xs", .define = "-DQTYPE_IQ4_XS" },
     .{ .file = "native/vulkan/shaders/linear_q5k.comp", .header = "spv_linear_q5k.h", .symbol = "kSpvLinearQ5k" },
     .{ .file = "native/vulkan/shaders/mul_mm_q5k.comp", .header = "spv_mul_mm_q5k.h", .symbol = "kSpvMulMmQ5k" },
     .{ .file = "native/vulkan/shaders/linear_q5k_dp4a.comp", .header = "spv_linear_q5k_dp4a.h", .symbol = "kSpvLinearQ5kDp4a" },

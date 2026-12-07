@@ -458,11 +458,15 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
               {x_});
 }
 
-void Inkling2::Chunk(Span<const int32_t> tokens, int32_t first_position) {
+void Inkling2::Chunk(Span<const int32_t> tokens, int64_t n,
+                     int32_t first_position) {
   backend::Backend& b = *backend_;
   const Inkling2Config& c = config_;
-  const int64_t n = int64_t(tokens.size);
-  b.Embed(embed_, tokens, embed_rows_);
+  if (tokens.empty()) {
+    b.EmbedFromDevice(embed_, embed_rows_);
+  } else {
+    b.Embed(embed_, tokens, embed_rows_);
+  }
   b.RmsNormRows(embed_rows_, n, NormOf(embed_norm_), {x_});
   blocks_ = 0;
   for (int64_t i = 0; i < c.loop_start; ++i) {
@@ -509,10 +513,24 @@ int32_t Inkling2::Forward(Span<const int32_t> tokens, int32_t first_position) {
     const uint64_t left = tokens.size - done;
     const uint64_t count =
         left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
-    Chunk(tokens.Sub(done, count), first_position + int32_t(done));
+    Chunk(tokens.Sub(done, count), int64_t(count),
+          first_position + int32_t(done));
     done += count;
   }
   next_position_ = first_position + int32_t(tokens.size);
+  chain_head_ = chain_count_ = 0;  // a Forward ends any chain
+  Head();
+  backend::Backend& b = *backend_;
+  const backend::Tensor row{logits_.id, 1, config_.vocab_unpadded};
+  if (b.Supports(backend::Feature::kDeviceTokens)) {
+    // The token also stays on the device for a following ChainStep.
+    b.ArgmaxToDevice(row, 0);
+    return b.WaitToken(b.SubmitStep());
+  }
+  return b.Argmax(row, 0);
+}
+
+void Inkling2::Head() {
   backend::Backend& b = *backend_;
   // The output depth mix of the last token only, then lm_head and softcap.
   b.DepthMix(stack_, blocks_, max_batch_, x_, last_row_ + 1,
@@ -522,8 +540,35 @@ int32_t Inkling2::Forward(Span<const int32_t> tokens, int32_t first_position) {
   if (config_.softcap > 0) {
     b.Softcap(logits_, config_.vocab_unpadded, float(config_.softcap));
   }
-  // Only the unpadded vocabulary: padded rows are zero and could win.
-  return b.Argmax({logits_.id, 1, config_.vocab_unpadded}, 0);
+  // Only the unpadded vocabulary (argmax): padded rows are zero and could win.
+}
+
+bool Inkling2::CanChain() const {
+  return backend_->Supports(backend::Feature::kDeviceTokens) &&
+         backend_->CanEmbedFromDevice(embed_.type);
+}
+
+bool Inkling2::ChainStep(int32_t position) {
+  if (!CanChain() || chain_count_ == kMaxChain || position <= 0 ||
+      position != next_position_ || position >= max_context_) {
+    return false;
+  }
+  Chunk({}, 1, position);
+  next_position_ = position + 1;
+  Head();
+  backend::Backend& b = *backend_;
+  b.ArgmaxToDevice({logits_.id, 1, config_.vocab_unpadded}, 0);
+  chain_[(chain_head_ + chain_count_) % kMaxChain] = b.SubmitStep();
+  ++chain_count_;
+  return true;
+}
+
+int32_t Inkling2::ChainWait() {
+  if (chain_count_ == 0) return kInvalidInput;
+  const backend::StepTicket ticket = chain_[chain_head_];
+  chain_head_ = (chain_head_ + 1) % kMaxChain;
+  --chain_count_;
+  return backend_->WaitToken(ticket);
 }
 
 Span<const float> Inkling2::Logits() {
