@@ -16,7 +16,8 @@ What it checks, through the native library (ctypes):
     is reported) and text is generated; a width mismatch is refused.
 
 Backends: the CPU reference and Vulkan exact on Lavapipe (ODANA_VK_DEVICE=cpu,
-never the real GPU).
+never the real GPU), with the BF16 matvec and with the opt-in tiled GEMM
+(ODANA_VK_BF16_GEMM=1, mul_mm_bf16.comp).
 
 Extending: Vulkan --fast vision kernels get their own rounding-aware cases.
 """
@@ -38,11 +39,12 @@ I32 = ctypes.c_int32
 U8P = ctypes.POINTER(ctypes.c_uint8)
 
 
-@pytest.fixture(scope="module", params=["cpu", "vulkan"])
+@pytest.fixture(scope="module", params=["cpu", "vulkan", "vulkan_bf16_gemm"])
 def setup(tmp_path_factory, request):
     from tools import build
 
-    vulkan = request.param == "vulkan"
+    vulkan = request.param.startswith("vulkan")
+    gemm = request.param == "vulkan_bf16_gemm"  # mul_mm_bf16 (opt-in)
     try:
         if vulkan:
             paths = build.build_vulkan(tmp_path_factory.mktemp("vision_vk"))
@@ -66,6 +68,7 @@ def setup(tmp_path_factory, request):
     path = tiny.write(tmp_path_factory.mktemp("mmproj") / "tiny-mmproj.gguf")
     saved = os.environ.get("ODANA_VK_DEVICE")
     os.environ["ODANA_VK_DEVICE"] = "cpu"  # Lavapipe, never the real GPU
+    os.environ["ODANA_VK_BF16_GEMM"] = "1" if gemm else "0"
     try:
         status = lib.odana_vision_load(str(path).encode(), 1 if vulkan else 0)
     finally:

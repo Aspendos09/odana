@@ -788,6 +788,8 @@ class VkBackend final : public backend::Backend {
   // Vision encoder kernels (ARCHITECTURE 4.8).
   VkPipelineObj p_rope_only_{}, p_layer_norm_{}, p_add_bias_{}, p_gelu_{};
   VkPipelineObj p_full_attention_{};
+  VkPipelineObj p_mul_mm_bf16_{};  // opt-in: ODANA_VK_BF16_GEMM=1
+  bool bf16_gemm_ = false;
   // LoopControl scratch: the rank-64 gate g per token.
   backend::Tensor ctrl_gate_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_gate_up_{};

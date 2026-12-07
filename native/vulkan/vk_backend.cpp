@@ -351,6 +351,13 @@ struct BiasGeluPC {
   uint32_t count;
   uint32_t cols;  // add_bias: row width; gelu: 0 tanh, 1 erf
 };
+// mul_mm_bf16.comp: LinearPC plus the token count, and its output tile.
+struct MulMmBf16PC {
+  uint32_t rows, cols, x_first, y_first, add, n;
+};
+constexpr int64_t kBf16GemmTile = 64;    // rows and tokens per workgroup
+constexpr int64_t kBf16GemmMinRows = 8;  // smaller batches stay on the matvec
+
 struct FullAttentionPC {
   uint32_t n, group, head_dim;
   uint32_t q_cols, q_offset, q_stride;
@@ -748,6 +755,7 @@ VkBackend::~VkBackend() {
     p_add_bias_.Reset();
     p_gelu_.Reset();
     p_full_attention_.Reset();
+    p_mul_mm_bf16_.Reset();
     p_rms_norm_.Reset();
     p_rms_norm_q8_1_.Reset();
     p_quantize_q8_1_.Reset();
@@ -1685,7 +1693,9 @@ bool VkBackend::CreatePipelines() {
       {"f32_to_bf16", &p_f32_to_bf16_, kSpvF32ToBf16, 2, sizeof(uint32_t), 0},
       {"softcap", &p_softcap_, kSpvSoftcap, 1, sizeof(SoftcapPC), 0},
   }};
-  const std::array<Spec, 5> vision_specs = {{
+  const std::array<Spec, 6> vision_specs = {{
+      {"mul_mm_bf16", &p_mul_mm_bf16_, kSpvMulMmBf16, 3, sizeof(MulMmBf16PC),
+       0},
       {"rope_only", &p_rope_only_, kSpvRopeOnly, 4, sizeof(HeadNormRopePC),
        0},
       {"layer_norm", &p_layer_norm_, kSpvLayerNorm, 4, sizeof(LayerNormPC), 0},
@@ -1694,6 +1704,9 @@ bool VkBackend::CreatePipelines() {
       {"full_attention", &p_full_attention_, kSpvFullAttention, 4,
        sizeof(FullAttentionPC), 0},
   }};
+  if (const char* env = std::getenv("ODANA_VK_BF16_GEMM")) {
+    bf16_gemm_ = env[0] == '1';
+  }
   for (const Spec& s : vision_specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
                                       s.subgroup_size);
@@ -2565,6 +2578,23 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
   if (w.type == kGgmlIq4Xs && has_int_dot_ && w.cols % 256 == 0) {
     DispatchLinearDp4a(w, p_linear_iq4_xs_dp4a_, "linear_iq4_xs_dp4a", in, n,
                        mode, dst_buf, uint32_t(y.first), with_barrier, q8_buf);
+    if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
+    return;
+  }
+  if (bf16_gemm_ && w.type == kIqGgmlTypes[7] && n >= kBf16GemmMinRows &&
+      w.cols % 2 == 0) {
+    // BF16 tiled GEMM (ARCHITECTURE 4.9 B), opt-in until measured.
+    const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(),
+                                          in.buffer, dst_buf};
+    const MulMmBf16PC pc{uint32_t(w.rows), uint32_t(w.cols), in.x_first,
+                         uint32_t(y.first),
+                         mode == backend::Output::kAdd ? 1u : 0u,
+                         uint32_t(n)};
+    DispatchSimple(p_mul_mm_bf16_, bufs, std::as_bytes(std::span{&pc, 1}),
+                   MatmulStamp("mul_mm_bf16", w, n),
+                   uint32_t((w.rows + kBf16GemmTile - 1) / kBf16GemmTile),
+                   uint32_t((n + kBf16GemmTile - 1) / kBf16GemmTile), 1,
+                   with_barrier);
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }

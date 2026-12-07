@@ -306,6 +306,7 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_add_bias.h", .symbol = "kSpvAddBias", .define = "-DADD_BIAS" },
     .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_gelu.h", .symbol = "kSpvGelu", .define = "-DGELU" },
     .{ .file = "native/vulkan/shaders/full_attention.comp", .header = "spv_full_attention.h", .symbol = "kSpvFullAttention" },
+    .{ .file = "native/vulkan/shaders/mul_mm_bf16.comp", .header = "spv_mul_mm_bf16.h", .symbol = "kSpvMulMmBf16" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv.h", .symbol = "kSpvHeadNormRopeKv" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv16.h", .symbol = "kSpvHeadNormRopeKv16", .define = "-DKV16" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv8.h", .symbol = "kSpvHeadNormRopeKv8", .define = "-DKV8" },

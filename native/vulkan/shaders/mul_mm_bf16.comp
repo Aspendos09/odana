@@ -1,0 +1,87 @@
+#version 450
+// Tiled GEMM for BF16 weights (vision encoders' prompt-sized batches,
+// ARCHITECTURE 4.9 B): Y[t][r] (+)= sum_k W[r][k] X[t][k] for weight rows r <
+// rows and tokens t < n, FP32 accumulation. W: BF16 two per word (even element
+// in the low half, cols even); X rows from x_first, Y rows from y_first, both
+// row-major (X width cols, Y width rows).
+//
+// Workgroup: a kTileR x kTileT output tile (weight rows x tokens) by 256
+// threads, each kWork x kWork outputs; K in steps of kTileK through shared
+// memory (one padding column against bank conflicts). Opt-in until measured
+// (ODANA_VK_BF16_GEMM=1; the linear_bf16 matvec stays the default).
+//
+// Extending: tile sizes are constants here so a device profile can pick them
+// later (ARCHITECTURE 4.9 F); F16 FMA with --fast is a second variant.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint x_first;
+  uint y_first;
+  uint add;
+  uint n;
+} pc;
+
+const uint kTileR = 64u;
+const uint kTileT = 64u;
+const uint kTileK = 16u;
+const uint kWork = 4u;  // outputs per thread along each axis
+const uint kSide = 16u;  // threads per tile side: kTileR / kWork
+
+shared float s_w[kTileR][kTileK + 1u];
+shared float s_x[kTileT][kTileK + 1u];
+
+float WeightAt(uint r, uint k) {
+  uint e = r * pc.cols + k;
+  uint word = W[e >> 1u];
+  return uintBitsToFloat((e & 1u) == 0u ? word << 16u : word & 0xffff0000u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint r0 = gl_WorkGroupID.x * kTileR;
+  uint t0 = gl_WorkGroupID.y * kTileT;
+  uint tr = (tid % kSide) * kWork;  // this thread's first row in the tile
+  uint tt = (tid / kSide) * kWork;  // and first token
+  float acc[kWork][kWork];
+  for (uint i = 0u; i < kWork; ++i)
+    for (uint j = 0u; j < kWork; ++j) acc[i][j] = 0.0;
+
+  for (uint k0 = 0u; k0 < pc.cols; k0 += kTileK) {
+    // 64 x 16 values per operand: 4 per thread.
+    for (uint l = tid; l < kTileR * kTileK; l += 256u) {
+      uint i = l / kTileK, k = l % kTileK;
+      uint r = r0 + i, t = t0 + i, kk = k0 + k;
+      s_w[i][k] = (r < pc.rows && kk < pc.cols) ? WeightAt(r, kk) : 0.0;
+      s_x[i][k] = (t < pc.n && kk < pc.cols)
+                      ? X[(pc.x_first + t) * pc.cols + kk]
+                      : 0.0;
+    }
+    barrier();
+    for (uint k = 0u; k < kTileK; ++k) {
+      float wv[kWork], xv[kWork];
+      for (uint i = 0u; i < kWork; ++i) {
+        wv[i] = s_w[tr + i][k];
+        xv[i] = s_x[tt + i][k];
+      }
+      for (uint i = 0u; i < kWork; ++i)
+        for (uint j = 0u; j < kWork; ++j) acc[i][j] += wv[i] * xv[j];
+    }
+    barrier();
+  }
+  for (uint j = 0u; j < kWork; ++j) {
+    uint t = t0 + tt + j;
+    if (t >= pc.n) continue;
+    for (uint i = 0u; i < kWork; ++i) {
+      uint r = r0 + tr + i;
+      if (r >= pc.rows) continue;
+      uint at = (pc.y_first + t) * pc.rows + r;
+      Y[at] = pc.add != 0u ? Y[at] + acc[i][j] : acc[i][j];
+    }
+  }
+}
