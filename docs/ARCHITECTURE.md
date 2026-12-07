@@ -876,6 +876,21 @@ küçük rastgele bir mmproj (`tests/tiny_qwen35_vision.py`, 2 blok, küçük bo
 (`tests/qwen35_vision_reference.py`). M-RoPE: küçük `qwen35` modelinde gömme girdisi ve konumlar, oracle ile.
 Gerçek model testi (bir resim hakkında soru) GPU'da.
 
+**Durum (2026-12-07).** Hepsi testli (CPU ve Lavapipe), gerçek GPU'da henüz denenmedi:
+- ,  (PNG / PPM);
+-  ve  (, C API );
+-  (CPU + Vulkan exact; Vulkan çekirdekleri , , ,
+  );
+-  (Vulkan'da  );
+- CLI ;
+-  (WAV, Gemma 4 log-mel).
+
+Eksikler:
+-  anlık görüntüye girmiyor;
+- sunucu , JPEG;
+- kodlayıcı hızı;
+- Gemma 4, Inkling kodlayıcıları.
+
 **Hız planı.** 1024 × 768 görüntü: 3072 yama, 4B'de ~2,8 TFLOP. Bu, 768 tokenlik bir prompt'un yarısı kadar iş.
 Kodlayıcı GEMM'leri prompt GEMM yolunu (BF16/F16 ağırlık, satır blokları) kullanır. Tam dikkat FlashAttention
 çekirdeğinin nedensel olmayan sürümüyle yapılır. Hedef: GEMM tavanının en az %80'i. Çekirdek parametreleri (karo,

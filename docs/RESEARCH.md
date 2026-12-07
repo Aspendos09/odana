@@ -1593,3 +1593,20 @@ Donanım: RX 6700 XT 12 GB (~366 GB/s), Ryzen 7 5700X, 32 GB DDR4-3600 (~40-45 G
 
 **İş miktarı [U, hesap]:** 1024 × 768 görüntü Qwen3.5-4B'de ~2,8 TFLOP, Gemma E2B'de ~1,1 TFLOP, Inkling'de
 ~1,5 TFLOP. 4B'nin 768 tokenlik prefill'i ~6 TFLOP. Yeni bir darboğaz sınıfı değil, aynı GEMM yolu.
+
+**Başlıklardan doğrulanan projektör tipleri (2026-12-07) [D]:**
+- Qwen3.5-9B ve Ternary Bonsai 2.5 27B: `qwen3vl_merger`, 27 blok, gizli 1152, yama 16, deepstack yok. Çıkış 4096
+  (9B) ve 5120 (Bonsai). Qwen3.5-4B ile aynı grafik.
+- Inkling 2 Mini: `clip.vision.projector_type` `inkling2v`, 23 blok, gizli 1024, yama 20, çıkış 2304.
+- Gemma 4 E2B: `gemma4v` (16 blok, gizli 768, mean 0 / std 1) ve `gemma4a` (12 blok, gizli 1024, 128 mel); çıkış
+  1536. Tensörlerde kırpılmış doğrusal katmanlar (`input_min/max`, `output_min/max`), `per_dim_scale`, `attn_k_rel`,
+  `conv_dw` (5 dokunuş), `conv1d.0/1` alt örnekleme var.
+- Gemma 4 12B: `gemma4uv` / `gemma4ua`, blok sayısı 0 (kodlayıcısız), çıkış 3840; ses gömmesi 640.
+
+**Gemma 4 ses ön ucu (transformers `feature_extraction_gemma4.py`, `audio_utils.py`; E2B `processor_config.json`)
+[D]:** 16 kHz. Örnekler sağdan 128'in katına sıfırla doldurulur, başa 160 sıfır eklenir. Çerçeve 320 + 1 örnek, adım
+160; ön vurgu kapalı, 321. örnek atılır. Periyodik Hann (`0,5 − 0,5 cos(2πn/320)`). 512 noktalı rfft'nin
+büyüklüğü (güç değil). 128 HTK mel (0–8000 Hz, normalizasyonsuz üçgenler, rfft frekansları `linspace(0, 8000, 257)`).
+Ardından `ln(mel + 0,001)`, kanal başına normalizasyon yok. Çerçeve sayısı `(dolu + 160 − 321) // 160 + 1`. Bir
+çerçevenin 321. örneği dolgudaysa o çerçeve sıfırlanır. En fazla 30 s (480 000 örnek). Kodumuz:
+`core/audio/audio_input`.
