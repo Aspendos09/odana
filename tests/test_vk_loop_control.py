@@ -8,9 +8,10 @@ out = x - tanh(forget g) x + tanh(gain g) m (RESEARCH 13.1). DIM = 1100 is
 not a multiple of the apply kernel's 16 rows per workgroup nor of 256;
 RANK 64 is the model's, 40 is not a multiple of 16. x, m and out sit at
 nonzero row offsets, and one case writes out over x (the model does this for
-the FFN controller). With --profile the tool prints per-kernel calls: one
-LoopControl call must be two dispatches (it was five: norm_pair, three
-Linear, control_mix; RESEARCH 23.2).
+the FFN controller). Three jobs in one LoopControlMany call is the model's
+Q/K/V controllers. With --profile the tool prints per-kernel calls: one
+call, of one or three jobs, must be two dispatches (it was five per job:
+norm_pair, three Linear, control_mix; RESEARCH 23.2).
 
 Where it runs: like tests/test_vk_quant_types.py.
 
@@ -65,28 +66,33 @@ def reference(x, m, down, gain, forget):
     return x - np.tanh(g @ forget.T) * x + np.tanh(g @ gain.T) * m
 
 
-def run_tool(checker, tmp_path, rank, batch, in_place, *flags):
-    """(x, m, down, gain, forget, y, log) for one tool run."""
-    rng = np.random.default_rng(SEED + rank + batch)
-    # Different scales for x and m, so each RMS norm matters; weight scales
-    # keep the tanh gates away from both saturation and zero (as in
-    # tests/tiny_inkling.py).
-    x = (rng.standard_normal((TOKENS, DIM)) * 2.5).astype(np.float32)
-    m = (rng.standard_normal((TOKENS, DIM)) * 0.4).astype(np.float32)
-    down = (rng.standard_normal((rank, 2 * DIM)) * 0.05).astype(np.float32)
-    gain = (rng.standard_normal((DIM, rank)) * 0.2).astype(np.float32)
-    forget = (rng.standard_normal((DIM, rank)) * 0.2).astype(np.float32)
-
+def run_tool(checker, tmp_path, rank, batch, in_place, jobs, *flags):
+    """(inputs, y, log) for one tool run: inputs is a list of (x, m, down,
+    gain, forget) per job, y [TOKENS, jobs, DIM]."""
+    rng = np.random.default_rng(SEED + rank + batch + jobs)
     g = gb.GgufBytes()
     g.kv("general.architecture", gb.STRING, "kernel_check")
     g.kv("ctrl.in_place", gb.U32, 1 if in_place else 0)
+    g.kv("ctrl.jobs", gb.U32, jobs)
     data = b""
-    for name, w in ((b"down", down), (b"gain", gain), (b"forget", forget)):
-        g.tensor(name, [w.shape[1], w.shape[0]], F32, len(data))
-        data += w.astype("<f4").tobytes()  # sizes are multiples of 32 bytes
+    inputs = []
+    for j in range(jobs):
+        # Different scales for x and m, so each RMS norm matters; weight
+        # scales keep the tanh gates away from both saturation and zero (as
+        # in tests/tiny_inkling.py).
+        x = (rng.standard_normal((TOKENS, DIM)) * 2.5).astype(np.float32)
+        m = (rng.standard_normal((TOKENS, DIM)) * 0.4).astype(np.float32)
+        down = (rng.standard_normal((rank, 2 * DIM)) * 0.05).astype(np.float32)
+        gain = (rng.standard_normal((DIM, rank)) * 0.2).astype(np.float32)
+        forget = (rng.standard_normal((DIM, rank)) * 0.2).astype(np.float32)
+        for name, w in (("down", down), ("gain", gain), ("forget", forget)):
+            g.tensor(f"{name}{j}".encode(), [w.shape[1], w.shape[0]], F32, len(data))
+            data += w.astype("<f4").tobytes()  # sizes are multiples of 32 bytes
+        inputs.append((x, m, down, gain, forget))
     w_path, x_path, y_path = tmp_path / "w.gguf", tmp_path / "x.bin", tmp_path / "y.bin"
     w_path.write_bytes(g.build(data=data))
-    x_path.write_bytes(np.concatenate([x, m], axis=1).astype("<f4").tobytes())
+    rows = np.concatenate([a for x, m, *_ in inputs for a in (x, m)], axis=1)
+    x_path.write_bytes(rows.astype("<f4").tobytes())
 
     command, convert, env = checker
     result = subprocess.run(
@@ -98,30 +104,39 @@ def run_tool(checker, tmp_path, rank, batch, in_place, *flags):
     assert result.returncode == 0, log
     if _device() == "gpu":
         assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
-    y = np.fromfile(y_path, dtype="<f4").reshape(TOKENS, DIM)
-    return x, m, down, gain, forget, y, log
+    y = np.fromfile(y_path, dtype="<f4").reshape(TOKENS, jobs, DIM)
+    return inputs, y, log
+
+
+CASES = [  # (jobs, in_place): in place only with one job, as the model does
+    (1, False),
+    (1, True),
+    (3, False),
+]
 
 
 @pytest.mark.parametrize("fast", [False, True], ids=["exact", "fast"])
-@pytest.mark.parametrize("in_place", [False, True], ids=["out", "in_place"])
+@pytest.mark.parametrize("jobs, in_place", CASES, ids=["one", "one_in_place", "three"])
 @pytest.mark.parametrize("batch", [1, 5], ids=["decode", "prefill"])
 @pytest.mark.parametrize("rank", [64, 40])
-def test_vulkan_loop_control_matches_reference(checker, tmp_path, rank, batch, in_place, fast):
+def test_vulkan_loop_control_matches_reference(checker, tmp_path, rank, batch, jobs, in_place, fast):
     flags = ["--fast"] if fast else []
-    x, m, down, gain, forget, got, _ = run_tool(checker, tmp_path, rank, batch, in_place, *flags)
-    if fast:
-        down, gain, forget = bf16(down), bf16(gain), bf16(forget)
-    f64 = [a.astype(np.float64) for a in (x, m, down, gain, forget)]
-    expected = reference(*f64)
-    error = np.abs(got - expected).max() / np.abs(expected).max()
-    assert error < TOLERANCE, f"relative error {error:.3g}"
+    inputs, got, _ = run_tool(checker, tmp_path, rank, batch, in_place, jobs, *flags)
+    for j, (x, m, down, gain, forget) in enumerate(inputs):
+        if fast:
+            down, gain, forget = bf16(down), bf16(gain), bf16(forget)
+        f64 = [a.astype(np.float64) for a in (x, m, down, gain, forget)]
+        expected = reference(*f64)
+        error = np.abs(got[:, j] - expected).max() / np.abs(expected).max()
+        assert error < TOLERANCE, f"job {j}: relative error {error:.3g}"
 
 
+@pytest.mark.parametrize("jobs", [1, 3])
 @pytest.mark.parametrize("fast", [False, True], ids=["exact", "fast"])
-def test_vulkan_loop_control_is_two_dispatches(checker, tmp_path, fast):
-    batch = TOKENS  # one LoopControl call
+def test_vulkan_loop_control_is_two_dispatches(checker, tmp_path, fast, jobs):
+    batch = TOKENS  # one LoopControlMany call
     flags = ["--profile"] + (["--fast"] if fast else [])
-    *_, log = run_tool(checker, tmp_path, 64, batch, False, *flags)
+    *_, log = run_tool(checker, tmp_path, 64, batch, False, jobs, *flags)
     # One row per (kernel, shape): a kernel may appear more than once.
     calls = [(name, float(n)) for name, n in PROFILE_ROW.findall(log)]
     assert calls, log
@@ -131,4 +146,4 @@ def test_vulkan_loop_control_is_two_dispatches(checker, tmp_path, fast):
     assert sum(n for _, n in work) == DISPATCHES_PER_CALL, calls
     if fast:
         assert all(name.endswith("_bf16") for name, _ in work), calls
-        assert sum(n for name, n in calls if name == CONVERT_KERNEL) == 3, calls
+        assert sum(n for name, n in calls if name == CONVERT_KERNEL) == 3 * jobs, calls

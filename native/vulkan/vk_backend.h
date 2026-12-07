@@ -282,6 +282,11 @@ class VkBackend final : public backend::Backend {
                     backend::Tensor values, const backend::Weight& rel_bias,
                     const backend::RelAttentionShape& shape,
                     int32_t first_position, backend::Tensor out) override;
+  using ControlJob = backend::Backend::ControlJob;
+  /// One loop_ctrl down and one apply dispatch for up to three controllers
+  /// that share x, m and out tensors (ARCHITECTURE 5.3.8); others one by one.
+  void LoopControlMany(Span<const ControlJob> jobs, int64_t n,
+                       float eps) override;
   void LoopControl(backend::Rows x, backend::Rows m, int64_t n,
                    const backend::Weight& down, const backend::Weight& gain,
                    const backend::Weight& forget, float eps,
@@ -660,8 +665,9 @@ class VkBackend final : public backend::Backend {
   PFN_vkGetPipelineExecutableInternalRepresentationsKHR get_exec_ir_ = nullptr;
   bool recording_ = false;
   // Storage buffers per pipeline: sizes the layouts, descriptor writes and
-  // the cache key below (head_norm_rope_kv: q, k, v, 2 norms, table, 3 outputs).
-  static constexpr uint32_t kMaxBindings = 9;
+  // the cache key below (loop_ctrl apply: x, m, gate, 3 gains, 3 forgets,
+  // out).
+  static constexpr uint32_t kMaxBindings = 10;
   struct DescCacheEntry {
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     uint8_t count = 0;
@@ -757,6 +763,8 @@ class VkBackend final : public backend::Backend {
   /// The BF16 copy of F32 weight w (made now on first use), or
   /// VK_NULL_HANDLE when w is not F32 or has an odd element count.
   VkBuffer Bf16Copy(const backend::Weight& w);
+  /// Whether jobs fit one loop_ctrl dispatch pair (LoopControlMany).
+  [[nodiscard]] bool CanMergeControls(Span<const ControlJob> jobs) const;
   VkPipelineObj p_softcap_{};
   // LoopControl scratch: the rank-64 gate g per token.
   backend::Tensor ctrl_gate_{};

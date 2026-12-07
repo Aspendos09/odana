@@ -426,6 +426,24 @@ class Backend {
     (void)x, (void)m, (void)n, (void)down, (void)gain, (void)forget, (void)eps;
     (void)out;
   }
+  /// One loop controller of a LoopControlMany call: LoopControl's
+  /// arguments; the weights are not owned.
+  struct ControlJob {
+    Rows x;
+    Rows m;
+    const Weight* down = nullptr;
+    const Weight* gain = nullptr;
+    const Weight* forget = nullptr;
+    Rows out;
+  };
+  /// LoopControl for every job, n rows each (jobs are independent: no job
+  /// reads another's out). Backends may run them together.
+  virtual void LoopControlMany(Span<const ControlJob> jobs, int64_t n,
+                               float eps) {
+    for (const ControlJob& j : jobs) {
+      LoopControl(j.x, j.m, n, *j.down, *j.gain, *j.forget, eps, j.out);
+    }
+  }
   /// In place: x = cap * tanh(x / cap) for the first `count` floats of x.
   virtual void Softcap(Tensor x, int64_t count, float cap) {
     (void)x, (void)count, (void)cap;

@@ -1,38 +1,43 @@
 #version 450
-// Inkling 2 Mini loop controller in two passes (llama.cpp inkling2 control;
-// RESEARCH 13.1, 23.2; ARCHITECTURE 5.3.8 "LoopControl iki dispatch"):
+// Inkling 2 Mini loop controllers in two passes (llama.cpp inkling2 control;
+// RESEARCH 13.1, 23.2; ARCHITECTURE 5.3.8 "LoopControl iki dispatch",
+// "LoopControlMany"), for up to kJobs independent controllers (jobs) at once:
 //   g   = down [rms(x); rms(m)]                 (RMS norm without weight)
 //   out = x - tanh(forget g) * x + tanh(gain g) * m
-// for every token t; x row x_first + t, m row m_first + t, out row
-// out_first + t, g row t of the Gate scratch (rank floats).
+// for every job j (workgroup z) and token t (workgroup y, n = the grid's
+// y size); x row x_first[j] + t, m row m_first[j] + t, out row
+// out_first[j] + t, g row j * n + t of the Gate scratch (rank floats).
+// Jobs share the X, M and Out buffers and dim / rank; each job has its own
+// down, gain and forget bindings, chosen by a switch on j (uniform within a
+// workgroup).
 //
-// -DCTRL_DOWN: workgroup (rank row r, token t). One pass over x, m and
-//   down row r accumulates d_x . x, d_m . m and both sums of squares; the
+// -DCTRL_DOWN: workgroup (rank row r, token t, job j). One pass over x, m
+//   and down row r accumulates d_x . x, d_m . m and both sums of squares; the
 //   norms are scales of the dots: g = (d_x . x) / rms(x) + (d_m . m) / rms(m),
 //   so the normalized [rms(x); rms(m)] row is never written.
-// -DCTRL_APPLY: workgroup (16 output columns, token t). 16 lanes share one
-//   column: they read its gain and forget rows (rank floats each,
-//   contiguous) against g, reduce, and lane 0 writes out. out may be x: each
-//   element is read and written by the same thread only.
+// -DCTRL_APPLY: workgroup (16 output columns, token t, job j). 16 lanes share
+//   one column: they read its gain and forget rows (rank floats each,
+//   contiguous) against g, reduce, and lane 0 writes out. out may be x of
+//   the same job: each element is read and written by the same thread only.
 //
-// Inputs: F32 weights down [rank][2 dim], gain and forget [dim][rank]
-// (GGUF row-major). Cross-thread sums go through shared memory (lavapipe
-// subgroups are narrower than 32).
+// Inputs: weights down [rank][2 dim], gain and forget [dim][rank] (GGUF
+// row-major), F32, or with -DCTRL_BF16 (--fast) BF16 two per word, the even
+// element in the low half (f32_to_bf16.comp). Cross-thread sums go through
+// shared memory (lavapipe subgroups are narrower than 32).
 //
-// -DCTRL_BF16 (with either pass, --fast): the weights are BF16, two per
-// word, the even element in the low half (f32_to_bf16.comp); only the
-// weight loads change.
-//
-// Extending: another weight format is another WeightAt definition.
+// Extending: more jobs per call are more bindings and switch cases (kJobs,
+// and kMaxCtrlJobs in vk_backend.cpp); another weight format is another
+// WEIGHT_AT definition.
 layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
   uint dim;
   uint rank;
-  uint x_first;
-  uint m_first;
-  uint out_first;
   float eps;
+  uint pad;
+  uvec4 x_first;    // per job (lanes 0 .. kJobs - 1)
+  uvec4 m_first;
+  uvec4 out_first;
 } pc;
 
 const uint kThreads = 256u;
@@ -52,23 +57,34 @@ float Bf16At(uint w, uint e) {
 #ifdef CTRL_DOWN
 layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
 layout(set = 0, binding = 1) readonly buffer BufM { float M[]; };
-layout(set = 0, binding = 2) readonly buffer BufDown { WEIGHT Down[]; };
-layout(set = 0, binding = 3) writeonly buffer BufGate { float Gate[]; };
+layout(set = 0, binding = 2) readonly buffer BufDown0 { WEIGHT Down0[]; };
+layout(set = 0, binding = 3) readonly buffer BufDown1 { WEIGHT Down1[]; };
+layout(set = 0, binding = 4) readonly buffer BufDown2 { WEIGHT Down2[]; };
+layout(set = 0, binding = 5) writeonly buffer BufGate { float Gate[]; };
 
 shared vec4 s_sum[kThreads];  // (d_x . x, d_m . m, |x|^2, |m|^2) partials
+
+// This thread's partial sums over down row `w_at` of buffer `buf`.
+#define DOWN_SUMS(buf)                                                 \
+  for (uint i = tid; i < pc.dim; i += kThreads) {                      \
+    float x = X[x_at + i], m = M[m_at + i];                            \
+    acc += vec4(WEIGHT_AT(buf, w_at + i) * x,                          \
+                WEIGHT_AT(buf, w_at + pc.dim + i) * m, x * x, m * m);  \
+  }
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint r = gl_WorkGroupID.x;
   uint t = gl_WorkGroupID.y;
-  uint x_at = (pc.x_first + t) * pc.dim;
-  uint m_at = (pc.m_first + t) * pc.dim;
+  uint j = gl_WorkGroupID.z;
+  uint x_at = (pc.x_first[j] + t) * pc.dim;
+  uint m_at = (pc.m_first[j] + t) * pc.dim;
   uint w_at = r * 2u * pc.dim;
   vec4 acc = vec4(0.0);
-  for (uint i = tid; i < pc.dim; i += kThreads) {
-    float x = X[x_at + i], m = M[m_at + i];
-    acc += vec4(WEIGHT_AT(Down, w_at + i) * x,
-                WEIGHT_AT(Down, w_at + pc.dim + i) * m, x * x, m * m);
+  switch (j) {
+    case 0u: DOWN_SUMS(Down0) break;
+    case 1u: DOWN_SUMS(Down1) break;
+    default: DOWN_SUMS(Down2) break;
   }
   s_sum[tid] = acc;
   barrier();
@@ -80,7 +96,8 @@ void main() {
     vec4 total = s_sum[0];
     float inv_x = inversesqrt(total.z / float(pc.dim) + pc.eps);
     float inv_m = inversesqrt(total.w / float(pc.dim) + pc.eps);
-    Gate[t * pc.rank + r] = total.x * inv_x + total.y * inv_m;
+    Gate[(j * gl_NumWorkGroups.y + t) * pc.rank + r] =
+        total.x * inv_x + total.y * inv_m;
   }
 }
 #endif
@@ -89,27 +106,40 @@ void main() {
 layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
 layout(set = 0, binding = 1) readonly buffer BufM { float M[]; };
 layout(set = 0, binding = 2) readonly buffer BufGate { float Gate[]; };
-layout(set = 0, binding = 3) readonly buffer BufGain { WEIGHT Gain[]; };
-layout(set = 0, binding = 4) readonly buffer BufForget { WEIGHT Forget[]; };
-layout(set = 0, binding = 5) buffer BufOut { float Out[]; };
+layout(set = 0, binding = 3) readonly buffer BufGain0 { WEIGHT Gain0[]; };
+layout(set = 0, binding = 4) readonly buffer BufGain1 { WEIGHT Gain1[]; };
+layout(set = 0, binding = 5) readonly buffer BufGain2 { WEIGHT Gain2[]; };
+layout(set = 0, binding = 6) readonly buffer BufForget0 { WEIGHT Forget0[]; };
+layout(set = 0, binding = 7) readonly buffer BufForget1 { WEIGHT Forget1[]; };
+layout(set = 0, binding = 8) readonly buffer BufForget2 { WEIGHT Forget2[]; };
+layout(set = 0, binding = 9) buffer BufOut { float Out[]; };
 
-const uint kLanes = 16u;                 // lanes per output column
-const uint kColumns = kThreads / kLanes; // output columns per workgroup
+const uint kLanes = 16u;                  // lanes per output column
+const uint kColumns = kThreads / kLanes;  // output columns per workgroup
 
 shared vec2 s_sum[kThreads];  // (gain . g, forget . g) partials
+
+// This lane's partial (gain . g, forget . g) of column row `w_at`.
+#define APPLY_SUMS(gain, forget)                                           \
+  for (uint k = lane; k < pc.rank; k += kLanes) {                          \
+    acc += vec2(WEIGHT_AT(gain, w_at + k), WEIGHT_AT(forget, w_at + k)) *  \
+           Gate[g_at + k];                                                 \
+  }
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint lane = tid % kLanes;
   uint c = gl_WorkGroupID.x * kColumns + tid / kLanes;
   uint t = gl_WorkGroupID.y;
+  uint j = gl_WorkGroupID.z;
   vec2 acc = vec2(0.0);
   if (c < pc.dim) {
     uint w_at = c * pc.rank;
-    uint g_at = t * pc.rank;
-    for (uint k = lane; k < pc.rank; k += kLanes) {
-      float g = Gate[g_at + k];
-      acc += vec2(WEIGHT_AT(Gain, w_at + k), WEIGHT_AT(Forget, w_at + k)) * g;
+    uint g_at = (j * gl_NumWorkGroups.y + t) * pc.rank;
+    switch (j) {
+      case 0u: APPLY_SUMS(Gain0, Forget0) break;
+      case 1u: APPLY_SUMS(Gain1, Forget1) break;
+      default: APPLY_SUMS(Gain2, Forget2) break;
     }
   }
   s_sum[tid] = acc;
@@ -120,9 +150,9 @@ void main() {
   }
   if (lane == 0u && c < pc.dim) {
     vec2 total = s_sum[tid];
-    float x = X[(pc.x_first + t) * pc.dim + c];
-    float m = M[(pc.m_first + t) * pc.dim + c];
-    Out[(pc.out_first + t) * pc.dim + c] =
+    float x = X[(pc.x_first[j] + t) * pc.dim + c];
+    float m = M[(pc.m_first[j] + t) * pc.dim + c];
+    Out[(pc.out_first[j] + t) * pc.dim + c] =
         x - tanh(total.y) * x + tanh(total.x) * m;
   }
 }

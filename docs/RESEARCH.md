@@ -1501,3 +1501,7 @@ Kullanım:
     `odana_eval` logit'leri F32 ve BF16 denetleyiciyle bit bit aynı (64 adım, KL 0). `--fast`'ın exact'a göre KL'si değişmedi: ortalama 2,3e-3, en çok 1,1e-2.
   - Profil: denetleyici adım başına 96 çağrı. `loop_ctrl_down_bf16` ~4,6 µs/çağrı (258 GB/s), `loop_ctrl_apply_bf16` ~4,0 µs/çağrı; token başına ~0,83 ms.
     Bayt tavanı ~0,36 ms. Kalan fark küçük dispatch gecikmesi; Q/K/V denetleyicilerini tek çağrıda birleştirmek sıradaki adım.
+- **Q/K/V denetleyicileri tek çağrıda (`LoopControlMany`):**
+  - Profilde denetleyici GPU süresi adım başına 1,50 → 0,98 ms, dispatch 192 → 96. Aynı oturumda, iki çalıştırmada ölçüldü; profil damgaları süreleri şişirir.
+  - Uçtan uca A/B **sonuçsuz:** 61,53 → 61,26 tok/s (medyan). Dizi açıktı; iki exe de turlar boyunca 65'ten 60'a kaydı, yani gürültü beklenen ~%1–2 kazançtan büyük.
+  - Temiz ölçüm bekliyor. Üretilen metin aynı.

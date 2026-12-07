@@ -372,12 +372,15 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
     }
   }
   if (messages) {
+    // The Q, K and V controllers are independent: one call, so a backend
+    // can run them together (ARCHITECTURE 5.3.8, LoopControlMany).
+    backend::Backend::ControlJob jobs[kInputs];
     for (int j = 0; j < kInputs; ++j) {
-      const Rows out{ctl_, j * batch};
-      b.LoopControl(in[j], {messages_, j * batch}, n, l.ctrl_down[j],
-                    l.ctrl_gain[j], l.ctrl_forget[j], kMixEps, out);
-      in[j] = out;
+      jobs[j] = {in[j],          {messages_, j * batch}, &l.ctrl_down[j],
+                 &l.ctrl_gain[j], &l.ctrl_forget[j],     {ctl_, j * batch}};
     }
+    b.LoopControlMany({jobs, uint64_t(kInputs)}, n, kMixEps);
+    for (int j = 0; j < kInputs; ++j) in[j] = jobs[j].out;
   }
   const backend::Norm nq = NormOf(l.sliding ? l.attn_norm : l.q_norm);
   const backend::Norm nk = NormOf(l.sliding ? l.attn_norm : l.k_norm);

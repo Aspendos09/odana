@@ -1376,6 +1376,16 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
     - Test: `--fast` durumu. Referans, ağırlıkları numpy'da aynı yuvarlamayla BF16'ya indirir, böylece tolerans dar kalır (`1e-5`).
     - Sonuç: Inkling decode 63,10 → 64,56 tok/s (+%2,3; dönüşümlü A/B, 5/5).
     - Inkling'de dönüşüm kayıpsız: GGUF'taki F32 kontrol ağırlıklarının alt 16 biti hep sıfır, yani değerler zaten BF16. Logit'ler bit bit aynı (KL 0).
+  - **Birden çok denetleyici tek çağrıda (`LoopControlMany`):** Q, K ve V denetleyicileri birbirinden bağımsız (girdi `x_` / `mixed_` satırları, mesajlar `messages_`, çıkış `ctl_`). Model üçünü tek iş listesiyle ister.
+    - Arka uç arayüzü: `ControlJob{x, m, down, gain, forget, out}` dizisi. Varsayılan uygulama `LoopControl`'ü sırayla çağırır, böylece başka arka uçlar değişmez.
+    - Vulkan: en çok `kMaxCtrlJobs = 3` iş için iki dispatch. Izgaranın z boyutu iş indeksidir.
+      - Satır başlangıçları push constant dizilerindedir.
+      - Ağırlıklar 3 + 3 + 3 ayrı bağlamadır; iş grubu kendi işininkini `switch` ile seçer (dal iş grubu içinde tek tip).
+    - Koşullar: işler aynı x, m ve çıkış tensörlerini ve aynı dim / rank'ı kullanmalı. Birden çok işte çıkış tensörü x ya da m tensörü olamaz (bir iş diğerinin girdisini ezebilir). Uymayan liste tek tek çalışır.
+    - Tek iş `LoopControl` da aynı yoldan gider.
+    - Token başına 96 → 48 denetleyici çağrısı, ~96 dispatch eksik.
+    - `kMaxBindings` 9 → 10 (apply geçişi: x, m, g, 3 gain, 3 forget, out).
+    - Test: `--loop-control` ile `ctrl.jobs = 3`; değerler ve iki dispatch denetleniyor.
 - **lm_head DP4A (`--fast`, IQ4_XS):** `linear_iq4_xs_dp4a.comp`, `linear_q6k_dp4a` ile aynı dağılım (iş grubu başına
   4 satır, satır başına bir wave32, token = iş grubu z) ve Q8_1 aktivasyon. Süper blok (256 değer, 136 B) başına her
   şerit bir alt bloğun (32 değer) bir `qs` kelimesini alır: 8 nibble → iki paketli int8 dörtlüsü (düşük nibble'lar
