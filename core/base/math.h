@@ -2,7 +2,7 @@
 // builds (WASM has no libc; both builds must compute the same numbers).
 //
 // What it provides (double precision, constexpr): Exp, Log, Sin, Cos, Pow
-// (positive base), Sqrt (compiler builtin; WASM has a sqrt instruction).
+// (positive base), Tanh, Erf, Sqrt (compiler builtin; WASM has a sqrt instruction).
 // Accuracy: a few ulp for the arguments the models use (|x| < 700 for Exp,
 // |x| < 1e4 for Sin/Cos); not for extreme values.
 //
@@ -112,6 +112,31 @@ constexpr double Cos(double x) {
   return sum;
 }
 
+/// tanh x = 1 - 2 / (e^{2x} + 1), saturated beyond |x| > 20.
+constexpr double Tanh(double x) {
+  constexpr double kSaturate = 20;  // tanh(20) = 1 - 8e-18
+  if (x > kSaturate) return 1;
+  if (x < -kSaturate) return -1;
+  return 1 - 2 / (Exp(2 * x) + 1);
+}
+
+/// erf x by its Maclaurin series for |x| < 4 (terms up to ~1e5, so ~1e-11
+/// absolute error in double); +-1 beyond (erf 4 = 1 - 1.5e-8, below float
+/// resolution near 1).
+constexpr double Erf(double x) {
+  constexpr double kSaturate = 4;
+  constexpr double kTwoOverSqrtPi = 1.12837916709551257390;
+  if (x >= kSaturate) return 1;
+  if (x <= -kSaturate) return -1;
+  // sum_n (-1)^n x^(2n+1) / (n! (2n+1))
+  double power = x, sum = x;
+  for (int n = 1; n < 90; ++n) {
+    power *= -x * x / n;
+    sum += power / (2 * n + 1);
+  }
+  return kTwoOverSqrtPi * sum;
+}
+
 /// |a - b| <= tolerance * max(1, |b|).
 constexpr bool Near(double a, double b, double tolerance) {
   const double diff = a > b ? a - b : b - a;
@@ -123,6 +148,10 @@ constexpr bool Near(double a, double b, double tolerance) {
 static_assert(Near(Exp(1), 2.718281828459045, 1e-14));
 static_assert(Near(Exp(-20), 2.061153622438558e-09, 1e-14));
 static_assert(Near(Log(10), 2.302585092994046, 1e-14));
+static_assert(Near(Tanh(0.5), 0.46211715726000974, 1e-14));
+static_assert(Near(Erf(0.5), 0.5204998778130465, 1e-12));
+static_assert(Near(Erf(-2.5), -0.999593047982555, 1e-12));
+static_assert(Near(Erf(3.9), 0.9999999652077514, 1e-10));
 static_assert(Near(Log(1e6), 13.815510557964274, 1e-14));
 static_assert(Near(Pow(1e6, -0.5), 0.001, 1e-13));
 static_assert(Near(Sin(1), 0.8414709848078965, 1e-14));

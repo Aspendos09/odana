@@ -1,0 +1,109 @@
+"""Qwen3.5 vision encoder (core/models/qwen35_vision, ARCHITECTURE 4.8) on the
+CPU reference backend equals the float64 numpy oracle
+(tests/qwen35_vision_reference.py) on a tiny random mmproj
+(tests/tiny_qwen35_vision.py).
+
+What it checks, through the native library (ctypes):
+  - odana_vision_encode on merge-ordered patch rows of two grids (square-ish
+    and tall, so row and column RoPE angles and position taps differ) gives
+    the oracle's [tokens, projection_dim] within float32 error.
+  - odana_vision_encode_image on an RGB8 image: preprocessing (smart resize
+    with the encoder's factor, bicubic, normalization) and the encoder,
+    against tests/image_reference + the oracle.
+  - A grid that is not a multiple of the merge size is refused.
+
+Extending: the Vulkan backend runs the same cases (use_vulkan = 1) once its
+vision kernels exist.
+"""
+
+import ctypes
+
+import numpy as np
+import pytest
+
+from tests import image_reference
+from tests import tiny_qwen35_vision as tiny
+from tests.qwen35_vision_reference import Qwen35VisionReference
+
+# max |engine - oracle| / max |oracle|; float32 sums over <= 128 values.
+TOLERANCE = 1e-5
+F32P = ctypes.POINTER(ctypes.c_float)
+I32 = ctypes.c_int32
+U8P = ctypes.POINTER(ctypes.c_uint8)
+
+
+@pytest.fixture(scope="module")
+def setup(tmp_path_factory):
+    from tools import build
+
+    try:
+        paths = build.build_native(tmp_path_factory.mktemp("vision"))
+    except build.ZigNotFoundError as error:
+        pytest.skip(f"Zig not found: {error}")
+    lib = ctypes.CDLL(str(paths["lib"]))
+    lib.odana_vision_load.restype = I32
+    lib.odana_vision_load.argtypes = [ctypes.c_char_p, I32]
+    lib.odana_vision_error.restype = ctypes.c_double
+    lib.odana_vision_error.argtypes = [ctypes.c_char_p, ctypes.c_double]
+    lib.odana_vision_encode.restype = ctypes.c_double
+    lib.odana_vision_encode.argtypes = [F32P, I32, I32, F32P, ctypes.c_double]
+    lib.odana_vision_encode_image.restype = ctypes.c_double
+    lib.odana_vision_encode_image.argtypes = [
+        U8P, I32, I32, ctypes.c_double, ctypes.c_double, F32P, ctypes.c_double,
+    ]
+    lib.odana_image_resize.restype = I32
+    lib.odana_image_resize.argtypes = [U8P, I32, I32, U8P, I32, I32]
+    path = tiny.write(tmp_path_factory.mktemp("mmproj") / "tiny-mmproj.gguf")
+    if lib.odana_vision_load(str(path).encode(), 0) != 0:
+        message = ctypes.create_string_buffer(512)
+        lib.odana_vision_error(message, 512)
+        pytest.fail(f"vision load failed: {message.value.decode()}")
+    return lib, Qwen35VisionReference(str(path))
+
+
+def close(actual, expected):
+    err = np.abs(actual - expected).max() / np.abs(expected).max()
+    assert err < TOLERANCE, f"relative error {err:.3g}"
+
+
+@pytest.mark.parametrize("gh, gw", [(4, 6), (6, 2)])
+def test_encode_patches(setup, gh, gw):
+    lib, oracle = setup
+    rng = np.random.default_rng(gh * 10 + gw)
+    rgb = rng.integers(0, 256, (gh * tiny.PATCH, gw * tiny.PATCH, 3), dtype=np.uint8)
+    patches = image_reference.merged_patches(rgb, tiny.PATCH, tiny.MERGE, tiny.MEAN, tiny.STD)
+    tokens = gh * gw // (tiny.MERGE * tiny.MERGE)
+    out = np.zeros((tokens, tiny.PROJ), np.float32)
+    got = lib.odana_vision_encode(
+        patches.ctypes.data_as(F32P), gh, gw, out.ctypes.data_as(F32P), out.size
+    )
+    assert got == out.size
+    close(out, oracle.encode(patches, gh, gw))
+
+
+def test_encode_image(setup):
+    lib, oracle = setup
+    h, w, min_px, max_px = 27, 45, 256, 1024
+    rgb = np.random.default_rng(9).integers(0, 256, (h, w, 3), dtype=np.uint8)
+    factor = tiny.PATCH * tiny.MERGE
+    oh, ow = image_reference.smart_resize(h, w, factor, min_px, max_px)
+    # Resize with the native code (checked against Pillow's algorithm in
+    # test_image_prep within one level), so the encoder is compared exactly.
+    resized = np.zeros((oh, ow, 3), np.uint8)
+    assert lib.odana_image_resize(rgb.ctypes.data_as(U8P), w, h, resized.ctypes.data_as(U8P), ow, oh) == 0
+    patches = image_reference.merged_patches(resized, tiny.PATCH, tiny.MERGE, tiny.MEAN, tiny.STD)
+    gh, gw = oh // tiny.PATCH, ow // tiny.PATCH
+    expected = oracle.encode(patches, gh, gw)
+    out = np.zeros(expected.shape, np.float32)
+    got = lib.odana_vision_encode_image(
+        rgb.ctypes.data_as(U8P), w, h, min_px, max_px, out.ctypes.data_as(F32P), out.size
+    )
+    assert got == out.size
+    close(out, expected)
+
+
+def test_refuses_odd_grid(setup):
+    lib, _ = setup
+    patches = np.zeros((3 * 4, 3 * tiny.PATCH * tiny.PATCH), np.float32)
+    out = np.zeros(64, np.float32)
+    assert lib.odana_vision_encode(patches.ctypes.data_as(F32P), 3, 4, out.ctypes.data_as(F32P), 64) < 0

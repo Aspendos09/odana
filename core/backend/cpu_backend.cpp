@@ -414,4 +414,122 @@ void CpuBackend::GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
   }
 }
 
+// --- Feature::kVision (ARCHITECTURE 4.8).
+
+void CpuBackend::LayerNorm(Tensor x, int64_t n, const Weight& w,
+                           const Weight& b, float eps, Rows out) {
+  const Span<const float> weight = F32(w), bias = F32(b);
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> src = Row(x, r);
+    const Span<float> dst = Row(out.tensor, out.first + r);
+    double mean = 0, var = 0;
+    for (const float v : src) mean += v;
+    mean /= double(src.size);
+    for (const float v : src) var += (v - mean) * (v - mean);
+    var /= double(src.size);
+    const double scale = 1.0 / Sqrt(var + eps);
+    for (uint64_t i = 0; i < src.size; ++i) {
+      dst[i] = float((src[i] - mean) * scale) * weight[i] + bias[i];
+    }
+  }
+}
+
+void CpuBackend::AddBias(Rows y, int64_t n, const Weight& bias) {
+  const Span<const float> b = F32(bias);
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> row = Row(y.tensor, y.first + r);
+    for (uint64_t i = 0; i < row.size; ++i) row[i] += b[i];
+  }
+}
+
+void CpuBackend::Gelu(Tensor x, int64_t n, GeluKind kind) {
+  // gelu_tanh: 0.5 v (1 + tanh(sqrt(2/pi) (v + 0.044715 v^3)));
+  // gelu_erf: 0.5 v (1 + erf(v / sqrt 2)).
+  constexpr double kSqrtTwoOverPi = 0.79788456080286535588;
+  constexpr double kCubic = 0.044715;
+  constexpr double kInvSqrtTwo = 0.70710678118654752440;
+  const Span<float> values = tensors_[x.id].Sub(0, uint64_t(n * x.cols));
+  for (float& v : values) {
+    const double d = v;
+    const double inner = kind == GeluKind::kTanh
+                             ? Tanh(kSqrtTwoOverPi * (d + kCubic * d * d * d))
+                             : Erf(d * kInvSqrtTwo);
+    v = float(0.5 * d * (1 + inner));
+  }
+}
+
+void CpuBackend::EmbedBlend(const Weight& table, Span<const int32_t> index,
+                            Span<const float> weights, int64_t taps,
+                            Tensor out) {
+  const Span<const float> t = F32(table);
+  const uint64_t cols = uint64_t(table.cols);
+  for (int64_t r = 0; r < out.rows; ++r) {
+    const Span<float> dst = Row(out, r);
+    for (float& v : dst) v = 0;
+    for (int64_t k = 0; k < taps; ++k) {
+      const uint64_t at = uint64_t(r * taps + k);
+      const Span<const float> src = t.Sub(uint64_t(index[at]) * cols, cols);
+      for (uint64_t i = 0; i < cols; ++i) dst[i] += weights[at] * src[i];
+    }
+  }
+}
+
+void CpuBackend::Rope(Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
+                      Tensor table, int64_t table_first, Rows out) {
+  const uint64_t d = uint64_t(head_dim), half = uint64_t(rope_dims) / 2;
+  const int64_t heads = out.tensor.cols / head_dim;
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> angles = Row(table, table_first + r);  // cos, sin
+    const Span<float> src = Row(x.tensor, r);
+    const Span<float> dst = Row(out.tensor, out.first + r);
+    for (int64_t h = 0; h < heads; ++h) {
+      const Span<float> in = src.Sub(uint64_t(x.offset + h * x.stride), d);
+      const Span<float> head = dst.Sub(uint64_t(h) * d, d);
+      for (uint64_t i = 0; i < d; ++i) head[i] = in[i];
+      for (uint64_t i = 0; i < half; ++i) {
+        const float c = angles[i], s = angles[half + i];
+        const float a = head[i], b = head[i + half];
+        head[i] = a * c - b * s;
+        head[i + half] = a * s + b * c;
+      }
+    }
+  }
+}
+
+void CpuBackend::FullAttention(Heads q, Heads k, Heads v, int64_t n,
+                               const AttentionShape& shape, Tensor out) {
+  const Span<float> scores = scores_.Get(*allocator_, n);
+  if (scores.empty()) return;
+  const uint64_t d = uint64_t(shape.head_dim);
+  const int64_t group = shape.heads / shape.kv_heads;
+  for (int64_t r = 0; r < n; ++r) {
+    for (int64_t h = 0; h < shape.heads; ++h) {
+      const int64_t g = h / group;
+      const Span<const float> qh =
+          Row(q.tensor, r).Sub(uint64_t(q.offset + h * q.stride), d);
+      float max_score = -__builtin_inff();
+      for (int64_t t = 0; t < n; ++t) {
+        const Span<const float> kh =
+            Row(k.tensor, t).Sub(uint64_t(k.offset + g * k.stride), d);
+        scores[uint64_t(t)] = Dot(qh, kh) * shape.scale;
+        if (scores[uint64_t(t)] > max_score) max_score = scores[uint64_t(t)];
+      }
+      float total = 0;
+      for (int64_t t = 0; t < n; ++t) {
+        float& s = scores[uint64_t(t)];
+        s = float(Exp(double(s - max_score)));
+        total += s;
+      }
+      const Span<float> o = Row(out, r).Sub(uint64_t(h) * d, d);
+      for (float& value : o) value = 0;
+      for (int64_t t = 0; t < n; ++t) {
+        const Span<float> vh =
+            Row(v.tensor, t).Sub(uint64_t(v.offset + g * v.stride), d);
+        const float p = scores[uint64_t(t)] / total;
+        for (uint64_t i = 0; i < d; ++i) o[i] += p * vh[i];
+      }
+    }
+  }
+}
+
 }  // namespace odana::backend

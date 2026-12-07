@@ -1,0 +1,86 @@
+// Native vision encoder host (see vision.h; ARCHITECTURE 4.8).
+
+#include "engine/vision.h"
+
+#include "models/gguf_lookup.h"
+
+namespace odana::engine {
+namespace {
+
+/// The clip.projector_type value, or an empty slice.
+Str ProjectorType(const gguf::File& file) {
+  const gguf::Kv* kv = gguf::FindKey(file, "clip.projector_type"_str);
+  uint64_t at = 0, size = 0;
+  if (kv == nullptr ||
+      !gguf::ReadString(file.bytes, kv->type, kv->value_offset, &at, &size)) {
+    return {};
+  }
+  return {reinterpret_cast<const char*>(file.bytes.data + at), size};
+}
+
+}  // namespace
+
+std::string VisionEngine::Load(const char* path, bool use_vulkan) {
+  if (use_vulkan) return "vision on Vulkan: not yet (ARCHITECTURE 4.8)";
+  if (!map_.Open(path)) return "cannot open or map mmproj file";
+  const Bytes bytes = map_.bytes();
+  const auto status = gguf::Parse(bytes, bytes.size, Heap(), &file_);
+  if (status != gguf::Status::kOk) {
+    return std::string("GGUF: ") + gguf::StatusName(status);
+  }
+  const Str projector = ProjectorType(file_);
+  if (!models::SameText(projector, "qwen3vl_merger"_str)) {
+    return "unsupported projector type \"" +
+           std::string(projector.data, projector.size) + "\"";
+  }
+  cpu_backend_.Attach(file_,
+                      {bytes.data + file_.data_offset,
+                       bytes.size - file_.data_offset},
+                      Heap());
+  const models::InitStatus init =
+      encoder_.Init(file_, cpu_backend_, Heap(), kMaxVisionPatches);
+  if (init != models::InitStatus::kOk) {
+    return "vision encoder init failed (" + std::to_string(int(init)) + ")";
+  }
+  return "";
+}
+
+int64_t VisionEngine::EncodePatches(Span<const float> patches, int32_t grid_h,
+                                    int32_t grid_w, Span<float> out) {
+  return encoder_.Encode(patches, grid_h, grid_w, out) ? int64_t(out.size)
+                                                       : -1;
+}
+
+int64_t VisionEngine::EncodeImage(Span<const uint8_t> rgb,
+                                  vision::ImageSize size, int64_t min_pixels,
+                                  int64_t max_pixels, Span<float> out) {
+  const models::Qwen35VisionConfig& c = encoder_.config();
+  const int64_t factor = c.factor();
+  // Never more patches than the encoder holds.
+  const int64_t cap = encoder_.max_patches() * c.patch * c.patch;
+  const vision::ImageSize target = vision::SmartResize(
+      size, int32_t(factor), min_pixels, max_pixels < cap ? max_pixels : cap);
+  if (target.width == 0 ||
+      rgb.size != uint64_t(size.width) * uint64_t(size.height) * 3) {
+    return -1;
+  }
+  resized_.resize(uint64_t(target.width) * uint64_t(target.height) * 3);
+  scratch_.resize(vision::ResizeScratchBytes(size, target));
+  if (!vision::ResizeBicubic(rgb, size, {resized_.data(), resized_.size()},
+                             target, {scratch_.data(), scratch_.size()})) {
+    return -1;
+  }
+  const int32_t gh = int32_t(target.height / c.patch);
+  const int32_t gw = int32_t(target.width / c.patch);
+  patches_.resize(uint64_t(gh) * uint64_t(gw) * uint64_t(c.patch_values()));
+  vision::MergedPatches({resized_.data(), resized_.size()}, target,
+                        int32_t(c.patch), int32_t(c.merge), c.mean, c.std,
+                        {patches_.data(), patches_.size()});
+  const uint64_t floats = uint64_t(gh) * uint64_t(gw) /
+                          uint64_t(c.merge * c.merge) * uint64_t(c.projection);
+  if (out.size < floats) return -1;
+  return EncodePatches({patches_.data(), patches_.size()}, gh, gw,
+                       out.Sub(0, floats));
+}
+
+}  // namespace odana::engine

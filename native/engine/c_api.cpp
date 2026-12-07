@@ -27,6 +27,12 @@
 //                                               (server/tool_parser)
 //   odana_sample_many(logits, n, temperature, top_k, top_p, min_p, seed,
 //                     count, out_ids)        count draws (server/sampler)
+//   odana_vision_load(mmproj_path, use_vulkan) -> 0 ok, 1 error
+//                                            (odana_vision_error explains)
+//   odana_vision_encode(patches, gh, gw, out, cap) -> floats written, -1
+//   odana_vision_encode_image(rgb, w, h, min_px, max_px, out, cap)
+//                                            -> floats written, -1
+//                                            (engine/vision, ARCHITECTURE 4.8)
 //
 // Extending: sampling options and chat templates come with the API module
 // (ARCHITECTURE 4.1); this file stays a thin wrapper.
@@ -39,6 +45,7 @@
 
 #include "base/export.h"
 #include "engine/engine.h"
+#include "engine/vision.h"
 #include "quants/dequant.h"
 #include "server/chat_template.h"
 #include "server/json.h"
@@ -49,6 +56,8 @@ namespace {
 std::optional<odana::engine::Engine> g_model;
 std::string g_error;
 std::string g_chat_error;  // last odana_chat_render failure
+std::optional<odana::engine::VisionEngine> g_vision;
+std::string g_vision_error;
 
 double Copy(const std::string& text, uint8_t* out, double capacity) {
   if (double(text.size()) <= capacity)
@@ -221,4 +230,41 @@ void odana_sample_many(const float* logits, int32_t n, float temperature,
 ODANA_EXPORT(odana_chat_error)
 double odana_chat_error(uint8_t* out, double capacity) {
   return Copy(g_chat_error, out, capacity);
+}
+
+ODANA_EXPORT(odana_vision_load)
+int32_t odana_vision_load(const char* path, int32_t use_vulkan) {
+  g_vision.emplace();
+  g_vision_error = g_vision->Load(path, use_vulkan != 0);
+  if (g_vision_error.empty()) return 0;
+  g_vision.reset();
+  return 1;
+}
+
+ODANA_EXPORT(odana_vision_error)
+double odana_vision_error(uint8_t* out, double capacity) {
+  return Copy(g_vision_error, out, capacity);
+}
+
+ODANA_EXPORT(odana_vision_encode)
+double odana_vision_encode(const float* patches, int32_t gh, int32_t gw,
+                           float* out, double capacity) {
+  if (!g_vision || gh <= 0 || gw <= 0) return -1;
+  const odana::models::Qwen35VisionConfig& c = g_vision->config();
+  const uint64_t n = uint64_t(gh) * uint64_t(gw);
+  const uint64_t floats =
+      n / uint64_t(c.merge * c.merge) * uint64_t(c.projection);
+  if (double(floats) > capacity) return -1;
+  return double(g_vision->EncodePatches(
+      {patches, n * uint64_t(c.patch_values())}, gh, gw, {out, floats}));
+}
+
+ODANA_EXPORT(odana_vision_encode_image)
+double odana_vision_encode_image(const uint8_t* rgb, int32_t w, int32_t h,
+                                 double min_pixels, double max_pixels,
+                                 float* out, double capacity) {
+  if (!g_vision || w <= 0 || h <= 0) return -1;
+  return double(g_vision->EncodeImage(
+      {rgb, uint64_t(w) * uint64_t(h) * 3}, {w, h}, int64_t(min_pixels),
+      int64_t(max_pixels), {out, uint64_t(capacity)}));
 }

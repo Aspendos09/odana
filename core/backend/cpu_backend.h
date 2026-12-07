@@ -45,7 +45,7 @@ class CpuBackend final : public Backend {
                  Tensor out) override;
 
   [[nodiscard]] bool Supports(Feature feature) const override {
-    return feature == Feature::kRecurrent;
+    return feature == Feature::kRecurrent || feature == Feature::kVision;
   }
   void HeadNormRope(Heads x, int64_t n, Norm norm, int64_t head_dim,
                     int64_t rope_dims, Tensor table, int32_t first_position,
@@ -60,6 +60,19 @@ class CpuBackend final : public Backend {
                      Tensor out) override;
   void GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
                     Tensor z) override;
+
+  // Feature::kVision.
+  void LayerNorm(Tensor x, int64_t n, const Weight& w, const Weight& b,
+                 float eps, Rows out) override;
+  void AddBias(Rows y, int64_t n, const Weight& bias) override;
+  void Gelu(Tensor x, int64_t n, GeluKind kind) override;
+  void EmbedBlend(const Weight& table, Span<const int32_t> index,
+                  Span<const float> weights, int64_t taps,
+                  Tensor out) override;
+  void Rope(Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
+            Tensor table, int64_t table_first, Rows out) override;
+  void FullAttention(Heads q, Heads k, Heads v, int64_t n,
+                     const AttentionShape& shape, Tensor out) override;
 
  private:
   // Tensor ids per model: Qwen3 needs 2 per layer (KV cache) plus about 12;

@@ -1,0 +1,59 @@
+// Native vision encoder host (docs/ARCHITECTURE.md 4.8): memory-maps an
+// mmproj GGUF, attaches its own backend (the encoder's weights live in their
+// own file, so it cannot share the language model's backend), and runs the
+// encoder named by clip.projector_type on images.
+//
+// VisionEngine::Load(path, use_vulkan) -> "" on success, else the reason.
+// EncodePatches(patches, grid_h, grid_w, out) runs the encoder on prepared
+// patch rows; EncodeImage(rgb, size, min_pixels, max_pixels, out) also
+// resizes and patchifies an RGB8 image (core/vision/image_prep). Both return
+// the floats written (tokens * projection_dim), or -1.
+//
+// What it leaves to others: decoding image files, inserting the embeddings
+// into a prompt (the language model's ForwardEmbeddings).
+//
+// Extending: Gemma 4 and Inkling encoders are more members and cases in
+// Load; Vulkan joins when its backend Supports(Feature::kVision).
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "backend/cpu_backend.h"
+#include "engine/engine.h"
+#include "gguf/gguf.h"
+#include "models/qwen35_vision.h"
+#include "vision/image_prep.h"
+
+namespace odana::engine {
+
+// Patches per image the encoder holds activations for: 16384 patches is
+// 4096 merged tokens (Qwen's llama.cpp limit), about 4.2 MP.
+inline constexpr int64_t kMaxVisionPatches = 16384;
+
+class VisionEngine {
+ public:
+  [[nodiscard]] std::string Load(const char* path, bool use_vulkan = false);
+  [[nodiscard]] const models::Qwen35VisionConfig& config() const {
+    return encoder_.config();
+  }
+  [[nodiscard]] int64_t EncodePatches(Span<const float> patches,
+                                      int32_t grid_h, int32_t grid_w,
+                                      Span<float> out);
+  [[nodiscard]] int64_t EncodeImage(Span<const uint8_t> rgb,
+                                    vision::ImageSize size, int64_t min_pixels,
+                                    int64_t max_pixels, Span<float> out);
+
+ private:
+  MappedFile map_;
+  gguf::File file_;
+  backend::CpuBackend cpu_backend_;
+  models::Qwen35Vision encoder_;
+  std::vector<uint8_t> resized_, scratch_;
+  std::vector<float> patches_;
+};
+
+}  // namespace odana::engine

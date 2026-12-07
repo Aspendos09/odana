@@ -148,7 +148,19 @@ enum class Feature : uint8_t {
   kInkling,    // MoeFfn and the Inkling 2 Mini operations (ARCHITECTURE 5.3.8)
   kDeviceTokens,  // ArgmaxToDevice, EmbedFromDevice, SubmitStep, WaitToken
                   // (chained greedy decode, ARCHITECTURE 5.3.10)
+  kVision,  // LayerNorm, AddBias, Gelu, EmbedBlend, Rope, FullAttention
+            // (vision encoders, ARCHITECTURE 4.8)
 };
+
+/// GELU form: tanh approximation (gelu_pytorch_tanh) or exact erf (nn.GELU).
+enum class GeluKind : uint8_t { kTanh, kErf };
+
+/// The same row-major floats as t seen as rows x cols (rows * cols ==
+/// t.size()): backends address a tensor by id, so this is a new handle, not
+/// a copy (e.g. a vision merger reads 4 consecutive rows as one).
+[[nodiscard]] constexpr Tensor Reshape(Tensor t, int64_t rows, int64_t cols) {
+  return {t.id, rows, cols};
+}
 
 /// A submitted decode step (Feature::kDeviceTokens): its command slot, the
 /// submission's serial number and the device token ring slot it writes.
@@ -454,6 +466,47 @@ class Backend {
   virtual void GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
                             Tensor z) {
     (void)x, (void)n, (void)norm, (void)head_dim, (void)z;
+  }
+
+  // --- Feature::kVision (ARCHITECTURE 4.8): vision encoder operations.
+
+  /// out row out.first + r = (x row r - mean) / sqrt(var + eps) * w + b for
+  /// r < n (biased variance; w, b: F32, x.cols values). out may be x.
+  virtual void LayerNorm(Tensor x, int64_t n, const Weight& w, const Weight& b,
+                         float eps, Rows out) {
+    (void)x, (void)n, (void)w, (void)b, (void)eps, (void)out;
+  }
+  /// y row y.first + r += bias (F32, y.tensor.cols values) for r < n.
+  virtual void AddBias(Rows y, int64_t n, const Weight& bias) {
+    (void)y, (void)n, (void)bias;
+  }
+  /// In place, the first n rows of x: v = gelu(v) of the given kind.
+  virtual void Gelu(Tensor x, int64_t n, GeluKind kind) {
+    (void)x, (void)n, (void)kind;
+  }
+  /// For r < out.rows: out row r = sum over k < taps of weights[r * taps + k]
+  /// * row index[r * taps + k] of table (F32). Indices and weights are host
+  /// values (e.g. a learned position table interpolated to a patch grid).
+  virtual void EmbedBlend(const Weight& table, Span<const int32_t> index,
+                          Span<const float> weights, int64_t taps,
+                          Tensor out) {
+    (void)table, (void)index, (void)weights, (void)taps, (void)out;
+  }
+  /// HeadNormRope without the norm: for r < n and each head h of out
+  /// (out.tensor.cols / head_dim heads), read head_dim values of x row r at
+  /// x.offset + h * x.stride, rotate the first rope_dims NEOX-style with the
+  /// angles of table row table_first + r, write out row out.first + r.
+  virtual void Rope(Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
+                    Tensor table, int64_t table_first, Rows out) {
+    (void)x, (void)n, (void)head_dim, (void)rope_dims, (void)table;
+    (void)table_first, (void)out;
+  }
+  /// Non-causal attention among n tokens: query row r, head h (q.offset +
+  /// h * q.stride) attends to all n rows of k and v (head h / (heads /
+  /// kv_heads) of each, same layout rules). out: n rows of heads * head_dim.
+  virtual void FullAttention(Heads q, Heads k, Heads v, int64_t n,
+                             const AttentionShape& shape, Tensor out) {
+    (void)q, (void)k, (void)v, (void)n, (void)shape, (void)out;
   }
 
  protected:
