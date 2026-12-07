@@ -11,6 +11,9 @@ What it checks, through the native library (ctypes):
     with the encoder's factor, bicubic, normalization) and the encoder,
     against tests/image_reference + the oracle.
   - A grid that is not a multiple of the merge size is refused.
+  - CLI smoke run (CPU): odana --mmproj --image on a tiny qwen35 model whose
+    width the tiny encoder projects to: the image is encoded (its token grid
+    is reported) and text is generated; a width mismatch is refused.
 
 Backends: the CPU reference and Vulkan exact on Lavapipe (ODANA_VK_DEVICE=cpu,
 never the real GPU).
@@ -123,3 +126,49 @@ def test_refuses_odd_grid(setup):
     patches = np.zeros((3 * 4, 3 * tiny.PATCH * tiny.PATCH), np.float32)
     out = np.zeros(64, np.float32)
     assert lib.odana_vision_encode(patches.ctypes.data_as(F32P), 3, 4, out.ctypes.data_as(F32P), 64) < 0
+
+
+def test_cli_with_image(tmp_path):
+    import struct
+    import subprocess
+    import zlib
+
+    from tests import tiny_qwen35
+    from tools import build
+
+    try:
+        paths = build.build_native(tmp_path / "cli")
+    except build.ZigNotFoundError as error:
+        pytest.skip(f"Zig not found: {error}")
+    model = tiny_qwen35.write(tmp_path / "tiny35.gguf", byte_vocab=True)
+    mmproj = tiny.write(tmp_path / "mmproj.gguf", proj=tiny_qwen35.HIDDEN)
+    wrong = tiny.write(tmp_path / "mmproj-wrong.gguf")
+    h, w = 40, 72
+    rgb = np.random.default_rng(1).integers(0, 256, (h, w, 3), dtype=np.uint8)
+    raw = b"".join(b"\x00" + rgb[y].tobytes() for y in range(h))
+
+    def chunk(kind, payload):
+        crc = struct.pack(">I", zlib.crc32(kind + payload))
+        return struct.pack(">I", len(payload)) + kind + payload + crc
+
+    image = tmp_path / "img.png"
+    image.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+    def run(proj_file):
+        return subprocess.run(
+            [str(paths["cli"]), str(model), "describe", "4", "--mmproj", str(proj_file),
+             "--image", str(image), "--image-tokens", "64"],
+            capture_output=True, text=True, errors="replace", timeout=300,
+        )
+
+    ok = run(mmproj)
+    assert ok.returncode == 0, ok.stderr
+    assert "[image " in ok.stderr and "tokens, encoded" in ok.stderr
+    bad = run(wrong)
+    assert bad.returncode == 1 and "model's width" in bad.stderr
+

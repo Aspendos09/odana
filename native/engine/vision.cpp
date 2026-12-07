@@ -65,16 +65,34 @@ int64_t VisionEngine::EncodePatches(Span<const float> patches, int32_t grid_h,
                                                        : -1;
 }
 
+/// SmartResize with the encoder's factor, max_pixels capped by what the
+/// encoder holds.
+static vision::ImageSize Target(const models::Qwen35VisionConfig& c,
+                                int64_t max_patches, vision::ImageSize size,
+                                int64_t min_pixels, int64_t max_pixels) {
+  const int64_t cap = max_patches * c.patch * c.patch;
+  return vision::SmartResize(size, int32_t(c.factor()), min_pixels,
+                             max_pixels < cap ? max_pixels : cap);
+}
+
+int64_t VisionEngine::ImageTokens(vision::ImageSize size, int64_t min_pixels,
+                                  int64_t max_pixels) const {
+  const models::Qwen35VisionConfig& c = encoder_.config();
+  const vision::ImageSize t =
+      Target(c, encoder_.max_patches(), size, min_pixels, max_pixels);
+  if (t.width == 0) return -1;
+  return int64_t(t.width / c.factor()) * (t.height / c.factor());
+}
+
 int64_t VisionEngine::EncodeImage(Span<const uint8_t> rgb,
                                   vision::ImageSize size, int64_t min_pixels,
                                   int64_t max_pixels, Span<float> out) {
   const models::Qwen35VisionConfig& c = encoder_.config();
-  const int64_t factor = c.factor();
-  // Never more patches than the encoder holds.
-  const int64_t cap = encoder_.max_patches() * c.patch * c.patch;
-  const vision::ImageSize target = vision::SmartResize(
-      size, int32_t(factor), min_pixels, max_pixels < cap ? max_pixels : cap);
+  const vision::ImageSize target =
+      Target(c, encoder_.max_patches(), size, min_pixels, max_pixels);
   if (target.width == 0 ||
+      int64_t(target.width) * target.height >
+          encoder_.max_patches() * c.patch * c.patch ||
       rgb.size != uint64_t(size.width) * uint64_t(size.height) * 3) {
     return -1;
   }
@@ -93,6 +111,7 @@ int64_t VisionEngine::EncodeImage(Span<const uint8_t> rgb,
   const uint64_t floats = uint64_t(gh) * uint64_t(gw) /
                           uint64_t(c.merge * c.merge) * uint64_t(c.projection);
   if (out.size < floats) return -1;
+  last_grid_ = {int32_t(gw / c.merge), int32_t(gh / c.merge)};
   return EncodePatches({patches_.data(), patches_.size()}, gh, gw,
                        out.Sub(0, floats));
 }

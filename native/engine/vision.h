@@ -49,6 +49,13 @@ class VisionEngine {
   [[nodiscard]] int64_t EncodeImage(Span<const uint8_t> rgb,
                                     vision::ImageSize size, int64_t min_pixels,
                                     int64_t max_pixels, Span<float> out);
+  /// Merged tokens EncodeImage will produce for an image of this size (the
+  /// min_pixels clamp rounds up, so it may exceed max_pixels slightly); -1
+  /// for a bad size.
+  [[nodiscard]] int64_t ImageTokens(vision::ImageSize size, int64_t min_pixels,
+                                    int64_t max_pixels) const;
+  /// Merged-token grid (columns x rows) of the last EncodeImage.
+  [[nodiscard]] vision::ImageSize last_grid() const { return last_grid_; }
 
  private:
   MappedFile map_;
@@ -60,6 +67,7 @@ class VisionEngine {
   models::Qwen35Vision encoder_;
   std::vector<uint8_t> resized_, scratch_;
   std::vector<float> patches_;
+  vision::ImageSize last_grid_;
 };
 
 }  // namespace odana::engine

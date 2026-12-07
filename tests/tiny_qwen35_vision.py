@@ -38,15 +38,16 @@ def _vec(rng, n, scale=0.1, offset=0.0):
     return (offset + rng.standard_normal(n) * scale).astype(np.float32)
 
 
-def write(path: Path, seed: int = 20261207) -> Path:
-    """Writes the tiny encoder to path and returns path."""
+def write(path: Path, seed: int = 20261207, proj: int = PROJ) -> Path:
+    """Writes the tiny encoder to path and returns path. proj: projection
+    width (a tiny language model's hidden size for end-to-end runs)."""
     rng = np.random.default_rng(seed)
     w = GGUFWriter(path, "clip")
     w.add_key_value("general.type", "mmproj", GGUFValueType.STRING)
     w.add_key_value("clip.has_vision_encoder", True, GGUFValueType.BOOL)
     w.add_key_value("clip.projector_type", "qwen3vl_merger", GGUFValueType.STRING)
     for key, value in [
-        ("projection_dim", PROJ),
+        ("projection_dim", proj),
         ("image_size", SIDE * PATCH),
         ("patch_size", PATCH),
         ("embedding_length", HIDDEN),
@@ -98,8 +99,8 @@ def write(path: Path, seed: int = 20261207) -> Path:
     merged = HIDDEN * MERGE * MERGE
     w.add_tensor("mm.0.weight", _bf16(rng, merged, merged, 1 / np.sqrt(merged)), raw_dtype=Q.BF16)
     w.add_tensor("mm.0.bias", _vec(rng, merged))
-    w.add_tensor("mm.2.weight", _bf16(rng, PROJ, merged, 1 / np.sqrt(merged)), raw_dtype=Q.BF16)
-    w.add_tensor("mm.2.bias", _vec(rng, PROJ))
+    w.add_tensor("mm.2.weight", _bf16(rng, proj, merged, 1 / np.sqrt(merged)), raw_dtype=Q.BF16)
+    w.add_tensor("mm.2.bias", _vec(rng, proj))
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()

@@ -6,6 +6,10 @@
 // with thinking switched off (empty <think></think>). Greedy decoding, stops
 // at the end-of-sequence token. Prints the text as it is generated and the
 // prompt/generation speed (tokens/s) to stderr.
+// --mmproj FILE --image IMAGE (PNG or PPM) puts the image before the prompt
+// (Qwen3.5: <|vision_start|> image tokens <|vision_end|>, ARCHITECTURE 4.8);
+// --image-tokens N caps its merged tokens (default kDefaultImageTokens). The
+// encoder runs on the same backend kind as the model.
 // --vulkan [--fast] runs on the GPU; --bench [--profile] prints the standard
 // benchmark (and per-kernel profiles; --depth N sets the context of the
 // @dN tests, default 1024); --roofline prints the GPU's measured
@@ -25,11 +29,112 @@
 #include <vector>
 
 #include "engine/engine.h"
+#include "engine/vision.h"
+#include "vision/image_decode.h"
 
 namespace {
 constexpr int kDefaultNewTokens = 64;
 constexpr int32_t kDefaultBenchDepth = 1024;  // llama-bench style d1024
 constexpr int32_t kImEnd = 151645;            // <|im_end|> in Qwen vocabularies
+// Image token budget: Qwen's processor allows 64 .. 16384 merged tokens; 1024
+// keeps a 1024 x 1024 image whole and bounds encoder time and memory.
+constexpr int64_t kMinImageTokens = 64;
+constexpr int64_t kDefaultImageTokens = 1024;
+
+/// An image's encoder output and its merged-token grid.
+struct ImageInput {
+  std::vector<float> rows;  // tokens x hidden
+  odana::vision::ImageSize grid;
+};
+
+/// Reads a whole file; empty on error.
+std::vector<uint8_t> ReadFile(const char* path) {
+  std::vector<uint8_t> bytes;
+  std::FILE* f = std::fopen(path, "rb");
+  if (f == nullptr) return bytes;
+  uint8_t buf[1 << 16];
+  for (size_t got; (got = std::fread(buf, 1, sizeof(buf), f)) > 0;) {
+    bytes.insert(bytes.end(), buf, buf + got);
+  }
+  std::fclose(f);
+  return bytes;
+}
+
+/// Decodes image_path and runs the mmproj encoder on it; "" or the error.
+std::string EncodeImageFile(const char* mmproj, const char* image_path,
+                            bool use_vulkan, int64_t max_tokens,
+                            int64_t hidden, ImageInput* image) {
+  const std::vector<uint8_t> file = ReadFile(image_path);
+  odana::vision::ImageInfo info;
+  if (file.empty() ||
+      !odana::vision::ReadImageInfo({file.data(), file.size()}, &info)) {
+    return "cannot read image (PNG or PPM)";
+  }
+  std::vector<uint8_t> scratch(info.scratch_bytes);
+  std::vector<uint8_t> rgb(size_t(info.size.width) * info.size.height * 3);
+  if (!odana::vision::DecodeImage({file.data(), file.size()}, info,
+                                  {scratch.data(), scratch.size()},
+                                  {rgb.data(), rgb.size()})) {
+    return "corrupt or unsupported image";
+  }
+  odana::engine::VisionEngine vision;
+  if (std::string err = vision.Load(mmproj, use_vulkan); !err.empty()) {
+    return "mmproj: " + err;
+  }
+  const auto& c = vision.config();
+  if (c.projection != hidden) {
+    return "mmproj projects to " + std::to_string(c.projection) +
+           " values, the model's width is " + std::to_string(hidden);
+  }
+  const int64_t token_pixels = c.factor() * c.factor();
+  const int64_t min_pixels = kMinImageTokens * token_pixels;
+  const int64_t max_pixels = max_tokens * token_pixels;
+  const int64_t tokens = vision.ImageTokens(info.size, min_pixels, max_pixels);
+  if (tokens <= 0) return "image too large or empty";
+  image->rows.resize(size_t(tokens * c.projection));
+  const int64_t floats = vision.EncodeImage(
+      {rgb.data(), rgb.size()}, info.size, min_pixels, max_pixels,
+      {image->rows.data(), image->rows.size()});
+  if (floats < 0) return "image encoding failed";
+  image->rows.resize(size_t(floats));
+  image->grid = vision.last_grid();
+  return "";
+}
+
+/// Runs prefix text, the image rows (M-RoPE grid positions) and suffix
+/// text; returns the greedy token after the suffix and sets *position.
+int32_t ForwardWithImage(odana::engine::Engine& model, const ImageInput& image,
+                         const std::string& prefix, const std::string& suffix,
+                         int32_t* position) {
+  const auto head = model.tokenizer().Encode(prefix);
+  int32_t pos = 0;
+  if (!head.empty()) {
+    (void)model.Forward(head, 0);
+    pos = int32_t(head.size());
+  }
+  const int64_t n = int64_t(image.grid.width) * image.grid.height;
+  std::vector<int32_t> positions;
+  positions.reserve(size_t(3 * n));
+  for (int32_t y = 0; y < image.grid.height; ++y) {
+    for (int32_t x = 0; x < image.grid.width; ++x) {
+      positions.insert(positions.end(), {0, y, x});
+    }
+  }
+  const odana::models::EmbeddingInput input{
+      {image.rows.data(), image.rows.size()},
+      n,
+      {positions.data(), positions.size()},
+      std::max(image.grid.width, image.grid.height)};
+  int32_t next = model.ForwardEmbeddings(input, pos);
+  pos += int32_t(n);
+  const auto tail = model.tokenizer().Encode(suffix);
+  if (!tail.empty()) {
+    next = model.Forward(tail, pos);
+    pos += int32_t(tail.size());
+  }
+  *position = pos;
+  return next;
+}
 
 double Seconds(std::chrono::steady_clock::time_point since) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - since)
@@ -241,7 +346,19 @@ int main(int argc, char** argv) {
   bool raw = false, ids_only = false, use_vulkan = false, fast_math = false,
        profile = false, bench = false, roofline = false;
   int32_t depth = kDefaultBenchDepth;  // --depth N: context before d tests
+  const char* mmproj = nullptr;
+  const char* image_path = nullptr;
+  int64_t image_tokens = kDefaultImageTokens;
   for (int i = 2; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) {
+      mmproj = argv[i + 1];
+    }
+    if (std::strcmp(argv[i], "--image") == 0 && i + 1 < argc) {
+      image_path = argv[i + 1];
+    }
+    if (std::strcmp(argv[i], "--image-tokens") == 0 && i + 1 < argc) {
+      image_tokens = std::max<int64_t>(kMinImageTokens, std::atoll(argv[i + 1]));
+    }
     raw = raw || std::strcmp(argv[i], "--raw") == 0;
     ids_only = ids_only || std::strcmp(argv[i], "--ids") == 0;
     use_vulkan = use_vulkan || std::strcmp(argv[i], "--vulkan") == 0;
@@ -260,10 +377,22 @@ int main(int argc, char** argv) {
       depth = std::max(1, std::atoi(argv[i + 1]));
     }
   }
-  std::string prompt = argv[2];
+  if ((mmproj == nullptr) != (image_path == nullptr)) {
+    std::fprintf(stderr, "error: --mmproj and --image go together\n");
+    return 2;
+  }
+  // With an image the prompt is split around it: prefix, image, suffix.
+  std::string prefix, prompt = argv[2];
   if (!raw) {
-    prompt = "<|im_start|>user\n" + prompt +
-             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    prefix = "<|im_start|>user\n";
+    prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  }
+  if (image_path != nullptr) {
+    prefix += "<|vision_start|>";
+    prompt = "<|vision_end|>" + prompt;
+  } else {
+    prompt = prefix + prompt;
+    prefix.clear();
   }
   odana::engine::Engine model;
   auto load_start = std::chrono::steady_clock::now();
@@ -283,6 +412,18 @@ int main(int argc, char** argv) {
     RunStandardBench(model, profile, depth);
     return 0;
   }
+  ImageInput image;
+  if (image_path != nullptr) {
+    const auto encode_start = std::chrono::steady_clock::now();
+    const std::string err = EncodeImageFile(
+        mmproj, image_path, use_vulkan, image_tokens, model.hidden(), &image);
+    if (!err.empty()) {
+      std::fprintf(stderr, "error: %s\n", err.c_str());
+      return 1;
+    }
+    std::fprintf(stderr, "[image %dx%d tokens, encoded in %.2f s]\n",
+                 image.grid.width, image.grid.height, Seconds(encode_start));
+  }
   const auto ids = model.tokenizer().Encode(prompt);
   if (ids_only) {  // for web/demo.html, which has no tokenizer yet
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -292,8 +433,11 @@ int main(int argc, char** argv) {
     return 0;
   }
   auto start = std::chrono::steady_clock::now();
-  int32_t next = model.Forward(ids, 0);  // the whole prompt in one call
   int32_t position = int32_t(ids.size());
+  const int32_t next =
+      image_path != nullptr
+          ? ForwardWithImage(model, image, prefix, prompt, &position)
+          : model.Forward(ids, 0);  // the whole prompt in one call
   const double prompt_s = Seconds(start);
   if (profile) model.EnableProfiling(true);
   start = std::chrono::steady_clock::now();
