@@ -12,8 +12,11 @@
 // What it leaves to others: decoding image files, inserting the embeddings
 // into a prompt (the language model's ForwardEmbeddings).
 //
+// Backends: the CPU reference, or Vulkan (exact math: --fast vision kernels
+// come with the speed work, ARCHITECTURE 4.8).
+//
 // Extending: Gemma 4 and Inkling encoders are more members and cases in
-// Load; Vulkan joins when its backend Supports(Feature::kVision).
+// Load.
 
 #pragma once
 
@@ -51,6 +54,9 @@ class VisionEngine {
   MappedFile map_;
   gguf::File file_;
   backend::CpuBackend cpu_backend_;
+#ifdef ODANA_WITH_VULKAN
+  std::optional<vulkan::VkBackend> vk_backend_;
+#endif
   models::Qwen35Vision encoder_;
   std::vector<uint8_t> resized_, scratch_;
   std::vector<float> patches_;

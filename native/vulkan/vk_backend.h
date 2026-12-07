@@ -234,7 +234,8 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] bool Supports(backend::Feature feature) const override {
     return feature == backend::Feature::kRecurrent ||
            feature == backend::Feature::kInkling ||
-           feature == backend::Feature::kDeviceTokens;
+           feature == backend::Feature::kDeviceTokens ||
+           feature == backend::Feature::kVision;
   }
 
   // Feature::kDeviceTokens: chained greedy decode (ARCHITECTURE 5.3.10).
@@ -292,6 +293,24 @@ class VkBackend final : public backend::Backend {
                    const backend::Weight& forget, float eps,
                    backend::Rows out) override;
   void Softcap(backend::Tensor x, int64_t count, float cap) override;
+
+  // Feature::kVision (ARCHITECTURE 4.8). EmbedBlend runs on the host from
+  // the mapped F32 table and uploads the rows, as Embed does.
+  void LayerNorm(backend::Tensor x, int64_t n, const backend::Weight& w,
+                 const backend::Weight& b, float eps,
+                 backend::Rows out) override;
+  void AddBias(backend::Rows y, int64_t n,
+               const backend::Weight& bias) override;
+  void Gelu(backend::Tensor x, int64_t n, backend::GeluKind kind) override;
+  void EmbedBlend(const backend::Weight& table, Span<const int32_t> index,
+                  Span<const float> weights, int64_t taps,
+                  backend::Tensor out) override;
+  void Rope(backend::Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
+            backend::Tensor table, int64_t table_first,
+            backend::Rows out) override;
+  void FullAttention(backend::Heads q, backend::Heads k, backend::Heads v,
+                     int64_t n, const backend::AttentionShape& shape,
+                     backend::Tensor out) override;
   /// FP32 tensors only (not an FP16 KV cache).
   void CopyRows(backend::Tensor src, int64_t n, backend::Rows dst) override;
   void CopyRowRange(backend::Rows src, int64_t n, backend::Rows dst) override;
@@ -766,6 +785,9 @@ class VkBackend final : public backend::Backend {
   /// Whether jobs fit one loop_ctrl dispatch pair (LoopControlMany).
   [[nodiscard]] bool CanMergeControls(Span<const ControlJob> jobs) const;
   VkPipelineObj p_softcap_{};
+  // Vision encoder kernels (ARCHITECTURE 4.8).
+  VkPipelineObj p_rope_only_{}, p_layer_norm_{}, p_add_bias_{}, p_gelu_{};
+  VkPipelineObj p_full_attention_{};
   // LoopControl scratch: the rank-64 gate g per token.
   backend::Tensor ctrl_gate_{};
   std::array<VkPipelineObj, kIqTypes> p_moe_gate_up_{};

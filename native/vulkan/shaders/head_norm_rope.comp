@@ -6,6 +6,8 @@
 // j + rope_dims / 2) with Table row first_pos + t (rope_dims / 2 cosines, then
 // sines); write the head contiguously to Out row out_first + t. One wave32 per
 // (head, token); X and Out must differ (heads are strided in X).
+// -DNO_NORM: Backend::Rope (vision encoders, ARCHITECTURE 4.8): the same
+// without the RMSNorm (G is bound but not read; eps unused).
 layout(local_size_x = 32) in;
 
 layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
@@ -46,19 +48,25 @@ void main() {
     total = 0.0;
     for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
   }
+#ifdef NO_NORM
+  float inv = 1.0;
+#define GAIN(j) 1.0
+#else
   float inv = inversesqrt(total / float(pc.head_dim) + pc.eps);
+#define GAIN(j) G[j]
+#endif
   uint half_rot = pc.rope_dims >> 1u;
   uint angle_base = (pc.first_pos + t) * pc.rope_dims;
 
   for (uint j = tid; j < half_rot; j += 32u) {
-    float a = X[xbase + j] * inv * G[j];
-    float b = X[xbase + j + half_rot] * inv * G[j + half_rot];
+    float a = X[xbase + j] * inv * GAIN(j);
+    float b = X[xbase + j + half_rot] * inv * GAIN(j + half_rot);
     float co = Table[angle_base + j];
     float si = Table[angle_base + half_rot + j];
     Out[obase + j] = a * co - b * si;
     Out[obase + half_rot + j] = a * si + b * co;
   }
   for (uint j = pc.rope_dims + tid; j < pc.head_dim; j += 32u) {
-    Out[obase + j] = X[xbase + j] * inv * G[j];
+    Out[obase + j] = X[xbase + j] * inv * GAIN(j);
   }
 }

@@ -21,7 +21,6 @@ Str ProjectorType(const gguf::File& file) {
 }  // namespace
 
 std::string VisionEngine::Load(const char* path, bool use_vulkan) {
-  if (use_vulkan) return "vision on Vulkan: not yet (ARCHITECTURE 4.8)";
   if (!map_.Open(path)) return "cannot open or map mmproj file";
   const Bytes bytes = map_.bytes();
   const auto status = gguf::Parse(bytes, bytes.size, Heap(), &file_);
@@ -33,12 +32,27 @@ std::string VisionEngine::Load(const char* path, bool use_vulkan) {
     return "unsupported projector type \"" +
            std::string(projector.data, projector.size) + "\"";
   }
-  cpu_backend_.Attach(file_,
-                      {bytes.data + file_.data_offset,
-                       bytes.size - file_.data_offset},
-                      Heap());
+  const Bytes tensor_data{bytes.data + file_.data_offset,
+                          bytes.size - file_.data_offset};
+  backend::Backend* chosen = &cpu_backend_;
+  if (use_vulkan) {
+#ifdef ODANA_WITH_VULKAN
+    vk_backend_.emplace();
+    const std::string err =
+        vk_backend_->Init(file_, tensor_data, /*fast_math=*/false);
+    if (!err.empty()) {
+      vk_backend_.reset();
+      return "Vulkan: " + err;
+    }
+    chosen = &*vk_backend_;
+#else
+    return "built without Vulkan support";
+#endif
+  } else {
+    cpu_backend_.Attach(file_, tensor_data, Heap());
+  }
   const models::InitStatus init =
-      encoder_.Init(file_, cpu_backend_, Heap(), kMaxVisionPatches);
+      encoder_.Init(file_, *chosen, Heap(), kMaxVisionPatches);
   if (init != models::InitStatus::kOk) {
     return "vision encoder init failed (" + std::to_string(int(init)) + ")";
   }

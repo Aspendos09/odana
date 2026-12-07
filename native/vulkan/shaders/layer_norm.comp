@@ -1,0 +1,57 @@
+#version 450
+// Backend::LayerNorm (vision encoders, ARCHITECTURE 4.8): per row t of X
+// (cols values), Out row out_first + t = (x - mean) / sqrt(var + eps) * W + B,
+// biased variance, two passes over the row (mean, then squared deviations)
+// for accuracy. One workgroup of 256 threads per row; sums go through shared
+// memory (Lavapipe subgroups can be narrower than 32). Out may be X (each
+// element is read before the final pass writes it, by the same thread).
+//
+// Extending: a fused residual add would read a second input here.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { float W[]; };
+layout(set = 0, binding = 2) readonly buffer BufB { float B[]; };
+layout(set = 0, binding = 3) buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint cols;
+  uint out_first;  // Out row of input row 0
+  float eps;
+} pc;
+
+const uint kThreads = 256u;
+shared float s_sum[kThreads];
+
+/// Sum of v over the workgroup (all threads get it).
+float WorkgroupSum(float v) {
+  uint tid = gl_LocalInvocationID.x;
+  s_sum[tid] = v;
+  barrier();
+  for (uint s = kThreads / 2u; s > 0u; s >>= 1u) {
+    if (tid < s) s_sum[tid] += s_sum[tid + s];
+    barrier();
+  }
+  float total = s_sum[0];
+  barrier();
+  return total;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  uint in_at = t * pc.cols;
+  uint out_at = (pc.out_first + t) * pc.cols;
+  float sum = 0.0;
+  for (uint i = tid; i < pc.cols; i += kThreads) sum += X[in_at + i];
+  float mean = WorkgroupSum(sum) / float(pc.cols);
+  float sq = 0.0;
+  for (uint i = tid; i < pc.cols; i += kThreads) {
+    float d = X[in_at + i] - mean;
+    sq += d * d;
+  }
+  float inv = inversesqrt(WorkgroupSum(sq) / float(pc.cols) + pc.eps);
+  for (uint i = tid; i < pc.cols; i += kThreads) {
+    Out[out_at + i] = (X[in_at + i] - mean) * inv * W[i] + B[i];
+  }
+}

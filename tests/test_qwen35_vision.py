@@ -12,11 +12,14 @@ What it checks, through the native library (ctypes):
     against tests/image_reference + the oracle.
   - A grid that is not a multiple of the merge size is refused.
 
-Extending: the Vulkan backend runs the same cases (use_vulkan = 1) once its
-vision kernels exist.
+Backends: the CPU reference and Vulkan exact on Lavapipe (ODANA_VK_DEVICE=cpu,
+never the real GPU).
+
+Extending: Vulkan --fast vision kernels get their own rounding-aware cases.
 """
 
 import ctypes
+import os
 
 import numpy as np
 import pytest
@@ -32,14 +35,18 @@ I32 = ctypes.c_int32
 U8P = ctypes.POINTER(ctypes.c_uint8)
 
 
-@pytest.fixture(scope="module")
-def setup(tmp_path_factory):
+@pytest.fixture(scope="module", params=["cpu", "vulkan"])
+def setup(tmp_path_factory, request):
     from tools import build
 
+    vulkan = request.param == "vulkan"
     try:
-        paths = build.build_native(tmp_path_factory.mktemp("vision"))
-    except build.ZigNotFoundError as error:
-        pytest.skip(f"Zig not found: {error}")
+        if vulkan:
+            paths = build.build_vulkan(tmp_path_factory.mktemp("vision_vk"))
+        else:
+            paths = build.build_native(tmp_path_factory.mktemp("vision"))
+    except (build.ZigNotFoundError, build.GlslangNotFoundError) as error:
+        pytest.skip(f"toolchain missing: {error}")
     lib = ctypes.CDLL(str(paths["lib"]))
     lib.odana_vision_load.restype = I32
     lib.odana_vision_load.argtypes = [ctypes.c_char_p, I32]
@@ -54,7 +61,16 @@ def setup(tmp_path_factory):
     lib.odana_image_resize.restype = I32
     lib.odana_image_resize.argtypes = [U8P, I32, I32, U8P, I32, I32]
     path = tiny.write(tmp_path_factory.mktemp("mmproj") / "tiny-mmproj.gguf")
-    if lib.odana_vision_load(str(path).encode(), 0) != 0:
+    saved = os.environ.get("ODANA_VK_DEVICE")
+    os.environ["ODANA_VK_DEVICE"] = "cpu"  # Lavapipe, never the real GPU
+    try:
+        status = lib.odana_vision_load(str(path).encode(), 1 if vulkan else 0)
+    finally:
+        if saved is None:
+            del os.environ["ODANA_VK_DEVICE"]
+        else:
+            os.environ["ODANA_VK_DEVICE"] = saved
+    if status != 0:
         message = ctypes.create_string_buffer(512)
         lib.odana_vision_error(message, 512)
         pytest.fail(f"vision load failed: {message.value.decode()}")

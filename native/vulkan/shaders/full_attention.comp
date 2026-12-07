@@ -1,0 +1,89 @@
+#version 450
+// Backend::FullAttention (vision encoders, ARCHITECTURE 4.8): non-causal
+// softmax attention among n tokens. Workgroup (head h, query row r); its 64
+// threads own head dims j = tid, tid + 64 (head_dim <= 128). Keys go in
+// blocks of 64: thread i scores key (block + i) against q (shared), then
+// every thread folds the block into an online softmax (running max m and
+// sum l) and its output dims. K and V head g = h / (heads / kv_heads) at
+// column offset + g * stride of their rows; Q head h likewise; Out row r,
+// columns h * head_dim.
+//
+// A first, simple kernel for correctness (ARCHITECTURE 4.8 "Hız planı": a
+// tiled FlashAttention form replaces it).
+//
+// Extending: head_dim > 128 needs more dims per thread (kDimsPerThread).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { float K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { float V[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint n;
+  uint group;  // heads / kv_heads
+  uint head_dim;
+  uint q_cols, q_offset, q_stride;
+  uint k_cols, k_offset, k_stride;
+  uint v_cols, v_offset, v_stride;
+  uint out_cols;
+  float scale;
+} pc;
+
+const uint kThreads = 64u;
+const uint kDimsPerThread = 2u;
+const uint kMaxDim = kThreads * kDimsPerThread;
+
+shared float s_q[kMaxDim];
+shared float s_score[kThreads];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x;
+  uint r = gl_WorkGroupID.y;
+  uint g = h / pc.group;
+  uint d = pc.head_dim;
+  uint q_at = r * pc.q_cols + pc.q_offset + h * pc.q_stride;
+  for (uint j = tid; j < d; j += kThreads) s_q[j] = Q[q_at + j];
+  barrier();
+
+  float m = -1.0 / 0.0;  // running max
+  float l = 0.0;         // running sum of exp(score - m)
+  float acc[kDimsPerThread];
+  for (uint k = 0u; k < kDimsPerThread; ++k) acc[k] = 0.0;
+
+  for (uint block = 0u; block < pc.n; block += kThreads) {
+    uint key = block + tid;
+    float score = -1.0 / 0.0;
+    if (key < pc.n) {
+      uint k_at = key * pc.k_cols + pc.k_offset + g * pc.k_stride;
+      float dot = 0.0;
+      for (uint j = 0u; j < d; ++j) dot += s_q[j] * K[k_at + j];
+      score = dot * pc.scale;
+    }
+    s_score[tid] = score;
+    barrier();
+    uint count = min(kThreads, pc.n - block);
+    float block_max = m;
+    for (uint i = 0u; i < count; ++i) block_max = max(block_max, s_score[i]);
+    float rescale = exp(m - block_max);
+    l *= rescale;
+    for (uint k = 0u; k < kDimsPerThread; ++k) acc[k] *= rescale;
+    for (uint i = 0u; i < count; ++i) {
+      float p = exp(s_score[i] - block_max);
+      l += p;
+      uint v_at = (block + i) * pc.v_cols + pc.v_offset + g * pc.v_stride;
+      for (uint k = 0u; k < kDimsPerThread; ++k) {
+        uint j = tid + k * kThreads;
+        if (j < d) acc[k] += p * V[v_at + j];
+      }
+    }
+    m = block_max;
+    barrier();  // s_score is rewritten by the next block
+  }
+  uint out_at = r * pc.out_cols + h * d;
+  for (uint k = 0u; k < kDimsPerThread; ++k) {
+    uint j = tid + k * kThreads;
+    if (j < d) Out[out_at + j] = acc[k] / l;
+  }
+}

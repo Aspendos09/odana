@@ -5,8 +5,7 @@ What it computes: a valid `clip` GGUF with `clip.projector_type`
 `qwen3vl_merger` and the tensor names, layouts and metadata keys of the real
 Qwen3.5-4B mmproj (read from its header), at tiny sizes: hidden 32, 4 heads
 of 8, FFN 64, 2 blocks, patch 4 (48 values per patch), merge 2, projection
-24, a 6 x 6 position table. Linear weights are F16 (the real file is BF16;
-both go through the backend's weight conversion), norms, biases, the patch
+24, a 6 x 6 position table. Linear weights are BF16, norms, biases, the patch
 embedding and the position table F32, as in the real file.
 
 Inputs: output path and seed. Output: the file. The weights mean nothing;
@@ -28,9 +27,11 @@ EPS = 1e-6
 MEAN = STD = (0.5, 0.5, 0.5)
 
 
-def _f16(rng, rows, cols, scale):
-    """[rows, cols] F16 matrix (ggml ne = [cols, rows])."""
-    return (rng.standard_normal((rows, cols)) * scale).astype(np.float16)
+def _bf16(rng, rows, cols, scale):
+    """[rows, cols] BF16 matrix as raw bytes (ggml ne = [cols, rows]),
+    truncated from float32."""
+    values = (rng.standard_normal((rows, cols)) * scale).astype(np.float32)
+    return (values.view(np.uint32) >> 16).astype(np.uint16).view(np.uint8)
 
 
 def _vec(rng, n, scale=0.1, offset=0.0):
@@ -82,22 +83,22 @@ def write(path: Path, seed: int = 20261207) -> Path:
         p = f"v.blk.{b}."
         w.add_tensor(p + "ln1.weight", _vec(rng, HIDDEN, 0.2, 1.0))
         w.add_tensor(p + "ln1.bias", _vec(rng, HIDDEN))
-        w.add_tensor(p + "attn_qkv.weight", _f16(rng, 3 * HIDDEN, HIDDEN, s_in), raw_dtype=Q.F16)
+        w.add_tensor(p + "attn_qkv.weight", _bf16(rng, 3 * HIDDEN, HIDDEN, s_in), raw_dtype=Q.BF16)
         w.add_tensor(p + "attn_qkv.bias", _vec(rng, 3 * HIDDEN))
-        w.add_tensor(p + "attn_out.weight", _f16(rng, HIDDEN, HIDDEN, s_in), raw_dtype=Q.F16)
+        w.add_tensor(p + "attn_out.weight", _bf16(rng, HIDDEN, HIDDEN, s_in), raw_dtype=Q.BF16)
         w.add_tensor(p + "attn_out.bias", _vec(rng, HIDDEN))
         w.add_tensor(p + "ln2.weight", _vec(rng, HIDDEN, 0.2, 1.0))
         w.add_tensor(p + "ln2.bias", _vec(rng, HIDDEN))
-        w.add_tensor(p + "ffn_up.weight", _f16(rng, FFN, HIDDEN, s_in), raw_dtype=Q.F16)
+        w.add_tensor(p + "ffn_up.weight", _bf16(rng, FFN, HIDDEN, s_in), raw_dtype=Q.BF16)
         w.add_tensor(p + "ffn_up.bias", _vec(rng, FFN))
-        w.add_tensor(p + "ffn_down.weight", _f16(rng, HIDDEN, FFN, s_ffn), raw_dtype=Q.F16)
+        w.add_tensor(p + "ffn_down.weight", _bf16(rng, HIDDEN, FFN, s_ffn), raw_dtype=Q.BF16)
         w.add_tensor(p + "ffn_down.bias", _vec(rng, HIDDEN))
     w.add_tensor("v.post_ln.weight", _vec(rng, HIDDEN, 0.2, 1.0))
     w.add_tensor("v.post_ln.bias", _vec(rng, HIDDEN))
     merged = HIDDEN * MERGE * MERGE
-    w.add_tensor("mm.0.weight", _f16(rng, merged, merged, 1 / np.sqrt(merged)), raw_dtype=Q.F16)
+    w.add_tensor("mm.0.weight", _bf16(rng, merged, merged, 1 / np.sqrt(merged)), raw_dtype=Q.BF16)
     w.add_tensor("mm.0.bias", _vec(rng, merged))
-    w.add_tensor("mm.2.weight", _f16(rng, PROJ, merged, 1 / np.sqrt(merged)), raw_dtype=Q.F16)
+    w.add_tensor("mm.2.weight", _bf16(rng, PROJ, merged, 1 / np.sqrt(merged)), raw_dtype=Q.BF16)
     w.add_tensor("mm.2.bias", _vec(rng, PROJ))
     w.write_header_to_file()
     w.write_kv_data_to_file()

@@ -340,6 +340,31 @@ struct SoftcapPC {
   float cap;
 };
 
+// Vision encoder kernels' push constants (field meanings in the shaders).
+struct LayerNormPC {
+  uint32_t cols;
+  uint32_t out_first;
+  float eps;
+};
+struct BiasGeluPC {
+  uint32_t first;
+  uint32_t count;
+  uint32_t cols;  // add_bias: row width; gelu: 0 tanh, 1 erf
+};
+struct FullAttentionPC {
+  uint32_t n, group, head_dim;
+  uint32_t q_cols, q_offset, q_stride;
+  uint32_t k_cols, k_offset, k_stride;
+  uint32_t v_cols, v_offset, v_stride;
+  uint32_t out_cols;
+  float scale;
+};
+// full_attention.comp: 64 threads x 2 dims per thread.
+constexpr int64_t kFullAttentionMaxDim = 128;
+// bias_gelu.comp: threads per workgroup and workgroups per grid row.
+constexpr int64_t kElementThreads = 256;
+constexpr int64_t kMaxGroupsX = 65535;
+
 // Inkling shader limits (their shared arrays and register windows).
 constexpr int64_t kDepthMixMaxStates = 8;   // depth_mix.comp kMaxStates
 constexpr int64_t kDepthMixMaxQueries = 4;  // depth_mix.comp kMaxQueries
@@ -718,6 +743,11 @@ VkBackend::~VkBackend() {
     p_f32_to_bf16_.Reset();
     ctrl_bf16_.clear();
     p_softcap_.Reset();
+    p_rope_only_.Reset();
+    p_layer_norm_.Reset();
+    p_add_bias_.Reset();
+    p_gelu_.Reset();
+    p_full_attention_.Reset();
     p_rms_norm_.Reset();
     p_rms_norm_q8_1_.Reset();
     p_quantize_q8_1_.Reset();
@@ -1655,6 +1685,21 @@ bool VkBackend::CreatePipelines() {
       {"f32_to_bf16", &p_f32_to_bf16_, kSpvF32ToBf16, 2, sizeof(uint32_t), 0},
       {"softcap", &p_softcap_, kSpvSoftcap, 1, sizeof(SoftcapPC), 0},
   }};
+  const std::array<Spec, 5> vision_specs = {{
+      {"rope_only", &p_rope_only_, kSpvRopeOnly, 4, sizeof(HeadNormRopePC),
+       0},
+      {"layer_norm", &p_layer_norm_, kSpvLayerNorm, 4, sizeof(LayerNormPC), 0},
+      {"add_bias", &p_add_bias_, kSpvAddBias, 2, sizeof(BiasGeluPC), 0},
+      {"gelu", &p_gelu_, kSpvGelu, 1, sizeof(BiasGeluPC), 0},
+      {"full_attention", &p_full_attention_, kSpvFullAttention, 4,
+       sizeof(FullAttentionPC), 0},
+  }};
+  for (const Spec& s : vision_specs) {
+    auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
+                                      s.subgroup_size);
+    if (!pipe) return false;
+    *s.slot = std::move(*pipe);
+  }
   for (const Spec& s : inkling_specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
                                       s.subgroup_size);
@@ -4345,6 +4390,134 @@ void VkBackend::GatedRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
                  uint32_t(x.cols / head_dim), uint32_t(n), 1);
   ++tensors_[x.id].version;
   q8_shadow_key_ = {x.id, tensors_[x.id].version, 0, n, 0, 0.0f, writes_q8};
+}
+
+// --- Feature::kVision (ARCHITECTURE 4.8).
+
+void VkBackend::LayerNorm(backend::Tensor x, int64_t n,
+                          const backend::Weight& w, const backend::Weight& b,
+                          float eps, backend::Rows out) {
+  const std::array<VkBuffer, 4> bufs = {
+      tensors_[x.id].buf.handle(), weights_[w.index].buf.handle(),
+      weights_[b.index].buf.handle(), tensors_[out.tensor.id].buf.handle()};
+  const LayerNormPC pc{uint32_t(x.cols), uint32_t(out.first), eps};
+  DispatchSimple(p_layer_norm_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("layer_norm", ProfileKind::kNorm, n, x.cols),
+                 uint32_t(n), 1, 1);
+  ++tensors_[out.tensor.id].version;
+}
+
+/// Workgroups (x, y) covering count threads of bias_gelu.comp's 2D grid.
+static std::array<uint32_t, 2> ElementGrid(int64_t count) {
+  const int64_t groups = (count + kElementThreads - 1) / kElementThreads;
+  const int64_t gx = groups < kMaxGroupsX ? groups : kMaxGroupsX;
+  return {uint32_t(gx), uint32_t((groups + kMaxGroupsX - 1) / kMaxGroupsX)};
+}
+
+void VkBackend::AddBias(backend::Rows y, int64_t n,
+                        const backend::Weight& bias) {
+  const int64_t cols = y.tensor.cols, count = n * cols;
+  const std::array<VkBuffer, 2> bufs = {tensors_[y.tensor.id].buf.handle(),
+                                        weights_[bias.index].buf.handle()};
+  const BiasGeluPC pc{uint32_t(y.first * cols), uint32_t(count),
+                      uint32_t(cols)};
+  const auto grid = ElementGrid(count);
+  DispatchSimple(p_add_bias_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("add_bias", ProfileKind::kOther, n, cols), grid[0],
+                 grid[1], 1);
+  ++tensors_[y.tensor.id].version;
+}
+
+void VkBackend::Gelu(backend::Tensor x, int64_t n, backend::GeluKind kind) {
+  const int64_t count = n * x.cols;
+  const std::array<VkBuffer, 1> bufs = {tensors_[x.id].buf.handle()};
+  const BiasGeluPC pc{0u, uint32_t(count),
+                      kind == backend::GeluKind::kErf ? 1u : 0u};
+  const auto grid = ElementGrid(count);
+  DispatchSimple(p_gelu_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("gelu", ProfileKind::kOther, n, x.cols), grid[0],
+                 grid[1], 1);
+  ++tensors_[x.id].version;
+}
+
+void VkBackend::EmbedBlend(const backend::Weight& table,
+                           Span<const int32_t> index, Span<const float> weights,
+                           int64_t taps, backend::Tensor out) {
+  // The table is F32 in the mapped file (the encoder's learned positions);
+  // blend on the host and upload, as Embed does for token rows.
+  const int64_t n = out.rows, cols = table.cols;
+  if (embed_scratch_.size() < size_t(n * cols)) {
+    embed_scratch_.resize(size_t(n * cols));
+  }
+  const gguf::TensorInfo& ti = tensor_infos_[table.index];
+  const float* base =
+      reinterpret_cast<const float*>(tensor_data_.data + ti.offset);
+  for (int64_t r = 0; r < n; ++r) {
+    float* dst = embed_scratch_.data() + r * cols;
+    std::fill(dst, dst + cols, 0.0f);
+    for (int64_t k = 0; k < taps; ++k) {
+      const uint64_t at = uint64_t(r * taps + k);
+      const float* src = base + int64_t(index[at]) * cols;
+      for (int64_t i = 0; i < cols; ++i) dst[i] += weights[at] * src[i];
+    }
+  }
+  const VkDeviceSize bytes = VkDeviceSize(n * cols) * sizeof(float);
+  EnsureStaging(bytes);
+  Flush();  // an earlier recorded copy may still read the staging buffer
+  std::memcpy(staging_.mapped().data(), embed_scratch_.data(), size_t(bytes));
+  BeginCmd();
+  const VkBufferCopy region{0, 0, bytes};
+  g_vk.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[out.id].buf.handle(),
+                       1, &region);
+  TransferBarrier();
+  ++tensors_[out.id].version;
+}
+
+void VkBackend::Rope(backend::Heads x, int64_t n, int64_t head_dim,
+                     int64_t rope_dims, backend::Tensor table,
+                     int64_t table_first, backend::Rows out) {
+  // head_norm_rope.comp -DNO_NORM: binding 1 (the norm weight) is not read;
+  // the table is bound in its place.
+  const std::array<VkBuffer, 4> bufs = {
+      tensors_[x.tensor.id].buf.handle(), tensors_[table.id].buf.handle(),
+      tensors_[table.id].buf.handle(), tensors_[out.tensor.id].buf.handle()};
+  const HeadNormRopePC pc{
+      uint32_t(x.tensor.cols), uint32_t(x.offset),     uint32_t(x.stride),
+      uint32_t(head_dim),      uint32_t(rope_dims),    uint32_t(table_first),
+      uint32_t(out.tensor.cols), uint32_t(out.first), 0.0f};
+  const int64_t heads = out.tensor.cols / head_dim;
+  DispatchSimple(p_rope_only_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("rope", ProfileKind::kNorm, n, out.tensor.cols),
+                 uint32_t(heads), uint32_t(n), 1);
+  ++tensors_[out.tensor.id].version;
+}
+
+void VkBackend::FullAttention(backend::Heads q, backend::Heads k,
+                              backend::Heads v, int64_t n,
+                              const backend::AttentionShape& shape,
+                              backend::Tensor out) {
+  if (shape.head_dim > kFullAttentionMaxDim) {
+    std::fprintf(stderr, "FullAttention: head_dim > %lld\n",
+                 static_cast<long long>(kFullAttentionMaxDim));
+    return;
+  }
+  const std::array<VkBuffer, 4> bufs = {
+      tensors_[q.tensor.id].buf.handle(), tensors_[k.tensor.id].buf.handle(),
+      tensors_[v.tensor.id].buf.handle(), tensors_[out.id].buf.handle()};
+  const FullAttentionPC pc{
+      uint32_t(n),
+      uint32_t(shape.heads / shape.kv_heads),
+      uint32_t(shape.head_dim),
+      uint32_t(q.tensor.cols), uint32_t(q.offset), uint32_t(q.stride),
+      uint32_t(k.tensor.cols), uint32_t(k.offset), uint32_t(k.stride),
+      uint32_t(v.tensor.cols), uint32_t(v.offset), uint32_t(v.stride),
+      uint32_t(out.cols),
+      shape.scale};
+  Stamp stamp = RowsStamp("full_attention", ProfileKind::kAttention, n,
+                          out.cols);
+  DispatchSimple(p_full_attention_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 stamp, uint32_t(shape.heads), uint32_t(n), 1);
+  ++tensors_[out.id].version;
 }
 
 }  // namespace odana::vulkan

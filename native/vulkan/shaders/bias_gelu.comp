@@ -1,0 +1,60 @@
+#version 450
+// Element-wise vision encoder operations (ARCHITECTURE 4.8) over `count`
+// floats starting at Y[first], one thread each, on a 2D grid (x: up to
+// 65535 workgroups of 256, y: further slices) so counts above 16M fit:
+//   -DADD_BIAS  Backend::AddBias: Y[i] += Bias[(i - first) % cols]
+//   -DGELU      Backend::Gelu: Y[i] = gelu(Y[i]), kind 0 = tanh form
+//               (gelu_pytorch_tanh), 1 = erf form (nn.GELU), erf by
+//               Abramowitz-Stegun 7.1.26 (|error| < 1.5e-7).
+//
+// Extending: a fused bias + GELU is both blocks in one pass.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer BufY { float Y[]; };
+#ifdef ADD_BIAS
+layout(set = 0, binding = 1) readonly buffer BufBias { float Bias[]; };
+#endif
+
+layout(push_constant) uniform PC {
+  uint first;
+  uint count;
+  uint cols;  // ADD_BIAS: row width; GELU: kind
+} pc;
+
+const uint kThreads = 256u;
+const uint kMaxGroupsX = 65535u;
+
+#ifdef GELU
+const float kSqrtTwoOverPi = 0.7978845608;
+const float kCubic = 0.044715;
+const float kInvSqrtTwo = 0.7071067812;
+
+/// erf(x), Abramowitz-Stegun 7.1.26.
+float Erf(float x) {
+  const float p = 0.3275911;
+  const float a1 = 0.254829592, a2 = -0.284496736, a3 = 1.421413741;
+  const float a4 = -1.453152027, a5 = 1.061405429;
+  float s = sign(x);
+  float ax = abs(x);
+  float t = 1.0 / (1.0 + p * ax);
+  float y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t *
+                      exp(-ax * ax);
+  return s * y;
+}
+#endif
+
+void main() {
+  uint i = (gl_WorkGroupID.y * kMaxGroupsX + gl_WorkGroupID.x) * kThreads +
+           gl_LocalInvocationID.x;
+  if (i >= pc.count) return;
+  uint at = pc.first + i;
+#ifdef ADD_BIAS
+  Y[at] += Bias[i % pc.cols];
+#endif
+#ifdef GELU
+  float v = Y[at];
+  float inner = pc.cols == 0u ? tanh(kSqrtTwoOverPi * (v + kCubic * v * v * v))
+                              : Erf(v * kInvSqrtTwo);
+  Y[at] = 0.5 * v * (1.0 + inner);
+#endif
+}
