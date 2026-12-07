@@ -12,12 +12,16 @@
 //                                                   merge-ordered patch rows
 //   odana_image_position_taps(gh, gw, side, merge, idx[4n], wts[4n], rows[n],
 //                             cols[n])              n = gh * gw patches
+//   odana_image_info(file, bytes, out[2] = {w, h})  PNG / PPM header
+//   odana_image_decode(file, bytes, rgb, capacity)  to RGB8 (scratch from
+//                                                   Heap(), as resize)
 //
 // Extending: encoder entry points (odana_vision_*) live with the engine,
 // which owns the backends; this file stays model-free.
 
 #include "base/export.h"
 #include "base/heap.h"
+#include "vision/image_decode.h"
 #include "vision/image_prep.h"
 
 namespace {
@@ -86,4 +90,30 @@ int32_t odana_image_position_taps(int32_t gh, int32_t gw, int32_t side,
   odana::vision::PatchPositions(gh, gw, side, merge, {rows, n}, {cols, n},
                                 {idx, taps}, {wts, taps});
   return kOk;
+}
+
+ODANA_EXPORT(odana_image_info)
+int32_t odana_image_info(const uint8_t* file, double bytes, int32_t* out) {
+  odana::vision::ImageInfo info;
+  if (!odana::vision::ReadImageInfo({file, uint64_t(bytes)}, &info)) {
+    return kError;
+  }
+  out[0] = info.size.width;
+  out[1] = info.size.height;
+  return kOk;
+}
+
+ODANA_EXPORT(odana_image_decode)
+int32_t odana_image_decode(const uint8_t* file, double bytes, uint8_t* rgb,
+                           double capacity) {
+  const odana::Bytes data{file, uint64_t(bytes)};
+  odana::vision::ImageInfo info;
+  if (!odana::vision::ReadImageInfo(data, &info)) return kError;
+  const odana::Span<uint8_t> scratch =
+      odana::AllocateSpan<uint8_t>(odana::Heap(), info.scratch_bytes);
+  if (info.scratch_bytes > 0 && scratch.empty()) return kError;
+  return odana::vision::DecodeImage(data, info, scratch,
+                                    {rgb, uint64_t(capacity)})
+             ? kOk
+             : kError;
 }

@@ -98,6 +98,7 @@ const core_sources: []const []const u8 = &.{
     "core/models/inkling2.cpp",
     "core/models/qwen35_vision.cpp",
     "core/quants/dequant.cpp",
+    "core/vision/image_decode.cpp",
     "core/vision/image_prep.cpp",
     "core/vision/vision_c_api.cpp",
 };
