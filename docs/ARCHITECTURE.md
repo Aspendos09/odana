@@ -1790,9 +1790,18 @@ flowchart LR
 - **Test:** `vk_device_profile.cpp` içindeki `static_assert`'ler sınıflandırmayı, tabloyu, geçersiz kılma ayrıştırmasını
   ve `PickSubgroup`'u derleme anında sınar; `odana_kernel_check --device-profile` profili yazdırır ve
   `tests/test_vk_device_profile.py` bunu (ve `ODANA_VK_TUNE`'u) gerçek sürücüde denetler.
-- **Sonraki adımlar (bu bölümün uzantısı):** döşeme boyları ve iş grubu boyları için specialization constant
-  (`layout(constant_id = N)`, `local_size_x_id`) ile ayarın shader'a inmesi; ayar tablosuna aile başına çekirdek
-  parametreleri; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`) otomatik ayar (autotune) ile tablo doldurma.
+- **Ayarın shader'a inmesi: specialization constant.** `CreateComputePipeline(..., spec)` bir `uint32` dizisini
+  0, 1, ... kimlikli sabitler olarak verir (`VkSpecializationInfo`, en çok `kMaxSpecConstants`). İlk kullanan:
+  `bias_gelu.comp` (`add_bias`, `add_scaled`, `gelu`) `layout(local_size_x_id = 0)` ile iş grubu boyunu
+  `Tuning::element_threads`'ten alır; ana makine ızgarayı (`ElementGrid`) aynı değerle hesaplar. Varsayılan her
+  ailede 256 (bugünkü değer), cihazın `maxComputeWorkGroupInvocations`'ına kırpılır (Vulkan yalnız 128'i garanti
+  eder); `ODANA_VK_TUNE=element_threads=N` ile değişir, ikinin kuvveti olmayan ya da sınır dışı değer `Init` hatası
+  (`TuningValid`). Bir çekirdeği ayarlanabilir yapmak: sabiti `layout(constant_id = k) const uint ... = <bugünkü
+  değer>;` yap, `Tuning`'e alan + `TuningFor` + `ApplyItem` anahtarı ekle, `Spec`'e `spec` dizisini ver, ana makinedeki
+  ızgara hesabını aynı alana bağla, `static_assert` + `ODANA_VK_TUNE` ile bir test koşusu ekle.
+- **Sonraki adımlar (bu bölümün uzantısı):** büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,
+  `full_attention_f16` satır sayısı) aynı yolla `Tuning`'e; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`)
+  otomatik ayar (autotune) ile aile tablosunun doldurulması.
 
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 

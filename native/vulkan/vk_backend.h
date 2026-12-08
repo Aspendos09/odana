@@ -516,11 +516,13 @@ class VkBackend final : public backend::Backend {
   /// subgroupClustered* cluster). PickSubgroup decides what to require; when
   /// no size the device offers is correct, no pipeline is built (nullopt,
   /// with a message), so the caller falls back or fails instead of running a
-  /// wrong kernel (ARCHITECTURE 5.3.11).
+  /// wrong kernel (ARCHITECTURE 5.3.11). `spec` gives specialization
+  /// constants 0 .. spec.size() - 1 (uint32 each; tuned tile / workgroup
+  /// sizes, e.g. local_size_x_id = 0).
   [[nodiscard]] std::optional<VkPipelineObj> CreateComputePipeline(
       const char* name, std::span<const uint32_t> spv, uint32_t binding_count,
       uint32_t push_bytes, uint32_t subgroup_size = 0,
-      uint32_t min_subgroup = 1);
+      uint32_t min_subgroup = 1, std::span<const uint32_t> spec = {});
   /// Subgroup size asked for by the kernels tuned for wave32 on RDNA2:
   /// tuning_.wave (TuningFor the device, ODANA_VK_TUNE / ODANA_VK_MMQ_SUBGROUP
   /// overrides; 0 = the driver's choice).

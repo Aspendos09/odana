@@ -326,6 +326,8 @@ bool VkBackend::CreateDevice() {
       is_cpu_dev = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
       facts_.vendor_id = props.vendorID;
       facts_.device_id = props.deviceID;
+      facts_.max_workgroup_threads =
+          props.limits.maxComputeWorkGroupInvocations;
     }
   }
   if (phys_ == VK_NULL_HANDLE) return false;
@@ -784,7 +786,13 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
   const char* tune = std::getenv("ODANA_VK_TUNE");
   if (!ApplyTuneOverrides(tune, &tuning_)) {
     tune_error_ = std::string("ODANA_VK_TUNE: unknown key or bad value in \"") +
-                  tune + "\" (keys: wave)";
+                  tune + "\" (keys: wave, element_threads)";
+    return false;
+  }
+  if (!TuningValid(tuning_, facts_)) {
+    tune_error_ = "ODANA_VK_TUNE: element_threads must be a power of two in [" +
+                  std::to_string(kMinElementThreads) + ", " +
+                  std::to_string(facts_.max_workgroup_threads) + "]";
     return false;
   }
   return true;

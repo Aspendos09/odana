@@ -33,6 +33,12 @@ inline constexpr uint32_t kVendorApple = 0x106B;
 inline constexpr uint32_t kVendorImagination = 0x1010;
 inline constexpr uint32_t kVendorMesa = 0x10005;  // VK_VENDOR_ID_MESA
 
+// Element-wise kernels (bias_gelu.comp): threads per workgroup by default
+// (every kernel's value on the RX 6700 XT) and the smallest accepted (half a
+// Mali/V3D subgroup group would leave lanes idle below this).
+inline constexpr uint32_t kDefaultElementThreads = 256;
+inline constexpr uint32_t kMinElementThreads = 16;
+
 // AMD subgroup sizes: RDNA runs wave32 and wave64, GCN only wave64.
 inline constexpr uint32_t kAmdWave32 = 32;
 inline constexpr uint32_t kAmdWave64 = 64;
@@ -48,6 +54,7 @@ struct DeviceFacts {
   bool size_control = false;    // compute shaders may require a subgroup size
   bool fp16 = false;            // FP16 kernels enabled
   bool int_dot = false;         // DP4A (integer dot product) kernels enabled
+  uint32_t max_workgroup_threads = 0;  // maxComputeWorkGroupInvocations, 0 = ?
 };
 
 /// Coarse GPU family: enough to pick tuning values, not a model list.
@@ -70,6 +77,10 @@ struct Tuning {
   /// Subgroup size (lanes) required by the kernels tuned for wave32 on RDNA2
   /// (MMQ GEMM, attention, MoE decode, ...); 0 = the driver's choice.
   uint32_t wave = 0;
+  /// Threads per workgroup of the element-wise kernels (bias_gelu.comp, a
+  /// specialization constant): a power of two in [kMinElementThreads, the
+  /// device's maxComputeWorkGroupInvocations].
+  uint32_t element_threads = kDefaultElementThreads;
 };
 
 /// The family of a device, from its capabilities (vendor id plus subgroup
@@ -126,7 +137,20 @@ constexpr Tuning TuningFor(const DeviceFacts& f) {
       t.wave = 0;  // driver's choice
       break;
   }
+  // Not measured per family yet (ARCHITECTURE 5.3.11): today's value, within
+  // the device limit.
+  if (f.max_workgroup_threads != 0 && t.element_threads > f.max_workgroup_threads) {
+    t.element_threads = f.max_workgroup_threads;
+  }
   return t;
+}
+
+/// True when t can run on the device: element_threads is a power of two in
+/// [kMinElementThreads, max_workgroup_threads (when known)].
+constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
+  const uint32_t e = t.element_threads;
+  if (e < kMinElementThreads || (e & (e - 1)) != 0) return false;
+  return f.max_workgroup_threads == 0 || e <= f.max_workgroup_threads;
 }
 
 namespace profile_detail {
@@ -176,6 +200,10 @@ constexpr bool ApplyItem(const char* begin, const char* end, Tuning* t) {
   if (!ParseUint(value, end, &v)) return false;
   if (Equals(key, key_end, "wave")) {
     t->wave = v;
+    return true;
+  }
+  if (Equals(key, key_end, "element_threads")) {
+    t->element_threads = v;
     return true;
   }
   return false;

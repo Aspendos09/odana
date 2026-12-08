@@ -98,7 +98,8 @@ void VkBackend::PrintPipelineIsa(
 
 std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
     const char* name, std::span<const uint32_t> spv, uint32_t binding_count,
-    uint32_t push_bytes, uint32_t subgroup_size, uint32_t min_subgroup) {
+    uint32_t push_bytes, uint32_t subgroup_size, uint32_t min_subgroup,
+    std::span<const uint32_t> spec) {
   const SubgroupChoice choice = PickSubgroup(subgroup_size, min_subgroup, facts_);
   if (!choice.ok) {
     std::fprintf(stderr,
@@ -161,6 +162,25 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
   cpci.stage.module = mod;
   cpci.stage.pName = "main";
   cpci.layout = layout;
+  // Specialization constants: id i is spec[i] (tuning, ARCHITECTURE 5.3.11).
+  std::array<VkSpecializationMapEntry, kMaxSpecConstants> spec_map{};
+  VkSpecializationInfo spec_info{};
+  if (!spec.empty()) {
+    if (spec.size() > kMaxSpecConstants) {
+      fns_.vkDestroyPipelineLayout(device_, layout, nullptr);
+      fns_.vkDestroyDescriptorSetLayout(device_, set_layout, nullptr);
+      fns_.vkDestroyShaderModule(device_, mod, nullptr);
+      return std::nullopt;
+    }
+    for (uint32_t i = 0; i < spec.size(); ++i) {
+      spec_map[i] = {i, uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)};
+    }
+    spec_info.mapEntryCount = uint32_t(spec.size());
+    spec_info.pMapEntries = spec_map.data();
+    spec_info.dataSize = spec.size_bytes();
+    spec_info.pData = spec.data();
+    cpci.stage.pSpecializationInfo = &spec_info;
+  }
   VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT sg_size{};
   sg_size.sType =
       VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
@@ -195,6 +215,7 @@ bool VkBackend::CreatePipelines() {
     uint32_t push_bytes;
     uint32_t subgroup_size = 0;  // preferred lanes, 0: driver's choice
     uint32_t min_subgroup = 1;   // smallest correct lanes (kClusterSubgroup)
+    std::span<const uint32_t> spec{};  // specialization constants 0, 1, ...
   };
   const std::array<Spec, 33> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
@@ -252,7 +273,8 @@ bool VkBackend::CreatePipelines() {
   }};
   for (const Spec& s : specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                      s.subgroup_size, s.min_subgroup);
+                                      s.subgroup_size, s.min_subgroup,
+                                      s.spec);
     if (!pipe) return false;
     *s.slot = std::move(*pipe);
   }
@@ -322,6 +344,8 @@ bool VkBackend::CreatePipelines() {
       {"f32_to_bf16", &p_f32_to_bf16_, kSpvF32ToBf16, 2, sizeof(uint32_t), 0},
       {"softcap", &p_softcap_, kSpvSoftcap, 1, sizeof(SoftcapPC), 0},
   }};
+  // bias_gelu.comp: local_size_x_id = 0 (Tuning::element_threads).
+  const std::array<uint32_t, 1> element_spec = {tuning_.element_threads};
   const std::array<Spec, 8> vision_specs = {{
       {"mul_mm_bf16", &p_mul_mm_bf16_, kSpvMulMmBf16, 3, sizeof(MulMmBf16PC),
        0},
@@ -330,9 +354,11 @@ bool VkBackend::CreatePipelines() {
       {"rope_only_normal", &p_rope_only_normal_, kSpvRopeOnlyNormal, 4,
        sizeof(HeadNormRopePC), 0},
       {"layer_norm", &p_layer_norm_, kSpvLayerNorm, 4, sizeof(LayerNormPC), 0},
-      {"add_bias", &p_add_bias_, kSpvAddBias, 2, sizeof(BiasGeluPC), 0},
-      {"add_scaled", &p_add_scaled_, kSpvAddScaled, 3, sizeof(BiasGeluPC), 0},
-      {"gelu", &p_gelu_, kSpvGelu, 1, sizeof(BiasGeluPC), 0},
+      {"add_bias", &p_add_bias_, kSpvAddBias, 2, sizeof(BiasGeluPC), 0, 1,
+       element_spec},
+      {"add_scaled", &p_add_scaled_, kSpvAddScaled, 3, sizeof(BiasGeluPC), 0, 1,
+       element_spec},
+      {"gelu", &p_gelu_, kSpvGelu, 1, sizeof(BiasGeluPC), 0, 1, element_spec},
       {"full_attention", &p_full_attention_, kSpvFullAttention, 4,
        sizeof(FullAttentionPC), 0},
   }};
@@ -341,13 +367,15 @@ bool VkBackend::CreatePipelines() {
   }
   for (const Spec& s : vision_specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                      s.subgroup_size, s.min_subgroup);
+                                      s.subgroup_size, s.min_subgroup,
+                                      s.spec);
     if (!pipe) return false;
     *s.slot = std::move(*pipe);
   }
   for (const Spec& s : inkling_specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                      s.subgroup_size, s.min_subgroup);
+                                      s.subgroup_size, s.min_subgroup,
+                                      s.spec);
     if (!pipe) return false;
     *s.slot = std::move(*pipe);
   }
@@ -385,7 +413,8 @@ bool VkBackend::CreatePipelines() {
     }};
     for (const Spec& s : dp4a_specs) {
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                        s.subgroup_size, s.min_subgroup);
+                                        s.subgroup_size, s.min_subgroup,
+                                      s.spec);
       if (!pipe) {
         has_int_dot_ = false;
         break;
@@ -429,7 +458,8 @@ bool VkBackend::CreatePipelines() {
     }};
     for (const Spec& s : f16_specs) {
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                        s.subgroup_size, s.min_subgroup);
+                                        s.subgroup_size, s.min_subgroup,
+                                      s.spec);
       if (!pipe) {
         has_fp16_ = false;
         break;

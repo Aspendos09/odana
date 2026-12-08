@@ -67,6 +67,26 @@ static_assert(TuningFor(kNvidia).wave == 32);
 static_assert(TuningFor(kMali).wave == 16);
 static_assert(TuningFor(kLavapipe).wave == 0);
 
+// Element-wise workgroups: 256 threads everywhere (today's value), never more
+// than the device allows (Vulkan only guarantees 128 invocations).
+static_assert(TuningFor(kRdna).element_threads == 256);
+static_assert(TuningFor(kMali).element_threads == 256);
+constexpr DeviceFacts Small(uint32_t max_threads) {
+  DeviceFacts f = kV3d;
+  f.max_workgroup_threads = max_threads;
+  return f;
+}
+static_assert(TuningFor(Small(128)).element_threads == 128);
+static_assert(TuningFor(Small(0)).element_threads == 256);  // limit unknown
+
+// Clamping after overrides: a power of two within [kMinElementThreads, the
+// device limit]; other values are rejected by TuningValid.
+static_assert(TuningValid(TuningFor(kRdna), kRdna));
+static_assert(!TuningValid(Tuning{32, 96}, kRdna));    // not a power of two
+static_assert(!TuningValid(Tuning{32, 8}, kRdna));     // below the minimum
+static_assert(!TuningValid(Tuning{32, 256}, Small(128)));
+static_assert(TuningValid(Tuning{32, 1024}, Small(0)));
+
 // ODANA_VK_TUNE parsing: known keys apply, unknown keys and bad numbers fail.
 constexpr Tuning Tuned(const char* text, bool* ok) {
   Tuning t = TuningFor(kRdna);
@@ -86,6 +106,13 @@ static_assert(OverrideOk("") && OverrideWave("") == 32);
 static_assert(OverrideOk("wave=64") && OverrideWave("wave=64") == 64);
 static_assert(OverrideOk(" wave = 16 ,") && OverrideWave(" wave = 16 ,") == 16);
 static_assert(!OverrideOk("wav=64"));
+static_assert(OverrideOk("wave=16,element_threads=64"));
+constexpr uint32_t OverrideElement(const char* text) {
+  bool ok = false;
+  return Tuned(text, &ok).element_threads;
+}
+static_assert(OverrideElement("element_threads=64") == 64);
+static_assert(OverrideElement("wave=16") == 256);
 static_assert(!OverrideOk("wave=x"));
 static_assert(!OverrideOk("wave"));
 
@@ -136,11 +163,13 @@ std::string DescribeProfile(const DeviceFacts& facts, const Tuning& tuning) {
   char line[256];
   std::snprintf(line, sizeof(line),
                 "family=%s vendor=0x%04x device=0x%04x subgroup=%u "
-                "range=%u-%u size_control=%d fp16=%d int_dot=%d wave=%u",
+                "range=%u-%u size_control=%d fp16=%d int_dot=%d "
+                "element_threads=%u wave=%u",
                 FamilyName(ClassifyFamily(facts)), facts.vendor_id,
                 facts.device_id, facts.subgroup_size, facts.min_subgroup,
                 facts.max_subgroup, facts.size_control ? 1 : 0,
-                facts.fp16 ? 1 : 0, facts.int_dot ? 1 : 0, tuning.wave);
+                facts.fp16 ? 1 : 0, facts.int_dot ? 1 : 0,
+                tuning.element_threads, tuning.wave);
   return line;
 }
 

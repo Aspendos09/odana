@@ -294,8 +294,8 @@ struct FullAttentionPC {
 // full_attention.comp: 128 threads x 32 query rows per workgroup.
 constexpr int64_t kFullAttentionMaxDim = 128;
 constexpr int64_t kFullAttentionBq = 32;
-// bias_gelu.comp: threads per workgroup and workgroups per grid row.
-constexpr int64_t kElementThreads = 256;
+// bias_gelu.comp: workgroups per grid row (threads per workgroup are
+// Tuning::element_threads, a specialization constant).
 constexpr int64_t kMaxGroupsX = 65535;
 
 // Inkling shader limits (their shared arrays and register windows).
@@ -350,6 +350,8 @@ constexpr int64_t kMmqQ8_0ColStep = 128;
 // Smallest subgroup (lanes) the kernels with subgroupClustered*(x, 8)
 // reductions are correct with (ARCHITECTURE 5.3.11).
 constexpr uint32_t kClusterSubgroup = 8;
+// Most specialization constants one pipeline takes.
+constexpr uint32_t kMaxSpecConstants = 8;
 
 struct GateUpPC {
   uint32_t rows;

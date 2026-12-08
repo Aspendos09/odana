@@ -4,8 +4,10 @@ What it checks: `odana_kernel_check --device-profile` initializes the backend
 and prints one profile line (family, subgroup sizes, features, tuning). On the
 real GPU of this machine (RX 6700 XT) the family is amd-rdna and wave is 32,
 the value every kernel was tuned with; on Lavapipe it is software. ODANA_VK_TUNE
-changes the tuning, and a misspelled key is an Init error instead of being
-ignored. The pure rules (classification, tuning table, override parsing,
+changes the tuning, and a misspelled key or an impossible value (element_threads
+not a power of two) is an Init error instead of being ignored. That a tuned
+element_threads really reaches the shader (specialization constant) is checked
+by running tests/test_qwen35_vision.py with ODANA_VK_TUNE=element_threads=64. The pure rules (classification, tuning table, override parsing,
 subgroup choice) are static_asserts in native/vulkan/vk_device_profile.cpp.
 
 Where it runs: like tests/test_vk_quant_types.py. No kernel runs, so it is
@@ -65,3 +67,13 @@ def test_tune_override_applies_and_typos_fail(checker, tmp_path):
     assert PROFILE.search(log).group(2) == "16", log
     code, log = _run(checker, tmp_path, {"ODANA_VK_TUNE": "wav=16"})
     assert code != 0 and "ODANA_VK_TUNE" in log, log
+
+
+def test_element_threads_default_override_and_limits(checker, tmp_path):
+    code, log = _run(checker, tmp_path, {})
+    assert code == 0 and "element_threads=256" in log, log
+    code, log = _run(checker, tmp_path, {"ODANA_VK_TUNE": "element_threads=64"})
+    assert code == 0 and "element_threads=64" in log, log
+    # Not a power of two: refused at Init, not built into a pipeline.
+    code, log = _run(checker, tmp_path, {"ODANA_VK_TUNE": "element_threads=96"})
+    assert code != 0 and "element_threads" in log, log

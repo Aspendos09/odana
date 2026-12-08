@@ -41,9 +41,10 @@ void VkBackend::LayerNorm(backend::Tensor x, int64_t n,
   ++tensors_[out.tensor.id].version;
 }
 
-/// Workgroups (x, y) covering count threads of bias_gelu.comp's 2D grid.
-static std::array<uint32_t, 2> ElementGrid(int64_t count) {
-  const int64_t groups = (count + kElementThreads - 1) / kElementThreads;
+/// Workgroups (x, y) covering count threads of bias_gelu.comp's 2D grid of
+/// `threads`-thread workgroups (Tuning::element_threads).
+static std::array<uint32_t, 2> ElementGrid(int64_t count, int64_t threads) {
+  const int64_t groups = (count + threads - 1) / threads;
   const int64_t gx = groups < kMaxGroupsX ? groups : kMaxGroupsX;
   return {uint32_t(gx), uint32_t((groups + kMaxGroupsX - 1) / kMaxGroupsX)};
 }
@@ -55,7 +56,7 @@ void VkBackend::AddBias(backend::Rows y, int64_t n,
                                         weights_[bias.index].buf.handle()};
   const BiasGeluPC pc{uint32_t(y.first * cols), uint32_t(count),
                       uint32_t(cols)};
-  const auto grid = ElementGrid(count);
+  const auto grid = ElementGrid(count, tuning_.element_threads);
   DispatchSimple(p_add_bias_, bufs, std::as_bytes(std::span{&pc, 1}),
                  RowsStamp("add_bias", ProfileKind::kOther, n, cols), grid[0],
                  grid[1], 1);
@@ -70,7 +71,7 @@ void VkBackend::AddScaled(backend::Tensor x, int64_t n,
                                         weights_[scale.index].buf.handle()};
   const BiasGeluPC pc{uint32_t(y.first * cols), uint32_t(count),
                       uint32_t(cols)};
-  const auto grid = ElementGrid(count);
+  const auto grid = ElementGrid(count, tuning_.element_threads);
   DispatchSimple(p_add_scaled_, bufs, std::as_bytes(std::span{&pc, 1}),
                  RowsStamp("add_scaled", ProfileKind::kOther, n, cols), grid[0],
                  grid[1], 1);
@@ -82,7 +83,7 @@ void VkBackend::Gelu(backend::Tensor x, int64_t n, backend::GeluKind kind) {
   const std::array<VkBuffer, 1> bufs = {tensors_[x.id].buf.handle()};
   const BiasGeluPC pc{0u, uint32_t(count),
                       kind == backend::GeluKind::kErf ? 1u : 0u};
-  const auto grid = ElementGrid(count);
+  const auto grid = ElementGrid(count, tuning_.element_threads);
   DispatchSimple(p_gelu_, bufs, std::as_bytes(std::span{&pc, 1}),
                  RowsStamp("gelu", ProfileKind::kOther, n, x.cols), grid[0],
                  grid[1], 1);
