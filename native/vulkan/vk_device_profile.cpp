@@ -194,6 +194,14 @@ static_assert(TuningFor(kRdna).mmq_threads == 128);  // limit unknown here
 static_assert(MulMmSharedBytes(64) == 16640 && MulMmSharedBytes(32) == 8448);
 static_assert(TuningFor(kRdna).mulmm_tile == 64);
 static_assert(TuningFor(kShared16).mulmm_tile == 32);
+// Shared memory of the large optional kernels: the totals their shaders state.
+static_assert(RelFaSharedBytes(32) == 31360);   // rel_attention_fa.comp
+static_assert(FaSharedBytesD256(32) == 29696);  // attention_fa_f16 d256: 29.7 KB
+static_assert(FaSharedBytesD128(32) == 30208);
+static_assert(kDecSharedBytes == 16896 && kDecSharedBytes > 16384);
+static_assert(RelFaSharedBytes(16) > 16384);  // no FA row count fits 16 KB
+static_assert(TuningFor(kRdna).fa_rows == 32 && FaRowsValid(16) &&
+              FaRowsValid(64) && !FaRowsValid(48) && !FaRowsValid(8));
 
 // Matvec rows per workgroup: 4 (the old (rows + 3) / 4 grid) everywhere.
 static_assert(TuningFor(kRdna).matvec_rows == 4 && TuningFor(kV3d).matvec_rows == 4);

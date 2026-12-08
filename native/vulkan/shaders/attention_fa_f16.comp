@@ -50,7 +50,9 @@ layout(push_constant) uniform PC {
 const uint kThreads = 128u;
 const uint kD = HEAD_DIM;       // head_dim
 const uint kDP = kD / 2u;       // dim pairs (uints) per row
-const uint kRows = 32u;         // query rows per workgroup
+// Query rows per workgroup: specialization constant 0 (Tuning::fa_rows,
+// ARCHITECTURE 5.3.11; FaRowsValid: a multiple of kRowGroups up to 64).
+layout(constant_id = 0) const uint kRows = 32u;
 const uint kBk = 32u;           // keys per tile
 const uint kKeyPairs = kBk / 2u;
 const uint kRowGroups = 16u;    // rg = tid / 8

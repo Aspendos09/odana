@@ -1857,8 +1857,27 @@ flowchart LR
   Vulkan'ın garantisi olan 16 KB'ı aşar; `mul_mm_q4k` zorunlu boru hattı olduğundan böyle bir cihazda `Init`
   tümden düşüyordu. `TuningFor` 16 KB cihazlara 32 verir. Test: `tests/test_vk_mul_mm_tiles.py` (döşeme 16; üç FP32
   ve iki FP16 çekirdek, 100 satır × 70 token); `scratch/mulmm_mutation.sh`: ızgara 64'e zorlanınca düşüyor.
-- **Henüz sabit sayılı kalanlar (sıradaki dönüşümler):** dikkat çekirdekleri (`attention_fa_f16`, `full_attention_f16`
-  satır sayısı: `main`'deki deney bitince, `rel_attention_*`, `attention_dec_f16`), `mul_mm_bf16` (FP32 BF16 GEMM),
+- **`Tuning::fa_rows` (FlashAttention `attention_fa_f16[_d256]`, `attention_fa_kv8[_d256]`, `rel_attention_fa`):**
+  iş grubu başına sorgu satırı, sabit 0; `FaRowsValid()`: 16, 32 ya da 64 (128 iş parçacığı = 16 satır grubu × 8
+  kanal). Varsayılan 32. Ana makine `tokens_per_group = fa_rows / group` ve `group <= fa_rows` denetimini aynı
+  alandan alır. Test: `tests/test_vulkan_inference.py::test_vulkan_flash_attention_rows16_matches_serial`.
+- **Çekirdek başına paylaşımlı bellek denetimi (isteğe bağlı büyük çekirdekler):** `Spec::shared_bytes`, shader'daki
+  `shared` dizilerinden hesaplanır (`FaSharedBytesD128/D256`, `RelFaSharedBytes`, `kDecSharedBytes`;
+  `static_assert`'ler shader yorumlarındaki toplamlarla eşleşir). Cihaza sığmayan çekirdek **tek başına** atlanır
+  (boru hattı boş kalır, `UseFlashAttention` / `dec_pipe_ready` / rel yolları yedek yola düşer). Önceden sığmayan bir
+  çekirdek ya tüm FP16/DP4A grubunu kapatıyordu ya da sürücüye tanımsız davranış veriyordu. **Bulgu:**
+  FlashAttention (~30 KB, satır 16'da bile > 16 KB) ve decode dikkati (`attention_dec_f16`, 16,5 KB: skor tamponu V
+  ara toplamları için yeniden kullanıldığından 4 × 8 × 128 float sabit; saf sayı değil, yapı) 16 KB cihazlara
+  (Pi 5 V3D) sığmaz; orada bölünmüş (`attention_split_f16`) ve seri yollar çalışır. Bunları 16 KB'a sığdırmak ayrı
+  yapı işi (K/V döşemesi `kBk`'yı küçültmek, ara toplamları iki geçişte toplamak).
+- **`Tuning::shared_limit` (bayt; 0 = cihazınki):** cihazı daha küçük paylaşımlı belleğe sahipmiş gibi gösterir:
+  varsayılanlar (`TuningFor`) o boya göre yeniden seçilir, sonra geçersiz kılmalar yeniden uygulanır
+  (`ApplyDeviceTuning`). Böylece 16 KB'lık bir cihaz (Vulkan alt sınırı, V3D) Lavapipe'ta taklit edilir:
+  `tests/test_vulkan_inference.py::test_vulkan_small_shared_memory_falls_back_per_kernel` 300 token + decode'u
+  `shared_limit=16384` ile koşar; FA ve decode dikkati çalışmaz, FP16 GEMM çalışır, logit'ler seri çekirdekle aynı.
+  `scratch/fa_mutation.sh`: FA ızgarası 32'ye zorlanınca satır 16 testi, sığma denetimi kapatılınca 16 KB testi düşer.
+- **Henüz sabit sayılı kalanlar (sıradaki dönüşümler):** `full_attention_f16` satır sayısı (`main`'deki deney
+  bitince), `rel_attention_dec` / `attention_dec_f16` dilim boyu (yapı işiyle birlikte), `mul_mm_bf16` (FP32 BF16 GEMM),
   `moe_mm`, `moe_dec` (`WAVES` makrosu), `gated_delta_net`, normlar ve eleman bazlılar
   (`rms_norm`, `layer_norm`, `silu_mul`, `softcap`, ... 256 iş parçacığı). Envanter: `local_size_x = <sayı>` geçen
   her shader.

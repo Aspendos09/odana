@@ -210,6 +210,11 @@ bool VkBackend::CreatePipelines() {
   // Matvec rows per workgroup (specialization constant 0 of linear_*,
   // gate_up_q4k*, qkv_q4k*, moe_iq).
   const std::array<uint32_t, 1> mv = {tuning_.matvec_rows};
+  // FlashAttention query rows (specialization constant 0).
+  const std::array<uint32_t, 1> fa = {tuning_.fa_rows};
+  const uint32_t fa_d128 = FaSharedBytesD128(tuning_.fa_rows);
+  const uint32_t fa_d256 = FaSharedBytesD256(tuning_.fa_rows);
+  const uint32_t fa_rel = RelFaSharedBytes(tuning_.fa_rows);
   // K-quant prompt GEMM tile (specialization constants 0, 1 of mul_mm_q*).
   const std::array<uint32_t, 2> mm = {GemmThreads(tuning_.mulmm_tile),
                                       tuning_.mulmm_tile};
@@ -222,6 +227,13 @@ bool VkBackend::CreatePipelines() {
     uint32_t subgroup_size = 0;  // preferred lanes, 0: driver's choice
     uint32_t min_subgroup = 1;   // smallest correct lanes (kClusterSubgroup)
     std::span<const uint32_t> spec{};  // specialization constants 0, 1, ...
+    uint32_t shared_bytes = 0;  // optional kernels: left out when above the
+                                // device's shared memory (0: always fits)
+  };
+  // True when an optional kernel's shared memory fits the device.
+  const auto fits = [&](const Spec& s) {
+    return s.shared_bytes == 0 || facts_.max_shared_bytes == 0 ||
+           s.shared_bytes <= facts_.max_shared_bytes;
   };
   const std::array<Spec, 33> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
@@ -418,16 +430,19 @@ bool VkBackend::CreatePipelines() {
         {"mul_mmq_q5k", &p_mul_mmq_q5k_, kSpvMulMmqQ5k, 3, sizeof(MulMmPC),
          wave, 1, mmq_spec},
         {"attention_dec_kv8", &p_attention_dec_kv8_, kSpvAttentionDecKv8, 4,
-         sizeof(AttentionDecPC), wave, kClusterSubgroup},
+         sizeof(AttentionDecPC), wave, kClusterSubgroup, {}, kDecSharedBytes},
         {"attention_dec_kv8_d256", &p_attention_dec_kv8_d256_,
-         kSpvAttentionDecKv8D256, 4, sizeof(AttentionDecPC), wave, kClusterSubgroup},
+         kSpvAttentionDecKv8D256, 4, sizeof(AttentionDecPC), wave, kClusterSubgroup,
+         {}, kDecSharedBytes},
         {"rel_attention_dec_kv8", &p_rel_attention_dec_kv8_,
-         kSpvRelAttentionDecKv8, 7, sizeof(RelAttentionDecPC), wave, kClusterSubgroup},
+         kSpvRelAttentionDecKv8, 7, sizeof(RelAttentionDecPC), wave, kClusterSubgroup,
+         {}, kDecSharedBytes},
     }};
     for (const Spec& s : dp4a_specs) {
+      if (!fits(s)) continue;  // too large for the device: its fallback runs
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
                                         s.subgroup_size, s.min_subgroup,
-                                      s.spec);
+                                        s.spec);
       if (!pipe) {
         has_int_dot_ = false;
         break;
@@ -455,28 +470,34 @@ bool VkBackend::CreatePipelines() {
         {"full_attention_f16_d64", &p_full_attention_f16_d64_,
          kSpvFullAttentionF16D64, 4, sizeof(FullAttentionPC), wave, kClusterSubgroup},
         {"attention_fa_f16", &p_attention_fa_f16_, kSpvAttentionFaF16, 4,
-         sizeof(AttentionFaPC), wave, kClusterSubgroup},
+         sizeof(AttentionFaPC), wave, kClusterSubgroup, fa, fa_d128},
         {"attention_fa_f16_d256", &p_attention_fa_f16_d256_,
-         kSpvAttentionFaF16D256, 4, sizeof(AttentionFaPC), wave, kClusterSubgroup},
+         kSpvAttentionFaF16D256, 4, sizeof(AttentionFaPC), wave, kClusterSubgroup,
+         fa, fa_d256},
         {"attention_fa_kv8", &p_attention_fa_kv8_, kSpvAttentionFaKv8, 4,
-         sizeof(AttentionFaPC), wave, kClusterSubgroup},
+         sizeof(AttentionFaPC), wave, kClusterSubgroup, fa, fa_d128},
         {"attention_fa_kv8_d256", &p_attention_fa_kv8_d256_,
-         kSpvAttentionFaKv8D256, 4, sizeof(AttentionFaPC), wave, kClusterSubgroup},
+         kSpvAttentionFaKv8D256, 4, sizeof(AttentionFaPC), wave, kClusterSubgroup,
+         fa, fa_d256},
         {"attention_dec_f16", &p_attention_dec_f16_, kSpvAttentionDecF16, 4,
-         sizeof(AttentionDecPC), wave, kClusterSubgroup},
+         sizeof(AttentionDecPC), wave, kClusterSubgroup, {}, kDecSharedBytes},
         {"attention_dec_f16_d256", &p_attention_dec_f16_d256_,
-         kSpvAttentionDecF16D256, 4, sizeof(AttentionDecPC), wave, kClusterSubgroup},
+         kSpvAttentionDecF16D256, 4, sizeof(AttentionDecPC), wave, kClusterSubgroup,
+         {}, kDecSharedBytes},
         {"rel_attention_fa_f16", &p_rel_attention_fa_f16_,
-         kSpvRelAttentionFaF16, 7, sizeof(RelAttentionFaPC), wave, kClusterSubgroup},
+         kSpvRelAttentionFaF16, 7, sizeof(RelAttentionFaPC), wave, kClusterSubgroup,
+         fa, fa_rel},
         {"rel_attention_fa_kv8", &p_rel_attention_fa_kv8_,
-         kSpvRelAttentionFaKv8, 7, sizeof(RelAttentionFaPC), wave, kClusterSubgroup},
+         kSpvRelAttentionFaKv8, 7, sizeof(RelAttentionFaPC), wave, kClusterSubgroup,
+         fa, fa_rel},
         {"rel_attention_dec", &p_rel_attention_dec_, kSpvRelAttentionDec, 7,
-         sizeof(RelAttentionDecPC), wave, kClusterSubgroup},
+         sizeof(RelAttentionDecPC), wave, kClusterSubgroup, {}, kDecSharedBytes},
     }};
     for (const Spec& s : f16_specs) {
+      if (!fits(s)) continue;  // too large for the device: its fallback runs
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
                                         s.subgroup_size, s.min_subgroup,
-                                      s.spec);
+                                        s.spec);
       if (!pipe) {
         has_fp16_ = false;
         break;

@@ -149,6 +149,54 @@ constexpr uint32_t MulMmSharedBytes(uint32_t tile) {
   return 2 * kMulMmK * (tile + 1) * uint32_t(sizeof(float));
 }
 
+// FlashAttention (attention_fa_f16, rel_attention_fa): query rows per
+// workgroup (specialization constant 0). 128 threads = 16 row groups x 8
+// lanes, so rows are a multiple of 16; default 32 = the RX 6700 XT tuning.
+inline constexpr uint32_t kDefaultFaRows = 32;
+inline constexpr uint32_t kFaRowGroups = 16;
+inline constexpr uint32_t kMaxFaRows = 64;
+
+/// True for 16, 32 or 64 query rows.
+constexpr bool FaRowsValid(uint32_t rows) {
+  return rows >= kFaRowGroups && rows <= kMaxFaRows &&
+         (rows & (rows - 1)) == 0;
+}
+
+// Shared memory of the large optional kernels, bytes (their `shared` arrays;
+// uint words of FP16 pairs, rows padded by 4 words against bank conflicts).
+// A kernel that does not fit the device is left out and its fallback runs
+// (CreatePipelines), instead of failing its whole group.
+inline constexpr uint32_t kFaKeys = 32;          // kBk keys per tile
+inline constexpr uint32_t kFaPairStride = 16 + 4;  // shP / shVt row, words
+inline constexpr uint32_t kFaD128Stride = 64 + 4;  // shQ / shK row at d128
+inline constexpr uint32_t kFaD256Stride = 128 + 4;  // shQ row at d256
+inline constexpr uint32_t kFaChunkDims = 128;      // K / V^T staged per chunk
+inline constexpr uint32_t kWord = 4;               // bytes per uint
+
+/// attention_fa_f16 (and _kv8) at head_dim 128: Q, P, K and V^T tiles.
+constexpr uint32_t FaSharedBytesD128(uint32_t rows) {
+  return kWord * (rows * (kFaD128Stride + kFaPairStride) +
+                  kFaKeys * kFaD128Stride + kFaChunkDims * kFaPairStride);
+}
+
+/// attention_fa_f16_d256 (and _kv8_d256): Q, P and one K-or-V^T chunk.
+constexpr uint32_t FaSharedBytesD256(uint32_t rows) {
+  const uint32_t k = kFaKeys * kFaD128Stride;
+  const uint32_t vt = kFaChunkDims * kFaPairStride;
+  return kWord * (rows * (kFaD256Stride + kFaPairStride) + (k > vt ? k : vt));
+}
+
+/// rel_attention_fa: the d128 tiles plus R (2 uvec4) and the sink per row.
+constexpr uint32_t RelFaSharedBytes(uint32_t rows) {
+  return FaSharedBytesD128(rows) + rows * (2 * 16 + 4);
+}
+
+/// attention_dec_f16 / rel_attention_dec (all builds): 4 heads x 1024 key
+/// scores (also the slot sums, 4 x 8 x 128 floats) plus the reduction
+/// partials. 16.5 KB: above Vulkan's guaranteed 16 KB, and not a pure number
+/// (the slot-sum reuse fixes the size), so 16 KB devices use the split path.
+inline constexpr uint32_t kDecSharedBytes = kWord * (4 * 1024 + 4 * 32);
+
 /// Threads per workgroup of the FP16 GEMM with `tile`.
 constexpr uint32_t GemmThreads(uint32_t tile) {
   return kGemmThreadRows * tile / kGemmTokensPerThread;
@@ -237,6 +285,12 @@ struct Tuning {
   uint32_t mulmm_tile = kDefaultMulMmTile;
   /// Matvec rows per workgroup (MatvecRowsValid).
   uint32_t matvec_rows = kDefaultMatvecRows;
+  /// FlashAttention query rows per workgroup (FaRowsValid).
+  uint32_t fa_rows = kDefaultFaRows;
+  /// Shared memory to assume per workgroup, bytes, when below the device's
+  /// (0: the device's). Simulates small devices (16 KB: the Vulkan minimum,
+  /// V3D) on a larger one; the defaults are then picked for that size.
+  uint32_t shared_limit = 0;
 };
 
 /// The MMQ specialization constants of `t`.
@@ -331,7 +385,7 @@ constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
   if (!GemmTileValid(g)) return false;
   const MmqSpec m = MmqSpecOf(t);
   if (!MmqTileValid(m) || !MatvecRowsValid(t.matvec_rows) ||
-      !GemmTileValid(t.mulmm_tile)) {
+      !GemmTileValid(t.mulmm_tile) || !FaRowsValid(t.fa_rows)) {
     return false;
   }
   const uint32_t limit = f.max_workgroup_threads;
@@ -418,6 +472,14 @@ constexpr bool ApplyItem(const char* begin, const char* end, Tuning* t) {
   }
   if (Equals(key, key_end, "mulmm_tile")) {
     t->mulmm_tile = v;
+    return true;
+  }
+  if (Equals(key, key_end, "fa_rows")) {
+    t->fa_rows = v;
+    return true;
+  }
+  if (Equals(key, key_end, "shared_limit")) {
+    t->shared_limit = v;
     return true;
   }
   if (Equals(key, key_end, "matvec_rows")) {

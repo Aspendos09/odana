@@ -576,7 +576,7 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
     return;
   }
   if (kv_fmt != TensorRecord::KvFormat::kF32 && n > 1 &&
-      shape.n_rel == kRelDecNRel && group <= kFaRows && !force_serial &&
+      shape.n_rel == kRelDecNRel && group <= tuning_.fa_rows && !force_serial &&
       p_rel_attention_fa_f16_.handle() != VK_NULL_HANDLE) {
     DispatchRelFlashAttention(q, r, sinks, n, keys, values, rel_bias, shape,
                               first_position, out, kv_fmt);
@@ -636,7 +636,8 @@ void VkBackend::DispatchRelFlashAttention(
     int32_t first_position, backend::Tensor out,
     TensorRecord::KvFormat kv_fmt) {
   const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
-  const uint32_t bq = kFaRows / group;
+  static_assert(kDefaultFaRows == kFaRows);
+  const uint32_t bq = tuning_.fa_rows / group;
   const bool is_q8 = kv_fmt == TensorRecord::KvFormat::kQ8;
   const VkPipelineObj& p =
       is_q8 ? p_rel_attention_fa_kv8_ : p_rel_attention_fa_f16_;
@@ -1586,7 +1587,11 @@ bool VkBackend::UseFlashAttention(const backend::AttentionShape& shape,
   const int64_t group = shape.heads / shape.kv_heads;
   return fast_math_ && has_fp16_ && n > 1 &&
          (shape.head_dim == kFaHeadDim || shape.head_dim == kFaHeadDimWide) &&
-         group > 0 && kFaRows % uint32_t(group) == 0;
+         group > 0 && tuning_.fa_rows % uint32_t(group) == 0 &&
+         // Left out when its shared memory does not fit the device.
+         (shape.head_dim == kFaHeadDim ? p_attention_fa_f16_
+                                       : p_attention_fa_f16_d256_)
+                 .handle() != VK_NULL_HANDLE;
 }
 
 bool VkBackend::UseDecodeAttention(const backend::AttentionShape& shape,
@@ -1605,7 +1610,7 @@ void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,
                                        int64_t kv_cols,
                                        TensorRecord::KvFormat kv_fmt) {
   const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
-  const uint32_t tokens_per_group = kFaRows / group;
+  const uint32_t tokens_per_group = tuning_.fa_rows / group;
   const bool wide = shape.head_dim == kFaHeadDimWide;
   const bool is_q8 = kv_fmt == TensorRecord::KvFormat::kQ8;
   const VkPipelineObj& p =

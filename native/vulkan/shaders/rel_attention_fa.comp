@@ -34,7 +34,9 @@ const uint kThreads = 128u;
 const uint kD = 128u;
 const uint kDP = kD / 2u;         // 64 dim pairs per head
 const uint kNRel = 16u;
-const uint kRows = 32u;
+// Query rows per workgroup: specialization constant 0 (Tuning::fa_rows,
+// ARCHITECTURE 5.3.11; FaRowsValid: a multiple of kRowGroups up to 64).
+layout(constant_id = 0) const uint kRows = 32u;
 const uint kBk = 32u;
 const uint kKeyPairs = kBk / 2u;  // 16
 const uint kRowGroups = 16u;      // rg = tid / 8
@@ -55,6 +57,7 @@ shared uint shK[kBk * kKStride];     // 8,704 B
 shared uint shVt[kD * kVtStride];    // 10,240 B
 shared uvec4 shR[kRows * 2u];        // 1,024 B (R * kLog2E packed as FP16 pairs)
 shared float shSink[kRows];          // 128 B (Sink * kLog2E) -> total 31,360 B < 32 KB
+                                     // at 32 rows (RelFaSharedBytes)
 
 float Dot2Acc(uint a, uint b, float acc) {
   f16vec2 x = unpackFloat2x16(a);

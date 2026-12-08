@@ -636,3 +636,63 @@ def test_vulkan_long_decode_matches_serial_kernel(
         scale = float(np.max(np.abs(w)))
         error = float(np.max(np.abs(g - w)))
         assert error <= FA_TOLERANCE * scale, f"step {step}: {error} vs {scale}"
+
+
+def test_vulkan_flash_attention_rows16_matches_serial(vk_build, tmp_path, monkeypatch):
+    """attention_fa_f16 with 16 query rows per workgroup (Tuning::fa_rows, a
+    specialization constant, ARCHITECTURE 5.3.11) still equals the serial
+    kernel; a host grid that kept 32 rows would skip half of the queries."""
+    monkeypatch.setenv("ODANA_VK_TUNE", "fa_rows=16")
+    test_vulkan_flash_attention_matches_serial_kernel(vk_build, tmp_path, monkeypatch, 128)
+
+
+# Vulkan guarantees only 16 KB of shared memory per workgroup (the Raspberry
+# Pi 5's V3D has exactly that). ODANA_VK_TUNE=shared_limit=N makes Lavapipe
+# report N, so the fallbacks run here: the default MMQ / K-quant GEMM tiles are
+# replaced by smaller ones, and FlashAttention (~30 KB) and decode attention
+# (16.5 KB) are left out kernel by kernel, without turning the FP16 group off.
+SMALL_SHARED = "shared_limit=16384"
+
+
+def test_vulkan_small_shared_memory_falls_back_per_kernel(
+    vk_build, tmp_path, monkeypatch
+):
+    """With 16 KB of shared memory the 300-token prompt and decode steps run
+    without attention_fa_f16 / attention_dec_f16, the FP16 GEMM still runs,
+    and the logits equal the serial kernels' within FA_TOLERANCE."""
+    fp16_model_path = tiny_qwen3.write(
+        tmp_path / "tiny-qwen3-fp16-d128.gguf",
+        scale_range=tiny_qwen3.FP16_SAFE_SCALE_RANGE,
+        head_dim=128,
+    )
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    monkeypatch.setenv("ODANA_VK_FAST", "1")
+    monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
+    monkeypatch.setenv("ODANA_VK_NO_INT_DOT", "1")
+    lib = _load_lib(vk_build["lib"])
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_profile_report.restype = ctypes.c_double
+
+    monkeypatch.setenv("ODANA_VK_ATTN", "serial")
+    assert lib.odana_model_load_vulkan(str(fp16_model_path).encode()) == 0, _error_text(
+        lib
+    )
+    want = _run_decode_steps(lib)
+
+    monkeypatch.delenv("ODANA_VK_ATTN")
+    monkeypatch.setenv("ODANA_VK_TUNE", SMALL_SHARED)
+    assert lib.odana_model_load_vulkan(str(fp16_model_path).encode()) == 0, _error_text(
+        lib
+    )
+    lib.odana_profile_enable(1)
+    got = _run_decode_steps(lib)
+
+    kernels = {row["kernel"] for row in _profile_rows(lib)}
+    assert "attention_fa_f16" not in kernels, kernels
+    assert "attention_dec_f16" not in kernels, kernels
+    assert "mul_mm_q4k_f16" in kernels, kernels  # FP16 group still on
+    for step, (g, w) in enumerate(zip(got, want)):
+        scale = float(np.max(np.abs(w)))
+        error = float(np.max(np.abs(g - w)))
+        assert error <= FA_TOLERANCE * scale, f"step {step}: {error} vs {scale}"

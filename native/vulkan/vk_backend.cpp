@@ -771,6 +771,15 @@ std::optional<VkBufferAlloc> VkBackend::UploadBytes(
   return dst;
 }
 
+bool VkBackend::ApplyDeviceTuning(const char* tune) {
+  tuning_ = TuningFor(facts_);
+  // Older name of the "wave" tunable, kept so existing scripts still work.
+  if (const char* env = std::getenv("ODANA_VK_MMQ_SUBGROUP")) {
+    tuning_.wave = uint32_t(std::atoi(env));
+  }
+  return ApplyTuneOverrides(tune, &tuning_);
+}
+
 bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
   facts_.is_cpu = is_cpu_dev;
   facts_.subgroup_size = subgroup_size_;
@@ -779,16 +788,21 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
   facts_.max_subgroup = facts_.size_control ? max_subgroup_size_ : subgroup_size_;
   facts_.fp16 = has_fp16_;
   facts_.int_dot = has_int_dot_;
-  tuning_ = TuningFor(facts_);
-  // Older name of the "wave" tunable, kept so existing scripts still work.
-  if (const char* env = std::getenv("ODANA_VK_MMQ_SUBGROUP")) {
-    tuning_.wave = uint32_t(std::atoi(env));
-  }
   const char* tune = std::getenv("ODANA_VK_TUNE");
-  if (!ApplyTuneOverrides(tune, &tuning_)) {
+  // Defaults for the device, then the overrides. A shared_limit below the
+  // device's makes it a smaller device: the defaults are picked again for
+  // that size, then the overrides applied again on top.
+  bool tune_ok = ApplyDeviceTuning(tune);
+  if (tune_ok && tuning_.shared_limit != 0 &&
+      (facts_.max_shared_bytes == 0 ||
+       tuning_.shared_limit < facts_.max_shared_bytes)) {
+    facts_.max_shared_bytes = tuning_.shared_limit;
+    tune_ok = ApplyDeviceTuning(tune);
+  }
+  if (!tune_ok) {
     tune_error_ = std::string("ODANA_VK_TUNE: unknown key or bad value in \"") +
                   tune + "\" (keys: wave, element_threads, gemm_tile, mmq_threads, mmq_tm, "
-                  "mmq_tn, mulmm_tile, matvec_rows)";
+                  "mmq_tn, mulmm_tile, matvec_rows, fa_rows, shared_limit)";
     return false;
   }
   if (!TuningValid(tuning_, facts_)) {

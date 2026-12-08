@@ -529,6 +529,9 @@ class VkBackend final : public backend::Backend {
   uint32_t MmqSubgroupSize() const;
   /// Fills facts_ and tuning_ from the chosen device and the environment;
   /// false (tune_error_ set) for a malformed ODANA_VK_TUNE.
+  /// tuning_ = TuningFor(facts_) plus ODANA_VK_MMQ_SUBGROUP and the
+  /// ODANA_VK_TUNE overrides `tune`; false for a bad override.
+  bool ApplyDeviceTuning(const char* tune);
   bool ReadDeviceProfile(bool is_cpu_dev);
   /// Runs one roofline kernel (a warm-up, then kRoofRepeats timed runs of
   /// `groups` workgroups) and returns its fastest GPU time in microseconds.
