@@ -1851,9 +1851,15 @@ flowchart LR
   `tests/test_vk_quant_types.py::test_vulkan_matvec_rows_per_workgroup` (1 ve 8, IQ4_XS) ve
   `tests/test_vulkan_qwen35.py::test_vulkan_fast_tuned_tiles` (DP4A matvec'ler, `matvec_rows=1`);
   `scratch/matvec_mutation.sh`: ızgara 4 satıra zorlanınca 1 durumu düşüyor.
+- **`Tuning::mulmm_tile` (K-quant prompt GEMM `mul_mm_q4k/q5k/q6k` ve `mul_mm_q4k_f16/q6k_f16`; DP4A yokken ya da
+  Q5_K `--fast` dışı):** FP16 GEMM ile aynı iş parçacığı düzeni (sabit 0 = 2 × döşeme, 1 = döşeme; `GemmTileValid`),
+  paylaşımlı bellek `MulMmSharedBytes()` = 2 × 32 × (döşeme + 1) × 4. **Bulgu:** varsayılan 64 döşeme 16,6 KB ister,
+  Vulkan'ın garantisi olan 16 KB'ı aşar; `mul_mm_q4k` zorunlu boru hattı olduğundan böyle bir cihazda `Init`
+  tümden düşüyordu. `TuningFor` 16 KB cihazlara 32 verir. Test: `tests/test_vk_mul_mm_tiles.py` (döşeme 16; üç FP32
+  ve iki FP16 çekirdek, 100 satır × 70 token); `scratch/mulmm_mutation.sh`: ızgara 64'e zorlanınca düşüyor.
 - **Henüz sabit sayılı kalanlar (sıradaki dönüşümler):** dikkat çekirdekleri (`attention_fa_f16`, `full_attention_f16`
-  satır sayısı: `main`'deki deney bitince, `rel_attention_*`, `attention_dec_f16`), `mul_mm_q4k/q5k/q6k[_f16]`
-  (FP32/FP16 döşeme 64), `moe_mm`, `moe_dec` (`WAVES` makrosu), `gated_delta_net`, normlar ve eleman bazlılar
+  satır sayısı: `main`'deki deney bitince, `rel_attention_*`, `attention_dec_f16`), `mul_mm_bf16` (FP32 BF16 GEMM),
+  `moe_mm`, `moe_dec` (`WAVES` makrosu), `gated_delta_net`, normlar ve eleman bazlılar
   (`rms_norm`, `layer_norm`, `silu_mul`, `softcap`, ... 256 iş parçacığı). Envanter: `local_size_x = <sayı>` geçen
   her shader.
 - **Sonraki adımlar (bu bölümün uzantısı):** kalan büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,

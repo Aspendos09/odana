@@ -190,6 +190,10 @@ static_assert(TuningFor(kShared16).mmq_threads == 64 &&
 static_assert(!TuningValid(With(128, TuningFor(kShared16)), kShared16));
 static_assert(!TuningValid(Tuning{}, kShared16));  // default MMQ tile
 static_assert(TuningFor(kRdna).mmq_threads == 128);  // limit unknown here
+// K-quant GEMM: 64 (the old kMulMmTile) where it fits, 32 on 16 KB devices.
+static_assert(MulMmSharedBytes(64) == 16640 && MulMmSharedBytes(32) == 8448);
+static_assert(TuningFor(kRdna).mulmm_tile == 64);
+static_assert(TuningFor(kShared16).mulmm_tile == 32);
 
 // Matvec rows per workgroup: 4 (the old (rows + 3) / 4 grid) everywhere.
 static_assert(TuningFor(kRdna).matvec_rows == 4 && TuningFor(kV3d).matvec_rows == 4);

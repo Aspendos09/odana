@@ -191,8 +191,9 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
   static_assert(kDefaultMmqThreads == kMmqRowTile &&
                 kDefaultMmqTm * kDefaultMmqTn == kMmqTokenTile);
   const MmqSpec mmq_tile = MmqSpecOf(tuning_);
-  const uint32_t row_tile = mmq ? mmq_tile.threads : kMulMmTile;
-  const uint32_t token_tile = mmq ? MmqTokenTile(mmq_tile) : kMulMmTile;
+  static_assert(kDefaultMulMmTile == kMulMmTile);
+  const uint32_t row_tile = mmq ? mmq_tile.threads : tuning_.mulmm_tile;
+  const uint32_t token_tile = mmq ? MmqTokenTile(mmq_tile) : tuning_.mulmm_tile;
   BeginCmd();
   const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(),
                                         mmq ? q8_buf : in.buffer, dst_buf};

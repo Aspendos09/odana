@@ -210,6 +210,9 @@ bool VkBackend::CreatePipelines() {
   // Matvec rows per workgroup (specialization constant 0 of linear_*,
   // gate_up_q4k*, qkv_q4k*, moe_iq).
   const std::array<uint32_t, 1> mv = {tuning_.matvec_rows};
+  // K-quant prompt GEMM tile (specialization constants 0, 1 of mul_mm_q*).
+  const std::array<uint32_t, 2> mm = {GemmThreads(tuning_.mulmm_tile),
+                                      tuning_.mulmm_tile};
   struct Spec {
     const char* name;
     VkPipelineObj* slot;
@@ -228,8 +231,8 @@ bool VkBackend::CreatePipelines() {
        sizeof(QuantQ8PC)},
       {"linear_q4k", &p_linear_q4k_, kSpvLinearQ4k, 3, sizeof(LinearPC), 0, 1, mv},
       {"linear_q6k", &p_linear_q6k_, kSpvLinearQ6k, 3, sizeof(LinearPC), 0, 1, mv},
-      {"mul_mm_q4k", &p_mul_mm_q4k_, kSpvMulMmQ4k, 3, sizeof(MulMmPC)},
-      {"mul_mm_q6k", &p_mul_mm_q6k_, kSpvMulMmQ6k, 3, sizeof(MulMmPC)},
+      {"mul_mm_q4k", &p_mul_mm_q4k_, kSpvMulMmQ4k, 3, sizeof(MulMmPC), 0, 1, mm},
+      {"mul_mm_q6k", &p_mul_mm_q6k_, kSpvMulMmQ6k, 3, sizeof(MulMmPC), 0, 1, mm},
       {"silu_mul", &p_silu_mul_, kSpvSiluMul, 2, sizeof(SiluMulPC)},
       {"gate_up_q4k", &p_gate_up_q4k_, kSpvGateUpQ4k, 4, sizeof(GateUpPC), 0, 1, mv},
       {"qkv_q4k", &p_qkv_q4k_, kSpvQkvQ4k, 7, sizeof(QkvPC), 0, 1, mv},
@@ -255,7 +258,7 @@ bool VkBackend::CreatePipelines() {
       {"embed_iq4_xs", &p_embed_iq4_xs_, kSpvEmbedIq4Xs, 4,
        sizeof(EmbedPC)},
       {"linear_q5k", &p_linear_q5k_, kSpvLinearQ5k, 3, sizeof(LinearPC), 0, 1, mv},
-      {"mul_mm_q5k", &p_mul_mm_q5k_, kSpvMulMmQ5k, 3, sizeof(MulMmPC)},
+      {"mul_mm_q5k", &p_mul_mm_q5k_, kSpvMulMmQ5k, 3, sizeof(MulMmPC), 0, 1, mm},
       {"linear_q8_0", &p_linear_q8_0_, kSpvLinearQ8_0, 3, sizeof(LinearPC), 0, 1, mv},
       {"head_norm_rope", &p_head_norm_rope_, kSpvHeadNormRope, 4,
        sizeof(HeadNormRopePC)},
@@ -440,9 +443,9 @@ bool VkBackend::CreatePipelines() {
                                                gemm.tx_bits};
     const std::array<Spec, 15> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
-         sizeof(MulMmPC)},
+         sizeof(MulMmPC), 0, 1, mm},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
-         sizeof(MulMmPC)},
+         sizeof(MulMmPC), 0, 1, mm},
         {"mul_mm_bf16_f16", &p_mul_mm_bf16_f16_, kSpvMulMmBf16F16, 3,
          sizeof(MulMmBf16PC), 0, 1, gemm_spec},
         {"mul_mm_f32_f16", &p_mul_mm_f32_f16_, kSpvMulMmF32F16, 3,

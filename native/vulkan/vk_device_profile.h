@@ -136,6 +136,19 @@ constexpr uint64_t MatvecGroups(uint64_t rows, uint32_t per_group) {
   return (rows + per_group - 1) / per_group;
 }
 
+// K-quant prompt GEMM (mul_mm_q4k/q5k/q6k[_f16]): same thread layout as the
+// FP16 GEMM above (threads = 2 x tile, GemmTileValid), FP32 shared tiles of
+// 32 x (tile + 1). Default 64 = the RX 6700 XT tuning; its 16.6 KB are above
+// Vulkan's guaranteed 16 KB, so such devices get 32 (TuningFor).
+inline constexpr uint32_t kDefaultMulMmTile = 64;
+inline constexpr uint32_t kSmallMulMmTile = 32;
+inline constexpr uint32_t kMulMmK = 32;  // BK: values per k step
+
+/// Shared memory of mul_mm_q* with `tile` (the FP32 kernels; FP16 is half).
+constexpr uint32_t MulMmSharedBytes(uint32_t tile) {
+  return 2 * kMulMmK * (tile + 1) * uint32_t(sizeof(float));
+}
+
 /// Threads per workgroup of the FP16 GEMM with `tile`.
 constexpr uint32_t GemmThreads(uint32_t tile) {
   return kGemmThreadRows * tile / kGemmTokensPerThread;
@@ -220,6 +233,8 @@ struct Tuning {
   uint32_t mmq_threads = kDefaultMmqThreads;
   uint32_t mmq_tm = kDefaultMmqTm;
   uint32_t mmq_tn = kDefaultMmqTn;
+  /// K-quant prompt GEMM tile (GemmTileValid, MulMmSharedBytes).
+  uint32_t mulmm_tile = kDefaultMulMmTile;
   /// Matvec rows per workgroup (MatvecRowsValid).
   uint32_t matvec_rows = kDefaultMatvecRows;
 };
@@ -295,12 +310,18 @@ constexpr Tuning TuningFor(const DeviceFacts& f) {
     t.mmq_threads = kSmallMmqThreads;
     t.mmq_tn = kSmallMmqTn;
   }
+  // Same for the K-quant GEMM (16.6 KB): without it such devices failed Init,
+  // since mul_mm_q4k is a required pipeline.
+  if (f.max_shared_bytes != 0 &&
+      MulMmSharedBytes(t.mulmm_tile) > f.max_shared_bytes) {
+    t.mulmm_tile = kSmallMulMmTile;
+  }
   return t;
 }
 
 /// True when t can run on the device: element_threads is a power of two in
 /// [kMinElementThreads, max_workgroup_threads], gemm_tile passes
-/// GemmTileValid, the mmq_* values MmqTileValid, matvec_rows
+/// and mulmm_tile GemmTileValid, the mmq_* values MmqTileValid, matvec_rows
 /// MatvecRowsValid, and their threads and shared
 /// memory fit the device (limits that are 0, i.e. unknown, are not checked).
 constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
@@ -309,16 +330,21 @@ constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
   const uint32_t g = t.gemm_tile;
   if (!GemmTileValid(g)) return false;
   const MmqSpec m = MmqSpecOf(t);
-  if (!MmqTileValid(m) || !MatvecRowsValid(t.matvec_rows)) return false;
+  if (!MmqTileValid(m) || !MatvecRowsValid(t.matvec_rows) ||
+      !GemmTileValid(t.mulmm_tile)) {
+    return false;
+  }
   const uint32_t limit = f.max_workgroup_threads;
   if (limit != 0 &&
       (e > limit || GemmThreads(g) > limit || m.threads > limit ||
-       t.matvec_rows * kMatvecLanes > limit)) {
+       t.matvec_rows * kMatvecLanes > limit ||
+       GemmThreads(t.mulmm_tile) > limit)) {
     return false;
   }
   const uint32_t shared = f.max_shared_bytes;
   return shared == 0 ||
-         (GemmSharedBytes(g) <= shared && MmqSharedBytes(m) <= shared);
+         (GemmSharedBytes(g) <= shared && MmqSharedBytes(m) <= shared &&
+          MulMmSharedBytes(t.mulmm_tile) <= shared);
 }
 
 namespace profile_detail {
@@ -388,6 +414,10 @@ constexpr bool ApplyItem(const char* begin, const char* end, Tuning* t) {
   }
   if (Equals(key, key_end, "mmq_tn")) {
     t->mmq_tn = v;
+    return true;
+  }
+  if (Equals(key, key_end, "mulmm_tile")) {
+    t->mulmm_tile = v;
     return true;
   }
   if (Equals(key, key_end, "matvec_rows")) {
