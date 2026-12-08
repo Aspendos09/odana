@@ -337,8 +337,9 @@ struct SiluMulPC {
 // Output tile edge (rows and tokens per workgroup) of the prompt GEMMs:
 // mul_mm_* (FP32/FP16) and mul_mmq_* (int8 MMQ, ARCHITECTURE 5.3.2).
 constexpr uint32_t kMulMmTile = 64;
-constexpr uint32_t kMmqRowTile = 128;   // mul_mmq_*: kBM
-constexpr uint32_t kMmqTokenTile = 32;  // mul_mmq_*: kBN
+// mul_mmq_* default kBM / kBN; the dispatch uses Tuning::mmq_* (5.3.11).
+constexpr uint32_t kMmqRowTile = 128;
+constexpr uint32_t kMmqTokenTile = 32;
 // MMQ reads whole Q4_K/Q6_K super-blocks of this many values.
 constexpr int64_t kSuperBlockValues = 256;
 // Batches of at least this many tokens use a GEMM instead of a matvec.

@@ -20,7 +20,11 @@
 // Requires cols % 256 == 0 (whole super-blocks; the host routes others away).
 // Extending: other tile shapes for small n or rows go into sibling shaders
 // with the same math; tune TM/TN with ODANA_VK_PIPELINE_STATS (VGPR/LDS).
-layout(local_size_x = 128) in;
+// Tile: specialization constants (ARCHITECTURE 5.3.11; defaults = the RX
+// 6700 XT tuning, host check MmqTileValid): 0 = threads = rows per
+// workgroup (local_size_x_id; one load row each), 1 = kTN tokens and
+// 2 = kTM rows per thread, so kBN = kTM * kTN tokens per workgroup.
+layout(local_size_x = 128, local_size_x_id = 0) in;
 
 layout(set = 0, binding = 0) readonly buffer BufW { uvec4 W4[]; };
 layout(set = 0, binding = 1) readonly restrict buffer BufXq { uint Xq[]; };
@@ -35,13 +39,13 @@ layout(push_constant) uniform PC {
   uint add;
 } pc;
 
-const uint kThreads = 128u;
-const uint kBM = 128u;          // rows per workgroup (= threads: one load row each)
-const uint kTN = 8u;             // tokens per thread
+const uint kThreads = gl_WorkGroupSize.x;  // specialization constant 0
+const uint kBM = kThreads;      // rows per workgroup (= threads: one load row each)
+layout(constant_id = 1) const uint kTN = 8u;  // tokens per thread
 const uint kBkStep = 4u;        // 32-value blocks per barrier
-const uint kTM = 4u;             // rows per thread
-const uint kRowStride = kBM / kTM;  // distance between a thread's rows (32)
-const uint kBN = kTN * (kThreads / (kBM / kTM));  // tokens per workgroup (32)
+layout(constant_id = 2) const uint kTM = 4u;  // rows per thread
+const uint kRowStride = kBM / kTM;  // distance between a thread's rows (default 32)
+const uint kBN = kTN * (kThreads / (kBM / kTM));  // tokens per workgroup (default 32)
 const uint kQ8Words = 9u;       // uints per Q8_1 block
 const uint kBWords = kBkStep * kQ8Words;  // uints per token per barrier (36)
 const uint kSuperWords4 = 9u;   // uvec4s per Q4_K super-block (144 bytes)

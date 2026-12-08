@@ -60,6 +60,63 @@ struct GemmSpec {
   uint32_t tx_bits;  // 2: log2(threads along tokens)
 };
 
+// Int8 MMQ GEMM (mul_mmq_*.comp) tile, set by specialization constants
+// (ARCHITECTURE 5.3.11). Default: the RX 6700 XT tuning (RESEARCH 11.8: 4 x 8
+// per thread at ~107 VGPRs; 4 x 16 spilled). Threads = rows per workgroup
+// (one weight row loaded per thread); each thread holds mmq_tm rows x mmq_tn
+// tokens, so a workgroup covers threads rows x (tm * tn) tokens.
+inline constexpr uint32_t kDefaultMmqThreads = 128;
+inline constexpr uint32_t kDefaultMmqTm = 4;
+inline constexpr uint32_t kDefaultMmqTn = 8;
+// Fallback for devices with Vulkan's guaranteed 16 KB of shared memory (V3D,
+// ...): the default needs up to 25 KB (MmqSharedBytes), 64 rows x 16 tokens
+// about 12 KB.
+inline constexpr uint32_t kSmallMmqThreads = 64;
+inline constexpr uint32_t kSmallMmqTn = 4;
+inline constexpr uint32_t kMinMmqThreads = 32;   // smallest row tile kept
+inline constexpr uint32_t kMaxMmqThreads = 256;  // shared memory grows with it
+inline constexpr uint32_t kMaxMmqTm = 8;         // register tile limits: the
+inline constexpr uint32_t kMaxMmqTn = 16;        // accumulators are tm * tn
+inline constexpr uint32_t kMmqBlocksPerStep = 4;  // kBkStep: blocks per barrier
+inline constexpr uint32_t kMmqQ8Words = 9;        // uints per Q8_1 block
+// Largest shared bytes per weight row and block step (mul_mmq_q5k/q6k: two
+// uvec4 of quants + one vec2 of scales), and per token (q6k/q8_0 stage the
+// Q8_1 input: kMmqBlocksPerStep blocks of kMmqQ8Words uints).
+inline constexpr uint32_t kMmqRowBytes = 2 * 16 + 8;
+inline constexpr uint32_t kMmqTokenBytes = kMmqBlocksPerStep * kMmqQ8Words * 4;
+
+/// Specialization constants 0, 1, 2 of mul_mmq_*.comp.
+struct MmqSpec {
+  uint32_t threads;  // 0: threads = rows per workgroup (local_size_x_id)
+  uint32_t tn;       // 1: tokens per thread
+  uint32_t tm;       // 2: rows per thread
+};
+
+/// Tokens per workgroup of the MMQ GEMM (the shader's kBN).
+constexpr uint32_t MmqTokenTile(const MmqSpec& s) { return s.tm * s.tn; }
+
+/// Upper bound of the MMQ kernels' shared memory, bytes.
+constexpr uint32_t MmqSharedBytes(const MmqSpec& s) {
+  return kMmqBlocksPerStep * s.threads * kMmqRowBytes +
+         MmqTokenTile(s) * kMmqTokenBytes;
+}
+
+/// True when the shaders' layout holds: threads a power of two in
+/// [kMinMmqThreads, kMaxMmqThreads], tm a power of two up to kMaxMmqTm that
+/// divides threads, tn in [1, kMaxMmqTn], and the Q8_1 staging loop of
+/// mul_mmq_q6k / q8_0 ((kBN * 36 words) / threads iterations) exact.
+constexpr bool MmqTileValid(const MmqSpec& s) {
+  const auto pow2 = [](uint32_t v) { return v != 0 && (v & (v - 1)) == 0; };
+  if (!pow2(s.threads) || s.threads < kMinMmqThreads ||
+      s.threads > kMaxMmqThreads) {
+    return false;
+  }
+  if (!pow2(s.tm) || s.tm > kMaxMmqTm || s.threads % s.tm != 0) return false;
+  if (s.tn == 0 || s.tn > kMaxMmqTn) return false;
+  const uint32_t words = MmqTokenTile(s) * kMmqBlocksPerStep * kMmqQ8Words;
+  return words % s.threads == 0;
+}
+
 /// Threads per workgroup of the FP16 GEMM with `tile`.
 constexpr uint32_t GemmThreads(uint32_t tile) {
   return kGemmThreadRows * tile / kGemmTokensPerThread;
@@ -139,7 +196,17 @@ struct Tuning {
   /// FP16 GEMM tile, rows = tokens per workgroup (GemmTileValid; one SPIR-V,
   /// specialization constants GemmSpecFor).
   uint32_t gemm_tile = kDefaultGemmTile;
+  /// Int8 MMQ GEMM tile (MmqTileValid): threads = rows per workgroup, rows
+  /// and tokens per thread.
+  uint32_t mmq_threads = kDefaultMmqThreads;
+  uint32_t mmq_tm = kDefaultMmqTm;
+  uint32_t mmq_tn = kDefaultMmqTn;
 };
+
+/// The MMQ specialization constants of `t`.
+constexpr MmqSpec MmqSpecOf(const Tuning& t) {
+  return MmqSpec{t.mmq_threads, t.mmq_tn, t.mmq_tm};
+}
 
 /// The family of a device, from its capabilities (vendor id plus subgroup
 /// sizes) rather than a device-id table, so new cards need no table entry.
@@ -200,21 +267,35 @@ constexpr Tuning TuningFor(const DeviceFacts& f) {
   if (f.max_workgroup_threads != 0 && t.element_threads > f.max_workgroup_threads) {
     t.element_threads = f.max_workgroup_threads;
   }
+  // The default MMQ tile does not fit 16 KB of shared memory: before this
+  // check such devices lost the int8 path (pipeline creation failed).
+  if (f.max_shared_bytes != 0 &&
+      MmqSharedBytes(MmqSpecOf(t)) > f.max_shared_bytes) {
+    t.mmq_threads = kSmallMmqThreads;
+    t.mmq_tn = kSmallMmqTn;
+  }
   return t;
 }
 
 /// True when t can run on the device: element_threads is a power of two in
 /// [kMinElementThreads, max_workgroup_threads], gemm_tile passes
-/// GemmTileValid and its threads and shared memory fit the device (limits
-/// that are 0, i.e. unknown, are not checked).
+/// GemmTileValid, the mmq_* values MmqTileValid, and their threads and shared
+/// memory fit the device (limits that are 0, i.e. unknown, are not checked).
 constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
   const uint32_t e = t.element_threads;
   if (e < kMinElementThreads || (e & (e - 1)) != 0) return false;
   const uint32_t g = t.gemm_tile;
   if (!GemmTileValid(g)) return false;
+  const MmqSpec m = MmqSpecOf(t);
+  if (!MmqTileValid(m)) return false;
   const uint32_t limit = f.max_workgroup_threads;
-  if (limit != 0 && (e > limit || GemmThreads(g) > limit)) return false;
-  return f.max_shared_bytes == 0 || GemmSharedBytes(g) <= f.max_shared_bytes;
+  if (limit != 0 &&
+      (e > limit || GemmThreads(g) > limit || m.threads > limit)) {
+    return false;
+  }
+  const uint32_t shared = f.max_shared_bytes;
+  return shared == 0 ||
+         (GemmSharedBytes(g) <= shared && MmqSharedBytes(m) <= shared);
 }
 
 namespace profile_detail {
@@ -272,6 +353,18 @@ constexpr bool ApplyItem(const char* begin, const char* end, Tuning* t) {
   }
   if (Equals(key, key_end, "gemm_tile")) {
     t->gemm_tile = v;
+    return true;
+  }
+  if (Equals(key, key_end, "mmq_threads")) {
+    t->mmq_threads = v;
+    return true;
+  }
+  if (Equals(key, key_end, "mmq_tm")) {
+    t->mmq_tm = v;
+    return true;
+  }
+  if (Equals(key, key_end, "mmq_tn")) {
+    t->mmq_tn = v;
     return true;
   }
   return false;

@@ -787,7 +787,8 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
   const char* tune = std::getenv("ODANA_VK_TUNE");
   if (!ApplyTuneOverrides(tune, &tuning_)) {
     tune_error_ = std::string("ODANA_VK_TUNE: unknown key or bad value in \"") +
-                  tune + "\" (keys: wave, element_threads, gemm_tile)";
+                  tune + "\" (keys: wave, element_threads, gemm_tile, mmq_threads, mmq_tm, "
+                  "mmq_tn)";
     return false;
   }
   if (!TuningValid(tuning_, facts_)) {
@@ -797,7 +798,8 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
                   "], gemm_tile a power of two in [" +
                   std::to_string(kMinGemmTile) + ", " +
                   std::to_string(kMaxGemmTile) +
-                  "] (2 x tile threads and its shared memory within limits)";
+                  "] (2 x tile threads and its shared memory within limits), "
+                  "mmq_* see MmqTileValid (ARCHITECTURE 5.3.11)";
     return false;
   }
   return true;

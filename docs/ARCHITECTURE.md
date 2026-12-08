@@ -1831,6 +1831,18 @@ flowchart LR
   tokende (tam + kısmi döşemeler) sınar; Lavapipe'ta mutasyon denetimi (`scratch/gemm_mutation.sh`: ana makine
   ızgarası 64'e zorlanınca 16 durumu düşüyor) değerin shader'a gerçekten indiğini gösterdi. `bias_gelu.comp` da
   tek SPIR-V (`local_size_x_id = 0`, varsayılan 256). Aile başına seçim ölçümle yapılacak.
+- **`Tuning::mmq_threads / mmq_tm / mmq_tn` (int8 MMQ `mul_mmq_q4k/q5k/q6k/q8_0`):** sabitler 0 = iş parçacığı =
+  iş grubu başına satır (her iş parçacığı bir ağırlık satırı yükler), 1 = iş parçacığı başına token (`kTN`),
+  2 = iş parçacığı başına satır (`kTM`); iş grubu `threads × (tm · tn)` döşemesini hesaplar. `MmqTileValid()`:
+  `threads` 32–256 arası ikinin kuvveti, `tm` ≤ 8 ikinin kuvveti, `tn` ≤ 16, q6k/q8_0'ın Q8_1 hazırlama döngüsü
+  tam bölünür (`tm·tn·36 % threads == 0`); `MmqSharedBytes()` (en kötü q6k: 128×32'de 25 KB) cihaza sığmalı.
+  Varsayılan RX 6700 XT değeri (128 × 32, 4 × 8; RESEARCH 11.8). **Bulgu:** bu varsayılan, Vulkan'ın garanti ettiği
+  16 KB paylaşımlı belleğe sığmıyor; böyle cihazlarda (Pi 5 V3D dahil) MMQ boru hattı oluşamıyor ve tüm DP4A grubu
+  kapanıyordu. `TuningFor` artık 16 KB cihazlara 64 × 16 (4 × 4, ~12 KB) verir. Lavapipe'ta (32 KB) 256 satır
+  reddedilir. Test: `tests/test_vk_q8_0_mmq.py::test_vulkan_q8_0_mmq_tile_values` (64 × 16 ve 128 × 64, 300 satır ×
+  70 token) ve `tests/test_vulkan_qwen35.py::test_vulkan_fast_mmq_tile_values` (Q4_K/Q5_K/Q6_K, 128 × 64).
+  `scratch/mmq_mutation.sh`: ana makine ızgarası 128 × 32'ye zorlanınca 64 × 16 durumu düşüyor (128 × 64'te fazladan
+  iş grubu yalnız aynı değeri yazdığından o durum geçer, beklenen).
 - **Sonraki adımlar (bu bölümün uzantısı):** kalan büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,
   `full_attention_f16` satır sayısı) aynı yolla `Tuning`'e; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`)
   otomatik ayar (autotune) ile aile tablosunun doldurulması.

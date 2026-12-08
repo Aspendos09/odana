@@ -396,3 +396,13 @@ def test_vulkan_kv_cache_is_sized_in_its_format(
         + tiny_qwen35.ROPE_DIMS * FP32_BYTES
     )))
     assert grown == want
+
+
+def test_vulkan_fast_mmq_tile_values(vk_build, tiny_model, oracle_logits_q8, monkeypatch):
+    """The Q4_K/Q5_K/Q6_K MMQ kernels with a non-default tile (Tuning::mmq_*,
+    specialization constants, ARCHITECTURE 5.3.11) still match the Q8_1 oracle;
+    the tile grid itself is checked on larger shapes in tests/test_vk_q8_0_mmq.py."""
+    monkeypatch.setenv("ODANA_VK_TUNE", "mmq_threads=128,mmq_tm=8,mmq_tn=8")
+    test_vulkan_fast_runs_mmq_and_matches_q8_oracle(
+        vk_build, tiny_model, oracle_logits_q8, monkeypatch
+    )

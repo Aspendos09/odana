@@ -176,9 +176,20 @@ constexpr DeviceFacts SmallShared(uint32_t bytes) {
   f.max_shared_bytes = bytes;
   return f;
 }
-// Vulkan's guaranteed 16 KB: tile 64 (8.7 KB) fits, tile 128 (16.9 KB) not.
-static_assert(TuningValid(Tuning{32, 256, 64}, SmallShared(16384)));
-static_assert(!TuningValid(Tuning{32, 256, 128}, SmallShared(16384)));
+// Vulkan's guaranteed 16 KB: GEMM tile 64 (8.7 KB) fits, 128 (16.9 KB) not;
+// the default MMQ tile (25 KB) not either, so TuningFor picks the small one.
+constexpr Tuning With(uint32_t gemm_tile, const Tuning& base) {
+  Tuning t = base;
+  t.gemm_tile = gemm_tile;
+  return t;
+}
+constexpr DeviceFacts kShared16 = SmallShared(16384);
+static_assert(TuningValid(TuningFor(kShared16), kShared16));
+static_assert(TuningFor(kShared16).mmq_threads == 64 &&
+              MmqTokenTile(MmqSpecOf(TuningFor(kShared16))) == 16);
+static_assert(!TuningValid(With(128, TuningFor(kShared16)), kShared16));
+static_assert(!TuningValid(Tuning{}, kShared16));  // default MMQ tile
+static_assert(TuningFor(kRdna).mmq_threads == 128);  // limit unknown here
 static_assert(GemmSharedBytes(64) == 8704);
 // The values the separate macro builds used (build.zig before the
 // specialization constants), so tile 32/64/128 run the same grid as then.
@@ -191,6 +202,26 @@ static_assert(SpecIs(32, 64, 3));
 static_assert(SpecIs(128, 256, 5));
 static_assert(SpecIs(16, 32, 2));
 static_assert(GemmTileValid(16) && GemmTileValid(128) && !GemmTileValid(8));
+
+// MMQ tile: the RX 6700 XT values (128 rows x 32 tokens, the old
+// kMmqRowTile / kMmqTokenTile) everywhere until measured per family.
+static_assert(TuningFor(kRdna).mmq_threads == 128 &&
+              MmqTokenTile(MmqSpecOf(TuningFor(kRdna))) == 32);
+static_assert(MmqTileValid(MmqSpec{128, 8, 4}));   // default
+static_assert(MmqTileValid(MmqSpec{64, 4, 4}));    // 64 rows x 16 tokens
+static_assert(MmqTileValid(MmqSpec{256, 8, 8}));   // 256 rows x 64 tokens
+static_assert(!MmqTileValid(MmqSpec{256, 8, 4}));  // staging loop not exact
+static_assert(!MmqTileValid(MmqSpec{96, 8, 4}));   // not a power of two
+static_assert(!MmqTileValid(MmqSpec{128, 8, 3}));  // tm not a power of two
+static_assert(!MmqTileValid(MmqSpec{128, 32, 4})); // too many accumulators
+static_assert(MmqSharedBytes(MmqSpec{128, 8, 4}) == 20480 + 4608);
+constexpr Tuning MmqTuned(const char* text) {
+  bool ok = false;
+  return Tuned(text, &ok);
+}
+static_assert(MmqTuned("mmq_threads=64,mmq_tm=2,mmq_tn=16").mmq_tm == 2);
+static_assert(!TuningValid(MmqTuned("mmq_threads=256,mmq_tm=8,mmq_tn=8"),
+                           Small(128)));  // 256 threads above the limit
 
 }  // namespace
 

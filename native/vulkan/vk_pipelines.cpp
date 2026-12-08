@@ -386,6 +386,9 @@ bool VkBackend::CreatePipelines() {
   if (!route) return false;
   p_moe_route_ = std::move(*route);
   if (has_int_dot_) {
+    // MMQ tile from Tuning::mmq_* (specialization constants 0-2).
+    const MmqSpec mmq = MmqSpecOf(tuning_);
+    const std::array<uint32_t, 3> mmq_spec = {mmq.threads, mmq.tn, mmq.tm};
     const std::array<Spec, 13> dp4a_specs = {{
         {"linear_iq4_xs_dp4a", &p_linear_iq4_xs_dp4a_, kSpvLinearIq4XsDp4a,
          3, sizeof(LinearPC)},
@@ -394,18 +397,18 @@ bool VkBackend::CreatePipelines() {
         {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3,
          sizeof(LinearPC)},
         {"mul_mmq_q4k", &p_mul_mmq_q4k_, kSpvMulMmqQ4k, 3, sizeof(MulMmPC),
-         wave},
+         wave, 1, mmq_spec},
         {"mul_mmq_q6k", &p_mul_mmq_q6k_, kSpvMulMmqQ6k, 3, sizeof(MulMmPC),
-         wave},
+         wave, 1, mmq_spec},
         {"mul_mmq_q8_0", &p_mul_mmq_q8_0_, kSpvMulMmqQ8_0, 3, sizeof(MulMmPC),
-         wave},
+         wave, 1, mmq_spec},
         {"gate_up_q4k_dp4a", &p_gate_up_q4k_dp4a_, kSpvGateUpQ4kDp4a, 6,
          sizeof(GateUpPC)},
         {"qkv_q4k_dp4a", &p_qkv_q4k_dp4a_, kSpvQkvQ4kDp4a, 7, sizeof(QkvPC)},
         {"linear_q5k_dp4a", &p_linear_q5k_dp4a_, kSpvLinearQ5kDp4a, 3,
          sizeof(LinearPC)},
         {"mul_mmq_q5k", &p_mul_mmq_q5k_, kSpvMulMmqQ5k, 3, sizeof(MulMmPC),
-         wave},
+         wave, 1, mmq_spec},
         {"attention_dec_kv8", &p_attention_dec_kv8_, kSpvAttentionDecKv8, 4,
          sizeof(AttentionDecPC), wave, kClusterSubgroup},
         {"attention_dec_kv8_d256", &p_attention_dec_kv8_d256_,
