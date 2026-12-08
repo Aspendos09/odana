@@ -1668,6 +1668,7 @@ Model: `Inkling-2-Mini-UD-IQ2_XXS.gguf` + `mmproj-Inkling-2-Mini-BF16.gguf` (23 
   - `full_attention_f16_d64` (23 çağrı, 1977 satır): **90,30 ms (%32,9)** @ 4,08 TFLOPS
   - `mul_mm_bf16_f16` (138 çağrı: Q/K/V/out + FFN up/down): **157,30 ms (%57,3)** @ 6,41–8,02 TFLOPS; `mm.1/mm.2` (2 çağrı, 494 satır): 3,45 ms (%1,3) @ 7,08–7,78 TFLOPS
   - `add_bias` %4,1, `layer_norm` %1,5, `add_scaled` %0,8, `gelu` %0,7, `rope_normal` %0,7, `mul_mm_f32_f16` (yama conv) %0,6.
+- **Donanım tavanına göre değerlendirme (eski FP16 birikimli `mul_mm_bf16_f16` ile; güncel değerler 26.6):** RX 6700 XT tavanları FP16→FP32 `25,6 TFLOPS`, bellek `380 GB/s`. `mul_mm_bf16_f16` (`%58,6` GPU payı) **6,41–8,02 TFLOPS** ile tavanın **~%25–31**'inde, `full_attention_f16_d64` (`%32,9`) **4,08 TFLOPS** ile **~%16**'sında çalışıyordu; `326,31 ms` encode ile `274,52 ms` GPU etkin süresi arasında **~51,8 ms** CPU yeniden boyutlandırma / yama yükleme payı vardı.
 
 
 
@@ -1684,3 +1685,22 @@ Model: `Inkling-2-Mini-UD-IQ2_XXS.gguf` + `mmproj-Inkling-2-Mini-BF16.gguf` (23 
 | `1024×1024` | 784,1 / 773,5 / 773,6 | 698,4 / 691,2 / 690,0 | **−%11** |
 
 Prefill değişmedi (508–641 ms). Hızlanmanın olası nedeni şu: çift paketleme LDS okumalarını yarıya indiriyor ve `v_dot2_f32_f16` iki çarpımı tek komutta yapıyor; önceki yolda buna ek olarak FP16→FP32 dönüşümleri vardı. Profil alınmadı, bu yüzden bu açıklama doğrulanmış değil.
+
+### 26.6 Inkling 2 Mini görüntü kodlayıcısı FP32 birikimli GEMM ile yeniden ölçüldü (2026-12-08) [D]
+
+26.4'teki sayılar 26.5'ten önceki (FP16 birikimli) çekirdekle alınmıştı. Aynı model (`Inkling-2-Mini-UD-IQ2_XXS` + `mmproj-Inkling-2-Mini-BF16`), RX 6700 XT, `--vulkan --fast --kv-q8 --bench --mmproj`; 26.5'in iki derlemesi (`4c12f40` öncesi / sonrası) eski/yeni sırayla dönüşümlü 3 tur, her tur 5 tekrarın ortalaması. Model dosyaları yerel diskten (`E:`) yüklendi.
+
+| Çözünürlük (token) | eski encode ms (3 tur) | yeni encode ms (3 tur) | fark |
+|---|---|---|---:|
+| `512×512` (169) | 92,6 / 91,8 / 91,1 | 76,8 / 79,8 / 76,7 | **−%15** |
+| `1024×768` (494) | 296,7 / 297,0 / 295,8 | 257,5 / 259,1 / 257,7 | **−%13** |
+| `1024×1024` (676) | 436,2 / 435,5 / 435,1 | 380,7 / 394,3 / 383,9 | **−%11** |
+
+- **TTFT (yeni, 3 tur ortalaması):** `512×512` ~721 ms, `1024×768` ~1311 ms, `1024×1024` ~1899 ms. Prefill turdan tura iki derlemede de birlikte kaydı (eski 651–704, yeni 630–663 ms @ 512×512); bu fark GEMM'e bağlanamaz, prefill değişmedi sayılır. TTFT'nin hâlâ ~%80'i prefill.
+- **Not:** 26.4'teki eski sayılar (`326,31 ms` @ 1024×768) bu ölçümün eski derlemesinden (~297 ms) yüksek; aradaki fark model dosyasının ağ sürücüsünden (`\\wsl.localhost`) okunması ve ölçüm oturumu farkı olabilir, doğrulanmadı. Kararlar bu tablonun dönüşümlü A/B'sine dayanır.
+- **Çekirdek profili (yeni, `1024×768`, `--profile`, GPU etkin = 201,61 ms; önceki 274,52 ms):**
+  - `full_attention_f16_d64` (23 çağrı): **81,90 ms (%40,6)** @ 4,50 TFLOPS → tavanın **~%18**'i. Artık en büyük tek kalem.
+  - `mul_mm_bf16_f16` (Q/K/V/out 92 çağrı 39,57 ms @ 9,64; FFN up 32,91 ms @ 11,59; FFN down 32,68 ms @ 11,67; `mm.1/mm.2` 2,58 ms @ ~10): toplam **~107,7 ms (%53,4)** @ 9,6–11,7 TFLOPS → tavanın **~%38–46**'sı (önce ~%25–31).
+  - `layer_norm` %1,3, `add_bias` %2,0, `mul_mm_f32_f16` (yama conv) %0,7.
+  - Profil turunda encode 265,6 ms ile GPU etkin 201,6 ms arasında **~64 ms** CPU ön işleme / yükleme / gönderim payı var (önce ~51,8 ms); bu artık encode süresinin ~%24'ü.
+- **Tavana uzaklık:** Kodlayıcı GPU süresinde GEMM tavanın ~%40'ında, dikkat ~%18'inde; %80 hedefi için en büyük pay sırasıyla `full_attention_f16_d64` (~2×+ alan), GEMM (~2×) ve CPU tarafındaki ~64 ms.
