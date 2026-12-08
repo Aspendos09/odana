@@ -157,6 +157,22 @@ static_assert(SameAsOld(kGcn));
 static_assert(SameAsOld(kMali));
 static_assert(TuningFor(kRdna).wave == 32);  // the old kMmqSubgroupSize
 
+// FP16 GEMM tile (mul_mm_bf16_f16 rows = tokens per workgroup): 64 everywhere
+// (today's kernel), 32 or 128 only when asked; 128 needs 256 threads.
+static_assert(TuningFor(kRdna).gemm_tile == 64);
+static_assert(TuningFor(kV3d).gemm_tile == 64);
+constexpr uint32_t OverrideTile(const char* text) {
+  bool ok = false;
+  return Tuned(text, &ok).gemm_tile;
+}
+static_assert(OverrideTile("gemm_tile=32") == 32);
+static_assert(TuningValid(Tuning{32, 256, 32}, kRdna));
+static_assert(TuningValid(Tuning{32, 256, 128}, Small(256)));
+static_assert(!TuningValid(Tuning{32, 128, 128}, Small(128)));  // 256 threads
+static_assert(!TuningValid(Tuning{32, 256, 48}, kRdna));       // no such tile
+static_assert(GemmThreads(32) == 64 && GemmThreads(64) == 128 &&
+              GemmThreads(128) == 256);
+
 }  // namespace
 
 const char* FamilyName(GpuFamily family) {
@@ -192,12 +208,12 @@ std::string DescribeProfile(const DeviceFacts& facts, const Tuning& tuning) {
   std::snprintf(line, sizeof(line),
                 "family=%s vendor=0x%04x device=0x%04x subgroup=%u "
                 "range=%u-%u size_control=%d fp16=%d int_dot=%d "
-                "element_threads=%u wave=%u",
+                "element_threads=%u gemm_tile=%u wave=%u",
                 FamilyName(ClassifyFamily(facts)), facts.vendor_id,
                 facts.device_id, facts.subgroup_size, facts.min_subgroup,
                 facts.max_subgroup, facts.size_control ? 1 : 0,
                 facts.fp16 ? 1 : 0, facts.int_dot ? 1 : 0,
-                tuning.element_threads, tuning.wave);
+                tuning.element_threads, tuning.gemm_tile, tuning.wave);
   return line;
 }
 

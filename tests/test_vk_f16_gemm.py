@@ -71,3 +71,43 @@ def test_fast_gemm_sums_past_fp16_max(checker, tmp_path, qtype):
     assert np.all(np.isfinite(y)), f"{np.count_nonzero(~np.isfinite(y))} non-finite\n{log}"
     err = np.max(np.abs(y - want)) / np.max(np.abs(want))
     assert err < TOLERANCE, f"{TYPE_NAMES[qtype]}: {err:.3g}\n{log}"
+
+
+# Tile variants (Tuning::gemm_tile, ARCHITECTURE 5.3.11): "" is the default 64
+# tile (main's exact SPIR-V), 32 and 128 the opt-in builds. TILED_TOKENS is
+# past every tile and not a multiple of any, so full and partial tiles run.
+TILES = ["", "gemm_tile=32", "gemm_tile=128"]
+TILED_TOKENS = 150
+# FP16 inputs (11-bit mantissa) with FP32 sums of random-sign products.
+TILED_TOLERANCE = 5e-3
+
+
+@pytest.mark.parametrize("tune", TILES, ids=["tile64", "tile32", "tile128"])
+@pytest.mark.parametrize("qtype", TYPES, ids=[TYPE_NAMES[t] for t in TYPES])
+def test_fast_gemm_tile_variants(checker, tmp_path, qtype, tune):
+    rng = np.random.default_rng(SEED + 1)
+    # BF16-exact weights (top 16 bits of FP32), so only the GEMM rounds.
+    w = rng.standard_normal((ROWS, COLS)).astype(np.float32)
+    w = (w.view(np.uint32) & 0xFFFF0000).view(np.float32)
+    x = rng.standard_normal((TILED_TOKENS, COLS)).astype(np.float32)
+    g = gb.GgufBytes()
+    g.kv("general.architecture", gb.STRING, "kernel_check")
+    g.tensor(b"w", [COLS, ROWS], qtype, 0)
+    (tmp_path / "w.gguf").write_bytes(g.build(data=_weight_bytes(qtype, w)))
+    (tmp_path / "x.bin").write_bytes(x.astype("<f4").tobytes())
+    command, convert, env = checker
+    extra = {"ODANA_VK_TUNE": tune} if tune else {}
+    # WSL passes ODANA_* to Windows programs only through WSLENV.
+    wslenv = ":".join(v for v in (os.environ.get("WSLENV", ""), *extra) if v)
+    result = subprocess.run(
+        [*command, convert(tmp_path / "w.gguf"), convert(tmp_path / "x.bin"),
+         str(TILED_TOKENS), convert(tmp_path / "y.bin"), "--vulkan", "--fast"],
+        capture_output=True, text=True, timeout=RUN_TIMEOUT_S,
+        env={**os.environ, **env, **extra, "WSLENV": wslenv},
+    )
+    log = result.stdout + result.stderr
+    assert result.returncode == 0, log
+    y = np.fromfile(tmp_path / "y.bin", dtype="<f4").reshape(TILED_TOKENS, ROWS)
+    want = x.astype(np.float64) @ w.astype(np.float64).T
+    err = np.max(np.abs(y - want)) / np.max(np.abs(want))
+    assert err < TILED_TOLERANCE, f"{tune or 'default'}: {err:.3g}\n{log}"

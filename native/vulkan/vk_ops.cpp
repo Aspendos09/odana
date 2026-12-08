@@ -252,11 +252,15 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
     const char* name =
         f32_gemm ? "mul_mm_f32_f16"
                  : (f16 ? "mul_mm_bf16_f16" : "mul_mm_bf16");
+    // FP16 builds use the tuned tile; the exact mul_mm_bf16 keeps its 64.
+    // The default tile is the one the grid always used (same dispatch).
+    static_assert(kDefaultGemmTile == kBf16GemmTile);
+    const int64_t tile = (f32_gemm || f16) ? int64_t(tuning_.gemm_tile)
+                                           : kBf16GemmTile;
     DispatchSimple(pipe, bufs, std::as_bytes(std::span{&pc, 1}),
                    MatmulStamp(name, w, n),
-                   uint32_t((w.rows + kBf16GemmTile - 1) / kBf16GemmTile),
-                   uint32_t((n + kBf16GemmTile - 1) / kBf16GemmTile), 1,
-                   with_barrier);
+                   uint32_t((w.rows + tile - 1) / tile),
+                   uint32_t((n + tile - 1) / tile), 1, with_barrier);
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }

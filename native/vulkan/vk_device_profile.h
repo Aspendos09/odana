@@ -39,6 +39,16 @@ inline constexpr uint32_t kVendorMesa = 0x10005;  // VK_VENDOR_ID_MESA
 inline constexpr uint32_t kDefaultElementThreads = 256;
 inline constexpr uint32_t kMinElementThreads = 16;
 
+// FP16 GEMM (mul_mm_bf16_f16.comp) tiles, rows = tokens per workgroup: the
+// default (RX 6700 XT tuning, the kernel's original SPIR-V) and the opt-in
+// builds. Each thread holds 4 tokens, so threads = 2 x tile (8 rows each).
+inline constexpr uint32_t kDefaultGemmTile = 64;
+inline constexpr uint32_t kSmallGemmTile = 32;
+inline constexpr uint32_t kLargeGemmTile = 128;
+
+/// Threads per workgroup of the FP16 GEMM with `tile` (build.zig values).
+constexpr uint32_t GemmThreads(uint32_t tile) { return 2 * tile; }
+
 // AMD subgroup sizes: RDNA runs wave32 and wave64, GCN only wave64.
 inline constexpr uint32_t kAmdWave32 = 32;
 inline constexpr uint32_t kAmdWave64 = 64;
@@ -81,6 +91,9 @@ struct Tuning {
   /// specialization constant): a power of two in [kMinElementThreads, the
   /// device's maxComputeWorkGroupInvocations].
   uint32_t element_threads = kDefaultElementThreads;
+  /// FP16 GEMM tile (kSmallGemmTile, kDefaultGemmTile or kLargeGemmTile; a
+  /// separate SPIR-V build each).
+  uint32_t gemm_tile = kDefaultGemmTile;
 };
 
 /// The family of a device, from its capabilities (vendor id plus subgroup
@@ -150,7 +163,12 @@ constexpr Tuning TuningFor(const DeviceFacts& f) {
 constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
   const uint32_t e = t.element_threads;
   if (e < kMinElementThreads || (e & (e - 1)) != 0) return false;
-  return f.max_workgroup_threads == 0 || e <= f.max_workgroup_threads;
+  const uint32_t g = t.gemm_tile;
+  if (g != kSmallGemmTile && g != kDefaultGemmTile && g != kLargeGemmTile) {
+    return false;
+  }
+  const uint32_t limit = f.max_workgroup_threads;
+  return limit == 0 || (e <= limit && GemmThreads(g) <= limit);
 }
 
 namespace profile_detail {
@@ -204,6 +222,10 @@ constexpr bool ApplyItem(const char* begin, const char* end, Tuning* t) {
   }
   if (Equals(key, key_end, "element_threads")) {
     t->element_threads = v;
+    return true;
+  }
+  if (Equals(key, key_end, "gemm_tile")) {
+    t->gemm_tile = v;
     return true;
   }
   return false;

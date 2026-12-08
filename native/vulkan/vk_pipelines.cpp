@@ -437,14 +437,24 @@ bool VkBackend::CreatePipelines() {
     if (has_int_dot_ && !CreateMoeDecPipelines()) has_int_dot_ = false;
   }
   if (has_fp16_) {
+    // FP16 GEMM build for Tuning::gemm_tile (64: the original SPIR-V).
+    const auto gemm_spv = [&](std::span<const uint32_t> t32,
+                              std::span<const uint32_t> t64,
+                              std::span<const uint32_t> t128) {
+      return tuning_.gemm_tile == kSmallGemmTile
+                 ? t32
+                 : (tuning_.gemm_tile == kLargeGemmTile ? t128 : t64);
+    };
     const std::array<Spec, 15> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
          sizeof(MulMmPC)},
-        {"mul_mm_bf16_f16", &p_mul_mm_bf16_f16_, kSpvMulMmBf16F16, 3,
+        {"mul_mm_bf16_f16", &p_mul_mm_bf16_f16_,
+         gemm_spv(kSpvMulMmBf16F16T32, kSpvMulMmBf16F16, kSpvMulMmBf16F16T128), 3,
          sizeof(MulMmBf16PC)},
-        {"mul_mm_f32_f16", &p_mul_mm_f32_f16_, kSpvMulMmF32F16, 3,
+        {"mul_mm_f32_f16", &p_mul_mm_f32_f16_,
+         gemm_spv(kSpvMulMmF32F16T32, kSpvMulMmF32F16, kSpvMulMmF32F16T128), 3,
          sizeof(MulMmBf16PC)},
         {"full_attention_f16", &p_full_attention_f16_, kSpvFullAttentionF16, 4,
          sizeof(FullAttentionPC), wave, kClusterSubgroup},

@@ -1803,7 +1803,20 @@ flowchart LR
   Linux `native` ve `vulkan` derlemeleri `-Dlinux-arch=aarch64` ile Raspberry Pi 5 için çapraz derlenir
   (`tools/build.py` `arch="aarch64"`); `tests/test_build_arm64.py` çıktıların AArch64 ELF olduğunu denetler. Pi'de
   çalıştırma ve V3D Vulkan ölçümü bekliyor.
-- **Sonraki adımlar (bu bölümün uzantısı):** büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,
+- **İlke: varsayılan ayar = `main`'in birebir SPIR-V'si.** Ayarlanabilir her çekirdek iki biçimde derlenir: varsayılan
+  derleme (makro varsayılanları bugünkü değerler) RX 6700 XT'nin çalıştırdığı SPIR-V'nin **aynısıdır**; başka bir
+  değer ayrı, isteğe bağlı bir derlemeyi (değişke) seçer. `scratch/spirv_compare.sh REF WORKTREE` iki sürümü derleyip
+  her `spv_*.h`'yi bayt bayt karşılaştırır (2026-12-08: `main`'in 181 shader'ı aynı, 7 yeni değişke). Ana makine
+  tarafı `static_assert` ile: `PickSubgroup` eski kuralla aynı istekleri üretir (`SameAsOld`, RDNA/NVIDIA/GCN/Mali),
+  varsayılan ızgaralar eski sabitlerdir (`kDefaultGemmTile == kBf16GemmTile`). Böylece GPU ölçümü olmadan "RDNA2'de
+  hız değişmez" kanıtlanır; yeni değişkelerin hızı ise ilgili cihazda ölçülür.
+- **`Tuning::gemm_tile` (FP16 GEMM `mul_mm_bf16_f16` / `mul_mm_f32_f16`):** döşeme makrolarla parametreli
+  (`GEMM_THREADS`, `GEMM_TILE`, `GEMM_TX_BITS`; kısıtlar `#error` ile). Değişkeler: 32 (64 iş parçacığı; küçük LDS /
+  küçük iş grubu cihazları için aday) ve 128 (256 iş parçacığı; büyük GPU'lar için aday); varsayılan 64 her ailede.
+  `tests/test_vk_f16_gemm.py::test_fast_gemm_tile_variants` üç döşemeyi 150 tokende (tam + kısmi döşemeler) sınar;
+  Lavapipe'ta mutasyon denetimi (ana makine ızgarası 64'e zorlanınca 32 durumu düşüyor) değişkenin gerçekten
+  çalıştığını gösterdi. Aile başına seçim ölçümle yapılacak.
+- **Sonraki adımlar (bu bölümün uzantısı):** kalan büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,
   `full_attention_f16` satır sayısı) aynı yolla `Tuning`'e; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`)
   otomatik ayar (autotune) ile aile tablosunun doldurulması.
 

@@ -786,13 +786,14 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
   const char* tune = std::getenv("ODANA_VK_TUNE");
   if (!ApplyTuneOverrides(tune, &tuning_)) {
     tune_error_ = std::string("ODANA_VK_TUNE: unknown key or bad value in \"") +
-                  tune + "\" (keys: wave, element_threads)";
+                  tune + "\" (keys: wave, element_threads, gemm_tile)";
     return false;
   }
   if (!TuningValid(tuning_, facts_)) {
     tune_error_ = "ODANA_VK_TUNE: element_threads must be a power of two in [" +
                   std::to_string(kMinElementThreads) + ", " +
-                  std::to_string(facts_.max_workgroup_threads) + "]";
+                  std::to_string(facts_.max_workgroup_threads) +
+                  "], gemm_tile 32, 64 or 128 (2 x tile threads within it)";
     return false;
   }
   return true;

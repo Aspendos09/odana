@@ -140,6 +140,7 @@ const ShaderSpec = struct {
     define2: ?[]const u8 = null,
     /// A third -D option (moe_mm.comp: -DMOE_MM_F16).
     define3: ?[]const u8 = null,
+    define4: ?[]const u8 = null,
 };
 
 const vk_shaders: []const ShaderSpec = &.{
@@ -322,6 +323,12 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/mul_mm_bf16.comp", .header = "spv_mul_mm_bf16.h", .symbol = "kSpvMulMmBf16" },
     .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_bf16_f16.h", .symbol = "kSpvMulMmBf16F16" },
     .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_f32_f16.h", .symbol = "kSpvMulMmF32F16", .define = "-DW_F32" },
+    // Opt-in tiles (Tuning::gemm_tile, ARCHITECTURE 5.3.11): 32 (64 threads)
+    // and 128 (256 threads); the two lines above stay the default 64.
+    .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_bf16_f16_t32.h", .symbol = "kSpvMulMmBf16F16T32", .define = "-DGEMM_THREADS=64", .define2 = "-DGEMM_TILE=32", .define3 = "-DGEMM_TX_BITS=3" },
+    .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_bf16_f16_t128.h", .symbol = "kSpvMulMmBf16F16T128", .define = "-DGEMM_THREADS=256", .define2 = "-DGEMM_TILE=128", .define3 = "-DGEMM_TX_BITS=5" },
+    .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_f32_f16_t32.h", .symbol = "kSpvMulMmF32F16T32", .define = "-DW_F32", .define2 = "-DGEMM_THREADS=64", .define3 = "-DGEMM_TILE=32", .define4 = "-DGEMM_TX_BITS=3" },
+    .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_f32_f16_t128.h", .symbol = "kSpvMulMmF32F16T128", .define = "-DW_F32", .define2 = "-DGEMM_THREADS=256", .define3 = "-DGEMM_TILE=128", .define4 = "-DGEMM_TX_BITS=5" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv.h", .symbol = "kSpvHeadNormRopeKv" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv16.h", .symbol = "kSpvHeadNormRopeKv16", .define = "-DKV16" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv8.h", .symbol = "kSpvHeadNormRopeKv8", .define = "-DKV8" },
@@ -384,6 +391,7 @@ fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteF
         if (s.define) |d| run.addArg(d);
         if (s.define2) |d| run.addArg(d);
         if (s.define3) |d| run.addArg(d);
+        if (s.define4) |d| run.addArg(d);
         // Shared include (quant_decode.glsl): a change must rebuild its users.
         run.addFileInput(b.path("native/vulkan/shaders/quant_decode.glsl"));
         run.addArg("-o");
