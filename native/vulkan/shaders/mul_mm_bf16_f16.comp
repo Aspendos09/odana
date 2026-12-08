@@ -2,7 +2,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 // 2x-rate FP16 tiled GEMM for BF16 weights (or F32 weights with -DW_F32) in
 // vision encoders (--fast, ARCHITECTURE 4.9 B):
-//   - BM=64, BN=64, BK=32, 128 threads/WG, 8x4 contiguous register tile
+//   - default BM=64, BN=64, BK=32, 128 threads/WG, 8x4 register tile
 //   - 8.7 KB LDS of FP16 pairs (k, k + 1) packed in uints; each pair product
 //     goes through Dot2Acc: FP16 products summed in FP32 (v_dot2_f32_f16 on
 //     RDNA2). FP16 partial sums overflowed past 65504 within one BK step on
@@ -11,32 +11,25 @@
 // Requires cols % 4 == 0 (BF16 two per uint, even element in low half; X4 vec4
 // aligned along rows).
 //
-// Tile parameters (ARCHITECTURE 5.3.11; defaults = the RX 6700 XT tuning, whose
-// SPIR-V they reproduce exactly): GEMM_THREADS threads per workgroup,
-// GEMM_TILE rows = tokens per workgroup, GEMM_TX_BITS = log2 of the threads
-// along tokens. Each thread holds GEMM_TM rows x 4 tokens; weights and inputs
-// load as 8 lanes x 4 values (BK = 32) per row.
-#ifndef GEMM_THREADS
-#define GEMM_THREADS 128
-#endif
-#ifndef GEMM_TILE
-#define GEMM_TILE 64
-#endif
-#ifndef GEMM_TX_BITS
-#define GEMM_TX_BITS 4
-#endif
-#define GEMM_TX (1 << GEMM_TX_BITS)               // threads along tokens
-#define GEMM_TY (GEMM_THREADS / GEMM_TX)          // threads along rows
-#define GEMM_TM (GEMM_TILE / GEMM_TY)             // rows per thread
-#define GEMM_LOAD_ROWS (GEMM_THREADS / 8)         // rows loaded per pass
-#define GEMM_LOAD_ITERS (GEMM_TILE / GEMM_LOAD_ROWS)
-#if GEMM_TX * 4 != GEMM_TILE || GEMM_TY * GEMM_TM != GEMM_TILE
-#error "GEMM_TILE must be 4 tokens x GEMM_TX threads and GEMM_TM x GEMM_TY rows"
-#endif
-#if GEMM_LOAD_ROWS * GEMM_LOAD_ITERS != GEMM_TILE
-#error "GEMM_TILE must be a multiple of GEMM_THREADS / 8"
-#endif
-layout(local_size_x = GEMM_THREADS) in;
+// Tile parameters: specialization constants (ARCHITECTURE 5.3.11 rule),
+// defaults = the RX 6700 XT tuning; the host sets all three from
+// Tuning::gemm_tile (GemmSpec) and checks them with GemmTileValid, which
+// replaces the old #error checks:
+//   0: GEMM_THREADS threads per workgroup (local_size_x_id)
+//   1: GEMM_TILE rows = tokens per workgroup
+//   2: GEMM_TX_BITS log2 of the threads along tokens
+// Each thread holds GEMM_TM rows x 4 tokens; weights and inputs load as
+// 8 lanes x 4 values (BK = 32) per row. Valid sets: GEMM_TX * 4 == GEMM_TILE,
+// GEMM_TY * GEMM_TM == GEMM_TILE, GEMM_TILE a multiple of GEMM_THREADS / 8.
+layout(local_size_x = 128, local_size_x_id = 0) in;
+layout(constant_id = 1) const uint GEMM_TILE = 64u;
+layout(constant_id = 2) const uint GEMM_TX_BITS = 4u;
+const uint GEMM_THREADS = gl_WorkGroupSize.x;
+const uint GEMM_TX = 1u << GEMM_TX_BITS;            // threads along tokens
+const uint GEMM_TY = GEMM_THREADS / GEMM_TX;        // threads along rows
+const uint GEMM_TM = GEMM_TILE / GEMM_TY;           // rows per thread
+const uint GEMM_LOAD_ROWS = GEMM_THREADS / 8u;      // rows loaded per pass
+const uint GEMM_LOAD_ITERS = GEMM_TILE / GEMM_LOAD_ROWS;
 
 #ifdef W_F32
 layout(set = 0, binding = 0) readonly buffer BufW { vec4 W4[]; };
@@ -57,7 +50,7 @@ layout(push_constant) uniform PC {
 
 // Tile constants: BK / 2 k-pairs; rows padded by 4 against bank conflicts.
 const uint kPairs = 16u;
-const uint kStride = uint(GEMM_TILE + 4);
+const uint kStride = GEMM_TILE + 4u;
 shared uint shW[kPairs][kStride];
 shared uint shX[kPairs][kStride];
 
@@ -79,7 +72,7 @@ void main() {
   uint lane = tid & 7u;
 
   uint ty = tid >> uint(GEMM_TX_BITS);
-  uint tx = tid & uint(GEMM_TX - 1);
+  uint tx = tid & (GEMM_TX - 1u);
   uint r0 = ty * uint(GEMM_TM);
   uint t0 = tx * 4u;
 

@@ -1803,19 +1803,34 @@ flowchart LR
   Linux `native` ve `vulkan` derlemeleri `-Dlinux-arch=aarch64` ile Raspberry Pi 5 için çapraz derlenir
   (`tools/build.py` `arch="aarch64"`); `tests/test_build_arm64.py` çıktıların AArch64 ELF olduğunu denetler. Pi'de
   çalıştırma ve V3D Vulkan ölçümü bekliyor.
-- **İlke: varsayılan ayar = `main`'in birebir SPIR-V'si.** Ayarlanabilir her çekirdek iki biçimde derlenir: varsayılan
-  derleme (makro varsayılanları bugünkü değerler) RX 6700 XT'nin çalıştırdığı SPIR-V'nin **aynısıdır**; başka bir
-  değer ayrı, isteğe bağlı bir derlemeyi (değişke) seçer. `scratch/spirv_compare.sh REF WORKTREE` iki sürümü derleyip
-  her `spv_*.h`'yi bayt bayt karşılaştırır (2026-12-08: `main`'in 181 shader'ı aynı, 7 yeni değişke). Ana makine
-  tarafı `static_assert` ile: `PickSubgroup` eski kuralla aynı istekleri üretir (`SameAsOld`, RDNA/NVIDIA/GCN/Mali),
-  varsayılan ızgaralar eski sabitlerdir (`kDefaultGemmTile == kBf16GemmTile`). Böylece GPU ölçümü olmadan "RDNA2'de
-  hız değişmez" kanıtlanır; yeni değişkelerin hızı ise ilgili cihazda ölçülür.
-- **`Tuning::gemm_tile` (FP16 GEMM `mul_mm_bf16_f16` / `mul_mm_f32_f16`):** döşeme makrolarla parametreli
-  (`GEMM_THREADS`, `GEMM_TILE`, `GEMM_TX_BITS`; kısıtlar `#error` ile). Değişkeler: 32 (64 iş parçacığı; küçük LDS /
-  küçük iş grubu cihazları için aday) ve 128 (256 iş parçacığı; büyük GPU'lar için aday); varsayılan 64 her ailede.
-  `tests/test_vk_f16_gemm.py::test_fast_gemm_tile_variants` üç döşemeyi 150 tokende (tam + kısmi döşemeler) sınar;
-  Lavapipe'ta mutasyon denetimi (ana makine ızgarası 64'e zorlanınca 32 durumu düşüyor) değişkenin gerçekten
-  çalıştığını gösterdi. Aile başına seçim ölçümle yapılacak.
+- **KURAL (2026-12-08, sahibinin kararı): sayılar specialization constant, yapı makro.** Bir çekirdekte döşeme boyu,
+  iş grubu iş parçacığı sayısı, iş parçacığı başına satır/token, sorgu satırı sayısı gibi **saf sayılar**
+  `layout(constant_id = k) const uint ... = <RX 6700 XT değeri>;` (iş grubu boyu `local_size_x_id`) olur; türetilmiş
+  değerler (`kBN = kTN * ...`, paylaşımlı dizi boyları, yerel dizi boyları, döngü sınırları) bu sabitlerden ifadeyle
+  yazılır. **Makro** (`#ifdef` / `-D`, ayrı SPIR-V) yalnızca kodun yapısı değişiyorsa: veri türü (BF16/F32 ağırlık,
+  FP16/FP32 birikim), farklı algoritma ya da yükleme düzeni, gereken eklenti (subgroup, tamsayı nokta çarpımı, cooperative
+  matrix). Gerekçe: tek SPIR-V her cihaza her değeri verir (llama.cpp Vulkan'ın `warptile` düzeni), exe şişmez,
+  ayar yeniden derlemesiz çalışma anında yapılır. glslang'ı `-s -V` ile, `spirv-opt` olmadan çalıştırıyoruz; yani
+  döngü açma ve sabit katlama zaten sürücüde yapılıyordu ve specialization sabitleri sürücüde, boru hattı
+  oluşturulurken sabite dönüşür. Bu yüzden hız kaybı beklenmez, yine de her dönüşüm RX 6700 XT'de eski/yeni A/B ile
+  ölçülür. Ölçüm kayıp gösterirse o çekirdek sabit değerine geri döner ve bulgu buraya yazılır.
+  Ana makine her sabit kümesini `constexpr` bir `...Valid()` işleviyle denetler (shader'daki eski `#error`'ların
+  yerine), varsayılan için `static_assert` yazılır, ızgara hesabı aynı `Tuning` alanından gelir. Yeni çekirdekler bu
+  kurala göre yazılır; gözden geçirmede (review) sabit gömülü sayı bulunursa düzeltilir.
+- **Geçici ilke (makro değişkeleri, 2026-12-08 öğleden önce):** GPU yasakken "RDNA2'de hız değişmez" ancak
+  varsayılan SPIR-V'nin `main` ile bayt bayt aynı kalmasıyla GPU'suz kanıtlanabiliyordu; bu yüzden ilk değişkeler
+  ayrı makro derlemeleriydi (`scratch/spirv_compare.sh REF WORKTREE`, `main`'in 181 shader'ı aynı). Ana makine
+  tarafındaki `static_assert`'ler (`SameAsOld`, `kDefaultGemmTile == kBf16GemmTile`) kalır. Yukarıdaki kural bu
+  değişkeleri specialization sabitleriyle değiştirir.
+- **`Tuning::gemm_tile` (FP16 GEMM `mul_mm_bf16_f16` / `mul_mm_f32_f16`):** sabitler 0 = iş parçacığı
+  (`local_size_x_id`), 1 = döşeme (satır = token), 2 = log2(token yönünde iş parçacığı); geçerlilik
+  `GemmTileValid()`: 16–128 arası ikinin kuvveti, iş parçacığı = 2 × döşeme, paylaşımlı bellek
+  `GemmSharedBytes()` cihazın `maxComputeSharedMemorySize`'ına sığmalı (128 döşeme 16,9 KB; Vulkan yalnız 16 KB'ı
+  garanti eder, V3D'de 128 reddedilir). Varsayılan 64 her ailede; küçük döşemeler küçük iş grubu / LDS cihazları,
+  128 büyük GPU'lar için aday. `tests/test_vk_f16_gemm.py::test_fast_gemm_tile_variants` 64, 16 ve 128'i 150
+  tokende (tam + kısmi döşemeler) sınar; Lavapipe'ta mutasyon denetimi (`scratch/gemm_mutation.sh`: ana makine
+  ızgarası 64'e zorlanınca 16 durumu düşüyor) değerin shader'a gerçekten indiğini gösterdi. `bias_gelu.comp` da
+  tek SPIR-V (`local_size_x_id = 0`, varsayılan 256). Aile başına seçim ölçümle yapılacak.
 - **Sonraki adımlar (bu bölümün uzantısı):** kalan büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,
   `full_attention_f16` satır sayısı) aynı yolla `Tuning`'e; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`)
   otomatik ayar (autotune) ile aile tablosunun doldurulması.

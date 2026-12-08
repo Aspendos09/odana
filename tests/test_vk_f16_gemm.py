@@ -73,16 +73,17 @@ def test_fast_gemm_sums_past_fp16_max(checker, tmp_path, qtype):
     assert err < TOLERANCE, f"{TYPE_NAMES[qtype]}: {err:.3g}\n{log}"
 
 
-# Tile variants (Tuning::gemm_tile, ARCHITECTURE 5.3.11): "" is the default 64
-# tile (main's exact SPIR-V), 32 and 128 the opt-in builds. TILED_TOKENS is
+# Tile values (Tuning::gemm_tile, specialization constants, ARCHITECTURE
+# 5.3.11): "" is the default 64 tile, 16 the smallest and 128 the largest
+# valid one (any power of two between runs the same SPIR-V). TILED_TOKENS is
 # past every tile and not a multiple of any, so full and partial tiles run.
-TILES = ["", "gemm_tile=32", "gemm_tile=128"]
+TILES = ["", "gemm_tile=16", "gemm_tile=128"]
 TILED_TOKENS = 150
 # FP16 inputs (11-bit mantissa) with FP32 sums of random-sign products.
 TILED_TOLERANCE = 5e-3
 
 
-@pytest.mark.parametrize("tune", TILES, ids=["tile64", "tile32", "tile128"])
+@pytest.mark.parametrize("tune", TILES, ids=["tile64", "tile16", "tile128"])
 @pytest.mark.parametrize("qtype", TYPES, ids=[TYPE_NAMES[t] for t in TYPES])
 def test_fast_gemm_tile_variants(checker, tmp_path, qtype, tune):
     rng = np.random.default_rng(SEED + 1)

@@ -344,19 +344,8 @@ bool VkBackend::CreatePipelines() {
       {"f32_to_bf16", &p_f32_to_bf16_, kSpvF32ToBf16, 2, sizeof(uint32_t), 0},
       {"softcap", &p_softcap_, kSpvSoftcap, 1, sizeof(SoftcapPC), 0},
   }};
-  // bias_gelu.comp: the original fixed-256 SPIR-V by default; the
-  // -DTUNABLE_THREADS build with local_size_x_id = 0 only for another
-  // Tuning::element_threads (ARCHITECTURE 5.3.11).
-  const bool element_tuned = tuning_.element_threads != kDefaultElementThreads;
-  const std::array<uint32_t, 1> element_values = {tuning_.element_threads};
-  const std::span<const uint32_t> element_spec =
-      element_tuned ? std::span<const uint32_t>(element_values)
-                    : std::span<const uint32_t>();
-  // The default SPIR-V, or its tunable build when tuned.
-  const auto element_spv = [&](std::span<const uint32_t> fixed,
-                               std::span<const uint32_t> tunable) {
-    return element_tuned ? tunable : fixed;
-  };
+  // bias_gelu.comp threads per workgroup (specialization constant 0).
+  const std::array<uint32_t, 1> element_spec = {tuning_.element_threads};
   const std::array<Spec, 8> vision_specs = {{
       {"mul_mm_bf16", &p_mul_mm_bf16_, kSpvMulMmBf16, 3, sizeof(MulMmBf16PC),
        0},
@@ -365,12 +354,12 @@ bool VkBackend::CreatePipelines() {
       {"rope_only_normal", &p_rope_only_normal_, kSpvRopeOnlyNormal, 4,
        sizeof(HeadNormRopePC), 0},
       {"layer_norm", &p_layer_norm_, kSpvLayerNorm, 4, sizeof(LayerNormPC), 0},
-      {"add_bias", &p_add_bias_, element_spv(kSpvAddBias, kSpvAddBiasTuned), 2,
+      {"add_bias", &p_add_bias_, kSpvAddBias, 2,
        sizeof(BiasGeluPC), 0, 1, element_spec},
       {"add_scaled", &p_add_scaled_,
-       element_spv(kSpvAddScaled, kSpvAddScaledTuned), 3, sizeof(BiasGeluPC), 0,
+       kSpvAddScaled, 3, sizeof(BiasGeluPC), 0,
        1, element_spec},
-      {"gelu", &p_gelu_, element_spv(kSpvGelu, kSpvGeluTuned), 1,
+      {"gelu", &p_gelu_, kSpvGelu, 1,
        sizeof(BiasGeluPC), 0, 1, element_spec},
       {"full_attention", &p_full_attention_, kSpvFullAttention, 4,
        sizeof(FullAttentionPC), 0},
@@ -437,25 +426,19 @@ bool VkBackend::CreatePipelines() {
     if (has_int_dot_ && !CreateMoeDecPipelines()) has_int_dot_ = false;
   }
   if (has_fp16_) {
-    // FP16 GEMM build for Tuning::gemm_tile (64: the original SPIR-V).
-    const auto gemm_spv = [&](std::span<const uint32_t> t32,
-                              std::span<const uint32_t> t64,
-                              std::span<const uint32_t> t128) {
-      return tuning_.gemm_tile == kSmallGemmTile
-                 ? t32
-                 : (tuning_.gemm_tile == kLargeGemmTile ? t128 : t64);
-    };
+    // FP16 GEMM tile from Tuning::gemm_tile (specialization constants).
+    const GemmSpec gemm = GemmSpecFor(tuning_.gemm_tile);
+    const std::array<uint32_t, 3> gemm_spec = {gemm.threads, gemm.tile,
+                                               gemm.tx_bits};
     const std::array<Spec, 15> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC)},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
          sizeof(MulMmPC)},
-        {"mul_mm_bf16_f16", &p_mul_mm_bf16_f16_,
-         gemm_spv(kSpvMulMmBf16F16T32, kSpvMulMmBf16F16, kSpvMulMmBf16F16T128), 3,
-         sizeof(MulMmBf16PC)},
-        {"mul_mm_f32_f16", &p_mul_mm_f32_f16_,
-         gemm_spv(kSpvMulMmF32F16T32, kSpvMulMmF32F16, kSpvMulMmF32F16T128), 3,
-         sizeof(MulMmBf16PC)},
+        {"mul_mm_bf16_f16", &p_mul_mm_bf16_f16_, kSpvMulMmBf16F16, 3,
+         sizeof(MulMmBf16PC), 0, 1, gemm_spec},
+        {"mul_mm_f32_f16", &p_mul_mm_f32_f16_, kSpvMulMmF32F16, 3,
+         sizeof(MulMmBf16PC), 0, 1, gemm_spec},
         {"full_attention_f16", &p_full_attention_f16_, kSpvFullAttentionF16, 4,
          sizeof(FullAttentionPC), wave, kClusterSubgroup},
         {"full_attention_f16_d64", &p_full_attention_f16_d64_,

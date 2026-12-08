@@ -328,6 +328,7 @@ bool VkBackend::CreateDevice() {
       facts_.device_id = props.deviceID;
       facts_.max_workgroup_threads =
           props.limits.maxComputeWorkGroupInvocations;
+      facts_.max_shared_bytes = props.limits.maxComputeSharedMemorySize;
     }
   }
   if (phys_ == VK_NULL_HANDLE) return false;
@@ -793,7 +794,10 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
     tune_error_ = "ODANA_VK_TUNE: element_threads must be a power of two in [" +
                   std::to_string(kMinElementThreads) + ", " +
                   std::to_string(facts_.max_workgroup_threads) +
-                  "], gemm_tile 32, 64 or 128 (2 x tile threads within it)";
+                  "], gemm_tile a power of two in [" +
+                  std::to_string(kMinGemmTile) + ", " +
+                  std::to_string(kMaxGemmTile) +
+                  "] (2 x tile threads and its shared memory within limits)";
     return false;
   }
   return true;

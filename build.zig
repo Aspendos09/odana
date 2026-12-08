@@ -314,9 +314,6 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_add_scaled.h", .symbol = "kSpvAddScaled", .define = "-DADD_SCALED" },
     .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_gelu.h", .symbol = "kSpvGelu", .define = "-DGELU" },
     // Tunable workgroup size (Tuning::element_threads != 256, ARCHITECTURE 5.3.11).
-    .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_add_bias_tuned.h", .symbol = "kSpvAddBiasTuned", .define = "-DADD_BIAS", .define2 = "-DTUNABLE_THREADS" },
-    .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_add_scaled_tuned.h", .symbol = "kSpvAddScaledTuned", .define = "-DADD_SCALED", .define2 = "-DTUNABLE_THREADS" },
-    .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_gelu_tuned.h", .symbol = "kSpvGeluTuned", .define = "-DGELU", .define2 = "-DTUNABLE_THREADS" },
     .{ .file = "native/vulkan/shaders/full_attention.comp", .header = "spv_full_attention.h", .symbol = "kSpvFullAttention" },
     .{ .file = "native/vulkan/shaders/full_attention_f16.comp", .header = "spv_full_attention_f16.h", .symbol = "kSpvFullAttentionF16" },
     .{ .file = "native/vulkan/shaders/full_attention_f16.comp", .header = "spv_full_attention_f16_d64.h", .symbol = "kSpvFullAttentionF16D64", .define = "-DHEAD_DIM=64" },
@@ -325,10 +322,6 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_f32_f16.h", .symbol = "kSpvMulMmF32F16", .define = "-DW_F32" },
     // Opt-in tiles (Tuning::gemm_tile, ARCHITECTURE 5.3.11): 32 (64 threads)
     // and 128 (256 threads); the two lines above stay the default 64.
-    .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_bf16_f16_t32.h", .symbol = "kSpvMulMmBf16F16T32", .define = "-DGEMM_THREADS=64", .define2 = "-DGEMM_TILE=32", .define3 = "-DGEMM_TX_BITS=3" },
-    .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_bf16_f16_t128.h", .symbol = "kSpvMulMmBf16F16T128", .define = "-DGEMM_THREADS=256", .define2 = "-DGEMM_TILE=128", .define3 = "-DGEMM_TX_BITS=5" },
-    .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_f32_f16_t32.h", .symbol = "kSpvMulMmF32F16T32", .define = "-DW_F32", .define2 = "-DGEMM_THREADS=64", .define3 = "-DGEMM_TILE=32", .define4 = "-DGEMM_TX_BITS=3" },
-    .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_f32_f16_t128.h", .symbol = "kSpvMulMmF32F16T128", .define = "-DW_F32", .define2 = "-DGEMM_THREADS=256", .define3 = "-DGEMM_TILE=128", .define4 = "-DGEMM_TX_BITS=5" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv.h", .symbol = "kSpvHeadNormRopeKv" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv16.h", .symbol = "kSpvHeadNormRopeKv16", .define = "-DKV16" },
     .{ .file = "native/vulkan/shaders/head_norm_rope_kv.comp", .header = "spv_head_norm_rope_kv8.h", .symbol = "kSpvHeadNormRopeKv8", .define = "-DKV8" },

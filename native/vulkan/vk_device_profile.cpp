@@ -170,8 +170,27 @@ static_assert(TuningValid(Tuning{32, 256, 32}, kRdna));
 static_assert(TuningValid(Tuning{32, 256, 128}, Small(256)));
 static_assert(!TuningValid(Tuning{32, 128, 128}, Small(128)));  // 256 threads
 static_assert(!TuningValid(Tuning{32, 256, 48}, kRdna));       // no such tile
-static_assert(GemmThreads(32) == 64 && GemmThreads(64) == 128 &&
-              GemmThreads(128) == 256);
+static_assert(!TuningValid(Tuning{32, 256, 256}, kRdna));      // above max
+constexpr DeviceFacts SmallShared(uint32_t bytes) {
+  DeviceFacts f = kRdna;
+  f.max_shared_bytes = bytes;
+  return f;
+}
+// Vulkan's guaranteed 16 KB: tile 64 (8.7 KB) fits, tile 128 (16.9 KB) not.
+static_assert(TuningValid(Tuning{32, 256, 64}, SmallShared(16384)));
+static_assert(!TuningValid(Tuning{32, 256, 128}, SmallShared(16384)));
+static_assert(GemmSharedBytes(64) == 8704);
+// The values the separate macro builds used (build.zig before the
+// specialization constants), so tile 32/64/128 run the same grid as then.
+constexpr bool SpecIs(uint32_t tile, uint32_t threads, uint32_t bits) {
+  const GemmSpec s = GemmSpecFor(tile);
+  return s.threads == threads && s.tile == tile && s.tx_bits == bits;
+}
+static_assert(SpecIs(64, 128, 4));  // the RX 6700 XT tuning
+static_assert(SpecIs(32, 64, 3));
+static_assert(SpecIs(128, 256, 5));
+static_assert(SpecIs(16, 32, 2));
+static_assert(GemmTileValid(16) && GemmTileValid(128) && !GemmTileValid(8));
 
 }  // namespace
 

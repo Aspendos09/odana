@@ -39,15 +39,59 @@ inline constexpr uint32_t kVendorMesa = 0x10005;  // VK_VENDOR_ID_MESA
 inline constexpr uint32_t kDefaultElementThreads = 256;
 inline constexpr uint32_t kMinElementThreads = 16;
 
-// FP16 GEMM (mul_mm_bf16_f16.comp) tiles, rows = tokens per workgroup: the
-// default (RX 6700 XT tuning, the kernel's original SPIR-V) and the opt-in
-// builds. Each thread holds 4 tokens, so threads = 2 x tile (8 rows each).
+// FP16 GEMM (mul_mm_bf16_f16.comp) tile, rows = tokens per workgroup, set by
+// specialization constants (ARCHITECTURE 5.3.11). Default: the RX 6700 XT
+// tuning. Each thread holds 4 tokens and tile / 8 rows (8 thread rows), so
+// threads = 2 x tile. Range: 16 is the smallest tile with a full 32-lane
+// workgroup; 128 already needs 256 threads and 16.9 KB of shared memory.
 inline constexpr uint32_t kDefaultGemmTile = 64;
-inline constexpr uint32_t kSmallGemmTile = 32;
-inline constexpr uint32_t kLargeGemmTile = 128;
+inline constexpr uint32_t kMinGemmTile = 16;
+inline constexpr uint32_t kMaxGemmTile = 128;
+inline constexpr uint32_t kGemmTokensPerThread = 4;  // shader: t0 = tx * 4
+inline constexpr uint32_t kGemmThreadRows = 8;       // threads along rows
+inline constexpr uint32_t kGemmLoadLanes = 8;        // lanes per loaded row
+inline constexpr uint32_t kGemmKPairs = 16;          // BK = 32 as FP16 pairs
+inline constexpr uint32_t kGemmRowPad = 4;           // shared rows + 4 (banks)
 
-/// Threads per workgroup of the FP16 GEMM with `tile` (build.zig values).
-constexpr uint32_t GemmThreads(uint32_t tile) { return 2 * tile; }
+/// Specialization constants 0, 1, 2 of mul_mm_bf16_f16.comp.
+struct GemmSpec {
+  uint32_t threads;  // 0: threads per workgroup (local_size_x_id)
+  uint32_t tile;     // 1: rows = tokens per workgroup
+  uint32_t tx_bits;  // 2: log2(threads along tokens)
+};
+
+/// Threads per workgroup of the FP16 GEMM with `tile`.
+constexpr uint32_t GemmThreads(uint32_t tile) {
+  return kGemmThreadRows * tile / kGemmTokensPerThread;
+}
+
+/// The specialization constants for `tile` (a power of two).
+constexpr GemmSpec GemmSpecFor(uint32_t tile) {
+  uint32_t bits = 0;
+  while ((1u << bits) * kGemmTokensPerThread < tile) ++bits;
+  return GemmSpec{GemmThreads(tile), tile, bits};
+}
+
+/// Shared memory of the FP16 GEMM with `tile`, bytes (shW + shX of uints).
+constexpr uint32_t GemmSharedBytes(uint32_t tile) {
+  return 2 * kGemmKPairs * (tile + kGemmRowPad) * uint32_t(sizeof(uint32_t));
+}
+
+/// True when the shader's layout holds for `tile` (the checks its #error
+/// lines made when the tile was a macro): a power of two in [kMinGemmTile,
+/// kMaxGemmTile] whose derived thread grid covers the tile exactly.
+constexpr bool GemmTileValid(uint32_t tile) {
+  if (tile < kMinGemmTile || tile > kMaxGemmTile || (tile & (tile - 1)) != 0) {
+    return false;
+  }
+  const GemmSpec s = GemmSpecFor(tile);
+  const uint32_t tx = 1u << s.tx_bits;
+  const uint32_t ty = s.threads / tx;
+  const uint32_t tm = s.tile / ty;
+  const uint32_t load_rows = s.threads / kGemmLoadLanes;
+  return tx * kGemmTokensPerThread == s.tile && ty * tm == s.tile &&
+         load_rows * (s.tile / load_rows) == s.tile;
+}
 
 // AMD subgroup sizes: RDNA runs wave32 and wave64, GCN only wave64.
 inline constexpr uint32_t kAmdWave32 = 32;
@@ -65,6 +109,7 @@ struct DeviceFacts {
   bool fp16 = false;            // FP16 kernels enabled
   bool int_dot = false;         // DP4A (integer dot product) kernels enabled
   uint32_t max_workgroup_threads = 0;  // maxComputeWorkGroupInvocations, 0 = ?
+  uint32_t max_shared_bytes = 0;       // maxComputeSharedMemorySize, 0 = ?
 };
 
 /// Coarse GPU family: enough to pick tuning values, not a model list.
@@ -91,8 +136,8 @@ struct Tuning {
   /// specialization constant): a power of two in [kMinElementThreads, the
   /// device's maxComputeWorkGroupInvocations].
   uint32_t element_threads = kDefaultElementThreads;
-  /// FP16 GEMM tile (kSmallGemmTile, kDefaultGemmTile or kLargeGemmTile; a
-  /// separate SPIR-V build each).
+  /// FP16 GEMM tile, rows = tokens per workgroup (GemmTileValid; one SPIR-V,
+  /// specialization constants GemmSpecFor).
   uint32_t gemm_tile = kDefaultGemmTile;
 };
 
@@ -159,16 +204,17 @@ constexpr Tuning TuningFor(const DeviceFacts& f) {
 }
 
 /// True when t can run on the device: element_threads is a power of two in
-/// [kMinElementThreads, max_workgroup_threads (when known)].
+/// [kMinElementThreads, max_workgroup_threads], gemm_tile passes
+/// GemmTileValid and its threads and shared memory fit the device (limits
+/// that are 0, i.e. unknown, are not checked).
 constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
   const uint32_t e = t.element_threads;
   if (e < kMinElementThreads || (e & (e - 1)) != 0) return false;
   const uint32_t g = t.gemm_tile;
-  if (g != kSmallGemmTile && g != kDefaultGemmTile && g != kLargeGemmTile) {
-    return false;
-  }
+  if (!GemmTileValid(g)) return false;
   const uint32_t limit = f.max_workgroup_threads;
-  return limit == 0 || (e <= limit && GemmThreads(g) <= limit);
+  if (limit != 0 && (e > limit || GemmThreads(g) > limit)) return false;
+  return f.max_shared_bytes == 0 || GemmSharedBytes(g) <= f.max_shared_bytes;
 }
 
 namespace profile_detail {
