@@ -5,7 +5,8 @@
 // Usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast]
 //                           [--embed | --gate-up | --zeros
 //                            | --moe [--decode-loop R] [--profile]
-//                            | --rel-attention | --depth-mix | --loop-control]
+//                            | --rel-attention | --depth-mix | --loop-control
+//                            | --full-attention [--repeat R] [--profile]]
 //                           [--batch B] [--two-backends]
 //   W.gguf  weights by name (cols = ne[0], rows = the other dims multiplied)
 //   X.bin   N x cols float32 input rows, row-major (little-endian)
@@ -53,6 +54,13 @@
 //              (kCtrlMFirst + j) and (kCtrlOutFirst + j) times B of one x,
 //              one m and one out tensor, or out is x when u32 key
 //              "ctrl.in_place" is 1 (one job only).
+//     --full-attention  FullAttention (vision encoders, non-causal) among
+//              the N rows, u32 keys "attn.heads", "attn.kv_heads",
+//              "attn.head_dim", scale 1 / sqrt(head_dim). X row t: q (heads
+//              x head_dim) | k (kv_heads x head_dim) | v (kv_heads x
+//              head_dim), read as strided heads of one tensor at their
+//              offsets. Y: N x heads x head_dim. --repeat R runs the call R
+//              times (timing; --profile prints the per-call GPU times).
 // --two-backends (Vulkan): a second VkBackend on the same file is opened
 // after the first, runs the operation, and is destroyed; then the first runs
 // it again and that result is written (the language model and the vision
@@ -66,6 +74,7 @@
 //
 // Extending: a new checked operation is a Run<Op> function and a flag here.
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -123,7 +132,8 @@ enum class Op {
   kMoe,
   kRelAttention,
   kDepthMix,
-  kLoopControl
+  kLoopControl,
+  kFullAttention
 };
 
 /// The whole file; empty when it cannot be read.
@@ -431,6 +441,38 @@ std::vector<float> RunLoopControl(backend::Backend& be, const gguf::File& file,
   return y;
 }
 
+/// AttentionShape of a --full-attention file (attn.* keys).
+backend::AttentionShape FullAttentionShape(const gguf::File& file) {
+  backend::AttentionShape shape{};
+  shape.heads = KeyInt(file, "attn.heads"_str);
+  shape.kv_heads = KeyInt(file, "attn.kv_heads"_str);
+  shape.head_dim = KeyInt(file, "attn.head_dim"_str);
+  shape.scale = shape.head_dim > 0
+                    ? 1.0f / std::sqrt(static_cast<float>(shape.head_dim))
+                    : 0.0f;
+  return shape;
+}
+
+/// FullAttention among the n rows of x (q | k | v heads per row), run
+/// `repeats` times (at least once). Returns N x heads x head_dim floats.
+std::vector<float> RunFullAttention(backend::Backend& be,
+                                    const gguf::File& file,
+                                    const std::vector<float>& x, int64_t n,
+                                    int64_t repeats) {
+  const backend::AttentionShape shape = FullAttentionShape(file);
+  const int64_t d = shape.head_dim;
+  const int64_t cols = (shape.heads + 2 * shape.kv_heads) * d;
+  const backend::Tensor xt = UploadRows(be, x, n, cols);
+  const backend::Tensor out = be.Allocate(n, shape.heads * d);
+  const backend::Heads q{xt, 0, d};
+  const backend::Heads k{xt, shape.heads * d, d};
+  const backend::Heads v{xt, (shape.heads + shape.kv_heads) * d, d};
+  for (int64_t i = 0; i < std::max<int64_t>(1, repeats); ++i) {
+    be.FullAttention(q, k, v, n, shape, out);
+  }
+  return ReadRows(be, out, n);
+}
+
 /// Runs the chosen operation on a backend.
 std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
                        const std::vector<float>& x, int64_t n, int64_t batch,
@@ -453,6 +495,8 @@ std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
       return RunDepthMix(be, file, x, n, batch);
     case Op::kLoopControl:
       return RunLoopControl(be, file, x, n, batch);
+    case Op::kFullAttention:
+      return RunFullAttention(be, file, x, n, loop);
     case Op::kLinear:
       break;
   }
@@ -474,6 +518,11 @@ int64_t InputCols(Op op, const gguf::File& file) {
     return CtrlJobs(file) * CtrlWeight(file, "down", 0).cols;
   }
   if (op == Op::kGateUp) return Optional(file, "gate"_str).cols;
+  if (op == Op::kFullAttention) {
+    const backend::AttentionShape shape = FullAttentionShape(file);
+    if (shape.kv_heads <= 0 || shape.heads % shape.kv_heads != 0) return 0;
+    return (shape.heads + 2 * shape.kv_heads) * shape.head_dim;
+  }
   return Optional(file, op == Op::kMoe ? "router"_str : "w"_str).cols;
 }
 
@@ -484,7 +533,8 @@ int main(int argc, char** argv) {
     return Fail(
         "usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast] "
         "[--embed | --gate-up | --zeros | --moe [--decode-loop R] [--profile] | --rel-attention | "
-        "--depth-mix | --loop-control] [--batch B]");
+        "--depth-mix | --loop-control | --full-attention [--repeat R]] "
+        "[--batch B]");
   }
   bool use_vulkan = false, fast = false, profile = false, two = false;
   int64_t batch = 1, loop = 0;
@@ -497,6 +547,12 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[i], "--rel-attention") == 0) op = Op::kRelAttention;
     if (std::strcmp(argv[i], "--depth-mix") == 0) op = Op::kDepthMix;
     if (std::strcmp(argv[i], "--loop-control") == 0) op = Op::kLoopControl;
+    if (std::strcmp(argv[i], "--full-attention") == 0) {
+      op = Op::kFullAttention;
+    }
+    if (std::strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) {
+      loop = std::max<int64_t>(1, std::atoll(argv[++i]));
+    }
     if (std::strcmp(argv[i], "--decode-loop") == 0 && i + 1 < argc) {
       loop = std::max<int64_t>(1, std::atoll(argv[++i]));
     }
@@ -559,7 +615,12 @@ int main(int argc, char** argv) {
       second.reset();
       y = Run(vk, op, file, x, n, batch, loop);
     }
-    if (profile) vk.PrintProfile(int(loop > 0 ? loop * n : 1));
+    if (profile) {
+      // --decode-loop counts one call per row; --repeat one call per repeat.
+      const int64_t calls =
+          loop <= 0 ? 1 : (op == Op::kFullAttention ? loop : loop * n);
+      vk.PrintProfile(int(calls));
+    }
     device = vk.device_name();
 #else
     return Fail("built without Vulkan");
