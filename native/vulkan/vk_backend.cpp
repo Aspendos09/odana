@@ -2276,6 +2276,12 @@ backend::Tensor VkBackend::AllocateBytes(int64_t rows, int64_t cols,
   auto buf =
       CreateBuffer(bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
   if (!buf) return {};
+  // backend.h promises zero-filled tensors; device memory is not cleared by
+  // vkAllocateMemory. Allocation happens at load and on scratch growth only,
+  // so one fill per buffer costs nothing on the token path.
+  BeginCmd();
+  g_vk.vkCmdFillBuffer(cmd_, buf->handle(), 0, VK_WHOLE_SIZE, 0u);
+  TransferBarrier();
   tensors_.push_back({rows, cols, std::move(*buf), 0, kv_fmt});
   tensor_bytes_ += int64_t(bytes);
   return {uint32_t(tensors_.size() - 1), rows, cols};
@@ -3577,19 +3583,26 @@ void VkBackend::LinearMany(Span<const backend::Weight> weights, backend::Rows x,
 void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
                        backend::Tensor x, int64_t n, backend::Norm norm,
                        backend::Tensor out) {
-  if (n >= 4) {
+  // The fused decode kernels (gate_up_q4k[_dp4a]) read Q4_K only; every other
+  // type, and prefill, takes the two-GEMM path, which handles all types.
+  const bool fused_q4k = n < 4 && gate.type == kGgmlQ4K && up.type == kGgmlQ4K;
+  if (!fused_q4k) {
     const VkDeviceSize bytes = VkDeviceSize(n * gate.rows) * sizeof(float);
     EnsureGateScratch(bytes);
-    // One Q8_1 quantization feeds both MMQ GEMMs when DP4A applies.
-    const VkBuffer q8_buf =
-        UseMmq(gate, n) ? PrepareInputQ8(x.id, 0, n, norm) : VK_NULL_HANDLE;
+    // One Q8_1 quantization feeds both MMQ GEMMs when DP4A applies to both
+    // (a mixed pair takes the float input for both).
+    const VkBuffer q8_buf = UseMmq(gate, n) && UseMmq(up, n)
+                                ? PrepareInputQ8(x.id, 0, n, norm)
+                                : VK_NULL_HANDLE;
     const InputBinding in = (q8_buf != VK_NULL_HANDLE)
                                 ? InputBinding{q8_buf, 0u}
                                 : PrepareInput(x.id, 0, n, norm);
-    DispatchMulMm(gate, in, n, backend::Output::kOverwrite,
-                  gate_scratch_.handle(), 0u, false, q8_buf);
-    DispatchMulMm(up, in, n, backend::Output::kOverwrite,
-                  tensors_[out.id].buf.handle(), 0u, true, q8_buf);
+    // DispatchLinear routes every weight type (K-quants at n >= 4 to the same
+    // DispatchMulMm as before; F32, BF16, IQ and Q8_0 to their own kernels).
+    DispatchLinear(gate, in, n, backend::Output::kOverwrite, {out, 0}, false,
+                   q8_buf, gate_scratch_.handle());
+    DispatchLinear(up, in, n, backend::Output::kOverwrite, {out, 0}, true,
+                   q8_buf);
     BeginCmd();
     const std::array<VkBuffer, 2> bufs = {gate_scratch_.handle(),
                                           tensors_[out.id].buf.handle()};
@@ -3651,16 +3664,9 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
 }
 
 VkBuffer VkBackend::GateUpCounters(int64_t count) {
-  // A tensor serves as the uints, zeroed here once (Allocate does not clear
-  // device memory); the kernel leaves every counter at 0 again. Grows only,
-  // once in practice.
-  if (gate_up_count_.size() < count) {
-    gate_up_count_ = Allocate(1, count);
-    BeginCmd();
-    g_vk.vkCmdFillBuffer(cmd_, tensors_[gate_up_count_.id].buf.handle(), 0,
-                         VK_WHOLE_SIZE, 0u);
-    TransferBarrier();
-  }
+  // A tensor serves as the uints, zero-filled by Allocate; the kernel leaves
+  // every counter at 0 again. Grows only, once in practice.
+  if (gate_up_count_.size() < count) gate_up_count_ = Allocate(1, count);
   return tensors_[gate_up_count_.id].buf.handle();
 }
 

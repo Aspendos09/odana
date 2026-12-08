@@ -3,7 +3,8 @@
 // 5.3.8).
 //
 // Usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast]
-//                           [--embed | --moe [--decode-loop R] [--profile]
+//                           [--embed | --gate-up | --zeros
+//                            | --moe [--decode-loop R] [--profile]
 //                            | --rel-attention | --depth-mix | --loop-control]
 //                           [--batch B]
 //   W.gguf  weights by name (cols = ne[0], rows = the other dims multiplied)
@@ -11,6 +12,11 @@
 //   Y.bin   written, float32:
 //     default  Linear of tensor "w": N x rows, Y[t] = W . X[t]
 //     --embed  Embed of tensor "w": rows 0 .. N - 1 of W (N x cols; X unused)
+//     --gate-up  GateUp (no input norm) of tensors "gate" and "up" (same
+//              shape, any type): N x rows, Y[t] = silu(Wg . X[t]) * (Wu . X[t])
+//     --zeros  a fresh Allocate of N x cols (the cols of "w"), read back
+//              unwritten: the backend contract says it is zero-filled (X
+//              unused)
 //     --moe    MoeFfn (no input norm) of "router" (F32, experts rows),
 //              optional "probs_b" (F32 [experts]), "gate_up" (experts x 2 ff
 //              rows), optional "gate_up_s" (F32 [experts]), "down" (experts x
@@ -103,7 +109,16 @@ constexpr int64_t kCtrlXFirst = 1;
 constexpr int64_t kCtrlMFirst = 2;
 constexpr int64_t kCtrlOutFirst = 1;
 
-enum class Op { kLinear, kEmbed, kMoe, kRelAttention, kDepthMix, kLoopControl };
+enum class Op {
+  kLinear,
+  kEmbed,
+  kGateUp,
+  kZeros,
+  kMoe,
+  kRelAttention,
+  kDepthMix,
+  kLoopControl
+};
 
 /// The whole file; empty when it cannot be read.
 std::vector<uint8_t> ReadFile(const char* path) {
@@ -169,6 +184,22 @@ std::vector<float> RunLinear(backend::Backend& be, const backend::Weight& w,
   be.Linear(w, {xt, 0}, n, backend::Norm::None(), backend::Output::kOverwrite,
             {yt, 0});
   return ReadRows(be, yt, n);
+}
+
+/// out = silu(Wg x) * (Wu x) for n rows, through the backend's GateUp.
+std::vector<float> RunGateUp(backend::Backend& be, const gguf::File& file,
+                             const std::vector<float>& x, int64_t n) {
+  const backend::Weight gate = Optional(file, "gate"_str);
+  const backend::Weight up = Optional(file, "up"_str);
+  const backend::Tensor xt = UploadRows(be, x, n, gate.cols);
+  const backend::Tensor yt = be.Allocate(n, gate.rows);
+  be.GateUp(gate, up, xt, n, backend::Norm::None(), yt);
+  return ReadRows(be, yt, n);
+}
+
+/// A fresh n x cols tensor read back without writing it (must be zeros).
+std::vector<float> RunZeros(backend::Backend& be, int64_t n, int64_t cols) {
+  return ReadRows(be, be.Allocate(n, cols), n);
 }
 
 /// MoeFfn of the named MoE tensors (see the usage comment) for n rows.
@@ -403,6 +434,10 @@ std::vector<float> Run(backend::Backend& be, Op op, const gguf::File& file,
   switch (op) {
     case Op::kEmbed:
       return RunEmbed(be, w, n);
+    case Op::kGateUp:
+      return RunGateUp(be, file, x, n);
+    case Op::kZeros:
+      return RunZeros(be, n, w.cols);
     case Op::kMoe:
       return loop > 0 ? RunMoeDecodeLoop(be, file, x, n, loop)
                       : RunMoe(be, file, x, n);
@@ -432,6 +467,7 @@ int64_t InputCols(Op op, const gguf::File& file) {
   if (op == Op::kLoopControl) {
     return CtrlJobs(file) * CtrlWeight(file, "down", 0).cols;
   }
+  if (op == Op::kGateUp) return Optional(file, "gate"_str).cols;
   return Optional(file, op == Op::kMoe ? "router"_str : "w"_str).cols;
 }
 
@@ -441,7 +477,7 @@ int main(int argc, char** argv) {
   if (argc < 5) {
     return Fail(
         "usage: odana_kernel_check W.gguf X.bin N Y.bin [--vulkan] [--fast] "
-        "[--embed | --moe [--decode-loop R] [--profile] | --rel-attention | "
+        "[--embed | --gate-up | --zeros | --moe [--decode-loop R] [--profile] | --rel-attention | "
         "--depth-mix | --loop-control] [--batch B]");
   }
   bool use_vulkan = false, fast = false, profile = false;
@@ -450,6 +486,8 @@ int main(int argc, char** argv) {
   for (int i = 5; i < argc; ++i) {
     if (std::strcmp(argv[i], "--embed") == 0) op = Op::kEmbed;
     if (std::strcmp(argv[i], "--moe") == 0) op = Op::kMoe;
+    if (std::strcmp(argv[i], "--gate-up") == 0) op = Op::kGateUp;
+    if (std::strcmp(argv[i], "--zeros") == 0) op = Op::kZeros;
     if (std::strcmp(argv[i], "--rel-attention") == 0) op = Op::kRelAttention;
     if (std::strcmp(argv[i], "--depth-mix") == 0) op = Op::kDepthMix;
     if (std::strcmp(argv[i], "--loop-control") == 0) op = Op::kLoopControl;
@@ -483,11 +521,12 @@ int main(int argc, char** argv) {
 
   const int64_t n = std::atoll(argv[3]);
   const std::vector<uint8_t> x_bytes = ReadFile(argv[2]);
-  if (n <= 0 || (op != Op::kEmbed && int64_t(x_bytes.size()) != n * cols * 4)) {
+  const bool reads_x = op != Op::kEmbed && op != Op::kZeros;
+  if (n <= 0 || (reads_x && int64_t(x_bytes.size()) != n * cols * 4)) {
     return Fail("X.bin must hold N x cols float32");
   }
   std::vector<float> x(size_t(n * cols));
-  if (op != Op::kEmbed) std::memcpy(x.data(), x_bytes.data(), x_bytes.size());
+  if (reads_x) std::memcpy(x.data(), x_bytes.data(), x_bytes.size());
 
   const Bytes tensor_data{bytes.data + file.data_offset,
                           bytes.size - file.data_offset};
