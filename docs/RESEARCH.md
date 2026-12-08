@@ -1704,3 +1704,37 @@ Prefill değişmedi (508–641 ms). Hızlanmanın olası nedeni şu: çift paket
   - `layer_norm` %1,3, `add_bias` %2,0, `mul_mm_f32_f16` (yama conv) %0,7.
   - Profil turunda encode 265,6 ms ile GPU etkin 201,6 ms arasında **~64 ms** CPU ön işleme / yükleme / gönderim payı var (önce ~51,8 ms); bu artık encode süresinin ~%24'ü.
 - **Tavana uzaklık:** Kodlayıcı GPU süresinde GEMM tavanın ~%40'ında, dikkat ~%18'inde; %80 hedefi için en büyük pay sırasıyla `full_attention_f16_d64` (~2×+ alan), GEMM (~2×) ve CPU tarafındaki ~64 ms.
+
+## 28. Specialization constant dönüşümleri: RX 6700 XT'de A/B (2026-12-09) [D]
+
+Ne ölçüldü: ARCHITECTURE 5.3.11 kuralıyla saf sayıları specialization constant'a çevrilen çekirdekler (FP16 GEMM,
+`bias_gelu`, MMQ `mul_mmq_*`, decode matvec'leri `linear_*` / `gate_up_q4k*` / `qkv_q4k*` / `moe_iq`, K-quant GEMM
+`mul_mm_q*`, FlashAttention satırı). `base.exe` = `4247696` (makro dönemi; varsayılan SPIR-V'si `main` ile bayt bayt
+aynı), `new.exe` = `portable-tuning` `b0018fa`. İkisi de `scratch/build_ab_exes.sh` ile derlendi; ölçüm
+`scratch/bench_spec_ab.ps1` (base, new, base, new... 3 tur, `--vulkan --fast --bench`, tok/s).
+
+| Model | Ölçüm | base (3 koşu) | new (3 koşu) |
+|---|---|---|---|
+| Qwen3.5-4B Q4_K_M | pp512 | 1866,7 / 1860,4 / 1859,3 | 1862,1 / 1858,1 / 1861,1 |
+| | tg128 | 104,59 / 104,15 / 102,67 | 104,28 / 104,35 / 104,16 |
+| | pp512 @ d1024 | 1832,5 / 1826,5 / 1827,1 | 1830,5 / 1827,2 / 1829,2 |
+| | tg128 @ d1024 | 103,76 / 103,46 / 104,05 | 104,06 / 104,00 / 103,67 |
+| Inkling 2 Mini UD-IQ2_XXS `--kv-q8` | pp512 | 775,4 / 775,6 / 772,3 | 773,4 / 775,9 / 776,1 |
+| | tg128 | 70,16 / 70,26 / 70,25 | 70,24 / 70,25 / 70,26 |
+| | pp512 @ d1024 | 818,4 / 821,1 / 820,6 | 820,2 / 821,0 / 820,7 |
+| | tg128 @ d1024 | 68,91 / 68,91 / 68,93 | 68,91 / 68,92 / 68,91 |
+
+- **Sonuç:** her satırda fark koşular arası gürültünün içinde (en büyük medyan farkı %0,1). Hız kaybı yok.
+- **ISA aynı:** `ODANA_VK_PIPELINE_STATS=1` (`scratch/vgpr_ab.ps1`) ile 14 çekirdeğin VGPR / SGPR / LDS değerleri
+  base ve new'de birebir aynı (ör. `mul_mmq_q4k` 108 VGPR, `mul_mmq_q6k` 228, `attention_fa_f16_d256` 185, `linear_q4k_dp4a`
+  27). Yani AMD sürücüsü specialization sabitlerini eski sabitlerle aynı koda derliyor; glslang'ın `spirv-opt`
+  olmadan çalıştığı bu düzende beklenen buydu (ARCHITECTURE 5.3.11).
+- **LDS formülleri doğrulandı:** sürücünün bildirdiği `ldsUsageSizeInBytes`, `FaSharedBytesD128(32)` = 30208,
+  `FaSharedBytesD256(32)` = 29696, `kDecSharedBytes` = 16896, `MmqSharedBytes` sınırı (q6k 25088) ile aynı.
+  `rel_attention_fa` 31744 bildiriyor (formül 31360): RDNA2 LDS'i 512 baytlık parçalarla ayırıyor (bütün değerler
+  512'nin katı). Vulkan sınırı (`maxComputeSharedMemorySize`) bildirilen boyuta uygulandığından formül doğru.
+- **Gerçek GPU'da testler:** yeni testler (`test_vk_device_profile.py`, `test_fast_gemm_tile_variants`,
+  `test_vk_q8_0_mmq.py`, `test_vk_mul_mm_tiles.py`, `test_vulkan_matvec_rows_per_workgroup`) RX 6700 XT'de 22/22 geçti
+  (`scratch/gpu_new_tests.sh`).
+- **Ölçülmeyen:** varsayılan dışı değerlerin hızı (`mmq_threads=256,...`, `matvec_rows=2|8`, `gemm_tile=128`,
+  `fa_rows=64`), Raspberry Pi 5, tam test takımı.
