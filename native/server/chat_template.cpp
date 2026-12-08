@@ -55,16 +55,25 @@ const Value* Member(const Value& object, std::string_view key) {
 }
 
 // Image URLs of the request being rendered (RenderQwen35's image_urls), or
-// null when images are refused. One render at a time (the server is serial).
-std::vector<std::string>* g_image_urls = nullptr;
+// null when images are refused.
+using ImageUrls = std::vector<std::string>*;
+
+constexpr std::string_view kMarkerInText =
+    "text contains the reserved image marker";
 
 /// The template's render_content macro: a string, a list of text parts, or
-/// nothing. Image parts are markers when g_image_urls is set; video is not
-/// supported.
-bool RenderContent(const Value* content, std::string& out, std::string* error) {
+/// nothing. Image parts become kImageMarker (their URLs appended to
+/// image_urls) when image_urls is non-null; video is not supported. Text
+/// holding kImageMarker itself is an error.
+bool RenderContent(const Value* content, std::string& out, std::string* error,
+                   ImageUrls image_urls) {
   out.clear();
   if (content == nullptr || content->IsNull()) return true;
   if (content->IsString()) {
+    if (content->text.find(kImageMarker) != std::string::npos) {
+      *error = kMarkerInText;
+      return false;
+    }
     out = content->text;
     return true;
   }
@@ -82,14 +91,14 @@ bool RenderContent(const Value* content, std::string& out, std::string* error) {
       return false;
     }
     const Value* image_url = Member(item, "image_url");
-    if (g_image_urls != nullptr && image_url != nullptr) {
+    if (image_urls != nullptr && image_url != nullptr) {
       const Value* url =
           image_url->IsObject() ? Member(*image_url, "url") : image_url;
       if (url == nullptr || !url->IsString()) {
         *error = "image_url needs a url string";
         return false;
       }
-      g_image_urls->push_back(url->text);
+      image_urls->push_back(url->text);
       out += "<|vision_start|>";
       out += kImageMarker;
       out += "<|vision_end|>";
@@ -107,7 +116,7 @@ bool RenderContent(const Value* content, std::string& out, std::string* error) {
     }
     const std::string piece = json::PythonStr(*text);
     if (piece.find(kImageMarker) != std::string::npos) {
-      *error = "text contains the reserved image marker";
+      *error = kMarkerInText;
       return false;
     }
     out += piece;
@@ -116,9 +125,12 @@ bool RenderContent(const Value* content, std::string& out, std::string* error) {
 }
 
 /// Message content after render_content and |trim.
-bool TrimmedContent(const Value& message, std::string& out, std::string* error) {
+bool TrimmedContent(const Value& message, std::string& out, std::string* error,
+                    ImageUrls image_urls) {
   std::string raw;
-  if (!RenderContent(Member(message, "content"), raw, error)) return false;
+  if (!RenderContent(Member(message, "content"), raw, error, image_urls)) {
+    return false;
+  }
   out = Trim(raw);
   return true;
 }
@@ -130,11 +142,13 @@ std::string Role(const Value& message) {
 
 /// Step 1: the system turn; with tools it lists them and the call format.
 bool RenderSystem(const Value& messages, const Value* tools, std::string& out,
-                  std::string* error) {
+                  std::string* error, ImageUrls image_urls) {
   const Value& first = messages.items.front();
   bool has_system = Role(first) == "system";
   std::string content;
-  if (has_system && !TrimmedContent(first, content, error)) return false;
+  if (has_system && !TrimmedContent(first, content, error, image_urls)) {
+    return false;
+  }
   if (tools && tools->IsArray() && !tools->items.empty()) {
     out += kToolsHeader;
     for (const Value& tool : tools->items) out += "\n" + json::Dump(tool);
@@ -148,12 +162,17 @@ bool RenderSystem(const Value& messages, const Value* tools, std::string& out,
 }
 
 /// Step 2: index of the last user message that is not only a tool response.
-bool LastQueryIndex(const Value& messages, size_t& index, std::string* error) {
+/// Images are accepted when image_urls is non-null but not collected here
+/// (step 3 collects them in prompt order).
+bool LastQueryIndex(const Value& messages, size_t& index, std::string* error,
+                    ImageUrls image_urls) {
+  std::vector<std::string> ignored;
+  const ImageUrls accept = image_urls != nullptr ? &ignored : nullptr;
   for (size_t i = messages.items.size(); i-- > 0;) {
     const Value& message = messages.items[i];
     if (Role(message) != "user") continue;
     std::string content;
-    if (!TrimmedContent(message, content, error)) return false;
+    if (!TrimmedContent(message, content, error, accept)) return false;
     if (!(StartsWith(content, kToolResponseOpen) &&
           EndsWith(content, kToolResponseClose))) {
       index = i;
@@ -238,12 +257,16 @@ bool RenderAssistant(const Value& message, std::string content,
 
 /// Step 3: every message in order.
 bool RenderMessages(const Value& messages, size_t last_query, std::string& out,
-                    std::string* error) {
+                    std::string* error, ImageUrls image_urls) {
   const auto& items = messages.items;
   for (size_t i = 0; i < items.size(); ++i) {
+    const std::string role = Role(items[i]);
+    // A system message was rendered (and its images collected) in step 1.
+    std::vector<std::string> ignored;
+    const ImageUrls urls =
+        role == "system" && image_urls != nullptr ? &ignored : image_urls;
     std::string content;
-    if (!TrimmedContent(items[i], content, error)) return false;
-    std::string role = Role(items[i]);
+    if (!TrimmedContent(items[i], content, error, urls)) return false;
     if (role == "system") {
       if (i != 0) {
         *error = "System message must be at the beginning.";
@@ -269,24 +292,10 @@ bool RenderMessages(const Value& messages, size_t last_query, std::string& out,
 
 }  // namespace
 
-std::optional<std::string> RenderQwen35Text(const json::Value& request,
-                                            std::string* error,
-                                            size_t* prefix_bytes);
-
 std::optional<std::string> RenderQwen35(const json::Value& request,
                                         std::string* error,
                                         size_t* prefix_bytes,
                                         std::vector<std::string>* image_urls) {
-  g_image_urls = image_urls;
-  std::optional<std::string> out =
-      RenderQwen35Text(request, error, prefix_bytes);
-  g_image_urls = nullptr;
-  return out;
-}
-
-std::optional<std::string> RenderQwen35Text(const json::Value& request,
-                                            std::string* error,
-                                            size_t* prefix_bytes) {
   const Value* messages = request.Find("messages");
   if (!messages || !messages->IsArray()) {
     *error = "request has no messages array";
@@ -298,11 +307,11 @@ std::optional<std::string> RenderQwen35Text(const json::Value& request,
   }
   std::string out;
   size_t last_query = 0;
-  if (!RenderSystem(*messages, request.Find("tools"), out, error))
+  if (!RenderSystem(*messages, request.Find("tools"), out, error, image_urls))
     return std::nullopt;
   if (prefix_bytes) *prefix_bytes = out.size();
-  if (!LastQueryIndex(*messages, last_query, error) ||
-      !RenderMessages(*messages, last_query, out, error))
+  if (!LastQueryIndex(*messages, last_query, error, image_urls) ||
+      !RenderMessages(*messages, last_query, out, error, image_urls))
     return std::nullopt;
   const Value* add = request.Find("add_generation_prompt");
   if (!add || !add->IsBool() || add->boolean) {

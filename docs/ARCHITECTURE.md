@@ -912,6 +912,19 @@ sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
 - Sunucu bayrağı `--mmproj`. Kodlayıcı dil modeliyle aynı arka uç türünde çalışır, ikinci bir `VkBackend` açılır;
   iki Vulkan arka ucunun aynı süreçte çalıştığı Lavapipe'ta denendi.
 - JPEG: `native/engine/image_file` (`native/third_party/stb_image.h`, `STBI_ONLY_JPEG`) ile eklendi (`tests/test_server_image.py`, `tests/test_qwen35_vision.py`). PNG ve PPM çözücümüz `core/vision/image_decode`'da.
+- **Sağlamlaştırma (2026-12-08, `tests/test_server_image.py`):**
+  - URL listesi şablondan parametreyle gelir (global yok). Her görüntü yalnız bir kez, istem sırasıyla toplanır:
+    `LastQueryIndex` ve sistem mesajı artık toplamaz. Eskiden son sorgunun görüntüsü iki kez ve sırası bozuk
+    ekleniyordu; iki turda iki görüntü olunca ilk yere ikinci görüntü konuyordu.
+  - `ChatApi`, istem metnindeki işaretçi sayısının URL sayısına eşit olduğunu denetler. Herhangi bir metin alanında
+    (düz içerik, araç argümanı/çıktısı, akıl yürütme) geçen işaretçi 400 döner. Eskiden `image_urls` dışına
+    okunuyordu.
+  - Görüntü önbelleği en çok `kMaxCachedImages = 16` görüntü tutar (o anki isteğin görüntüleri hariç). En eskisi
+    atılır, ardından o sahte id'yi içeren `consumed_` ve kontrol noktaları da silinir. Sahte id çakışırsa dosya
+    baytları karşılaştırılır; farklı bir görüntü sıradaki boş id'yi alır.
+  - Görüntülü isteklerde sistem+araçlar öneki (yapışkan kontrol noktası) da artık kullanılır. Sınır görüntünün
+    ortasına düşemez: önek tokenleri metindir, görüntü tokenleri ise negatif sahte id'dir.
+    `usage.prompt_tokens_details.cached_tokens` yeniden kullanılan token sayısını bildirir (OpenAI alanı).
 
 **B. Kodlayıcı hızı (4.8 "Hız planı"nın ayrıntısı — tamamlananlar, 2026-12-07).** Gerçek GPU (RX 6700 XT) ölçümleri ve doğrulaması tamamlandı (`RESEARCH.md` 26):
 - **Çekirdek güvenlik düzeltmeleri:** `bias_gelu.comp`'ta `tanh` girdisi `[-15, 15]` aralığına kırpıldı (AMD sürücüsünde `exp(2x)` kaynaklı `Inf/Inf = NaN` taşmasını önler), `full_attention.comp`'ta ilk bloktaki `-Inf` aritmetiği kaldırıldı, `head_norm_rope.comp` `-DNO_NORM` dalında kullanılmayan RMS toplamı atlandı.

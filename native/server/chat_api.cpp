@@ -37,6 +37,10 @@ constexpr std::string_view kQwenEndTokens[] = {"<|im_end|>", "<|endoftext|>"};
 constexpr std::string_view kInklingEndTokens[] = {
     "<|content_model_end_sampling|>"};
 constexpr size_t kMaxRollingCheckpoints = 3;
+// Encoded images kept between requests (for prefix reuse). One image is up
+// to kMaxImageTokens x hidden floats (~10 MB for a 4B model), so 16 bound the
+// cache near 160 MB; a request with more images keeps all of its own.
+constexpr size_t kMaxCachedImages = 16;
 
 // Replies are UTF-8; without the charset some clients (PowerShell, older
 // HTTP libraries) read them as Latin-1.
@@ -298,6 +302,10 @@ bool Base64Decode(std::string_view text, std::vector<uint8_t>* out) {
   return true;
 }
 
+// Pseudo ids are -1 - (hash & mask): negative, apart from token ids, and
+// within int32.
+constexpr uint32_t kImageIdMask = 0x3fffffffu;
+
 // Image token budget, as the CLI (native/cli.cpp).
 constexpr int64_t kMinImageTokens = 64;
 constexpr int64_t kMaxImageTokens = 1024;
@@ -316,8 +324,14 @@ std::string ChatApi::AddImage(const std::string& url, int32_t* id) {
   }
   uint32_t hash = 2166136261u;  // FNV-1a: distinct images, distinct ids
   for (const uint8_t b : file) hash = (hash ^ b) * 16777619u;
-  *id = -1 - int32_t(hash & 0x3fffffffu);
-  if (images_.count(*id) != 0) return "";
+  *id = -1 - int32_t(hash & kImageIdMask);
+  // A different image under the same id (a hash collision) moves on to the
+  // next id; the same bytes reuse the encoding.
+  for (auto it = images_.find(*id); it != images_.end();
+       it = images_.find(*id)) {
+    if (it->second.file == file) return "";
+    *id = *id == -1 - int32_t(kImageIdMask) ? -1 : *id - 1;
+  }
   vision::ImageSize size;
   std::vector<uint8_t> rgb;
   if (!engine::DecodeImageFile({file.data(), file.size()}, &size, &rgb)) {
@@ -336,8 +350,34 @@ std::string ChatApi::AddImage(const std::string& url, int32_t* id) {
     return "image encoding failed";
   }
   image.grid = vision_->last_grid();
+  image.file = std::move(file);
   images_[*id] = std::move(image);
+  image_order_.push_back(*id);
   return "";
+}
+
+void ChatApi::ForgetImage(int32_t id) {
+  const auto holds = [id](const std::vector<int32_t>& tokens) {
+    return std::find(tokens.begin(), tokens.end(), id) != tokens.end();
+  };
+  if (holds(consumed_)) consumed_.clear();
+  if (holds(sticky_cp_.tokens)) sticky_cp_ = Checkpoint{};
+  std::erase_if(rolling_cps_,
+                [&](const Checkpoint& cp) { return holds(cp.tokens); });
+}
+
+void ChatApi::EvictImages(const std::vector<int32_t>& keep) {
+  for (size_t i = 0;
+       images_.size() > kMaxCachedImages && i < image_order_.size();) {
+    const int32_t id = image_order_[i];
+    if (std::find(keep.begin(), keep.end(), id) != keep.end()) {
+      ++i;
+      continue;
+    }
+    images_.erase(id);
+    ForgetImage(id);
+    image_order_.erase(image_order_.begin() + ptrdiff_t(i));
+  }
 }
 
 int32_t ChatApi::FeedRange(const std::vector<int32_t>& prompt, size_t start,
@@ -415,6 +455,7 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
       start = best->tokens.size();
     }
   }
+  cached_tokens_ = int64_t(start);
 
   if (sticky_prefix_tokens > start && sticky_prefix_tokens < prompt.size() &&
       (sticky_cp_.tokens.size() != sticky_prefix_tokens ||
@@ -493,9 +534,20 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   if (!image_urls.empty() && vision_ == nullptr) {
     return bad("images need the server to run with --mmproj");
   }
+  // Every marker must be one the template wrote for an image part: text that
+  // holds the marker itself (in any field) would point past image_urls.
+  size_t marker_count = 0;
+  for (size_t at = prompt_text->find(kImageMarker); at != std::string::npos;
+       at = prompt_text->find(kImageMarker, at + kImageMarker.size())) {
+    ++marker_count;
+  }
+  if (marker_count != image_urls.size()) {
+    return bad("text contains the reserved image marker");
+  }
   // Text pieces between image markers are tokenized one by one; each image
   // becomes a run of its pseudo id (one per image token).
   std::vector<int32_t> prompt;
+  std::vector<int32_t> request_images;
   {
     size_t from = 0, image = 0;
     for (;;) {
@@ -508,13 +560,14 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
       if (std::string why = AddImage(image_urls[image++], &id); !why.empty()) {
         return bad(why);
       }
+      request_images.push_back(id);
       const Image& img = images_.at(id);
       prompt.insert(prompt.end(),
                     size_t(img.grid.width) * size_t(img.grid.height), id);
       from = at + kImageMarker.size();
     }
   }
-  if (!image_urls.empty()) prefix_bytes = 0;  // images are not in the prefix
+  EvictImages(request_images);
   if (prompt.empty()) return bad("empty prompt");
   if (int64_t(prompt.size()) >= max_context_) {
     return bad("prompt of " + std::to_string(prompt.size()) +
@@ -622,6 +675,8 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   }
   const Value usage =
       Obj({{"prompt_tokens", Int(int64_t(prompt.size()))},
+           {"prompt_tokens_details",
+            Obj({{"cached_tokens", Int(cached_tokens_)}})},
            {"completion_tokens", Int(generated)},
            {"total_tokens", Int(int64_t(prompt.size()) + generated)}});
 

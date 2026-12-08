@@ -10,7 +10,13 @@ What it checks:
     answers; a different image in the same place is not taken from the cache
     (the reply is computed, no error);
   - without --mmproj, or with a non-data URL or bad base64, the request is a
-    400 with a reason.
+    400 with a reason;
+  - the reserved image marker inside any text field is a 400 (it used to
+    index past the request's images), with or without --mmproj;
+  - a new image after the same system prompt reuses the system+tools
+    checkpoint (usage.prompt_tokens_details.cached_tokens);
+  - more images than the server keeps encoded, then a reused one, still work;
+  - images in the system message and two user turns are each collected once.
 
 Extending: an exact-reply check against the C API once odana_vision_* and
 odana_model_forward_embeddings are driven with the server's prompt layout.
@@ -195,3 +201,81 @@ def test_image_errors(server, plain_server):
     bad_jpg = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\x00").decode()
     status, reply = _post(server, _body(bad_jpg))
     assert status == 400 and "image" in reply["error"]["message"]
+
+
+MARKER = "\x1dodana-image\x1d"  # chat_template.h kImageMarker
+# A system prompt long enough that its cached tokens are unmistakable.
+SYSTEM_PROMPT = "You are a careful assistant. " * 8
+# More distinct images than the server keeps encoded (chat_api.cpp
+# kMaxCachedImages), so some are evicted and must be re-encoded on reuse.
+MANY_IMAGES = 18
+
+
+def _text_body(messages):
+    return {"model": "tiny", "messages": messages, "max_tokens": 2, "temperature": 0}
+
+
+@pytest.mark.parametrize("messages", [
+    [{"role": "user", "content": "a" + MARKER + "b"}],
+    [{"role": "system", "content": MARKER}, {"role": "user", "content": "hi"}],
+    [{"role": "user", "content": "q"},
+     {"role": "assistant", "content": "", "tool_calls": [{"function": {
+         "name": "f", "arguments": {"p": MARKER}}}]},
+     {"role": "tool", "content": "out"}],
+    # reasoning is rendered only after the last user query, and trimmed like
+    # Python's str.strip (which drops \x1d), so the marker sits inside text
+    [{"role": "user", "content": "q"},
+     {"role": "assistant", "content": "x", "reasoning_content": "r" + MARKER + "r"}],
+    [{"role": "user", "content": "q"}, {"role": "assistant", "content": "x"},
+     {"role": "tool", "content": "tool output " + MARKER}],
+], ids=["user", "system", "tool_args", "reasoning", "tool_result"])
+def test_reserved_marker_in_text_is_refused(server, plain_server, messages):
+    """The image marker inside any text is a 400, never an out-of-range image."""
+    for url in (server, plain_server):
+        status, reply = _post(url, _text_body(messages))
+        assert status == 400, reply
+        assert "marker" in reply["error"]["message"]
+        status, reply = _post(url, _text_body([{"role": "user", "content": "hi"}]))
+        assert status == 200, reply  # the server survived
+
+
+def test_system_prefix_is_cached_with_images(server):
+    """A new image after the same system prompt reuses the system checkpoint."""
+    def body(seed):
+        return {"model": "tiny", "max_tokens": 2, "temperature": 0, "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": _png(seed)}},
+                {"type": "text", "text": "describe"}]}]}
+
+    status, first = _post(server, body(10))
+    assert status == 200, first
+    status, second = _post(server, body(11))
+    assert status == 200, second
+    cached = second["usage"]["prompt_tokens_details"]["cached_tokens"]
+    assert cached >= len(SYSTEM_PROMPT) // 2, second["usage"]  # byte vocabulary
+
+
+def test_many_images_then_reuse(server):
+    """Past the image cache size, earlier images are re-encoded on reuse."""
+    for seed in range(MANY_IMAGES):
+        status, reply = _post(server, _body(_png(100 + seed)))
+        assert status == 200, reply
+    status, reply = _post(server, _body(_png(100), [("ok", "more")]))
+    assert status == 200, reply
+
+
+def test_images_in_two_turns(server):
+    """Images in two user turns (and the system message) are each collected
+    once, in prompt order: the template used to collect the last query's
+    image twice, out of order, which the marker count now refuses."""
+    def image(seed):
+        return {"type": "image_url", "image_url": {"url": _png(seed)}}
+
+    body = {"model": "tiny", "max_tokens": 2, "temperature": 0, "messages": [
+        {"role": "system", "content": [image(19), {"type": "text", "text": "s"}]},
+        {"role": "user", "content": [image(20), {"type": "text", "text": "one"}]},
+        {"role": "assistant", "content": "x"},
+        {"role": "user", "content": [image(21), {"type": "text", "text": "two"}]}]}
+    status, reply = _post(server, body)
+    assert status == 200, reply

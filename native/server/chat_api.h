@@ -20,12 +20,13 @@
 #include <string>
 #include <vector>
 
+#include <map>
+
 #include "engine/engine.h"
 #include "engine/vision.h"
-#include "vision/image_decode.h"
-#include <map>
 #include "server/http.h"
 #include "server/json.h"
+#include "vision/image_decode.h"
 
 namespace odana::server {
 
@@ -55,14 +56,23 @@ class ChatApi {
   /// and a rolling checkpoint at prompt.size().
   bool Prefill(const std::vector<int32_t>& prompt, size_t sticky_prefix_tokens);
   bool SaveCheckpoint(std::vector<int32_t> tokens, Checkpoint* out);
-  /// One encoded image: rows (tokens x hidden) and its merged-token grid.
+  /// One encoded image: rows (tokens x hidden), its merged-token grid, and
+  /// the file bytes it came from (to tell hash collisions apart).
   struct Image {
     std::vector<float> rows;
     vision::ImageSize grid;
+    std::vector<uint8_t> file;
   };
   /// Decodes a data: URL and encodes it into images_ under a pseudo id
-  /// (negative, from the bytes' hash); "" or the reason.
+  /// (negative, from the bytes' hash; the next free id on a collision);
+  /// "" or the reason.
   std::string AddImage(const std::string& url, int32_t* id);
+  /// Drops the oldest images beyond kMaxCachedImages, except those in keep
+  /// (the current request's), and every cached state that contains them.
+  void EvictImages(const std::vector<int32_t>& keep);
+  /// Forgets consumed_ and the checkpoints whose tokens hold pseudo id `id`:
+  /// the id may later name a different image.
+  void ForgetImage(int32_t id);
   /// Feeds prompt[start, end) at position start: token runs through
   /// Forward, pseudo-id runs (whole images) through ForwardEmbeddings.
   /// The greedy token after the last one, or -1.
@@ -80,6 +90,8 @@ class ChatApi {
   uint64_t request_count_ = 0;
   engine::VisionEngine* vision_ = nullptr;
   std::map<int32_t, Image> images_;  // by pseudo id (kept for the cache)
+  std::vector<int32_t> image_order_;  // images_ ids, oldest first
+  int64_t cached_tokens_ = 0;  // prompt tokens the last Prefill reused
 };
 
 }  // namespace odana::server
