@@ -71,6 +71,12 @@ def _ensure_vk_inc(out_dir: Path) -> Path:
     return vk_inc
 
 
+def _arch_args(arch: str | None) -> list[str]:
+    """-Dlinux-arch for a Linux build for another CPU (None: this machine's
+    default, x86_64)."""
+    return [f"-Dlinux-arch={arch}"] if arch else []
+
+
 def _zig_build(step: str, out_dir: Path, extra: list[str] | None = None) -> None:
     """Invokes `zig build <step> --prefix <out_dir>` from the repo root."""
     zig = find_zig()
@@ -94,17 +100,21 @@ def build_core(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     return {"wasm": out / "odana_core.wasm", "native": out / "libodana_core.so"}
 
 
-def build_native(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
+def build_native(out_dir: Path = DEFAULT_OUT, arch: str | None = None) -> dict[str, Path]:
+    """Linux CPU engine; `arch` (e.g. "aarch64") cross-compiles."""
     out = Path(out_dir)
-    _zig_build("native", out)
+    _zig_build("native", out, _arch_args(arch))
     return {"lib": out / "libodana.so", "cli": out / "odana", "server": out / "odana_server"}
 
 
-def build_vulkan(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
+def build_vulkan(out_dir: Path = DEFAULT_OUT, arch: str | None = None) -> dict[str, Path]:
+    """Linux Vulkan engine; `arch` (e.g. "aarch64") cross-compiles."""
     out = Path(out_dir)
     glslang = find_glslang()
     vk_inc = _ensure_vk_inc(out)
-    _zig_build("vulkan", out, [f"-Dglslang={glslang}", f"-Dvk-inc={vk_inc}"])
+    _zig_build(
+        "vulkan", out, [f"-Dglslang={glslang}", f"-Dvk-inc={vk_inc}", *_arch_args(arch)]
+    )
     return {
         "lib": out / "libodana_vk.so",
         "cli": out / "odana_vk",

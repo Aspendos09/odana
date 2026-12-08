@@ -1799,6 +1799,10 @@ flowchart LR
   (`TuningValid`). Bir çekirdeği ayarlanabilir yapmak: sabiti `layout(constant_id = k) const uint ... = <bugünkü
   değer>;` yap, `Tuning`'e alan + `TuningFor` + `ApplyItem` anahtarı ekle, `Spec`'e `spec` dizisini ver, ana makinedeki
   ızgara hesabını aynı alana bağla, `static_assert` + `ODANA_VK_TUNE` ile bir test koşusu ekle.
+- **CPU mimarisi:** C++ kodunda ISA'ya özgü intrinsic yok (`immintrin` / NEON yok; SIMD yalnız WASM `simd128`'de).
+  Linux `native` ve `vulkan` derlemeleri `-Dlinux-arch=aarch64` ile Raspberry Pi 5 için çapraz derlenir
+  (`tools/build.py` `arch="aarch64"`); `tests/test_build_arm64.py` çıktıların AArch64 ELF olduğunu denetler. Pi'de
+  çalıştırma ve V3D Vulkan ölçümü bekliyor.
 - **Sonraki adımlar (bu bölümün uzantısı):** büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,
   `full_attention_f16` satır sayısı) aynı yolla `Tuning`'e; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`)
   otomatik ayar (autotune) ile aile tablosunun doldurulması.

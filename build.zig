@@ -3,15 +3,18 @@
 // Targets (install flat into --prefix, default zig-out; pass --prefix dist):
 //   zig build kernels      -> q4_simd.wasm, q4_relaxed.wasm
 //   zig build core         -> odana_core.wasm, libodana_core.so
-//   zig build native       -> libodana.so, odana (Linux x86_64 CPU)
+//   zig build native       -> libodana.so, odana (Linux CPU; x86_64 unless
+//                             -Dlinux-arch=aarch64, e.g. Raspberry Pi 5)
 //   zig build web          -> odana_engine.wasm
-//   zig build vulkan       -> libodana_vk.so, odana_vk (Linux x86_64 + Vulkan)
+//   zig build vulkan       -> libodana_vk.so, odana_vk (Linux + Vulkan; same
+//                             -Dlinux-arch)
 //   zig build vulkan-win   -> odana_vk.exe (Windows x86_64 + Vulkan cross-build)
 //   zig build              -> kernels + core + native + web
 //
 // Options:
 //   -Dglslang=/path/to/glslangValidator   (default: ~/.local/opt/glslang-16.7.0/bin/glslangValidator)
 //   -Dvk-inc=/path/to/vulkan/headers      (default: /usr/include)
+//   -Dlinux-arch=x86_64|aarch64           (default: x86_64; Linux targets only)
 //
 // Incremental, cached, and parallel out of the box; no CMake or Python needed
 // for compiling C++, WASM, or SPIR-V shaders.
@@ -404,8 +407,15 @@ const vk_backend_sources: []const []const u8 = &.{
 };
 
 pub fn build(b: *std.Build) void {
+    // CPU architecture of the Linux builds (the C++ has no ISA intrinsics, so
+    // any Zig target works; aarch64 is the Raspberry Pi 5, ARCHITECTURE 1.4).
+    const linux_arch = b.option(
+        std.Target.Cpu.Arch,
+        "linux-arch",
+        "CPU architecture of the Linux native/vulkan builds (default x86_64)",
+    ) orelse .x86_64;
     const linux_target = b.resolveTargetQuery(.{
-        .cpu_arch = .x86_64,
+        .cpu_arch = linux_arch,
         .os_tag = .linux,
         .abi = .gnu,
     });
