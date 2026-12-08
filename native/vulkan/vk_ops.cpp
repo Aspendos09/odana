@@ -162,11 +162,7 @@ VkBackend::InputBinding VkBackend::PrepareInput(uint32_t x_id, int64_t x_first,
   return {norm_scratch_.handle(), 0};
 }
 
-uint32_t VkBackend::MmqSubgroupSize() const {
-  // ODANA_VK_MMQ_SUBGROUP overrides for tuning (0 = driver's choice).
-  const char* env = std::getenv("ODANA_VK_MMQ_SUBGROUP");
-  return env ? uint32_t(std::atoi(env)) : kMmqSubgroupSize;
-}
+uint32_t VkBackend::MmqSubgroupSize() const { return tuning_.wave; }
 
 bool VkBackend::UseMmq(const backend::Weight& w, int64_t n) const {
   if (!has_int_dot_ || n < kGemmMinTokens) return false;

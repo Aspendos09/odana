@@ -324,6 +324,8 @@ bool VkBackend::CreateDevice() {
       device_name_ = props.deviceName;
       timestamp_period_ns_ = props.limits.timestampPeriod;
       is_cpu_dev = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+      facts_.vendor_id = props.vendorID;
+      facts_.device_id = props.deviceID;
     }
   }
   if (phys_ == VK_NULL_HANDLE) return false;
@@ -502,6 +504,7 @@ bool VkBackend::CreateDevice() {
       dci_tail = &sg_feat.pNext;
     }
   }
+  if (!ReadDeviceProfile(is_cpu_dev)) return false;
   dci.enabledExtensionCount = dev_ext_count;
   dci.ppEnabledExtensionNames = dev_ext_count > 0 ? dev_exts.data() : nullptr;
   if (fns_.vkCreateDevice(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
@@ -765,6 +768,28 @@ std::optional<VkBufferAlloc> VkBackend::UploadBytes(
   return dst;
 }
 
+bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
+  facts_.is_cpu = is_cpu_dev;
+  facts_.subgroup_size = subgroup_size_;
+  facts_.size_control = max_subgroup_size_ != 0;
+  facts_.min_subgroup = facts_.size_control ? min_subgroup_size_ : subgroup_size_;
+  facts_.max_subgroup = facts_.size_control ? max_subgroup_size_ : subgroup_size_;
+  facts_.fp16 = has_fp16_;
+  facts_.int_dot = has_int_dot_;
+  tuning_ = TuningFor(facts_);
+  // Older name of the "wave" tunable, kept so existing scripts still work.
+  if (const char* env = std::getenv("ODANA_VK_MMQ_SUBGROUP")) {
+    tuning_.wave = uint32_t(std::atoi(env));
+  }
+  const char* tune = std::getenv("ODANA_VK_TUNE");
+  if (!ApplyTuneOverrides(tune, &tuning_)) {
+    tune_error_ = std::string("ODANA_VK_TUNE: unknown key or bad value in \"") +
+                  tune + "\" (keys: wave)";
+    return false;
+  }
+  return true;
+}
+
 std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
                             bool fast_math) {
   tensor_infos_ = file.tensors;
@@ -772,8 +797,15 @@ std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
   fast_math_ = fast_math;
   if (!LoadLoader())
     return "Vulkan loader (libvulkan / vulkan-1.dll) not found";
-  if (!CreateDevice()) return "no Vulkan 1.1+ compute device available";
+  if (!CreateDevice()) {
+    return tune_error_.empty() ? "no Vulkan 1.1+ compute device available"
+                               : tune_error_;
+  }
   if (!CreatePipelines()) return "failed to create Vulkan compute pipelines";
+  // CreatePipelines turns a feature group off when one of its kernels cannot
+  // be built on this device; the profile reports what is really in use.
+  facts_.fp16 = has_fp16_;
+  facts_.int_dot = has_int_dot_;
 
   auto argmax =
       CreateBuffer(256 * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,

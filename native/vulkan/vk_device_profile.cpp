@@ -1,0 +1,147 @@
+// Device profile (ARCHITECTURE 5.3.11): the text form for logs and
+// odana_kernel_check --device-profile, plus compile-time tests of the pure
+// functions in vk_device_profile.h (classification, tuning table, override
+// parsing, subgroup choice).
+//
+// Input: DeviceFacts / Tuning values. Output: one line of text.
+// Leaves to others: filling DeviceFacts from Vulkan (vk_backend.cpp) and using
+// the tuning (vk_pipelines.cpp).
+//
+// Extending: a new tuning key gets a static_assert below for its default on
+// RDNA and for its ODANA_VK_TUNE override.
+
+#include "vulkan/vk_device_profile.h"
+
+#include <cstdio>
+
+namespace odana::vulkan {
+
+namespace {
+
+// --- Compile-time tests ----------------------------------------------------
+
+/// Facts of a discrete GPU with subgroup size control [lo, hi].
+constexpr DeviceFacts Gpu(uint32_t vendor, uint32_t lo, uint32_t hi) {
+  DeviceFacts f{};
+  f.vendor_id = vendor;
+  f.subgroup_size = lo;
+  f.min_subgroup = lo;
+  f.max_subgroup = hi;
+  f.size_control = lo != hi;
+  return f;
+}
+
+/// Facts of a device whose subgroup size is fixed (no size control).
+constexpr DeviceFacts Fixed(uint32_t vendor, uint32_t size, bool cpu = false) {
+  DeviceFacts f{};
+  f.vendor_id = vendor;
+  f.subgroup_size = size;
+  f.min_subgroup = size;
+  f.max_subgroup = size;
+  f.is_cpu = cpu;
+  return f;
+}
+
+constexpr DeviceFacts kRdna = Gpu(kVendorAmd, 32, 64);
+constexpr DeviceFacts kGcn = Fixed(kVendorAmd, 64);
+constexpr DeviceFacts kNvidia = Fixed(kVendorNvidia, 32);
+constexpr DeviceFacts kIntel = Gpu(kVendorIntel, 8, 32);
+constexpr DeviceFacts kMali = Fixed(kVendorArm, 16);
+constexpr DeviceFacts kV3d = Fixed(kVendorBroadcom, 16);
+constexpr DeviceFacts kLavapipe = Fixed(kVendorMesa, 8, /*cpu=*/true);
+
+// Families come from capabilities, not device-id tables.
+static_assert(ClassifyFamily(kRdna) == GpuFamily::kAmdRdna);
+static_assert(ClassifyFamily(kGcn) == GpuFamily::kAmdGcn);
+static_assert(ClassifyFamily(kNvidia) == GpuFamily::kNvidia);
+static_assert(ClassifyFamily(kIntel) == GpuFamily::kIntel);
+static_assert(ClassifyFamily(kMali) == GpuFamily::kArmMali);
+static_assert(ClassifyFamily(kV3d) == GpuFamily::kBroadcomV3d);
+static_assert(ClassifyFamily(kLavapipe) == GpuFamily::kSoftware);
+static_assert(ClassifyFamily(Fixed(0x1234, 32)) == GpuFamily::kUnknown);
+
+// RDNA keeps today's RX 6700 XT value (no speed change there).
+static_assert(TuningFor(kRdna).wave == 32);
+static_assert(TuningFor(kGcn).wave == 64);
+static_assert(TuningFor(kNvidia).wave == 32);
+static_assert(TuningFor(kMali).wave == 16);
+static_assert(TuningFor(kLavapipe).wave == 0);
+
+// ODANA_VK_TUNE parsing: known keys apply, unknown keys and bad numbers fail.
+constexpr Tuning Tuned(const char* text, bool* ok) {
+  Tuning t = TuningFor(kRdna);
+  *ok = ApplyTuneOverrides(text, &t);
+  return t;
+}
+constexpr bool OverrideOk(const char* text) {
+  bool ok = false;
+  Tuned(text, &ok);
+  return ok;
+}
+constexpr uint32_t OverrideWave(const char* text) {
+  bool ok = false;
+  return Tuned(text, &ok).wave;
+}
+static_assert(OverrideOk("") && OverrideWave("") == 32);
+static_assert(OverrideOk("wave=64") && OverrideWave("wave=64") == 64);
+static_assert(OverrideOk(" wave = 16 ,") && OverrideWave(" wave = 16 ,") == 16);
+static_assert(!OverrideOk("wav=64"));
+static_assert(!OverrideOk("wave=x"));
+static_assert(!OverrideOk("wave"));
+
+// PickSubgroup: the wanted size when possible, else the smallest size that
+// meets the kernel's minimum, else refuse.
+static_assert(PickSubgroup(32, 1, kRdna).ok && PickSubgroup(32, 1, kRdna).require == 32);
+static_assert(PickSubgroup(64, 8, kRdna).require == 64);
+static_assert(PickSubgroup(32, 8, kIntel).require == 32);
+static_assert(PickSubgroup(64, 16, kIntel).ok && PickSubgroup(64, 16, kIntel).require == 16);
+static_assert(PickSubgroup(0, 8, kIntel).ok && PickSubgroup(0, 8, kIntel).require == 0);
+static_assert(PickSubgroup(0, 16, kIntel).require == 16);  // driver might pick 8
+static_assert(PickSubgroup(32, 8, kMali).ok && PickSubgroup(32, 8, kMali).require == 0);
+static_assert(!PickSubgroup(32, 16, kLavapipe).ok);
+static_assert(PickSubgroup(32, 8, kLavapipe).ok);
+static_assert(PickSubgroup(0, 1, kLavapipe).ok);
+
+}  // namespace
+
+const char* FamilyName(GpuFamily family) {
+  switch (family) {
+    case GpuFamily::kSoftware:
+      return "software";
+    case GpuFamily::kAmdRdna:
+      return "amd-rdna";
+    case GpuFamily::kAmdGcn:
+      return "amd-gcn";
+    case GpuFamily::kNvidia:
+      return "nvidia";
+    case GpuFamily::kIntel:
+      return "intel";
+    case GpuFamily::kArmMali:
+      return "arm-mali";
+    case GpuFamily::kQualcommAdreno:
+      return "qualcomm-adreno";
+    case GpuFamily::kBroadcomV3d:
+      return "broadcom-v3d";
+    case GpuFamily::kApple:
+      return "apple";
+    case GpuFamily::kImagination:
+      return "imagination";
+    case GpuFamily::kUnknown:
+      break;
+  }
+  return "unknown";
+}
+
+std::string DescribeProfile(const DeviceFacts& facts, const Tuning& tuning) {
+  char line[256];
+  std::snprintf(line, sizeof(line),
+                "family=%s vendor=0x%04x device=0x%04x subgroup=%u "
+                "range=%u-%u size_control=%d fp16=%d int_dot=%d wave=%u",
+                FamilyName(ClassifyFamily(facts)), facts.vendor_id,
+                facts.device_id, facts.subgroup_size, facts.min_subgroup,
+                facts.max_subgroup, facts.size_control ? 1 : 0,
+                facts.fp16 ? 1 : 0, facts.int_dot ? 1 : 0, tuning.wave);
+  return line;
+}
+
+}  // namespace odana::vulkan

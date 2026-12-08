@@ -61,6 +61,9 @@
 //              head_dim), read as strided heads of one tensor at their
 //              offsets. Y: N x heads x head_dim. --repeat R runs the call R
 //              times (timing; --profile prints the per-call GPU times).
+// --device-profile (Vulkan): after Init, prints "profile: <family, subgroup
+// sizes, features, tuning>" (VkBackend::device_profile, ARCHITECTURE
+// 5.3.11) and exits; X.bin, N and Y.bin are not used. ODANA_VK_TUNE applies.
 // --two-backends (Vulkan): a second VkBackend on the same file is opened
 // after the first, runs the operation, and is destroyed; then the first runs
 // it again and that result is written (the language model and the vision
@@ -537,6 +540,7 @@ int main(int argc, char** argv) {
         "[--batch B]");
   }
   bool use_vulkan = false, fast = false, profile = false, two = false;
+  bool device_profile = false;
   int64_t batch = 1, loop = 0;
   Op op = Op::kLinear;
   for (int i = 5; i < argc; ++i) {
@@ -570,6 +574,8 @@ int main(int argc, char** argv) {
     use_vulkan = use_vulkan || std::strcmp(argv[i], "--vulkan") == 0;
     fast = fast || std::strcmp(argv[i], "--fast") == 0;
     two = two || std::strcmp(argv[i], "--two-backends") == 0;
+    device_profile =
+        device_profile || std::strcmp(argv[i], "--device-profile") == 0;
   }
   const std::vector<uint8_t> file_bytes = ReadFile(argv[1]);
   if (file_bytes.empty()) return Fail("cannot read weight file");
@@ -578,6 +584,21 @@ int main(int argc, char** argv) {
   if (gguf::Parse(bytes, bytes.size, odana::Heap(), &file) !=
       gguf::Status::kOk) {
     return Fail("GGUF parse failed");
+  }
+  const Bytes tensor_data{bytes.data + file.data_offset,
+                          bytes.size - file.data_offset};
+  if (device_profile) {
+#ifdef ODANA_WITH_VULKAN
+    static odana::vulkan::VkBackend vk;  // large: keep it off the stack
+    if (std::string err = vk.Init(file, tensor_data, fast); !err.empty()) {
+      return Fail("Vulkan: " + err);
+    }
+    std::printf("profile: %s\nok on %s\n", vk.device_profile().c_str(),
+                vk.device_name().c_str());
+    return 0;
+#else
+    return Fail("built without Vulkan");
+#endif
   }
   const int64_t cols = InputCols(op, file);
   if (cols == 0) return Fail("missing weight tensor");
@@ -591,8 +612,6 @@ int main(int argc, char** argv) {
   std::vector<float> x(size_t(n * cols));
   if (reads_x) std::memcpy(x.data(), x_bytes.data(), x_bytes.size());
 
-  const Bytes tensor_data{bytes.data + file.data_offset,
-                          bytes.size - file.data_offset};
   std::vector<float> y;
   std::string device = "cpu";
   if (use_vulkan) {

@@ -345,9 +345,11 @@ constexpr int64_t kSuperBlockValues = 256;
 constexpr int64_t kGemmMinTokens = 4;
 // mul_mmq_q8_0 reads 4 blocks of 32 values per barrier.
 constexpr int64_t kMmqQ8_0ColStep = 128;
-// Subgroup size the MMQ GEMM asks for (wave32 on RDNA; ignored where the
-// device cannot set it).
-constexpr uint32_t kMmqSubgroupSize = 32;
+// The subgroup size kernels ask for is tuned per device (Tuning::wave,
+// vk_device_profile.h; 32 on RDNA as before).
+// Smallest subgroup (lanes) the kernels with subgroupClustered*(x, 8)
+// reductions are correct with (ARCHITECTURE 5.3.11).
+constexpr uint32_t kClusterSubgroup = 8;
 
 struct GateUpPC {
   uint32_t rows;

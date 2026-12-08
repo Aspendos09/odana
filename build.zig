@@ -392,6 +392,17 @@ fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteF
     return wf;
 }
 
+// Vulkan backend translation units, shared by every Vulkan target
+// (ARCHITECTURE 5.3, 5.3.11).
+const vk_backend_sources: []const []const u8 = &.{
+    "native/vulkan/vk_backend.cpp",
+    "native/vulkan/vk_pipelines.cpp",
+    "native/vulkan/vk_ops.cpp",
+    "native/vulkan/vk_vision_ops.cpp",
+    "native/vulkan/vk_roofline.cpp",
+    "native/vulkan/vk_device_profile.cpp",
+};
+
 pub fn build(b: *std.Build) void {
     const linux_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
@@ -524,7 +535,7 @@ pub fn build(b: *std.Build) void {
     if (vk_inc_opt) |inc| vk_lib_mod.addIncludePath(.{ .cwd_relative = inc });
     vk_lib_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
     vk_lib_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_vk_flags });
-    vk_lib_mod.addCSourceFiles(.{ .files = &.{"native/vulkan/vk_backend.cpp", "native/vulkan/vk_pipelines.cpp", "native/vulkan/vk_ops.cpp", "native/vulkan/vk_vision_ops.cpp", "native/vulkan/vk_roofline.cpp"}, .flags = native_vk_flags });
+    vk_lib_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = native_vk_flags });
     vk_lib_mod.linkSystemLibrary("dl", .{});
     const vk_so = b.addLibrary(.{
         .name = "odana_vk",
@@ -545,7 +556,8 @@ pub fn build(b: *std.Build) void {
     if (vk_inc_opt) |inc| vk_cli_mod.addIncludePath(.{ .cwd_relative = inc });
     vk_cli_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
     vk_cli_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_vk_flags });
-    vk_cli_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/vulkan/vk_pipelines.cpp", "native/vulkan/vk_ops.cpp", "native/vulkan/vk_vision_ops.cpp", "native/vulkan/vk_roofline.cpp", "native/cli.cpp" }, .flags = native_vk_flags });
+    vk_cli_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = native_vk_flags });
+    vk_cli_mod.addCSourceFiles(.{ .files = &.{"native/cli.cpp"}, .flags = native_vk_flags });
     vk_cli_mod.linkSystemLibrary("dl", .{});
     const vk_cli = b.addExecutable(.{
         .name = "odana_vk",
@@ -565,7 +577,8 @@ pub fn build(b: *std.Build) void {
     vk_check_mod.addIncludePath(shader_dir);
     if (vk_inc_opt) |inc| vk_check_mod.addIncludePath(.{ .cwd_relative = inc });
     vk_check_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
-    vk_check_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/vulkan/vk_pipelines.cpp", "native/vulkan/vk_ops.cpp", "native/vulkan/vk_vision_ops.cpp", "native/vulkan/vk_roofline.cpp", "native/kernel_check.cpp" }, .flags = native_vk_flags });
+    vk_check_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = native_vk_flags });
+    vk_check_mod.addCSourceFiles(.{ .files = &.{"native/kernel_check.cpp"}, .flags = native_vk_flags });
     vk_check_mod.linkSystemLibrary("dl", .{});
     const vk_check = b.addExecutable(.{
         .name = "odana_kernel_check",
@@ -586,7 +599,8 @@ pub fn build(b: *std.Build) void {
     if (vk_inc_opt) |inc| vk_eval_mod.addIncludePath(.{ .cwd_relative = inc });
     vk_eval_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
     vk_eval_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_vk_flags });
-    vk_eval_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/vulkan/vk_pipelines.cpp", "native/vulkan/vk_ops.cpp", "native/vulkan/vk_vision_ops.cpp", "native/vulkan/vk_roofline.cpp", "native/eval.cpp" }, .flags = native_vk_flags });
+    vk_eval_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = native_vk_flags });
+    vk_eval_mod.addCSourceFiles(.{ .files = &.{"native/eval.cpp"}, .flags = native_vk_flags });
     vk_eval_mod.linkSystemLibrary("dl", .{});
     const vk_eval = b.addExecutable(.{
         .name = "odana_eval",
@@ -606,7 +620,8 @@ pub fn build(b: *std.Build) void {
     if (vk_inc_opt) |inc| win_cli_mod.addIncludePath(.{ .cwd_relative = inc });
     win_cli_mod.addCSourceFiles(.{ .files = core_sources, .flags = win_vk_flags });
     win_cli_mod.addCSourceFiles(.{ .files = engine_sources, .flags = win_vk_flags });
-    win_cli_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/vulkan/vk_pipelines.cpp", "native/vulkan/vk_ops.cpp", "native/vulkan/vk_vision_ops.cpp", "native/vulkan/vk_roofline.cpp", "native/cli.cpp" }, .flags = win_vk_flags });
+    win_cli_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = win_vk_flags });
+    win_cli_mod.addCSourceFiles(.{ .files = &.{"native/cli.cpp"}, .flags = win_vk_flags });
     const win_cli = b.addExecutable(.{
         .name = "odana_vk",
         .root_module = win_cli_mod,
@@ -626,7 +641,8 @@ pub fn build(b: *std.Build) void {
     win_check_mod.addIncludePath(shader_dir);
     if (vk_inc_opt) |inc| win_check_mod.addIncludePath(.{ .cwd_relative = inc });
     win_check_mod.addCSourceFiles(.{ .files = core_sources, .flags = win_vk_flags });
-    win_check_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/vulkan/vk_pipelines.cpp", "native/vulkan/vk_ops.cpp", "native/vulkan/vk_vision_ops.cpp", "native/vulkan/vk_roofline.cpp", "native/kernel_check.cpp" }, .flags = win_vk_flags });
+    win_check_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = win_vk_flags });
+    win_check_mod.addCSourceFiles(.{ .files = &.{"native/kernel_check.cpp"}, .flags = win_vk_flags });
     const win_check = b.addExecutable(.{
         .name = "odana_kernel_check",
         .root_module = win_check_mod,
@@ -646,7 +662,8 @@ pub fn build(b: *std.Build) void {
     if (vk_inc_opt) |inc| win_eval_mod.addIncludePath(.{ .cwd_relative = inc });
     win_eval_mod.addCSourceFiles(.{ .files = core_sources, .flags = win_vk_flags });
     win_eval_mod.addCSourceFiles(.{ .files = engine_sources, .flags = win_vk_flags });
-    win_eval_mod.addCSourceFiles(.{ .files = &.{ "native/vulkan/vk_backend.cpp", "native/vulkan/vk_pipelines.cpp", "native/vulkan/vk_ops.cpp", "native/vulkan/vk_vision_ops.cpp", "native/vulkan/vk_roofline.cpp", "native/eval.cpp" }, .flags = win_vk_flags });
+    win_eval_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = win_vk_flags });
+    win_eval_mod.addCSourceFiles(.{ .files = &.{"native/eval.cpp"}, .flags = win_vk_flags });
     const win_eval = b.addExecutable(.{
         .name = "odana_eval",
         .root_module = win_eval_mod,
@@ -667,7 +684,7 @@ pub fn build(b: *std.Build) void {
     win_server_mod.addCSourceFiles(.{ .files = core_sources, .flags = win_vk_flags });
     win_server_mod.addCSourceFiles(.{ .files = engine_sources, .flags = win_vk_flags });
     win_server_mod.addCSourceFiles(.{ .files = server_sources, .flags = win_vk_flags });
-    win_server_mod.addCSourceFiles(.{ .files = &.{"native/vulkan/vk_backend.cpp", "native/vulkan/vk_pipelines.cpp", "native/vulkan/vk_ops.cpp", "native/vulkan/vk_vision_ops.cpp", "native/vulkan/vk_roofline.cpp"}, .flags = win_vk_flags });
+    win_server_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = win_vk_flags });
     win_server_mod.linkSystemLibrary("ws2_32", .{});
     const win_server = b.addExecutable(.{
         .name = "odana_server",

@@ -1737,6 +1737,63 @@ sequenceDiagram
   - Bekleme halkayı dolaşmalı (adım sayısı > `kTokenRing`).
   - Bekleme sayısı ≥ adım − 1 olmalı (zincir gerçekten önden kaydediyor).
 
+### 5.3.11 Taşınabilirlik: cihaz profili, ayar tablosu, alt grup kuralları (2026-12-08)
+
+Bugüne kadar her çekirdek RX 6700 XT (RDNA2, wave32) üzerinde ayarlandı ve bazı değerler (`kMmqSubgroupSize = 32`)
+kodun içine gömülü. Hedef: başka bir mimariye (RDNA3/4, GCN, NVIDIA, Intel Xe, Mali, Adreno, Raspberry Pi 5'in V3D'si,
+Apple/MoltenVK, Lavapipe) geçerken (1) **doğruluk** hiçbir zaman sessizce bozulmasın, (2) **RX 6700 XT'de hız
+değişmesin**, (3) yeni bir mimari için ayar **tek bir tabloda** ve **çalışma anında** (yeniden derlemeden) yapılabilsin.
+
+```mermaid
+flowchart LR
+  A[VkPhysicalDevice\nözellikleri] --> B[DeviceFacts\nsaf veri]
+  B --> C[ClassifyFamily\nconstexpr]
+  B --> D[TuningFor\nconstexpr tablo]
+  C --> D
+  E[ODANA_VK_TUNE\nanahtar=değer] --> F[ApplyTuneOverrides]
+  D --> F
+  F --> G[Tuning]
+  G --> H[CreatePipelines:\nalt grup isteği]
+  B --> I[PickSubgroup\nconstexpr kural]
+  H --> I
+  I -->|olmuyor| J[çekirdek yok:\nyedek yol / Init hatası]
+```
+
+- **`native/vulkan/vk_device_profile.h` (saf, Vulkan başlığı yok):**
+  - `DeviceFacts`: vendor/device kimliği, CPU mu, alt grup boyu ve `[min, max]` (subgroup size control varsa),
+    paylaşımlı bellek, FP16 ve tam sayı nokta çarpımı desteği. `CreateDevice` bir kez doldurur.
+  - `ClassifyFamily(facts)`: ailenin kaba sınıfı. **Kimlik tablosu yerine yeteneklerden** çıkarılır (AMD +
+    `[32, 64]` alt grup → RDNA, AMD yalnız 64 → GCN; NVIDIA, Intel, ARM, Qualcomm, Broadcom, Apple, Imagination;
+    CPU aygıtı → yazılım). Yeni bir kart kimliği tabloya eklenmeden doğru aileye düşer.
+  - `TuningFor(family, facts)`: aile başına ayar. Bugün tek alan `wave`: "wave32 için ayarlı" çekirdeklerin istediği
+    alt grup boyu (RDNA/NVIDIA/Apple 32, GCN/Adreno 64, Intel/Mali/V3D 16, yazılım 0 = sürücünün seçimi). RDNA2
+    değerleri bugünkü sabitlerle aynıdır, yani RX 6700 XT'de davranış değişmez.
+  - `ApplyTuneOverrides(text, tuning)`: `ODANA_VK_TUNE="wave=64"` gibi virgülle ayrılmış `anahtar=değer`; bilinmeyen
+    anahtar hata döner (yazım hatası sessizce yutulmaz). `ODANA_VK_MMQ_SUBGROUP` geriye uyumluluk için `wave` olarak
+    okunur.
+  - `PickSubgroup(want, min_needed, facts)`: bir boru hattı için istenecek alt grup boyunu ve **çalışıp
+    çalışamayacağını** verir. Kural: `want` aralıktaysa istenir; değilse `min_needed`'i karşılayan en küçük
+    desteklenen boy istenir; boy kontrolü yoksa cihazın sabit boyu `min_needed`'den küçük olmamalı. Karşılanamıyorsa
+    boru hattı **oluşturulmaz**: isteğe bağlı çekirdeklerde (ör. `moe_dec`) mevcut yedek yol çalışır, zorunlu
+    çekirdeklerde `Init` açık bir hata verir. Sessiz yanlış sonuç yerine ret (bölüm 4'teki `Supports()` ilkesi).
+- **Alt grup alt sınırları (`min_needed`):** kümeli indirgemeler (`subgroupClustered*(x, L)`) alt grup ≥ `L` ister.
+  Bugünkü en büyük küme 8 (`attention_fa_f16`, `full_attention_f16`, `rel_attention_fa`, `clip_qkv`,
+  `head_norm_rope_kv8`, `moe_dec`, `attention_dec_f16` d256; `rel_attention_dec` ve `attention_dec_f16` d128 için 4),
+  bu yüzden bu çekirdekler `kClusterSubgroup = 8` ile işaretlenir; `loop_ctrl`'ün 16 kanalı paylaşımlı bellekle
+  toplandığından sınır yoktur. Paylaşımlı `s_part[]` dizileri iş grubu / 4'e kadar yeter. Pratikte: Lavapipe (8),
+  Mali / V3D (16), Intel (8–32), AMD/NVIDIA (32/64) hepsini çalıştırır; 4 ya da 1 kanallı alt grup bildiren sürücülerde
+  (bazı PowerVR) bu çekirdekler oluşturulmaz: DP4A / FP16 grubundakilerde grup kapanır ve `exact` yol çalışır;
+  temel listedekilerde (`clip_qkv*`, `head_norm_rope_kv8`) `Init` açık bir hatayla durur
+  (denetim: `scratch/subgroup_audit.sh`).
+- **Ölçüm:** RX 6700 XT'de istenen alt grup boyları değişmedi (RDNA `wave = 32`, eski `kMmqSubgroupSize`); hız etkisi
+  beklenmez, GPU'da doğrulaması bekliyor.
+- **Test:** `vk_device_profile.cpp` içindeki `static_assert`'ler sınıflandırmayı, tabloyu, geçersiz kılma ayrıştırmasını
+  ve `PickSubgroup`'u derleme anında sınar; `odana_kernel_check --device-profile` profili yazdırır ve
+  `tests/test_vk_device_profile.py` bunu (ve `ODANA_VK_TUNE`'u) gerçek sürücüde denetler.
+- **Sonraki adımlar (bu bölümün uzantısı):** döşeme boyları ve iş grubu boyları için specialization constant
+  (`layout(constant_id = N)`, `local_size_x_id`) ile ayarın shader'a inmesi; ayar tablosuna aile başına çekirdek
+  parametreleri; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`) otomatik ayar (autotune) ile tablo doldurma.
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.

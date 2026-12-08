@@ -34,6 +34,7 @@
 #include <vulkan/vulkan_core.h>
 
 #include "backend/backend.h"
+#include "vulkan/vk_device_profile.h"
 #include "vulkan/vk_fns.h"
 #include "gguf/gguf.h"
 
@@ -182,6 +183,11 @@ class VkBackend final : public backend::Backend {
                                  bool fast_math = false);
 
   [[nodiscard]] const std::string& device_name() const { return device_name_; }
+  /// One line: GPU family, subgroup sizes, features and the tuning in use
+  /// (ARCHITECTURE 5.3.11).
+  [[nodiscard]] std::string device_profile() const {
+    return DescribeProfile(facts_, tuning_);
+  }
   [[nodiscard]] bool rebar_active() const { return rebar_active_; }
   [[nodiscard]] bool fast_math() const { return fast_math_; }
   /// Per-dispatch GPU timing (vkCmdWriteTimestamp), aggregated by kernel
@@ -504,15 +510,24 @@ class VkBackend final : public backend::Backend {
   void StampEnd();
   [[nodiscard]] VkDescriptorSet BindBuffers(const VkPipelineObj& p,
                                             std::span<const VkBuffer> bufs);
-  /// Builds a compute pipeline; `name` labels its statistics. A non-zero
-  /// `subgroup_size` is required of the driver when the device allows it
-  /// (VK_EXT_subgroup_size_control), else ignored.
+  /// Builds a compute pipeline; `name` labels its statistics.
+  /// `subgroup_size` (lanes, 0 = no preference) is the size the kernel is
+  /// tuned for; `min_subgroup` the smallest size it is correct with (e.g. its
+  /// subgroupClustered* cluster). PickSubgroup decides what to require; when
+  /// no size the device offers is correct, no pipeline is built (nullopt,
+  /// with a message), so the caller falls back or fails instead of running a
+  /// wrong kernel (ARCHITECTURE 5.3.11).
   [[nodiscard]] std::optional<VkPipelineObj> CreateComputePipeline(
       const char* name, std::span<const uint32_t> spv, uint32_t binding_count,
-      uint32_t push_bytes, uint32_t subgroup_size = 0);
-  /// Subgroup size asked for the MMQ GEMM (kMmqSubgroupSize, or the
-  /// ODANA_VK_MMQ_SUBGROUP override for tuning; 0 = the driver's choice).
+      uint32_t push_bytes, uint32_t subgroup_size = 0,
+      uint32_t min_subgroup = 1);
+  /// Subgroup size asked for by the kernels tuned for wave32 on RDNA2:
+  /// tuning_.wave (TuningFor the device, ODANA_VK_TUNE / ODANA_VK_MMQ_SUBGROUP
+  /// overrides; 0 = the driver's choice).
   uint32_t MmqSubgroupSize() const;
+  /// Fills facts_ and tuning_ from the chosen device and the environment;
+  /// false (tune_error_ set) for a malformed ODANA_VK_TUNE.
+  bool ReadDeviceProfile(bool is_cpu_dev);
   /// Runs one roofline kernel (a warm-up, then kRoofRepeats timed runs of
   /// `groups` workgroups) and returns its fastest GPU time in microseconds.
   /// GPU time (us, best of kRoofRepeats) of `count` one-workgroup
@@ -639,6 +654,10 @@ class VkBackend final : public backend::Backend {
   bool is_cpu_device_ = false;  // Lavapipe or another CPU implementation
   std::string roofline_csv_;    // RooflineCsv() cache
   uint32_t max_subgroup_size_ = 0;
+  // Device profile and tuning (ARCHITECTURE 5.3.11): set in CreateDevice.
+  DeviceFacts facts_{};
+  Tuning tuning_{};
+  std::string tune_error_;  // malformed ODANA_VK_TUNE
 
   // Command buffer ring (ARCHITECTURE 5.3.7): Barrier() submits the current
   // buffer every submit_every_ barriers without waiting, so the GPU runs while
