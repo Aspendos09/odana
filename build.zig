@@ -312,6 +312,10 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_add_bias.h", .symbol = "kSpvAddBias", .define = "-DADD_BIAS" },
     .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_add_scaled.h", .symbol = "kSpvAddScaled", .define = "-DADD_SCALED" },
     .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_gelu.h", .symbol = "kSpvGelu", .define = "-DGELU" },
+    // Tunable workgroup size (Tuning::element_threads != 256, ARCHITECTURE 5.3.11).
+    .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_add_bias_tuned.h", .symbol = "kSpvAddBiasTuned", .define = "-DADD_BIAS", .define2 = "-DTUNABLE_THREADS" },
+    .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_add_scaled_tuned.h", .symbol = "kSpvAddScaledTuned", .define = "-DADD_SCALED", .define2 = "-DTUNABLE_THREADS" },
+    .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_gelu_tuned.h", .symbol = "kSpvGeluTuned", .define = "-DGELU", .define2 = "-DTUNABLE_THREADS" },
     .{ .file = "native/vulkan/shaders/full_attention.comp", .header = "spv_full_attention.h", .symbol = "kSpvFullAttention" },
     .{ .file = "native/vulkan/shaders/full_attention_f16.comp", .header = "spv_full_attention_f16.h", .symbol = "kSpvFullAttentionF16" },
     .{ .file = "native/vulkan/shaders/full_attention_f16.comp", .header = "spv_full_attention_f16_d64.h", .symbol = "kSpvFullAttentionF16D64", .define = "-DHEAD_DIM=64" },

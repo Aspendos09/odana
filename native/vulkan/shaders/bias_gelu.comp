@@ -2,8 +2,10 @@
 // Element-wise vision encoder operations (ARCHITECTURE 4.8) over `count`
 // floats starting at Y[first], one thread each, on a 2D grid (x: up to
 // 65535 workgroups, y: further slices) so counts above 16M fit. Threads
-// per workgroup: specialization constant 0 (Tuning::element_threads,
-// ARCHITECTURE 5.3.11; 256 unless tuned):
+// per workgroup: 256; with -DTUNABLE_THREADS specialization constant 0
+// (Tuning::element_threads, ARCHITECTURE 5.3.11). The default build stays
+// the exact SPIR-V every device ran before; the tunable one is only used for
+// another value:
 //   -DADD_BIAS   Backend::AddBias: Y[i] += Bias[(i - first) % cols]
 //   -DADD_SCALED Backend::AddScaled: Y[first + i] += Scale[i % cols] * X[i]
 //   -DGELU       Backend::Gelu: Y[i] = gelu(Y[i]), kind 0 = tanh form
@@ -11,7 +13,11 @@
 //                Abramowitz-Stegun 7.1.26 (|error| < 1.5e-7).
 //
 // Extending: a fused bias + GELU is both blocks in one pass.
+#ifdef TUNABLE_THREADS
 layout(local_size_x_id = 0) in;
+#else
+layout(local_size_x = 256) in;
+#endif
 
 layout(set = 0, binding = 0) buffer BufY { float Y[]; };
 #ifdef ADD_BIAS
@@ -28,7 +34,11 @@ layout(push_constant) uniform PC {
   uint cols;  // ADD_BIAS / ADD_SCALED: row width; GELU: kind
 } pc;
 
+#ifdef TUNABLE_THREADS
 const uint kThreads = gl_WorkGroupSize.x;
+#else
+const uint kThreads = 256u;
+#endif
 const uint kMaxGroupsX = 65535u;
 
 #ifdef GELU

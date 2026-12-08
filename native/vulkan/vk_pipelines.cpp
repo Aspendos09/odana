@@ -344,8 +344,19 @@ bool VkBackend::CreatePipelines() {
       {"f32_to_bf16", &p_f32_to_bf16_, kSpvF32ToBf16, 2, sizeof(uint32_t), 0},
       {"softcap", &p_softcap_, kSpvSoftcap, 1, sizeof(SoftcapPC), 0},
   }};
-  // bias_gelu.comp: local_size_x_id = 0 (Tuning::element_threads).
-  const std::array<uint32_t, 1> element_spec = {tuning_.element_threads};
+  // bias_gelu.comp: the original fixed-256 SPIR-V by default; the
+  // -DTUNABLE_THREADS build with local_size_x_id = 0 only for another
+  // Tuning::element_threads (ARCHITECTURE 5.3.11).
+  const bool element_tuned = tuning_.element_threads != kDefaultElementThreads;
+  const std::array<uint32_t, 1> element_values = {tuning_.element_threads};
+  const std::span<const uint32_t> element_spec =
+      element_tuned ? std::span<const uint32_t>(element_values)
+                    : std::span<const uint32_t>();
+  // The default SPIR-V, or its tunable build when tuned.
+  const auto element_spv = [&](std::span<const uint32_t> fixed,
+                               std::span<const uint32_t> tunable) {
+    return element_tuned ? tunable : fixed;
+  };
   const std::array<Spec, 8> vision_specs = {{
       {"mul_mm_bf16", &p_mul_mm_bf16_, kSpvMulMmBf16, 3, sizeof(MulMmBf16PC),
        0},
@@ -354,11 +365,13 @@ bool VkBackend::CreatePipelines() {
       {"rope_only_normal", &p_rope_only_normal_, kSpvRopeOnlyNormal, 4,
        sizeof(HeadNormRopePC), 0},
       {"layer_norm", &p_layer_norm_, kSpvLayerNorm, 4, sizeof(LayerNormPC), 0},
-      {"add_bias", &p_add_bias_, kSpvAddBias, 2, sizeof(BiasGeluPC), 0, 1,
-       element_spec},
-      {"add_scaled", &p_add_scaled_, kSpvAddScaled, 3, sizeof(BiasGeluPC), 0, 1,
-       element_spec},
-      {"gelu", &p_gelu_, kSpvGelu, 1, sizeof(BiasGeluPC), 0, 1, element_spec},
+      {"add_bias", &p_add_bias_, element_spv(kSpvAddBias, kSpvAddBiasTuned), 2,
+       sizeof(BiasGeluPC), 0, 1, element_spec},
+      {"add_scaled", &p_add_scaled_,
+       element_spv(kSpvAddScaled, kSpvAddScaledTuned), 3, sizeof(BiasGeluPC), 0,
+       1, element_spec},
+      {"gelu", &p_gelu_, element_spv(kSpvGelu, kSpvGeluTuned), 1,
+       sizeof(BiasGeluPC), 0, 1, element_spec},
       {"full_attention", &p_full_attention_, kSpvFullAttention, 4,
        sizeof(FullAttentionPC), 0},
   }};

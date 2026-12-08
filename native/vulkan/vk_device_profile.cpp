@@ -129,6 +129,34 @@ static_assert(!PickSubgroup(32, 16, kLavapipe).ok);
 static_assert(PickSubgroup(32, 8, kLavapipe).ok);
 static_assert(PickSubgroup(0, 1, kLavapipe).ok);
 
+// No change where the old code worked: the rule before ARCHITECTURE 5.3.11
+// required `want` when it was requirable and nothing otherwise. On every
+// device where that kernel was correct (subgroup >= its cluster), the new
+// choice is the same, for every request the pipelines make (want 0 or the
+// tuned wave, minimum 1 or kClusterSubgroup = 8).
+constexpr uint32_t OldRequire(uint32_t want, const DeviceFacts& f) {
+  return want != 0 && f.size_control && f.min_subgroup <= want &&
+                 want <= f.max_subgroup
+             ? want
+             : 0;
+}
+constexpr bool SameAsOld(const DeviceFacts& f) {
+  const uint32_t wants[] = {0, TuningFor(f).wave, 32};
+  const uint32_t mins[] = {1, 8};
+  for (uint32_t want : wants) {
+    for (uint32_t min : mins) {
+      const SubgroupChoice c = PickSubgroup(want, min, f);
+      if (!c.ok || c.require != OldRequire(want, f)) return false;
+    }
+  }
+  return true;
+}
+static_assert(SameAsOld(kRdna));    // RX 6700 XT: wave 32 as before
+static_assert(SameAsOld(kNvidia));
+static_assert(SameAsOld(kGcn));
+static_assert(SameAsOld(kMali));
+static_assert(TuningFor(kRdna).wave == 32);  // the old kMmqSubgroupSize
+
 }  // namespace
 
 const char* FamilyName(GpuFamily family) {
