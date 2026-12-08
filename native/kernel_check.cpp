@@ -6,7 +6,7 @@
 //                           [--embed | --gate-up | --zeros
 //                            | --moe [--decode-loop R] [--profile]
 //                            | --rel-attention | --depth-mix | --loop-control]
-//                           [--batch B]
+//                           [--batch B] [--two-backends]
 //   W.gguf  weights by name (cols = ne[0], rows = the other dims multiplied)
 //   X.bin   N x cols float32 input rows, row-major (little-endian)
 //   Y.bin   written, float32:
@@ -53,6 +53,11 @@
 //              (kCtrlMFirst + j) and (kCtrlOutFirst + j) times B of one x,
 //              one m and one out tensor, or out is x when u32 key
 //              "ctrl.in_place" is 1 (one job only).
+// --two-backends (Vulkan): a second VkBackend on the same file is opened
+// after the first, runs the operation, and is destroyed; then the first runs
+// it again and that result is written (the language model and the vision
+// encoder share a process this way; each backend owns its Vulkan function
+// table, ARCHITECTURE 5.3).
 // Without --vulkan the CPU backend runs; with it the Vulkan device that
 // ODANA_VK_DEVICE selects (the real GPU by default). Prints "ok on DEVICE", or
 // an error and exits 1 (e.g. "Vulkan: unsupported ggml tensor type ..." for a
@@ -63,6 +68,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -480,7 +486,7 @@ int main(int argc, char** argv) {
         "[--embed | --gate-up | --zeros | --moe [--decode-loop R] [--profile] | --rel-attention | "
         "--depth-mix | --loop-control] [--batch B]");
   }
-  bool use_vulkan = false, fast = false, profile = false;
+  bool use_vulkan = false, fast = false, profile = false, two = false;
   int64_t batch = 1, loop = 0;
   Op op = Op::kLinear;
   for (int i = 5; i < argc; ++i) {
@@ -507,6 +513,7 @@ int main(int argc, char** argv) {
     }
     use_vulkan = use_vulkan || std::strcmp(argv[i], "--vulkan") == 0;
     fast = fast || std::strcmp(argv[i], "--fast") == 0;
+    two = two || std::strcmp(argv[i], "--two-backends") == 0;
   }
   const std::vector<uint8_t> file_bytes = ReadFile(argv[1]);
   if (file_bytes.empty()) return Fail("cannot read weight file");
@@ -540,6 +547,18 @@ int main(int argc, char** argv) {
     }
     if (profile) vk.EnableProfiling(true);
     y = Run(vk, op, file, x, n, batch, loop);
+    if (two) {
+      auto second = std::make_unique<odana::vulkan::VkBackend>();
+      if (std::string err = second->Init(file, tensor_data, fast);
+          !err.empty()) {
+        return Fail("Vulkan (second backend): " + err);
+      }
+      if (Run(*second, op, file, x, n, batch, loop) != y) {
+        return Fail("second backend differs from the first");
+      }
+      second.reset();
+      y = Run(vk, op, file, x, n, batch, loop);
+    }
     if (profile) vk.PrintProfile(int(loop > 0 ? loop * n : 1));
     device = vk.device_name();
 #else

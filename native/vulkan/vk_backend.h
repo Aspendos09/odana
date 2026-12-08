@@ -3,7 +3,7 @@
 //
 // Modern C++20 design:
 //   - Move-only RAII types (ScopedDynLib, VkBufferAlloc, VkPipelineObj) own
-//     every OS/Vulkan handle — no manual teardown loops or raw void* members.
+//     every OS/Vulkan handle; each backend owns its function table (VkFns) — no manual teardown loops or raw void* members.
 //   - Zero heap allocations during inference: fixed std::array buffers on the
 //     stack for Vulkan queries/descriptors, std::span for buffer views,
 //     std::optional for fallible creation.
@@ -34,6 +34,7 @@
 #include <vulkan/vulkan_core.h>
 
 #include "backend/backend.h"
+#include "vulkan/vk_fns.h"
 #include "gguf/gguf.h"
 
 namespace odana::vulkan {
@@ -69,9 +70,12 @@ class ScopedDynLib {
 class VkBufferAlloc {
  public:
   VkBufferAlloc() = default;
-  VkBufferAlloc(VkDevice device, VkBuffer handle, VkDeviceMemory memory,
-                VkDeviceSize size, std::span<std::byte> mapped = {})
-      : device_(device),
+  /// fns: the table of the backend that created the buffer (must outlive it).
+  VkBufferAlloc(const VkFns* fns, VkDevice device, VkBuffer handle,
+                VkDeviceMemory memory, VkDeviceSize size,
+                std::span<std::byte> mapped = {})
+      : fns_(fns),
+        device_(device),
         handle_(handle),
         memory_(memory),
         size_(size),
@@ -79,7 +83,8 @@ class VkBufferAlloc {
   VkBufferAlloc(const VkBufferAlloc&) = delete;
   VkBufferAlloc& operator=(const VkBufferAlloc&) = delete;
   VkBufferAlloc(VkBufferAlloc&& other) noexcept
-      : device_(std::exchange(other.device_, VK_NULL_HANDLE)),
+      : fns_(std::exchange(other.fns_, nullptr)),
+        device_(std::exchange(other.device_, VK_NULL_HANDLE)),
         handle_(std::exchange(other.handle_, VK_NULL_HANDLE)),
         memory_(std::exchange(other.memory_, VK_NULL_HANDLE)),
         size_(std::exchange(other.size_, 0)),
@@ -87,6 +92,7 @@ class VkBufferAlloc {
   VkBufferAlloc& operator=(VkBufferAlloc&& other) noexcept {
     if (this != &other) {
       Reset();
+      fns_ = std::exchange(other.fns_, nullptr);
       device_ = std::exchange(other.device_, VK_NULL_HANDLE);
       handle_ = std::exchange(other.handle_, VK_NULL_HANDLE);
       memory_ = std::exchange(other.memory_, VK_NULL_HANDLE);
@@ -105,6 +111,7 @@ class VkBufferAlloc {
   [[nodiscard]] std::span<std::byte> mapped() const { return mapped_; }
 
  private:
+  const VkFns* fns_ = nullptr;
   VkDevice device_ = VK_NULL_HANDLE;
   VkBuffer handle_ = VK_NULL_HANDLE;
   VkDeviceMemory memory_ = VK_NULL_HANDLE;
@@ -116,22 +123,27 @@ class VkBufferAlloc {
 class VkPipelineObj {
  public:
   VkPipelineObj() = default;
-  VkPipelineObj(VkDevice device, VkDescriptorSetLayout set_layout,
-                VkPipelineLayout layout, VkPipeline handle)
-      : device_(device),
+  /// fns: the table of the backend that created the pipeline.
+  VkPipelineObj(const VkFns* fns, VkDevice device,
+                VkDescriptorSetLayout set_layout, VkPipelineLayout layout,
+                VkPipeline handle)
+      : fns_(fns),
+        device_(device),
         set_layout_(set_layout),
         layout_(layout),
         handle_(handle) {}
   VkPipelineObj(const VkPipelineObj&) = delete;
   VkPipelineObj& operator=(const VkPipelineObj&) = delete;
   VkPipelineObj(VkPipelineObj&& other) noexcept
-      : device_(std::exchange(other.device_, VK_NULL_HANDLE)),
+      : fns_(std::exchange(other.fns_, nullptr)),
+        device_(std::exchange(other.device_, VK_NULL_HANDLE)),
         set_layout_(std::exchange(other.set_layout_, VK_NULL_HANDLE)),
         layout_(std::exchange(other.layout_, VK_NULL_HANDLE)),
         handle_(std::exchange(other.handle_, VK_NULL_HANDLE)) {}
   VkPipelineObj& operator=(VkPipelineObj&& other) noexcept {
     if (this != &other) {
       Reset();
+      fns_ = std::exchange(other.fns_, nullptr);
       device_ = std::exchange(other.device_, VK_NULL_HANDLE);
       set_layout_ = std::exchange(other.set_layout_, VK_NULL_HANDLE);
       layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
@@ -148,6 +160,7 @@ class VkPipelineObj {
   [[nodiscard]] VkPipeline handle() const { return handle_; }
 
  private:
+  const VkFns* fns_ = nullptr;
   VkDevice device_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
@@ -604,6 +617,9 @@ class VkBackend final : public backend::Backend {
   // Declaration order governs destruction order (reverse of declaration):
   // lib_ -> instance_ -> device_ -> pools/fence -> pipelines -> buffers.
   ScopedDynLib lib_{};
+  // This backend's Vulkan functions (vk_fns.h); declared before every member
+  // that holds handles, so it outlives their destructors.
+  VkFns fns_{};
   VkInstance instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice phys_ = VK_NULL_HANDLE;
   VkDevice device_ = VK_NULL_HANDLE;

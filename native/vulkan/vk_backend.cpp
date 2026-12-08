@@ -98,79 +98,6 @@ constexpr uint32_t kMaxDevices = 16;
 constexpr uint32_t kMaxQueueFamilies = 16;
 constexpr uint32_t kMaxWorkgroupsX = 65535;
 
-#define VK_GLOBAL_FUNCS(X) X(vkCreateInstance)
-
-#define VK_INSTANCE_FUNCS(X)                  \
-  X(vkDestroyInstance)                        \
-  X(vkEnumeratePhysicalDevices)               \
-  X(vkEnumerateDeviceExtensionProperties)     \
-  X(vkGetPhysicalDeviceProperties)            \
-  X(vkGetPhysicalDeviceProperties2)           \
-  X(vkGetPhysicalDeviceFeatures2)             \
-  X(vkGetPhysicalDeviceMemoryProperties)      \
-  X(vkGetPhysicalDeviceQueueFamilyProperties) \
-  X(vkCreateDevice)                           \
-  X(vkGetDeviceProcAddr)
-
-#define VK_DEVICE_FUNCS(X)         \
-  X(vkDestroyDevice)               \
-  X(vkGetDeviceQueue)              \
-  X(vkCreateBuffer)                \
-  X(vkDestroyBuffer)               \
-  X(vkGetBufferMemoryRequirements) \
-  X(vkAllocateMemory)              \
-  X(vkFreeMemory)                  \
-  X(vkBindBufferMemory)            \
-  X(vkMapMemory)                   \
-  X(vkUnmapMemory)                 \
-  X(vkCreateShaderModule)          \
-  X(vkDestroyShaderModule)         \
-  X(vkCreateDescriptorSetLayout)   \
-  X(vkDestroyDescriptorSetLayout)  \
-  X(vkCreatePipelineLayout)        \
-  X(vkDestroyPipelineLayout)       \
-  X(vkCreateComputePipelines)      \
-  X(vkDestroyPipeline)             \
-  X(vkCreateDescriptorPool)        \
-  X(vkDestroyDescriptorPool)       \
-  X(vkResetDescriptorPool)         \
-  X(vkAllocateDescriptorSets)      \
-  X(vkUpdateDescriptorSets)        \
-  X(vkCreateCommandPool)           \
-  X(vkDestroyCommandPool)          \
-  X(vkResetCommandPool)            \
-  X(vkAllocateCommandBuffers)      \
-  X(vkBeginCommandBuffer)          \
-  X(vkEndCommandBuffer)            \
-  X(vkCmdBindPipeline)             \
-  X(vkCmdBindDescriptorSets)       \
-  X(vkCmdPushConstants)            \
-  X(vkCmdDispatch)                 \
-  X(vkCmdCopyBuffer)               \
-  X(vkCmdFillBuffer)               \
-  X(vkCmdPipelineBarrier)          \
-  X(vkCreateFence)                 \
-  X(vkDestroyFence)                \
-  X(vkResetFences)                 \
-  X(vkWaitForFences)               \
-  X(vkQueueSubmit)                 \
-  X(vkDeviceWaitIdle)              \
-  X(vkCreateQueryPool)             \
-  X(vkDestroyQueryPool)            \
-  X(vkCmdResetQueryPool)           \
-  X(vkCmdWriteTimestamp)           \
-  X(vkGetQueryPoolResults)
-
-struct VkFns {
-  PFN_vkGetInstanceProcAddr get_instance_proc = nullptr;
-#define DECL(fn) PFN_##fn fn = nullptr;
-  VK_GLOBAL_FUNCS(DECL)
-  VK_INSTANCE_FUNCS(DECL)
-  VK_DEVICE_FUNCS(DECL)
-#undef DECL
-};
-
-VkFns g_vk;
 
 struct RmsNormPC {
   uint32_t x_first;
@@ -652,7 +579,7 @@ void ScopedDynLib::Reset() {
 
 void VkBufferAlloc::Unmap() {
   if (!mapped_.empty() && device_ != VK_NULL_HANDLE) {
-    g_vk.vkUnmapMemory(device_, memory_);
+    fns_->vkUnmapMemory(device_, memory_);
     mapped_ = {};
   }
 }
@@ -661,11 +588,11 @@ void VkBufferAlloc::Reset() {
   if (device_ == VK_NULL_HANDLE) return;
   Unmap();
   if (handle_ != VK_NULL_HANDLE) {
-    g_vk.vkDestroyBuffer(device_, handle_, nullptr);
+    fns_->vkDestroyBuffer(device_, handle_, nullptr);
     handle_ = VK_NULL_HANDLE;
   }
   if (memory_ != VK_NULL_HANDLE) {
-    g_vk.vkFreeMemory(device_, memory_, nullptr);
+    fns_->vkFreeMemory(device_, memory_, nullptr);
     memory_ = VK_NULL_HANDLE;
   }
   size_ = 0;
@@ -675,15 +602,15 @@ void VkBufferAlloc::Reset() {
 void VkPipelineObj::Reset() {
   if (device_ == VK_NULL_HANDLE) return;
   if (handle_ != VK_NULL_HANDLE) {
-    g_vk.vkDestroyPipeline(device_, handle_, nullptr);
+    fns_->vkDestroyPipeline(device_, handle_, nullptr);
     handle_ = VK_NULL_HANDLE;
   }
   if (layout_ != VK_NULL_HANDLE) {
-    g_vk.vkDestroyPipelineLayout(device_, layout_, nullptr);
+    fns_->vkDestroyPipelineLayout(device_, layout_, nullptr);
     layout_ = VK_NULL_HANDLE;
   }
   if (set_layout_ != VK_NULL_HANDLE) {
-    g_vk.vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
+    fns_->vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
     set_layout_ = VK_NULL_HANDLE;
   }
   device_ = VK_NULL_HANDLE;
@@ -704,7 +631,7 @@ VkBackend::~VkBackend() {
   }
   if (device_ != VK_NULL_HANDLE) {
     if (recording_) Flush();
-    g_vk.vkDeviceWaitIdle(device_);
+    fns_.vkDeviceWaitIdle(device_);
     // Release RAII children before destroying the device.
     weights_.clear();
     tensors_.clear();
@@ -816,23 +743,23 @@ VkBackend::~VkBackend() {
     p_gated_delta_net_.Reset();
     p_gated_rms_norm_.Reset();
     for (VkFence f : fences_) {
-      if (f != VK_NULL_HANDLE) g_vk.vkDestroyFence(device_, f, nullptr);
+      if (f != VK_NULL_HANDLE) fns_.vkDestroyFence(device_, f, nullptr);
     }
     if (query_pool_ != VK_NULL_HANDLE) {
-      g_vk.vkDestroyQueryPool(device_, query_pool_, nullptr);
+      fns_.vkDestroyQueryPool(device_, query_pool_, nullptr);
     }
     if (desc_pool_ != VK_NULL_HANDLE) {
-      g_vk.vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
+      fns_.vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
     }
     for (VkCommandPool pool : cmd_pools_) {
       if (pool != VK_NULL_HANDLE) {
-        g_vk.vkDestroyCommandPool(device_, pool, nullptr);
+        fns_.vkDestroyCommandPool(device_, pool, nullptr);
       }
     }
-    g_vk.vkDestroyDevice(device_, nullptr);
+    fns_.vkDestroyDevice(device_, nullptr);
   }
   if (instance_ != VK_NULL_HANDLE) {
-    g_vk.vkDestroyInstance(instance_, nullptr);
+    fns_.vkDestroyInstance(instance_, nullptr);
   }
 }
 
@@ -842,13 +769,13 @@ bool VkBackend::LoadLoader() {
 #else
   if (!lib_.Open("libvulkan.so.1") && !lib_.Open("libvulkan.so")) return false;
 #endif
-  g_vk.get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+  fns_.get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
       lib_.Symbol("vkGetInstanceProcAddr"));
-  if (!g_vk.get_instance_proc) return false;
+  if (!fns_.get_instance_proc) return false;
 #define LOAD_GLOBAL(fn)                                                        \
-  g_vk.fn =                                                                    \
-      reinterpret_cast<PFN_##fn>(g_vk.get_instance_proc(VK_NULL_HANDLE, #fn)); \
-  if (!g_vk.fn) return false;
+  fns_.fn =                                                                    \
+      reinterpret_cast<PFN_##fn>(fns_.get_instance_proc(VK_NULL_HANDLE, #fn)); \
+  if (!fns_.fn) return false;
   VK_GLOBAL_FUNCS(LOAD_GLOBAL)
 #undef LOAD_GLOBAL
   return true;
@@ -863,20 +790,20 @@ bool VkBackend::CreateDevice() {
   VkInstanceCreateInfo ici{};
   ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
   ici.pApplicationInfo = &app;
-  if (g_vk.vkCreateInstance(&ici, nullptr, &instance_) != VK_SUCCESS) {
+  if (fns_.vkCreateInstance(&ici, nullptr, &instance_) != VK_SUCCESS) {
     return false;
   }
 #define LOAD_INST(fn)                                                     \
-  g_vk.fn =                                                               \
-      reinterpret_cast<PFN_##fn>(g_vk.get_instance_proc(instance_, #fn)); \
-  if (!g_vk.fn) return false;
+  fns_.fn =                                                               \
+      reinterpret_cast<PFN_##fn>(fns_.get_instance_proc(instance_, #fn)); \
+  if (!fns_.fn) return false;
   VK_INSTANCE_FUNCS(LOAD_INST)
 #undef LOAD_INST
 
   uint32_t count = kMaxDevices;
   std::array<VkPhysicalDevice, kMaxDevices> devs{};
   const VkResult enum_res =
-      g_vk.vkEnumeratePhysicalDevices(instance_, &count, devs.data());
+      fns_.vkEnumeratePhysicalDevices(instance_, &count, devs.data());
   if ((enum_res != VK_SUCCESS && enum_res != VK_INCOMPLETE) || count == 0) {
     return false;
   }
@@ -887,7 +814,7 @@ bool VkBackend::CreateDevice() {
   bool is_cpu_dev = false;
   for (uint32_t i = 0; i < count; ++i) {
     VkPhysicalDeviceProperties props{};
-    g_vk.vkGetPhysicalDeviceProperties(devs[i], &props);
+    fns_.vkGetPhysicalDeviceProperties(devs[i], &props);
     if (props.apiVersion < VK_API_VERSION_1_1) continue;
     int score = 0;
     if (want_cpu) {
@@ -914,10 +841,10 @@ bool VkBackend::CreateDevice() {
   VkPhysicalDeviceProperties2 props2{};
   props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
   props2.pNext = &sg_props;
-  g_vk.vkGetPhysicalDeviceProperties2(phys_, &props2);
+  fns_.vkGetPhysicalDeviceProperties2(phys_, &props2);
   subgroup_size_ = sg_props.subgroupSize;
 
-  g_vk.vkGetPhysicalDeviceMemoryProperties(phys_, &mem_props_);
+  fns_.vkGetPhysicalDeviceMemoryProperties(phys_, &mem_props_);
   const VkMemoryPropertyFlags rebar_flags =
       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -932,7 +859,7 @@ bool VkBackend::CreateDevice() {
 
   uint32_t qcount = kMaxQueueFamilies;
   std::array<VkQueueFamilyProperties, kMaxQueueFamilies> qprops{};
-  g_vk.vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qcount, qprops.data());
+  fns_.vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qcount, qprops.data());
   bool found_q = false;
   for (uint32_t i = 0; i < qcount; ++i) {
     if (qprops[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
@@ -947,11 +874,11 @@ bool VkBackend::CreateDevice() {
 
   // Probe optional VK_KHR_shader_integer_dot_product (DP4A) for Q8_1 decode.
   uint32_t ext_count = 0;
-  g_vk.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_count,
+  fns_.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_count,
                                             nullptr);
   std::vector<VkExtensionProperties> exts(ext_count);
   if (ext_count > 0) {
-    g_vk.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_count,
+    fns_.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_count,
                                               exts.data());
   }
   bool ext_int_dot = false;
@@ -998,7 +925,7 @@ bool VkBackend::CreateDevice() {
       *tail = &f16_feat;
       tail = &f16_feat.pNext;
     }
-    g_vk.vkGetPhysicalDeviceFeatures2(phys_, &feats2);
+    fns_.vkGetPhysicalDeviceFeatures2(phys_, &feats2);
     // ODANA_VK_NO_INT_DOT=1 turns DP4A off (tests of the FP16 kernels, which
     // run only without DP4A since the int8 MMQ GEMM takes priority).
     const char* no_int_dot = std::getenv("ODANA_VK_NO_INT_DOT");
@@ -1067,11 +994,11 @@ bool VkBackend::CreateDevice() {
     VkPhysicalDeviceProperties2 p2{};
     p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     p2.pNext = &sg_size_props;
-    g_vk.vkGetPhysicalDeviceProperties2(phys_, &p2);
+    fns_.vkGetPhysicalDeviceProperties2(phys_, &p2);
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &sg_feat;
-    g_vk.vkGetPhysicalDeviceFeatures2(phys_, &f2);
+    fns_.vkGetPhysicalDeviceFeatures2(phys_, &f2);
     sg_feat.pNext = nullptr;
     if (sg_feat.subgroupSizeControl == VK_TRUE &&
         (sg_size_props.requiredSubgroupSizeStages &
@@ -1085,39 +1012,39 @@ bool VkBackend::CreateDevice() {
   }
   dci.enabledExtensionCount = dev_ext_count;
   dci.ppEnabledExtensionNames = dev_ext_count > 0 ? dev_exts.data() : nullptr;
-  if (g_vk.vkCreateDevice(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
+  if (fns_.vkCreateDevice(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
     return false;
   }
 #define LOAD_DEV(fn)                                                      \
-  g_vk.fn =                                                               \
-      reinterpret_cast<PFN_##fn>(g_vk.vkGetDeviceProcAddr(device_, #fn)); \
-  if (!g_vk.fn) return false;
+  fns_.fn =                                                               \
+      reinterpret_cast<PFN_##fn>(fns_.vkGetDeviceProcAddr(device_, #fn)); \
+  if (!fns_.fn) return false;
   VK_DEVICE_FUNCS(LOAD_DEV)
   if (pipeline_stats_) {
     get_exec_props_ =
         reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
-            g_vk.vkGetDeviceProcAddr(device_,
+            fns_.vkGetDeviceProcAddr(device_,
                                      "vkGetPipelineExecutablePropertiesKHR"));
     get_exec_stats_ =
         reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
-            g_vk.vkGetDeviceProcAddr(device_,
+            fns_.vkGetDeviceProcAddr(device_,
                                      "vkGetPipelineExecutableStatisticsKHR"));
     get_exec_ir_ =
         reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
-            g_vk.vkGetDeviceProcAddr(
+            fns_.vkGetDeviceProcAddr(
                 device_, "vkGetPipelineExecutableInternalRepresentationsKHR"));
     pipeline_stats_ = get_exec_props_ != nullptr && get_exec_stats_ != nullptr;
   }
 #undef LOAD_DEV
 
-  g_vk.vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+  fns_.vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
 
   for (int i = 0; i < kCmdRing; ++i) {
     VkCommandPoolCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.queueFamilyIndex = queue_family_;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    if (g_vk.vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pools_[i]) !=
+    if (fns_.vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pools_[i]) !=
         VK_SUCCESS) {
       return false;
     }
@@ -1126,13 +1053,13 @@ bool VkBackend::CreateDevice() {
     cbai.commandPool = cmd_pools_[i];
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
-    if (g_vk.vkAllocateCommandBuffers(device_, &cbai, &cmds_[i]) !=
+    if (fns_.vkAllocateCommandBuffers(device_, &cbai, &cmds_[i]) !=
         VK_SUCCESS) {
       return false;
     }
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (g_vk.vkCreateFence(device_, &fci, nullptr, &fences_[i]) != VK_SUCCESS) {
+    if (fns_.vkCreateFence(device_, &fci, nullptr, &fences_[i]) != VK_SUCCESS) {
       return false;
     }
   }
@@ -1158,7 +1085,7 @@ bool VkBackend::CreateDevice() {
   dpci.maxSets = kMaxDescSets;
   dpci.poolSizeCount = 1;
   dpci.pPoolSizes = &pool_size;
-  if (g_vk.vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_) !=
+  if (fns_.vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_) !=
       VK_SUCCESS) {
     return false;
   }
@@ -1167,7 +1094,7 @@ bool VkBackend::CreateDevice() {
   qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
   qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
   qpci.queryCount = uint32_t(stamp_kinds_.size() * 2);
-  g_vk.vkCreateQueryPool(device_, &qpci, nullptr, &query_pool_);
+  fns_.vkCreateQueryPool(device_, &qpci, nullptr, &query_pool_);
   return true;
 }
 
@@ -1192,19 +1119,19 @@ std::optional<VkBufferAlloc> VkBackend::CreateBuffer(
   bci.usage = usage;
   bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   VkBuffer handle = VK_NULL_HANDLE;
-  if (g_vk.vkCreateBuffer(device_, &bci, nullptr, &handle) != VK_SUCCESS) {
+  if (fns_.vkCreateBuffer(device_, &bci, nullptr, &handle) != VK_SUCCESS) {
     return std::nullopt;
   }
 
   VkMemoryRequirements req{};
-  g_vk.vkGetBufferMemoryRequirements(device_, handle, &req);
+  fns_.vkGetBufferMemoryRequirements(device_, handle, &req);
   uint32_t mem_type = FindMemoryType(req.memoryTypeBits, props);
   if (mem_type == UINT32_MAX) {
     mem_type = FindMemoryType(req.memoryTypeBits,
                               props & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   }
   if (mem_type == UINT32_MAX) {
-    g_vk.vkDestroyBuffer(device_, handle, nullptr);
+    fns_.vkDestroyBuffer(device_, handle, nullptr);
     return std::nullopt;
   }
 
@@ -1213,28 +1140,28 @@ std::optional<VkBufferAlloc> VkBackend::CreateBuffer(
   mai.allocationSize = req.size;
   mai.memoryTypeIndex = mem_type;
   VkDeviceMemory memory = VK_NULL_HANDLE;
-  if (g_vk.vkAllocateMemory(device_, &mai, nullptr, &memory) != VK_SUCCESS) {
-    g_vk.vkDestroyBuffer(device_, handle, nullptr);
+  if (fns_.vkAllocateMemory(device_, &mai, nullptr, &memory) != VK_SUCCESS) {
+    fns_.vkDestroyBuffer(device_, handle, nullptr);
     return std::nullopt;
   }
-  if (g_vk.vkBindBufferMemory(device_, handle, memory, 0) != VK_SUCCESS) {
-    g_vk.vkDestroyBuffer(device_, handle, nullptr);
-    g_vk.vkFreeMemory(device_, memory, nullptr);
+  if (fns_.vkBindBufferMemory(device_, handle, memory, 0) != VK_SUCCESS) {
+    fns_.vkDestroyBuffer(device_, handle, nullptr);
+    fns_.vkFreeMemory(device_, memory, nullptr);
     return std::nullopt;
   }
 
   std::span<std::byte> mapped{};
   if (map_memory) {
     void* raw = nullptr;
-    if (g_vk.vkMapMemory(device_, memory, 0, alloc_size, 0, &raw) !=
+    if (fns_.vkMapMemory(device_, memory, 0, alloc_size, 0, &raw) !=
         VK_SUCCESS) {
-      g_vk.vkDestroyBuffer(device_, handle, nullptr);
-      g_vk.vkFreeMemory(device_, memory, nullptr);
+      fns_.vkDestroyBuffer(device_, handle, nullptr);
+      fns_.vkFreeMemory(device_, memory, nullptr);
       return std::nullopt;
     }
     mapped = {static_cast<std::byte*>(raw), size_t(alloc_size)};
   }
-  return VkBufferAlloc(device_, handle, memory, alloc_size, mapped);
+  return VkBufferAlloc(&fns_, device_, handle, memory, alloc_size, mapped);
 }
 
 void VkBackend::EnsureStaging(VkDeviceSize size) {
@@ -1327,17 +1254,17 @@ VkBuffer VkBackend::QuantizeInputQ8(InputBinding in, int64_t cols, int64_t n) {
   BeginCmd();
   const std::array<VkBuffer, 2> bufs = {in.buffer, q8_scratch_.handle()};
   const VkDescriptorSet set = BindBuffers(p_quantize_q8_1_, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                          p_quantize_q8_1_.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                p_quantize_q8_1_.layout(), 0, 1, &set, 0,
                                nullptr);
   const QuantQ8PC pc{uint32_t(cols), in.x_first};
-  g_vk.vkCmdPushConstants(cmd_, p_quantize_q8_1_.layout(),
+  fns_.vkCmdPushConstants(cmd_, p_quantize_q8_1_.layout(),
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
   const uint32_t blocks = uint32_t(cols / 32);
   StampBegin(RowsStamp("quantize_q8_1", ProfileKind::kNorm, n, cols));
-  g_vk.vkCmdDispatch(cmd_, (blocks + 63u) / 64u, uint32_t(n), 1);
+  fns_.vkCmdDispatch(cmd_, (blocks + 63u) / 64u, uint32_t(n), 1);
   StampEnd();
   Barrier();
   return q8_scratch_.handle();
@@ -1367,16 +1294,16 @@ VkBuffer VkBackend::PrepareInputQ8(uint32_t x_id, int64_t x_first, int64_t n,
         x.buf.handle(), weights_[norm.weight.index].buf.handle(),
         q8_scratch_.handle()};
     const VkDescriptorSet set = BindBuffers(p_rms_norm_q8_1_, bufs);
-    g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                            p_rms_norm_q8_1_.handle());
-    g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  p_rms_norm_q8_1_.layout(), 0, 1, &set, 0,
                                  nullptr);
     const RmsNormPC pc{uint32_t(x_first), uint32_t(x.cols), norm.eps};
-    g_vk.vkCmdPushConstants(cmd_, p_rms_norm_q8_1_.layout(),
+    fns_.vkCmdPushConstants(cmd_, p_rms_norm_q8_1_.layout(),
                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     StampBegin(RowsStamp("rms_norm_q8_1", ProfileKind::kNorm, n, x.cols));
-    g_vk.vkCmdDispatch(cmd_, uint32_t(n), 1, 1);
+    fns_.vkCmdDispatch(cmd_, uint32_t(n), 1, 1);
     StampEnd();
     if (barrier) Barrier();
     return q8_scratch_.handle();
@@ -1412,7 +1339,7 @@ std::optional<VkBufferAlloc> VkBackend::UploadBytes(
   std::memcpy(staging_.mapped().data(), src.data(), src.size());
   BeginCmd();
   const VkBufferCopy region{0, 0, size};
-  g_vk.vkCmdCopyBuffer(cmd_, staging_.handle(), dst->handle(), 1, &region);
+  fns_.vkCmdCopyBuffer(cmd_, staging_.handle(), dst->handle(), 1, &region);
   Flush();
   return dst;
 }
@@ -1492,12 +1419,12 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
   smci.codeSize = spv.size_bytes();
   smci.pCode = spv.data();
   VkShaderModule mod = VK_NULL_HANDLE;
-  if (g_vk.vkCreateShaderModule(device_, &smci, nullptr, &mod) != VK_SUCCESS) {
+  if (fns_.vkCreateShaderModule(device_, &smci, nullptr, &mod) != VK_SUCCESS) {
     return std::nullopt;
   }
 
   if (binding_count > kMaxBindings) {  // the arrays below would overflow
-    g_vk.vkDestroyShaderModule(device_, mod, nullptr);
+    fns_.vkDestroyShaderModule(device_, mod, nullptr);
     return std::nullopt;
   }
   std::array<VkDescriptorSetLayoutBinding, kMaxBindings> bindings{};
@@ -1512,9 +1439,9 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
   dslci.bindingCount = binding_count;
   dslci.pBindings = bindings.data();
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
-  if (g_vk.vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &set_layout) !=
+  if (fns_.vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &set_layout) !=
       VK_SUCCESS) {
-    g_vk.vkDestroyShaderModule(device_, mod, nullptr);
+    fns_.vkDestroyShaderModule(device_, mod, nullptr);
     return std::nullopt;
   }
 
@@ -1526,10 +1453,10 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
   plci.pushConstantRangeCount = push_bytes > 0 ? 1 : 0;
   plci.pPushConstantRanges = push_bytes > 0 ? &pcr : nullptr;
   VkPipelineLayout layout = VK_NULL_HANDLE;
-  if (g_vk.vkCreatePipelineLayout(device_, &plci, nullptr, &layout) !=
+  if (fns_.vkCreatePipelineLayout(device_, &plci, nullptr, &layout) !=
       VK_SUCCESS) {
-    g_vk.vkDestroyDescriptorSetLayout(device_, set_layout, nullptr);
-    g_vk.vkDestroyShaderModule(device_, mod, nullptr);
+    fns_.vkDestroyDescriptorSetLayout(device_, set_layout, nullptr);
+    fns_.vkDestroyShaderModule(device_, mod, nullptr);
     return std::nullopt;
   }
 
@@ -1553,16 +1480,16 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
   if (pipeline_stats_ && IsaWanted(name))
     cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
   VkPipeline handle = VK_NULL_HANDLE;
-  const VkResult r = g_vk.vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1,
+  const VkResult r = fns_.vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1,
                                                    &cpci, nullptr, &handle);
-  g_vk.vkDestroyShaderModule(device_, mod, nullptr);
+  fns_.vkDestroyShaderModule(device_, mod, nullptr);
   if (r != VK_SUCCESS) {
-    g_vk.vkDestroyPipelineLayout(device_, layout, nullptr);
-    g_vk.vkDestroyDescriptorSetLayout(device_, set_layout, nullptr);
+    fns_.vkDestroyPipelineLayout(device_, layout, nullptr);
+    fns_.vkDestroyDescriptorSetLayout(device_, set_layout, nullptr);
     return std::nullopt;
   }
   if (pipeline_stats_) PrintPipelineStats(name, handle);
-  return VkPipelineObj(device_, set_layout, layout, handle);
+  return VkPipelineObj(&fns_, device_, set_layout, layout, handle);
 }
 
 bool VkBackend::CreatePipelines() {
@@ -2028,13 +1955,13 @@ std::string VkBackend::ProfileCsv() const {
 void VkBackend::StampBegin(const Stamp& stamp) {
   if (!profiling_ || stamp_ops_ >= stamp_kinds_.size()) return;
   stamp_kinds_[stamp_ops_] = stamp;
-  g_vk.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool_,
+  fns_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool_,
                            stamp_ops_ * 2);
 }
 
 void VkBackend::StampEnd() {
   if (!profiling_ || stamp_ops_ >= stamp_kinds_.size()) return;
-  g_vk.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+  fns_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                            query_pool_, stamp_ops_ * 2 + 1);
   ++stamp_ops_;
 }
@@ -2044,11 +1971,11 @@ void VkBackend::BeginCmd() {
   VkCommandBufferBeginInfo bi{};
   bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  g_vk.vkBeginCommandBuffer(cmd_, &bi);
+  fns_.vkBeginCommandBuffer(cmd_, &bi);
   barriers_since_submit_ = 0;
   if (host_timing_.on) host_timing_.record_start = std::chrono::steady_clock::now();
   if (profiling_) {
-    g_vk.vkCmdResetQueryPool(cmd_, query_pool_, 0,
+    fns_.vkCmdResetQueryPool(cmd_, query_pool_, 0,
                              uint32_t(stamp_kinds_.size() * 2));
     stamp_ops_ = 0;
   }
@@ -2062,7 +1989,7 @@ void VkBackend::Barrier() {
   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  g_vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+  fns_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                             nullptr, 0, nullptr);
   // Early submit (ARCHITECTURE 5.3.7). Off while profiling: the timestamp
@@ -2082,13 +2009,13 @@ void VkBackend::Barrier() {
 void VkBackend::SubmitCurrent() {
   using Clock = std::chrono::steady_clock;
   const Clock::time_point t0 = Clock::now();
-  g_vk.vkEndCommandBuffer(cmd_);
-  g_vk.vkResetFences(device_, 1, &fence_);
+  fns_.vkEndCommandBuffer(cmd_);
+  fns_.vkResetFences(device_, 1, &fence_);
   VkSubmitInfo si{};
   si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
-  g_vk.vkQueueSubmit(queue_, 1, &si, fence_);
+  fns_.vkQueueSubmit(queue_, 1, &si, fence_);
   if (host_timing_.on) {
     const auto us = [](Clock::duration d) {
       return std::chrono::duration<double, std::micro>(d).count();
@@ -2105,8 +2032,8 @@ void VkBackend::SubmitCurrent() {
 void VkBackend::NextCmdSlot() {
   cmd_slot_ = (cmd_slot_ + 1) % kCmdRing;
   if (in_flight_[cmd_slot_]) {
-    g_vk.vkWaitForFences(device_, 1, &fences_[cmd_slot_], VK_TRUE, UINT64_MAX);
-    g_vk.vkResetCommandPool(device_, cmd_pools_[cmd_slot_], 0);
+    fns_.vkWaitForFences(device_, 1, &fences_[cmd_slot_], VK_TRUE, UINT64_MAX);
+    fns_.vkResetCommandPool(device_, cmd_pools_[cmd_slot_], 0);
     in_flight_[cmd_slot_] = false;
   }
   cmd_pool_ = cmd_pools_[cmd_slot_];
@@ -2120,7 +2047,7 @@ void VkBackend::TransferBarrier() {
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                      VK_ACCESS_TRANSFER_READ_BIT;
-  g_vk.vkCmdPipelineBarrier(
+  fns_.vkCmdPipelineBarrier(
       cmd_,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
@@ -2135,7 +2062,7 @@ void VkBackend::Flush() {
   for (int i = 0; i < kCmdRing; ++i) {
     if (!in_flight_[i]) continue;
     any = true;
-    g_vk.vkWaitForFences(device_, 1, &fences_[i], VK_TRUE, UINT64_MAX);
+    fns_.vkWaitForFences(device_, 1, &fences_[i], VK_TRUE, UINT64_MAX);
   }
   if (any) ++host_waits_.waits;
   if (host_timing_.on && any) {
@@ -2148,7 +2075,7 @@ void VkBackend::Flush() {
   if (profiling_ && stamp_ops_ > 0) {
     const uint32_t qcount = stamp_ops_ * 2;
     std::vector<uint64_t> ts(qcount);
-    if (g_vk.vkGetQueryPoolResults(
+    if (fns_.vkGetQueryPoolResults(
             device_, query_pool_, 0, qcount, qcount * sizeof(uint64_t),
             ts.data(), sizeof(uint64_t),
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
@@ -2169,7 +2096,7 @@ void VkBackend::Flush() {
   }
   for (int i = 0; i < kCmdRing; ++i) {
     if (!in_flight_[i]) continue;
-    g_vk.vkResetCommandPool(device_, cmd_pools_[i], 0);
+    fns_.vkResetCommandPool(device_, cmd_pools_[i], 0);
     in_flight_[i] = false;
   }
   recording_ = false;
@@ -2178,7 +2105,7 @@ void VkBackend::Flush() {
 void VkBackend::ClearDescCache() {
   if (recording_) Flush();
   if (desc_used_ > 0) {
-    g_vk.vkResetDescriptorPool(device_, desc_pool_, 0);
+    fns_.vkResetDescriptorPool(device_, desc_pool_, 0);
     desc_used_ = 0;
     desc_cache_.fill({});
   }
@@ -2224,7 +2151,7 @@ VkDescriptorSet VkBackend::BindBuffers(const VkPipelineObj& p,
   dsai.descriptorSetCount = 1;
   dsai.pSetLayouts = &layout;
   VkDescriptorSet set = VK_NULL_HANDLE;
-  g_vk.vkAllocateDescriptorSets(device_, &dsai, &set);
+  fns_.vkAllocateDescriptorSets(device_, &dsai, &set);
 
   std::array<VkDescriptorBufferInfo, kMaxBindings> infos{};
   std::array<VkWriteDescriptorSet, kMaxBindings> writes{};
@@ -2237,7 +2164,7 @@ VkDescriptorSet VkBackend::BindBuffers(const VkPipelineObj& p,
     writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[i].pBufferInfo = &infos[i];
   }
-  g_vk.vkUpdateDescriptorSets(device_, count, writes.data(), 0, nullptr);
+  fns_.vkUpdateDescriptorSets(device_, count, writes.data(), 0, nullptr);
 
   if (desc_cache_[slot].set == VK_NULL_HANDLE) {
     DescCacheEntry& dst = desc_cache_[slot];
@@ -2280,7 +2207,7 @@ backend::Tensor VkBackend::AllocateBytes(int64_t rows, int64_t cols,
   // vkAllocateMemory. Allocation happens at load and on scratch growth only,
   // so one fill per buffer costs nothing on the token path.
   BeginCmd();
-  g_vk.vkCmdFillBuffer(cmd_, buf->handle(), 0, VK_WHOLE_SIZE, 0u);
+  fns_.vkCmdFillBuffer(cmd_, buf->handle(), 0, VK_WHOLE_SIZE, 0u);
   TransferBarrier();
   tensors_.push_back({rows, cols, std::move(*buf), 0, kv_fmt});
   tensor_bytes_ += int64_t(bytes);
@@ -2305,7 +2232,7 @@ void VkBackend::UploadRows(backend::Tensor t, int64_t first_row,
   std::memcpy(staging_.mapped().data(), values.data, size_t(bytes));
   BeginCmd();
   const VkBufferCopy region{0, offset, bytes};
-  g_vk.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[t.id].buf.handle(), 1,
+  fns_.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[t.id].buf.handle(), 1,
                        &region);
   TransferBarrier();
   Flush();
@@ -2328,7 +2255,7 @@ void VkBackend::ReadRows(backend::Tensor t, int64_t first_row, int64_t rows,
   BeginCmd();
   TransferBarrier();
   const VkBufferCopy region{offset, 0, bytes};
-  g_vk.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), staging_.handle(), 1,
+  fns_.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), staging_.handle(), 1,
                        &region);
   Flush();
   std::memcpy(out.data, staging_.mapped().data(), size_t(bytes));
@@ -2348,7 +2275,7 @@ bool VkBackend::ReadBytes(backend::Tensor t, Span<uint8_t> out) {
   BeginCmd();
   TransferBarrier();
   const VkBufferCopy region{0, 0, bytes};
-  g_vk.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), staging_.handle(), 1,
+  fns_.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), staging_.handle(), 1,
                        &region);
   Flush();
   std::memcpy(out.data, staging_.mapped().data(), size_t(bytes));
@@ -2365,7 +2292,7 @@ bool VkBackend::UploadBytes(backend::Tensor t, Span<const uint8_t> src) {
   std::memcpy(staging_.mapped().data(), src.data, size_t(bytes));
   BeginCmd();
   const VkBufferCopy region{0, 0, bytes};
-  g_vk.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[t.id].buf.handle(), 1,
+  fns_.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[t.id].buf.handle(), 1,
                        &region);
   TransferBarrier();
   Flush();
@@ -2378,17 +2305,17 @@ uint32_t VkBackend::RecordArgmaxPartials(backend::Tensor t, int64_t row) {
   const std::array<VkBuffer, 2> bufs = {tensors_[t.id].buf.handle(),
                                         argmax_out_.handle()};
   const VkDescriptorSet set = BindBuffers(p_argmax_, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                          p_argmax_.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                p_argmax_.layout(), 0, 1, &set, 0, nullptr);
   const ArgmaxPC pc{uint32_t(row * t.cols), uint32_t(t.cols)};
-  g_vk.vkCmdPushConstants(cmd_, p_argmax_.layout(), VK_SHADER_STAGE_COMPUTE_BIT,
+  fns_.vkCmdPushConstants(cmd_, p_argmax_.layout(), VK_SHADER_STAGE_COMPUTE_BIT,
                           0, sizeof(pc), &pc);
   const uint32_t groups =
       std::min<uint32_t>(256u, uint32_t((t.cols + 255) / 256));
   StampBegin(RowsStamp("argmax", ProfileKind::kOther, 1, t.cols));
-  g_vk.vkCmdDispatch(cmd_, groups, 1, 1);
+  fns_.vkCmdDispatch(cmd_, groups, 1, 1);
   StampEnd();
   return groups;
 }
@@ -2420,7 +2347,7 @@ void VkBackend::HostReadBarrier() {
   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-  g_vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+  fns_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr,
                             0, nullptr);
 }
@@ -2479,7 +2406,7 @@ int32_t VkBackend::WaitToken(backend::StepTicket ticket) {
       slot_serial_[slot] == ticket.serial) {
     ++host_waits_.waits;
     if (submit_serial_ > ticket.serial) ++host_waits_.overlapped;
-    g_vk.vkWaitForFences(device_, 1, &fences_[slot], VK_TRUE, UINT64_MAX);
+    fns_.vkWaitForFences(device_, 1, &fences_[slot], VK_TRUE, UINT64_MAX);
   }
   uint32_t token = 0;
   std::memcpy(&token,
@@ -2510,7 +2437,7 @@ void VkBackend::Embed(const backend::Weight& w, Span<const int32_t> tokens,
   std::memcpy(staging_.mapped().data(), embed_scratch_.data(), size_t(bytes));
   BeginCmd();
   const VkBufferCopy region{0, 0, bytes};
-  g_vk.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[out.id].buf.handle(),
+  fns_.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[out.id].buf.handle(),
                        1, &region);
   TransferBarrier();
   ++tensors_[out.id].version;
@@ -2533,15 +2460,15 @@ VkBackend::InputBinding VkBackend::PrepareInput(uint32_t x_id, int64_t x_first,
       x.buf.handle(), weights_[norm.weight.index].buf.handle(),
       norm_scratch_.handle()};
   const VkDescriptorSet set = BindBuffers(p_rms_norm_, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                          p_rms_norm_.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                p_rms_norm_.layout(), 0, 1, &set, 0, nullptr);
   const RmsNormPC pc{uint32_t(x_first), uint32_t(x.cols), norm.eps};
-  g_vk.vkCmdPushConstants(cmd_, p_rms_norm_.layout(),
+  fns_.vkCmdPushConstants(cmd_, p_rms_norm_.layout(),
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
   StampBegin(RowsStamp("rms_norm", ProfileKind::kNorm, n, x.cols));
-  g_vk.vkCmdDispatch(cmd_, uint32_t(n), 1, 1);
+  fns_.vkCmdDispatch(cmd_, uint32_t(n), 1, 1);
   StampEnd();
   if (barrier) Barrier();
   norm_cache_ = {x_id,     x.version, x_first, n, norm.weight.index,
@@ -2584,13 +2511,13 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
   const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(),
                                         mmq ? q8_buf : in.buffer, dst_buf};
   const VkDescriptorSet set = BindBuffers(p, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
                                0, 1, &set, 0, nullptr);
   const MulMmPC pc{uint32_t(w.rows), uint32_t(w.cols),
                    uint32_t(n),      in.x_first,
                    y_first,          mode == backend::Output::kAdd ? 1u : 0u};
-  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   const uint32_t gx = uint32_t((w.rows + row_tile - 1) / row_tile);
   const uint32_t gy = uint32_t((n + token_tile - 1) / token_tile);
@@ -2603,9 +2530,9 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
   // mul_mmq_* take token tiles in x (neighbouring workgroups share a weight
   // tile in cache), mul_mm_* row tiles in x.
   if (mmq) {
-    g_vk.vkCmdDispatch(cmd_, gy, gx, 1);
+    fns_.vkCmdDispatch(cmd_, gy, gx, 1);
   } else {
-    g_vk.vkCmdDispatch(cmd_, gx, gy, 1);
+    fns_.vkCmdDispatch(cmd_, gx, gy, 1);
   }
   StampEnd();
   if (with_barrier) Barrier();
@@ -2691,12 +2618,12 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
   const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(), x_buf,
                                         dst_buf};
   const VkDescriptorSet set = BindBuffers(p, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
                                0, 1, &set, 0, nullptr);
   const LinearPC pc{uint32_t(w.rows), uint32_t(w.cols), x_first,
                     uint32_t(y.first), mode == backend::Output::kAdd ? 1u : 0u};
-  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   const int64_t row_groups = (w.rows + 3) / 4;
   const uint32_t gx =
@@ -2709,7 +2636,7 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
       : (w.type == kGgmlQ6K)  ? (use_dp4a ? "linear_q6k_dp4a" : "linear_q6k")
                               : (use_dp4a ? "linear_q4k_dp4a" : "linear_q4k");
   StampBegin(MatmulStamp(name, w, n));
-  g_vk.vkCmdDispatch(cmd_, gx, gy, uint32_t(n));
+  fns_.vkCmdDispatch(cmd_, gx, gy, uint32_t(n));
   StampEnd();
   if (with_barrier) Barrier();
   ++tensors_[y.tensor.id].version;
@@ -2727,12 +2654,12 @@ void VkBackend::DispatchLinearDp4a(const backend::Weight& w,
   const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(), x_buf,
                                         dst};
   const VkDescriptorSet set = BindBuffers(p, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
                                0, 1, &set, 0, nullptr);
   const LinearPC pc{uint32_t(w.rows), uint32_t(w.cols), 0u, y_first,
                     mode == backend::Output::kAdd ? 1u : 0u};
-  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   const int64_t row_groups = (w.rows + 3) / 4;
   const uint32_t gx =
@@ -2740,7 +2667,7 @@ void VkBackend::DispatchLinearDp4a(const backend::Weight& w,
   const uint32_t gy =
       uint32_t((row_groups + kMaxWorkgroupsX - 1) / kMaxWorkgroupsX);
   StampBegin(MatmulStamp(name, w, n));
-  g_vk.vkCmdDispatch(cmd_, gx, gy, uint32_t(n));
+  fns_.vkCmdDispatch(cmd_, gx, gy, uint32_t(n));
   StampEnd();
   if (with_barrier) Barrier();
 }
@@ -2754,12 +2681,12 @@ void VkBackend::DispatchLinearIq(const backend::Weight& w, size_t slot,
   const std::array<VkBuffer, 4> bufs = {weights_[w.index].buf.handle(),
                                         in.buffer, dst, iq_grid_.handle()};
   const VkDescriptorSet set = BindBuffers(p, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
                                0, 1, &set, 0, nullptr);
   const LinearPC pc{uint32_t(w.rows), uint32_t(w.cols), in.x_first, y_first,
                     mode == backend::Output::kAdd ? 1u : 0u};
-  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   const int64_t row_groups = (w.rows + 3) / 4;
   const uint32_t gx =
@@ -2767,7 +2694,7 @@ void VkBackend::DispatchLinearIq(const backend::Weight& w, size_t slot,
   const uint32_t gy =
       uint32_t((row_groups + kMaxWorkgroupsX - 1) / kMaxWorkgroupsX);
   StampBegin(MatmulStamp(kIqNames[slot], w, n));
-  g_vk.vkCmdDispatch(cmd_, gx, gy, uint32_t(n));
+  fns_.vkCmdDispatch(cmd_, gx, gy, uint32_t(n));
   StampEnd();
   if (with_barrier) Barrier();
 }
@@ -2831,13 +2758,13 @@ void VkBackend::DispatchMoe(const VkPipelineObj& p,
                             uint32_t gz, const Stamp& stamp) {
   BeginCmd();
   const VkDescriptorSet set = BindBuffers(p, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
                                0, 1, &set, 0, nullptr);
-  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           pc_bytes, pc);
   StampBegin(stamp);
-  g_vk.vkCmdDispatch(cmd_, gx, gy, gz);
+  fns_.vkCmdDispatch(cmd_, gx, gy, gz);
   StampEnd();
   Barrier();
 }
@@ -3263,7 +3190,7 @@ void VkBackend::CopyRowRange(backend::Rows src, int64_t n, backend::Rows dst) {
   // compute writes -> transfer read, then transfer write -> later reads.
   TransferBarrier();
   const VkBufferCopy region{from, to, bytes};
-  g_vk.vkCmdCopyBuffer(cmd_, tensors_[src.tensor.id].buf.handle(),
+  fns_.vkCmdCopyBuffer(cmd_, tensors_[src.tensor.id].buf.handle(),
                        tensors_[dst.tensor.id].buf.handle(), 1, &region);
   TransferBarrier();
   ++tensors_[dst.tensor.id].version;
@@ -3316,18 +3243,18 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
         tensors_[moe_weights_.id].buf.handle()};
     BeginCmd();
     const VkDescriptorSet set = BindBuffers(p_moe_route_, bufs);
-    g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                            p_moe_route_.handle());
-    g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  p_moe_route_.layout(), 0, 1, &set, 0, nullptr);
     const MoeRoutePC pc{uint32_t(shape.experts), uint32_t(used),
                         has_bias ? 1u : 0u, shape.weights_scale};
-    g_vk.vkCmdPushConstants(cmd_, p_moe_route_.layout(),
+    fns_.vkCmdPushConstants(cmd_, p_moe_route_.layout(),
                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     Stamp stamp{};
     stamp.kernel = "moe_route";
     StampBegin(stamp);
-    g_vk.vkCmdDispatch(cmd_, uint32_t(n), 1, 1);
+    fns_.vkCmdDispatch(cmd_, uint32_t(n), 1, 1);
     StampEnd();
     Barrier();
   }
@@ -3607,16 +3534,16 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
     const std::array<VkBuffer, 2> bufs = {gate_scratch_.handle(),
                                           tensors_[out.id].buf.handle()};
     const VkDescriptorSet set = BindBuffers(p_silu_mul_, bufs);
-    g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                            p_silu_mul_.handle());
-    g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  p_silu_mul_.layout(), 0, 1, &set, 0, nullptr);
     const uint32_t count4 = uint32_t((n * gate.rows) / 4);
     const SiluMulPC pc{count4};
-    g_vk.vkCmdPushConstants(cmd_, p_silu_mul_.layout(),
+    fns_.vkCmdPushConstants(cmd_, p_silu_mul_.layout(),
                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     StampBegin(RowsStamp("silu_mul", ProfileKind::kOther, n, gate.rows));
-    g_vk.vkCmdDispatch(cmd_, (count4 + 255u) / 256u, 1, 1);
+    fns_.vkCmdDispatch(cmd_, (count4 + 255u) / 256u, 1, 1);
     StampEnd();
     Barrier();
     ++tensors_[out.id].version;
@@ -3647,16 +3574,16 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
                                                         count_buf})
                : BindBuffers(p, std::array<VkBuffer, 4>{w_gate, w_up, x_buf,
                                                         out_buf});
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
                                0, 1, &set, 0, nullptr);
   const GateUpPC pc{uint32_t(gate.rows), uint32_t(gate.cols)};
-  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   StampBegin(SumStamps(
       MatmulStamp(use_dp4a ? "gate_up_q4k_dp4a" : "gate_up_q4k", gate, n),
       MatmulStamp("", up, n)));
-  g_vk.vkCmdDispatch(cmd_, uint32_t((gate.rows + 3) / 4), uint32_t(n), 1);
+  fns_.vkCmdDispatch(cmd_, uint32_t((gate.rows + 3) / 4), uint32_t(n), 1);
   StampEnd();
   Barrier();
   ++tensors_[out.id].version;
@@ -3679,16 +3606,16 @@ void VkBackend::DispatchNormRope(backend::Tensor x, int64_t n,
       tensors_[x.id].buf.handle(), weights_[norm.weight.index].buf.handle(),
       tensors_[table.id].buf.handle(), tensors_[out.tensor.id].buf.handle()};
   const VkDescriptorSet set = BindBuffers(p_norm_rope_, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                          p_norm_rope_.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                p_norm_rope_.layout(), 0, 1, &set, 0, nullptr);
   const NormRopePC pc{uint32_t(x.cols), uint32_t(head_dim),
                       uint32_t(first_position), uint32_t(out.first), norm.eps};
-  g_vk.vkCmdPushConstants(cmd_, p_norm_rope_.layout(),
+  fns_.vkCmdPushConstants(cmd_, p_norm_rope_.layout(),
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
   StampBegin(RowsStamp("norm_rope", ProfileKind::kNorm, n, x.cols));
-  g_vk.vkCmdDispatch(cmd_, uint32_t(x.cols / head_dim), uint32_t(n), 1);
+  fns_.vkCmdDispatch(cmd_, uint32_t(x.cols / head_dim), uint32_t(n), 1);
   StampEnd();
   if (with_barrier) Barrier();
   ++tensors_[out.tensor.id].version;
@@ -3725,17 +3652,17 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
           tensors_[k_scratch.id].buf.handle(),
           tensors_[values.id].buf.handle()};
       const VkDescriptorSet set = BindBuffers(p_qkv_q4k_, bufs);
-      g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+      fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                              p_qkv_q4k_.handle());
-      g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+      fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                    p_qkv_q4k_.layout(), 0, 1, &set, 0, nullptr);
       const uint32_t v_rows = fuse_v ? uint32_t(wv.rows) : 0u;
       const QkvPC pc{uint32_t(wq.rows), uint32_t(wk.rows), v_rows,
                      uint32_t(wq.cols), uint32_t(first_position)};
-      g_vk.vkCmdPushConstants(cmd_, p_qkv_q4k_.layout(),
+      fns_.vkCmdPushConstants(cmd_, p_qkv_q4k_.layout(),
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
       StampBegin(QkvStamp("qkv_q4k", wq, wk, wv, fuse_v, n));
-      g_vk.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
+      fns_.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
                          uint32_t(n), 1);
       StampEnd();
       if (fuse_v) {
@@ -3780,17 +3707,17 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
         tensors_[k_scratch.id].buf.handle(),
         v_scratch_.handle()};
     const VkDescriptorSet set = BindBuffers(p, bufs);
-    g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-    g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+    fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  p.layout(), 0, 1, &set, 0, nullptr);
     const uint32_t v_rows = fuse_v ? uint32_t(wv.rows) : 0u;
     const QkvPC pc{uint32_t(wq.rows), uint32_t(wk.rows), v_rows,
                    uint32_t(wq.cols), 0u};
-    g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+    fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                             sizeof(pc), &pc);
     StampBegin(
         QkvStamp(use_dp4a ? "qkv_q4k_dp4a" : "qkv_q4k", wq, wk, wv, fuse_v, n));
-    g_vk.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
+    fns_.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
                        uint32_t(n), 1);
     StampEnd();
     if (fuse_v) {
@@ -3828,9 +3755,9 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
       tensors_[keys.id].buf.handle(),
       tensors_[values.id].buf.handle()};
   const VkDescriptorSet nr_set = BindBuffers(p_qk_norm_rope_kv16_, nr_bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                          p_qk_norm_rope_kv16_.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                p_qk_norm_rope_kv16_.layout(), 0, 1, &nr_set, 0,
                                nullptr);
   const uint32_t q_heads = uint32_t(q.cols / head_dim);
@@ -3838,12 +3765,12 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
   const QkNormRopeKv16PC nr_pc{
       q_heads,    kv_heads,  uint32_t(head_dim), uint32_t(first_position),
       q_norm.eps, k_norm.eps};
-  g_vk.vkCmdPushConstants(cmd_, p_qk_norm_rope_kv16_.layout(),
+  fns_.vkCmdPushConstants(cmd_, p_qk_norm_rope_kv16_.layout(),
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(nr_pc),
                           &nr_pc);
   StampBegin(RowsStamp("qk_norm_rope_kv16", ProfileKind::kNorm, n,
                        q.cols + 2 * keys.cols));
-  g_vk.vkCmdDispatch(cmd_, q_heads + 2u * kv_heads, uint32_t(n), 1);
+  fns_.vkCmdDispatch(cmd_, q_heads + 2u * kv_heads, uint32_t(n), 1);
   StampEnd();
   Barrier();
   tensors_[keys.id].kv_fmt = TensorRecord::KvFormat::kF16;  // qk_norm_rope_kv16 wrote FP16 K and V
@@ -3892,9 +3819,9 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                              : p_attention_dec_f16_))
             : (compressed_kv ? p_attention_split_f16_ : p_attention_split_);
     const VkDescriptorSet split_set = BindBuffers(p_split, split_bufs);
-    g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                            p_split.handle());
-    g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  p_split.layout(), 0, 1, &split_set, 0,
                                  nullptr);
     const AttentionSplitPC spc{uint32_t(shape.heads),
@@ -3908,11 +3835,11 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
         uint32_t(shape.heads),    group,  uint32_t(keys.cols),
         uint32_t(first_position), splits, shape.scale};
     if (dec) {
-      g_vk.vkCmdPushConstants(cmd_, p_split.layout(),
+      fns_.vkCmdPushConstants(cmd_, p_split.layout(),
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc),
                               &dpc);
     } else {
-      g_vk.vkCmdPushConstants(cmd_, p_split.layout(),
+      fns_.vkCmdPushConstants(cmd_, p_split.layout(),
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc),
                               &spc);
     }
@@ -3923,9 +3850,9 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                               kv_bytes_per_elem));
     if (dec) {
       // One workgroup per KV head and key slice.
-      g_vk.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads), splits, 1);
+      fns_.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads), splits, 1);
     } else {
-      g_vk.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), splits);
+      fns_.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), splits);
     }
     StampEnd();
     Barrier();
@@ -3933,18 +3860,18 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
     const std::array<VkBuffer, 2> red_bufs = {attn_scratch_.handle(),
                                               tensors_[out.id].buf.handle()};
     const VkDescriptorSet red_set = BindBuffers(p_attention_reduce_, red_bufs);
-    g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                            p_attention_reduce_.handle());
-    g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  p_attention_reduce_.layout(), 0, 1, &red_set,
                                  0, nullptr);
     const AttentionReducePC rpc{uint32_t(shape.heads), uint32_t(shape.head_dim),
                                 splits};
-    g_vk.vkCmdPushConstants(cmd_, p_attention_reduce_.layout(),
+    fns_.vkCmdPushConstants(cmd_, p_attention_reduce_.layout(),
                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
     StampBegin(RowsStamp("attention_reduce", ProfileKind::kAttention, n,
                          int64_t(splits) * shape.heads * shape.head_dim));
-    g_vk.vkCmdDispatch(cmd_, uint32_t(shape.heads), uint32_t(n), 1);
+    fns_.vkCmdDispatch(cmd_, uint32_t(shape.heads), uint32_t(n), 1);
     StampEnd();
     Barrier();
     ++tensors_[out.id].version;
@@ -3969,17 +3896,17 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
             : (kv_fmt == TensorRecord::KvFormat::kF16 ? "attention_f16"
                                                       : "attention");
   const VkDescriptorSet set = BindBuffers(p_attn, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p_attn.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p_attn.handle());
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                p_attn.layout(), 0, 1, &set, 0, nullptr);
   const AttentionPC pc{uint32_t(shape.heads),    group,
                        uint32_t(shape.head_dim), uint32_t(keys.cols),
                        uint32_t(first_position), shape.scale};
-  g_vk.vkCmdPushConstants(cmd_, p_attn.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  fns_.vkCmdPushConstants(cmd_, p_attn.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   StampBegin(AttentionStamp(akernel, shape, n, first_position, keys.cols,
                             kv_bytes_per_elem));
-  g_vk.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), 1);
+  fns_.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), 1);
   StampEnd();
   Barrier();
   ++tensors_[out.id].version;
@@ -4019,18 +3946,18 @@ void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,
       is_q8 ? (wide ? p_attention_fa_kv8_d256_ : p_attention_fa_kv8_)
             : (wide ? p_attention_fa_f16_d256_ : p_attention_fa_f16_);
   const VkDescriptorSet set = BindBuffers(p, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
                                0, 1, &set, 0, nullptr);
   const AttentionFaPC pc{uint32_t(shape.heads), group,
                          uint32_t(kv_cols),     uint32_t(first_position),
                          uint32_t(n),           shape.scale};
-  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   StampBegin(AttentionStamp(is_q8 ? "attention_fa_kv8" : "attention_fa_f16",
                             shape, n, first_position, kv_cols,
                             is_q8 ? 1.125 : 2.0));
-  g_vk.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads),
+  fns_.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads),
                      uint32_t((n + tokens_per_group - 1) / tokens_per_group),
                      1);
   StampEnd();
@@ -4094,13 +4021,13 @@ double VkBackend::TimeRoofKernel(const char* name, const VkPipelineObj& p,
     ResetProfile();
     BeginCmd();
     const VkDescriptorSet set = BindBuffers(p, bufs);
-    g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-    g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+    fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+    fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  p.layout(), 0, 1, &set, 0, nullptr);
-    g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+    fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                             uint32_t(push.size()), push.data());
     StampBegin(Stamp{name, ProfileKind::kOther, 0, 0, 0, 0, 0});
-    g_vk.vkCmdDispatch(cmd_, groups, 1, 1);
+    fns_.vkCmdDispatch(cmd_, groups, 1, 1);
     StampEnd();
     Flush();
     if (r == 0) continue;  // warm-up: clocks, caches, shader upload
@@ -4124,12 +4051,12 @@ double VkBackend::TimeDispatchChain(const char* name, const VkPipelineObj& p,
     const VkDescriptorSet set = BindBuffers(p, bufs);
     StampBegin(Stamp{name, ProfileKind::kOther, 0, 0, 0, 0, 0});
     for (uint32_t i = 0; i < count; ++i) {
-      g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-      g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+      fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+      fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                    p.layout(), 0, 1, &set, 0, nullptr);
-      g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+      fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                               uint32_t(push.size()), push.data());
-      g_vk.vkCmdDispatch(cmd_, 1, 1, 1);
+      fns_.vkCmdDispatch(cmd_, 1, 1, 1);
       if (barriers) Barrier();  // profiling_ is on: never an early submit
     }
     StampEnd();
@@ -4193,7 +4120,7 @@ std::string VkBackend::RooflineCsv() {
       CreateComputePipeline("roof_read", kSpvRoofRead, 2, sizeof(RoofReadPC));
   if (src && p_read) {
     BeginCmd();
-    g_vk.vkCmdFillBuffer(cmd_, src->handle(), 0, VK_WHOLE_SIZE, kOneFloatBits);
+    fns_.vkCmdFillBuffer(cmd_, src->handle(), 0, VK_WHOLE_SIZE, kOneFloatBits);
     TransferBarrier();
     Flush();
     const RoofReadPC pc{uint32_t(sz.read_bytes / (4 * sizeof(float)))};
@@ -4284,13 +4211,13 @@ void VkBackend::DispatchSimple(const VkPipelineObj& p,
                                uint32_t gz, bool with_barrier) {
   BeginCmd();
   const VkDescriptorSet set = BindBuffers(p, bufs);
-  g_vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
-  g_vk.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
+  fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+  fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
                                0, 1, &set, 0, nullptr);
-  g_vk.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+  fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           uint32_t(pc.size()), pc.data());
   StampBegin(stamp);
-  g_vk.vkCmdDispatch(cmd_, gx, gy, gz);
+  fns_.vkCmdDispatch(cmd_, gx, gy, gz);
   StampEnd();
   if (with_barrier) Barrier();
 }
@@ -4565,7 +4492,7 @@ void VkBackend::EmbedBlend(const backend::Weight& table,
   std::memcpy(staging_.mapped().data(), embed_scratch_.data(), size_t(bytes));
   BeginCmd();
   const VkBufferCopy region{0, 0, bytes};
-  g_vk.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[out.id].buf.handle(),
+  fns_.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[out.id].buf.handle(),
                        1, &region);
   TransferBarrier();
   ++tensors_[out.id].version;
