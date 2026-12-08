@@ -1076,6 +1076,22 @@ flowchart LR
     VK --> SPV["GLSL 4.50 → SPIR-V (glslang)<br/>subgroup Q4_K/Q6_K, fused QKV/GateUp,<br/>1-pass Flash-Attention, GPU Argmax"]
 ```
 
+- **Dosyalar ve işlev tablosu (2026-12-08):** `VkBackend` bir sınıf, beş çeviri birimi:
+
+  | Dosya | İçerik |
+  |---|---|
+  | `vk_backend.cpp` | RAII sahipleri, yükleyici, örnek/cihaz, bellek ve tamponlar, komut kaydı ve gönderim, tensörler (`Allocate`/`Upload`/`Read`/`Argmax`), profil damgaları |
+  | `vk_pipelines.cpp` | SPIR-V'den boru hatları (`CreatePipelines`, `CreateMoeDecPipelines`), ISA/istatistik dökümü; `vk_shaders.h` yalnız burada |
+  | `vk_ops.cpp` | Dil modeli işlemleri: `Linear`/`GateUp`/dikkat/MoE/Inkling/Qwen3.5 yinelemeli katmanlar ve girdi hazırlığı |
+  | `vk_vision_ops.cpp` | Görüntü kodlayıcı işlemleri: `LayerNorm`, `AddBias`, `Gelu`, `EmbedBlend`, `Rope`, `FullAttention` |
+  | `vk_roofline.cpp` | `RooflineCsv` tavan ölçümü (5.3.3) |
+
+  Ortak itme sabiti yapıları ve sabitler `vk_internal.h` içinde (`odana::vulkan::internal`), yalnız bu dosyalar içerir.
+  Vulkan işlev tablosu (`VkFns`, `vk_fns.h`) **her `VkBackend`'in üyesidir**. RAII sahipleri (`VkBufferAlloc`,
+  `VkPipelineObj`) onu oluşturan tabloyu işaretçiyle tutar. Eskiden tek bir global tablo vardı ve ikinci `Init`
+  (aynı süreçte `--mmproj` görüntü kodlayıcısı) ilk cihazın işlev işaretçilerinin üstüne yazıyordu. Aynı sürücüde
+  adresler aynı olduğu için sorun görünmüyordu; farklı sürücülerde (ör. dGPU + Lavapipe) yanlış sürücüye
+  çağrı giderdi. `tests/test_vk_two_backends.py` iki backend'in yaşam döngüsünü sınar.
 - **ReBAR / SAM bellek yönetimi (`RESEARCH.md` bölüm 10):** `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` yığını
   > 256 MiB ise ağırlıklar ve küçük okuma/yazma tamponları ara staging tamponu olmadan doğrudan VRAM'e `memcpy` ile
   yüklenir. Kapalı sistemlerde (≤ 256 MiB veya Lavapipe) saf `DEVICE_LOCAL` + yeniden kullanılabilir staging tamponu
@@ -1225,8 +1241,7 @@ kaynağı doyurur; süre profil altyapısının zaman damgalarıyla ölçülür 
 - **ISA dökümü:** `ODANA_VK_PIPELINE_STATS=1 ODANA_VK_PIPELINE_ISA=<pipeline adı>` sürücünün ürettiği makine kodunu
   (AMD'de GFX10 assembly) stderr'e basar (`VK_KHR_pipeline_executable_properties`, iç gösterimler). Çekirdek ayarında
   komut karışımı (ör. `v_dot4_i32_i8`'in biriktirici işleneni) buradan okunur.
-- **Arayüz:** `VkBackend::RooflineCsv()` (`vk_backend.cpp` sonunda ayrı bölüm: Vulkan işlev tablosu `g_vk` dosyaya
-  özel), `Engine::RooflineCsv()`,
+- **Arayüz:** `VkBackend::RooflineCsv()` (`vk_roofline.cpp`), `Engine::RooflineCsv()`,
   C API `odana_roofline_report(out, cap)`, CLI `odana_vk MODEL x --vulkan --fast --roofline`. CSV:
   `kernel,unit,work,us,rate,ok` (`rate = work / us / 1e3`: GB/s veya G-işlem/s).
 - **Test (önce):** `test_vulkan_roofline_reports_checked_ceilings` — Lavapipe'ta `--fast` + `ODANA_VK_FORCE_FP16=1`:
@@ -1739,7 +1754,10 @@ bir kopyası gerekir.
 - Yeni istek geldiğinde en uzun ortak öneke ait anlık görüntü geri yüklenir (`Engine::RestoreState`), yalnız yeni/değişen
   son tokenler işlenir. Böylece OpenAI istemcileri eski `<think>` bloklarını mesaj geçmişinden çıkarsa bile önek
   yeniden baştan işlenmez.
-- Yerelde sabit önek (sistem metni + araç tanımları) diske yazılıp açılışta yüklenebilir (H4).
+- Yerelde sabit önek (sistem metni + araç tanımları) diske yazılıp açılışta yüklenebilir (H4):
+  - **Model başına disk önbelleği:** sabit önekler (`system + tools`) ve isteğe bağlı son 1–2 oturum `model_hash + prompt_hash` anahtarıyla diske kaydedilir (`0..pos` KV satırları + tekrarlayan durum); toplam alan LRU kota ile sınırlanır (ör. `--cache-max-gb`).
+  - **On-the-fly sıkıştırma:** SATA SSD (~500 MB/s) + çok çekirdekli CPU (~4–5 GB/s açma) için **CPU `zstd -1`** fazlasıyla yeterli ve basittir (yazma arka plan thread'inde, okuma SSD okumasının gölgesinde kalır; GPU sıkıştırmaya gerek yok). Gerekirse sıkıştırma oranını artırmak için öncesinde GPU'da küçük bir **`scale-split`** (`kQ8` ölçeklerini `int8` yükünden ayırma) / **`byte-shuffle`** (FP32/FP16 üst baytlarını yan yana dizme) geçişi eklenir; uygulamadan önce gerçek bir Qwen3.5 checkpoint dökümünde ham vs düzenlenmiş `zstd -1` oranı ölçülür.
+  - **Görsel isteklerde önek:** `ChatApi` içinde görsel içeren isteklerde `prefix_bytes = 0` yapmak yerine ilk görüntüye kadar olan önek (`system + tools`) önbelleklenmelidir.
 
 ## 7. Nicemleme biçimleri
 
