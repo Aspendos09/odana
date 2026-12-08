@@ -3,9 +3,11 @@
 // 2x-rate FP16 tiled GEMM for BF16 weights (or F32 weights with -DW_F32) in
 // vision encoders (--fast, ARCHITECTURE 4.9 B):
 //   - BM=64, BN=64, BK=32, 128 threads/WG, 8x4 contiguous register tile
-//   - 8.7 KB FP16 LDS + packed v_pk_fma_f16 with FP32 outer accumulation per
-//     BK=32 tile (no overflow). Contiguous per-thread tiles (8 rows x 4 tokens)
-//     allow wide LDS vector loads.
+//   - 8.7 KB LDS of FP16 pairs (k, k + 1) packed in uints; each pair product
+//     goes through Dot2Acc: FP16 products summed in FP32 (v_dot2_f32_f16 on
+//     RDNA2). FP16 partial sums overflowed past 65504 within one BK step on
+//     outlier activations (tests/test_vk_f16_gemm.py).
+//   - Contiguous per-thread tiles (8 rows x 4 tokens) allow wide LDS loads.
 // Requires cols % 4 == 0 (BF16 two per uint, even element in low half; X4 vec4
 // aligned along rows).
 layout(local_size_x = 128) in;
@@ -27,8 +29,18 @@ layout(push_constant) uniform PC {
   uint n;
 } pc;
 
-shared float16_t shW[32][68];
-shared float16_t shX[32][68];
+// Tile constants: BK / 2 k-pairs; rows padded by 4 against bank conflicts.
+const uint kPairs = 16u;
+const uint kStride = 68u;
+shared uint shW[kPairs][kStride];
+shared uint shX[kPairs][kStride];
+
+// acc + a.x * b.x + a.y * b.y: FP16 products, FP32 sum (v_dot2_f32_f16).
+float Dot2Acc(uint a, uint b, float acc) {
+  f16vec2 x = unpackFloat2x16(a);
+  f16vec2 y = unpackFloat2x16(b);
+  return fma(float(x.y), float(y.y), fma(float(x.x), float(y.x), acc));
+}
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
@@ -70,45 +82,29 @@ void main() {
                      uintBitsToFloat(w1 & 0xffff0000u));
 #endif
       }
-      shW[lane * 4u + 0u][r_loc] = wv.x;
-      shW[lane * 4u + 1u][r_loc] = wv.y;
-      shW[lane * 4u + 2u][r_loc] = wv.z;
-      shW[lane * 4u + 3u][r_loc] = wv.w;
+      shW[lane * 2u + 0u][r_loc] = packFloat2x16(wv.xy);
+      shW[lane * 2u + 1u][r_loc] = packFloat2x16(wv.zw);
 
       uint t_loc = load_row + iter * 16u;
       uint t_glob = t_base + t_loc;
       f16vec4 xv = (t_glob < pc.n && k_ok)
                        ? f16vec4(X4[(pc.x_first + t_glob) * cols4 + k4 + lane])
                        : f16vec4(0.0);
-      shX[lane * 4u + 0u][t_loc] = xv.x;
-      shX[lane * 4u + 1u][t_loc] = xv.y;
-      shX[lane * 4u + 2u][t_loc] = xv.z;
-      shX[lane * 4u + 3u][t_loc] = xv.w;
+      shX[lane * 2u + 0u][t_loc] = packFloat2x16(xv.xy);
+      shX[lane * 2u + 1u][t_loc] = packFloat2x16(xv.zw);
     }
 
     barrier();
 
-    f16vec4 hacc[8];
-    for (uint i = 0u; i < 8u; ++i) hacc[i] = f16vec4(0.0);
-
-    for (uint k = 0u; k < 32u; ++k) {
-      f16vec4 b = f16vec4(shX[k][t0 + 0u], shX[k][t0 + 1u],
-                          shX[k][t0 + 2u], shX[k][t0 + 3u]);
-      f16vec4 w0 = f16vec4(shW[k][r0 + 0u], shW[k][r0 + 1u],
-                           shW[k][r0 + 2u], shW[k][r0 + 3u]);
-      f16vec4 w1 = f16vec4(shW[k][r0 + 4u], shW[k][r0 + 5u],
-                           shW[k][r0 + 6u], shW[k][r0 + 7u]);
-      hacc[0] += w0.x * b;
-      hacc[1] += w0.y * b;
-      hacc[2] += w0.z * b;
-      hacc[3] += w0.w * b;
-      hacc[4] += w1.x * b;
-      hacc[5] += w1.y * b;
-      hacc[6] += w1.z * b;
-      hacc[7] += w1.w * b;
+    for (uint kp = 0u; kp < kPairs; ++kp) {
+      uint b[4];
+      uint w[8];
+      for (uint j = 0u; j < 4u; ++j) b[j] = shX[kp][t0 + j];
+      for (uint i = 0u; i < 8u; ++i) w[i] = shW[kp][r0 + i];
+      for (uint i = 0u; i < 8u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) acc[i][j] = Dot2Acc(w[i], b[j], acc[i][j]);
+      }
     }
-
-    for (uint i = 0u; i < 8u; ++i) acc[i] += vec4(hacc[i]);
 
     barrier();
   }

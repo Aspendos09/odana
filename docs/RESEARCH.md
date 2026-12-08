@@ -1670,3 +1670,17 @@ Model: `Inkling-2-Mini-UD-IQ2_XXS.gguf` + `mmproj-Inkling-2-Mini-BF16.gguf` (23 
   - `add_bias` %4,1, `layer_norm` %1,5, `add_scaled` %0,8, `gelu` %0,7, `rope_normal` %0,7, `mul_mm_f32_f16` (yama conv) %0,6.
 
 
+
+### 26.5 `mul_mm_bf16_f16`: FP16 kısmi toplam taşması ve FP32 birikim (2026-12-08) [D]
+
+- **Sorun:** `--fast` BF16/F32 GEMM (`mul_mm_bf16_f16.comp`, `-DW_F32` ile `mul_mm_f32_f16`) her `BK=32` adımını `f16vec4 hacc[8]` içinde topluyordu. Çarpımlar FP16 için tam olsa bile 32 çarpımın kısmi toplamı 65504'ü aşınca `Inf` çıkıyordu. `tests/test_vk_f16_gemm.py` bunu yakalıyor: pozitif ağırlıklar {16, 20} ve girdiler {192, 256} ile eski çekirdekte RX 6700 XT'de 1024/1024 çıktı `Inf`.
+- **Düzeltme:** LDS (k, k+1) FP16 çiftlerini `uint` olarak paketli tutuyor. İç döngü `Dot2Acc` ile çalışıyor: FP16 çarpımlar FP32'de toplanıyor (RDNA2'de `v_dot2_f32_f16`; bkz. `full_attention_f16.comp`). LDS boyutu aynı kaldı (8,7 KB). Girdi FP16'ya çevrildiği için |x| > 65504 olan tekil değerler hâlâ taşar; bu, FP16 GEMM'in kendi sınırıdır.
+- **Hız (RX 6700 XT, Qwen3.5-4B `mmproj-BF16`, `--fast --bench --mmproj`):** eski/yeni sırayla dönüşümlü 3 tur yapıldı. Her tur 5 tekrarın ortalaması. Encode süresi **düştü**:
+
+| Çözünürlük | eski encode ms (3 tur) | yeni encode ms (3 tur) | fark |
+|---|---|---|---:|
+| `512×512` | 144,1 / 142,0 / 142,8 | 119,8 / 118,9 / 118,0 | **−%17** |
+| `1024×768` | 521,1 / 516,0 / 518,2 | 456,4 / 455,5 / 453,3 | **−%12** |
+| `1024×1024` | 784,1 / 773,5 / 773,6 | 698,4 / 691,2 / 690,0 | **−%11** |
+
+Prefill değişmedi (508–641 ms). Hızlanmanın olası nedeni şu: çift paketleme LDS okumalarını yarıya indiriyor ve `v_dot2_f32_f16` iki çarpımı tek komutta yapıyor; önceki yolda buna ek olarak FP16→FP32 dönüşümleri vardı. Profil alınmadı, bu yüzden bu açıklama doğrulanmış değil.
