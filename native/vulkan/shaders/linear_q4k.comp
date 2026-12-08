@@ -1,11 +1,15 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 // High-occupancy 4-rows-per-WG Wave32 Q4_K matvec:
-//   - layout(local_size_x = 32, local_size_y = 4): 4 wave32s/WG -> 32 waves/CU
+//   - 32 x 4 threads by default: 4 wave32s/WG -> 32 waves/CU
 //     (100% RDNA2 occupancy, bypassing the 16 WG/CU limit)
 //   - All 4 rows share X4 in L0/L1; each thread reads its 32-bit qs word ONCE
 //   - Zero barriers and zero LDS traffic when subgroupSize == 32.
-layout(local_size_x = 32, local_size_y = 4) in;
+// Rows per workgroup: specialization constant 0 (Tuning::matvec_rows,
+// ARCHITECTURE 5.3.11; default 4). The 32 lanes per row are the lane
+// mapping and stay fixed.
+layout(local_size_x = 32, local_size_y = 4, local_size_y_id = 0) in;
+const uint kRowsPerGroup = gl_WorkGroupSize.y;
 
 layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
 layout(set = 0, binding = 1) readonly buffer BufX { vec4 X4[]; };
@@ -28,12 +32,12 @@ uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
                (b2 >> 4u) | ((b1 >> 6u) << 4u));
 }
 
-shared float s_acc[4][32];
+shared float s_acc[kRowsPerGroup][32];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint ry = gl_LocalInvocationID.y;
-  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4u + ry;
+  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * kRowsPerGroup + ry;
   uint t = gl_WorkGroupID.z;
   uint sb = pc.cols >> 8u;
   uint xrow4 = (pc.x_first + t) * (pc.cols >> 2u);

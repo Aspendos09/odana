@@ -207,6 +207,9 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
 
 bool VkBackend::CreatePipelines() {
   const uint32_t wave = MmqSubgroupSize();  // tuned (ARCHITECTURE 5.3.11)
+  // Matvec rows per workgroup (specialization constant 0 of linear_*,
+  // gate_up_q4k*, qkv_q4k*, moe_iq).
+  const std::array<uint32_t, 1> mv = {tuning_.matvec_rows};
   struct Spec {
     const char* name;
     VkPipelineObj* slot;
@@ -223,13 +226,13 @@ bool VkBackend::CreatePipelines() {
        sizeof(RmsNormPC)},
       {"quantize_q8_1", &p_quantize_q8_1_, kSpvQuantizeQ8_1, 2,
        sizeof(QuantQ8PC)},
-      {"linear_q4k", &p_linear_q4k_, kSpvLinearQ4k, 3, sizeof(LinearPC)},
-      {"linear_q6k", &p_linear_q6k_, kSpvLinearQ6k, 3, sizeof(LinearPC)},
+      {"linear_q4k", &p_linear_q4k_, kSpvLinearQ4k, 3, sizeof(LinearPC), 0, 1, mv},
+      {"linear_q6k", &p_linear_q6k_, kSpvLinearQ6k, 3, sizeof(LinearPC), 0, 1, mv},
       {"mul_mm_q4k", &p_mul_mm_q4k_, kSpvMulMmQ4k, 3, sizeof(MulMmPC)},
       {"mul_mm_q6k", &p_mul_mm_q6k_, kSpvMulMmQ6k, 3, sizeof(MulMmPC)},
       {"silu_mul", &p_silu_mul_, kSpvSiluMul, 2, sizeof(SiluMulPC)},
-      {"gate_up_q4k", &p_gate_up_q4k_, kSpvGateUpQ4k, 4, sizeof(GateUpPC)},
-      {"qkv_q4k", &p_qkv_q4k_, kSpvQkvQ4k, 7, sizeof(QkvPC)},
+      {"gate_up_q4k", &p_gate_up_q4k_, kSpvGateUpQ4k, 4, sizeof(GateUpPC), 0, 1, mv},
+      {"qkv_q4k", &p_qkv_q4k_, kSpvQkvQ4k, 7, sizeof(QkvPC), 0, 1, mv},
       {"norm_rope", &p_norm_rope_, kSpvNormRope, 4, sizeof(NormRopePC)},
       {"qk_norm_rope_kv16", &p_qk_norm_rope_kv16_, kSpvQkNormRopeKv16, 8,
        sizeof(QkNormRopeKv16PC)},
@@ -251,9 +254,9 @@ bool VkBackend::CreatePipelines() {
        sizeof(ArgmaxFinalPC)},
       {"embed_iq4_xs", &p_embed_iq4_xs_, kSpvEmbedIq4Xs, 4,
        sizeof(EmbedPC)},
-      {"linear_q5k", &p_linear_q5k_, kSpvLinearQ5k, 3, sizeof(LinearPC)},
+      {"linear_q5k", &p_linear_q5k_, kSpvLinearQ5k, 3, sizeof(LinearPC), 0, 1, mv},
       {"mul_mm_q5k", &p_mul_mm_q5k_, kSpvMulMmQ5k, 3, sizeof(MulMmPC)},
-      {"linear_q8_0", &p_linear_q8_0_, kSpvLinearQ8_0, 3, sizeof(LinearPC)},
+      {"linear_q8_0", &p_linear_q8_0_, kSpvLinearQ8_0, 3, sizeof(LinearPC), 0, 1, mv},
       {"head_norm_rope", &p_head_norm_rope_, kSpvHeadNormRope, 4,
        sizeof(HeadNormRopePC)},
       {"head_norm_rope_kv", &p_head_norm_rope_kv_, kSpvHeadNormRopeKv, 9,
@@ -284,7 +287,8 @@ bool VkBackend::CreatePipelines() {
       kSpvLinearIq2S,   kSpvLinearIq4Xs, kSpvLinearF32};
   for (size_t i = 0; i < kIqTypes; ++i) {
     auto pipe =
-        CreateComputePipeline(kIqNames[i], iq_spv[i], 4, sizeof(LinearPC), 0);
+        CreateComputePipeline(kIqNames[i], iq_spv[i], 4, sizeof(LinearPC), 0,
+                              1, mv);
     if (!pipe) return false;
     p_linear_iq_[i] = std::move(*pipe);
   }
@@ -294,9 +298,9 @@ bool VkBackend::CreatePipelines() {
       kSpvMoeDownIq2Xxs, kSpvMoeDownIq2Xs, kSpvMoeDownIq1S, kSpvMoeDownIq3Xxs, kSpvMoeDownIq3S, kSpvMoeDownNvfp4, kSpvMoeDownQ2_0, kSpvMoeDownBf16, kSpvMoeDownIq2S, kSpvMoeDownIq4Xs, kSpvMoeDownF32};
   for (size_t i = 0; i < kIqTypes; ++i) {
     auto gate = CreateComputePipeline("moe_gate_up", moe_gate_spv[i], 7,
-                                      sizeof(MoePC), 0);
+                                      sizeof(MoePC), 0, 1, mv);
     auto down = CreateComputePipeline("moe_down", moe_down_spv[i], 7,
-                                      sizeof(MoePC), 0);
+                                      sizeof(MoePC), 0, 1, mv);
     if (!gate || !down) return false;
     p_moe_gate_up_[i] = std::move(*gate);
     p_moe_down_[i] = std::move(*down);
@@ -390,12 +394,12 @@ bool VkBackend::CreatePipelines() {
     const MmqSpec mmq = MmqSpecOf(tuning_);
     const std::array<uint32_t, 3> mmq_spec = {mmq.threads, mmq.tn, mmq.tm};
     const std::array<Spec, 13> dp4a_specs = {{
-        {"linear_iq4_xs_dp4a", &p_linear_iq4_xs_dp4a_, kSpvLinearIq4XsDp4a,
-         3, sizeof(LinearPC)},
+        {"linear_iq4_xs_dp4a", &p_linear_iq4_xs_dp4a_, kSpvLinearIq4XsDp4a, 3,
+         sizeof(LinearPC), 0, 1, mv},
         {"linear_q4k_dp4a", &p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3,
-         sizeof(LinearPC)},
+         sizeof(LinearPC), 0, 1, mv},
         {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3,
-         sizeof(LinearPC)},
+         sizeof(LinearPC), 0, 1, mv},
         {"mul_mmq_q4k", &p_mul_mmq_q4k_, kSpvMulMmqQ4k, 3, sizeof(MulMmPC),
          wave, 1, mmq_spec},
         {"mul_mmq_q6k", &p_mul_mmq_q6k_, kSpvMulMmqQ6k, 3, sizeof(MulMmPC),
@@ -403,10 +407,11 @@ bool VkBackend::CreatePipelines() {
         {"mul_mmq_q8_0", &p_mul_mmq_q8_0_, kSpvMulMmqQ8_0, 3, sizeof(MulMmPC),
          wave, 1, mmq_spec},
         {"gate_up_q4k_dp4a", &p_gate_up_q4k_dp4a_, kSpvGateUpQ4kDp4a, 6,
-         sizeof(GateUpPC)},
-        {"qkv_q4k_dp4a", &p_qkv_q4k_dp4a_, kSpvQkvQ4kDp4a, 7, sizeof(QkvPC)},
+         sizeof(GateUpPC), 0, 1, mv},
+        {"qkv_q4k_dp4a", &p_qkv_q4k_dp4a_, kSpvQkvQ4kDp4a, 7,
+         sizeof(QkvPC), 0, 1, mv},
         {"linear_q5k_dp4a", &p_linear_q5k_dp4a_, kSpvLinearQ5kDp4a, 3,
-         sizeof(LinearPC)},
+         sizeof(LinearPC), 0, 1, mv},
         {"mul_mmq_q5k", &p_mul_mmq_q5k_, kSpvMulMmqQ5k, 3, sizeof(MulMmPC),
          wave, 1, mmq_spec},
         {"attention_dec_kv8", &p_attention_dec_kv8_, kSpvAttentionDecKv8, 4,

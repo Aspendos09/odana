@@ -788,7 +788,7 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
   if (!ApplyTuneOverrides(tune, &tuning_)) {
     tune_error_ = std::string("ODANA_VK_TUNE: unknown key or bad value in \"") +
                   tune + "\" (keys: wave, element_threads, gemm_tile, mmq_threads, mmq_tm, "
-                  "mmq_tn)";
+                  "mmq_tn, matvec_rows)";
     return false;
   }
   if (!TuningValid(tuning_, facts_)) {

@@ -9,7 +9,11 @@
 // projection needs no quantize pass and barrier (~5 us each on the RX 6700
 // XT, RESEARCH 11.12). Count: one zeroed uint per (token, block).
 // Extending: another producer of a matvec input can write Q8_1 the same way.
-layout(local_size_x = 32, local_size_y = 4) in;
+// Rows per workgroup: specialization constant 0 (Tuning::matvec_rows,
+// ARCHITECTURE 5.3.11; default 4). The 32 lanes per row are the lane
+// mapping and stay fixed.
+layout(local_size_x = 32, local_size_y = 4, local_size_y_id = 0) in;
+const uint kRowsPerGroup = gl_WorkGroupSize.y;
 
 layout(set = 0, binding = 0) readonly buffer BufWg { uint Wg[]; };
 layout(set = 0, binding = 1) readonly buffer BufWu { uint Wu[]; };
@@ -18,7 +22,7 @@ layout(set = 0, binding = 3) coherent buffer BufOut { float Out[]; };
 layout(set = 0, binding = 4) writeonly buffer BufOutQ8 { uint OutQ8[]; };
 layout(set = 0, binding = 5) coherent buffer BufCount { uint Count[]; };
 
-const uint kGroupRows = 4u;     // rows per workgroup (local_size_y)
+const uint kGroupRows = kRowsPerGroup;  // divides kQ8Block (MatvecRowsValid)
 const uint kQ8Block = 32u;      // values per Q8_1 block
 const uint kQ8BlockWords = 9u;  // half2 (d, s) + 32 int8
 
@@ -42,12 +46,12 @@ uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
                (b2 >> 4u) | ((b1 >> 6u) << 4u));
 }
 
-shared vec2 s_acc[4][32];
+shared vec2 s_acc[kRowsPerGroup][32];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint ry = gl_LocalInvocationID.y;
-  uint row = gl_WorkGroupID.x * 4u + ry;
+  uint row = gl_WorkGroupID.x * kRowsPerGroup + ry;
   uint t = gl_WorkGroupID.y;
   uint sb = pc.cols >> 8u;
   uint xq_row = t * (pc.cols >> 5u);

@@ -2,7 +2,11 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_integer_dot_product : require
 // High-occupancy 4-rows-per-WG Wave32 DP4A fused Q+K+V projection (Q4_K, Q8_1 X).
-layout(local_size_x = 32, local_size_y = 4) in;
+// Rows per workgroup: specialization constant 0 (Tuning::matvec_rows,
+// ARCHITECTURE 5.3.11; default 4). The 32 lanes per row are the lane
+// mapping and stay fixed.
+layout(local_size_x = 32, local_size_y = 4, local_size_y_id = 0) in;
+const uint kRowsPerGroup = gl_WorkGroupSize.y;
 
 layout(set = 0, binding = 0) readonly buffer BufWq { uint Wq[]; };
 layout(set = 0, binding = 1) readonly buffer BufWk { uint Wk[]; };
@@ -29,12 +33,12 @@ uvec2 ScaleMinK4(uint j, uint w0, uint w1, uint w2) {
                (b2 >> 4u) | ((b1 >> 6u) << 4u));
 }
 
-shared float s_acc[4][32];
+shared float s_acc[kRowsPerGroup][32];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint ry = gl_LocalInvocationID.y;
-  uint gid = gl_WorkGroupID.x * 4u + ry;
+  uint gid = gl_WorkGroupID.x * kRowsPerGroup + ry;
   uint total_rows = pc.q_rows + pc.k_rows + pc.v_rows;
   uint t = gl_WorkGroupID.y;
   uint sb = pc.cols >> 8u;

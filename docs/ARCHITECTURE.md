@@ -1843,6 +1843,19 @@ flowchart LR
   70 token) ve `tests/test_vulkan_qwen35.py::test_vulkan_fast_mmq_tile_values` (Q4_K/Q5_K/Q6_K, 128 × 64).
   `scratch/mmq_mutation.sh`: ana makine ızgarası 128 × 32'ye zorlanınca 64 × 16 durumu düşüyor (128 × 64'te fazladan
   iş grubu yalnız aynı değeri yazdığından o durum geçer, beklenen).
+- **`Tuning::matvec_rows` (decode matvec'leri: `linear_q4k/q5k/q6k/q8_0`, `linear_iq` türleri, bunların `_dp4a`
+  sürümleri, `linear_iq4_xs_dp4a`, `gate_up_q4k[_dp4a]`, `qkv_q4k[_dp4a]`, `moe_iq`):** iş grubu başına satır,
+  sabit 0 (`local_size_y_id`); satır başına 32 kanal yapısal olduğundan sabit kalır. `MatvecRowsValid()`: 1–16 arası
+  ikinin kuvveti (`gate_up_q4k_dp4a`'nın Q8_1 bloğu başına iş grubu sayacı için 32'yi bölmeli), `32 × satır` cihaz
+  sınırında; ızgara `MatvecGroups()`. Varsayılan 4 (eski `(rows + 3) / 4`). Test:
+  `tests/test_vk_quant_types.py::test_vulkan_matvec_rows_per_workgroup` (1 ve 8, IQ4_XS) ve
+  `tests/test_vulkan_qwen35.py::test_vulkan_fast_tuned_tiles` (DP4A matvec'ler, `matvec_rows=1`);
+  `scratch/matvec_mutation.sh`: ızgara 4 satıra zorlanınca 1 durumu düşüyor.
+- **Henüz sabit sayılı kalanlar (sıradaki dönüşümler):** dikkat çekirdekleri (`attention_fa_f16`, `full_attention_f16`
+  satır sayısı: `main`'deki deney bitince, `rel_attention_*`, `attention_dec_f16`), `mul_mm_q4k/q5k/q6k[_f16]`
+  (FP32/FP16 döşeme 64), `moe_mm`, `moe_dec` (`WAVES` makrosu), `gated_delta_net`, normlar ve eleman bazlılar
+  (`rms_norm`, `layer_norm`, `silu_mul`, `softcap`, ... 256 iş parçacığı). Envanter: `local_size_x = <sayı>` geçen
+  her shader.
 - **Sonraki adımlar (bu bölümün uzantısı):** kalan büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,
   `full_attention_f16` satır sayısı) aynı yolla `Tuning`'e; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`)
   otomatik ayar (autotune) ile aile tablosunun doldurulması.

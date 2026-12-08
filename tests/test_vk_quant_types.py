@@ -257,3 +257,28 @@ def test_vulkan_embed_rows_match_dequantized_rows(checker, tmp_path, qtype):
 
     assert y is not None, log
     np.testing.assert_allclose(y, expected, rtol=1e-6, atol=1e-7)
+
+
+# Matvec rows per workgroup (Tuning::matvec_rows, specialization constant 0 of
+# linear_* / gate_up / qkv / moe_iq, ARCHITECTURE 5.3.11; default 4). With 1
+# a host grid that still assumed 4 would leave 3/4 of the rows unwritten; 8
+# runs 256-thread workgroups.
+MATVEC_TUNES = ["matvec_rows=1", "matvec_rows=8"]
+
+
+@pytest.mark.parametrize("tune", MATVEC_TUNES, ids=["rows1", "rows8"])
+def test_vulkan_matvec_rows_per_workgroup(checker, tmp_path, monkeypatch, tune):
+    monkeypatch.setenv("ODANA_VK_TUNE", tune)
+    # WSL passes ODANA_* to Windows programs only through WSLENV.
+    monkeypatch.setenv("WSLENV", ":".join(
+        v for v in (os.environ.get("WSLENV", ""), "ODANA_VK_TUNE") if v))
+    rng = np.random.default_rng(SEED + IQ4_XS)
+    raw = weight_bytes(rng, IQ4_XS)
+    x = rng.standard_normal((TOKENS, COLS)).astype(np.float32)
+    expected = x.astype(np.float64) @ reference_weight(IQ4_XS, raw).T
+
+    y, log = run_check(checker, tmp_path, IQ4_XS, raw, x)
+
+    assert y is not None, log
+    error = np.abs(y - expected).max() / np.abs(expected).max()
+    assert error < TOLERANCE, f"{tune}: relative error {error:.3g}"

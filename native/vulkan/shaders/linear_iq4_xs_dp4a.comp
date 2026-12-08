@@ -21,7 +21,11 @@
 //
 // Extending: IQ4_NL (32-value blocks, one fp16 d each) is the same lookup
 // with a simpler block walk.
-layout(local_size_x = 32, local_size_y = 4) in;
+// Rows per workgroup: specialization constant 0 (Tuning::matvec_rows,
+// ARCHITECTURE 5.3.11; default 4). The 32 lanes per row are the lane
+// mapping and stay fixed.
+layout(local_size_x = 32, local_size_y = 4, local_size_y_id = 0) in;
+const uint kRowsPerGroup = gl_WorkGroupSize.y;
 
 layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
 layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
@@ -40,7 +44,7 @@ const uint kBlockWords = 136u / 4u;  // super-block bytes / 4 (34)
 const uint kQsWord = 2u;             // qs start: after d, scales_h, scales_l
 const uint kQ8Words = 9u;            // Q8_1 words per 32 values
 const uint kSubBlocks = 8u;          // 32-value sub-blocks per super-block
-const uint kThreads = 128u;          // local_size_x * local_size_y
+const uint kThreads = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
 const uint kTable = 256u;            // byte values
 
 // kvalues_iq4nl (ggml-common.h), packed little-endian four int8 per word.
@@ -50,7 +54,7 @@ const uint kLevels[4] = uint[4](0xBFAD9881u,   // -127, -104, -83, -65
                                 0x71594535u);  //   53,   69,  89, 113
 
 shared uint s_pair[kTable];  // byte -> two int8 levels in the low 16 bits
-shared float s_acc[4][32];
+shared float s_acc[kRowsPerGroup][32];
 
 /// The int8 level of nibble n, as a byte (0..255).
 uint LevelByte(uint n) { return (kLevels[n >> 2u] >> (8u * (n & 3u))) & 0xffu; }
@@ -86,7 +90,7 @@ void main() {
   FillTable(ry * 32u + tid);
   barrier();
 
-  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4u + ry;
+  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * kRowsPerGroup + ry;
   uint t = gl_WorkGroupID.z;
   uint blocks = pc.cols / kBlockValues;
   uint xq_row = (pc.x_first + t) * (pc.cols / 32u);

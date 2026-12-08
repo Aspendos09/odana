@@ -117,6 +117,25 @@ constexpr bool MmqTileValid(const MmqSpec& s) {
   return words % s.threads == 0;
 }
 
+// Matvec kernels (linear_*, gate_up_q4k*, qkv_q4k*, moe_iq): rows per
+// workgroup, one 32-lane group each (specialization constant 0). Default:
+// the RX 6700 XT tuning (4 wave32s per workgroup); at most 16 (512 threads),
+// and a power of two so it divides the 32 rows of a Q8_1 block that
+// gate_up_q4k_dp4a counts workgroups over.
+inline constexpr uint32_t kDefaultMatvecRows = 4;
+inline constexpr uint32_t kMaxMatvecRows = 16;
+inline constexpr uint32_t kMatvecLanes = 32;  // threads per row
+
+/// True for a power of two in [1, kMaxMatvecRows].
+constexpr bool MatvecRowsValid(uint32_t rows) {
+  return rows != 0 && rows <= kMaxMatvecRows && (rows & (rows - 1)) == 0;
+}
+
+/// Workgroups for `rows` output rows at `per_group` rows per workgroup.
+constexpr uint64_t MatvecGroups(uint64_t rows, uint32_t per_group) {
+  return (rows + per_group - 1) / per_group;
+}
+
 /// Threads per workgroup of the FP16 GEMM with `tile`.
 constexpr uint32_t GemmThreads(uint32_t tile) {
   return kGemmThreadRows * tile / kGemmTokensPerThread;
@@ -201,6 +220,8 @@ struct Tuning {
   uint32_t mmq_threads = kDefaultMmqThreads;
   uint32_t mmq_tm = kDefaultMmqTm;
   uint32_t mmq_tn = kDefaultMmqTn;
+  /// Matvec rows per workgroup (MatvecRowsValid).
+  uint32_t matvec_rows = kDefaultMatvecRows;
 };
 
 /// The MMQ specialization constants of `t`.
@@ -279,7 +300,8 @@ constexpr Tuning TuningFor(const DeviceFacts& f) {
 
 /// True when t can run on the device: element_threads is a power of two in
 /// [kMinElementThreads, max_workgroup_threads], gemm_tile passes
-/// GemmTileValid, the mmq_* values MmqTileValid, and their threads and shared
+/// GemmTileValid, the mmq_* values MmqTileValid, matvec_rows
+/// MatvecRowsValid, and their threads and shared
 /// memory fit the device (limits that are 0, i.e. unknown, are not checked).
 constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
   const uint32_t e = t.element_threads;
@@ -287,10 +309,11 @@ constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
   const uint32_t g = t.gemm_tile;
   if (!GemmTileValid(g)) return false;
   const MmqSpec m = MmqSpecOf(t);
-  if (!MmqTileValid(m)) return false;
+  if (!MmqTileValid(m) || !MatvecRowsValid(t.matvec_rows)) return false;
   const uint32_t limit = f.max_workgroup_threads;
   if (limit != 0 &&
-      (e > limit || GemmThreads(g) > limit || m.threads > limit)) {
+      (e > limit || GemmThreads(g) > limit || m.threads > limit ||
+       t.matvec_rows * kMatvecLanes > limit)) {
     return false;
   }
   const uint32_t shared = f.max_shared_bytes;
@@ -365,6 +388,10 @@ constexpr bool ApplyItem(const char* begin, const char* end, Tuning* t) {
   }
   if (Equals(key, key_end, "mmq_tn")) {
     t->mmq_tn = v;
+    return true;
+  }
+  if (Equals(key, key_end, "matvec_rows")) {
+    t->matvec_rows = v;
     return true;
   }
   return false;

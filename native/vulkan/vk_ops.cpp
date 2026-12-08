@@ -315,7 +315,8 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
                     uint32_t(y.first), mode == backend::Output::kAdd ? 1u : 0u};
   fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  const int64_t row_groups = (w.rows + 3) / 4;
+  const int64_t row_groups =
+      int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
   const uint32_t gx =
       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
   const uint32_t gy =
@@ -351,7 +352,8 @@ void VkBackend::DispatchLinearDp4a(const backend::Weight& w,
                     mode == backend::Output::kAdd ? 1u : 0u};
   fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  const int64_t row_groups = (w.rows + 3) / 4;
+  const int64_t row_groups =
+      int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
   const uint32_t gx =
       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
   const uint32_t gy =
@@ -378,7 +380,8 @@ void VkBackend::DispatchLinearIq(const backend::Weight& w, size_t slot,
                     mode == backend::Output::kAdd ? 1u : 0u};
   fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  const int64_t row_groups = (w.rows + 3) / 4;
+  const int64_t row_groups =
+      int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
   const uint32_t gx =
       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
   const uint32_t gy =
@@ -945,7 +948,7 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
                    gate_up_scale.rows != 0 ? 1u : 0u, in.x_first, 0u, 0u,
                    shape.situ_beta, shape.situ_linear_beta};
     DispatchMoe(p_moe_gate_up_[size_t(gate_slot)], bufs, &pc, sizeof(pc),
-                uint32_t((shape.ff + 3) / 4), uint32_t(used), uint32_t(n),
+                uint32_t(MatvecGroups(uint64_t(shape.ff), tuning_.matvec_rows)), uint32_t(used), uint32_t(n),
                 MoeStamp("moe_gate_up", gate_up, shape, n));
   }
 
@@ -960,7 +963,8 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
                    down_scale.rows != 0 ? 1u : 0u, 0u, uint32_t(out.first),
                    mode == backend::Output::kAdd ? 1u : 0u, 0.0f, 0.0f};
     DispatchMoe(p_moe_down_[size_t(down_slot)], bufs, &pc, sizeof(pc),
-                uint32_t((rows + 3) / 4), 1, uint32_t(n),
+                uint32_t(MatvecGroups(uint64_t(rows), tuning_.matvec_rows)), 1,
+                uint32_t(n),
                 MoeStamp("moe_down", down, shape, n));
   }
   ++tensors_[moe_h_.id].version;
@@ -1240,7 +1244,9 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
   StampBegin(SumStamps(
       MatmulStamp(use_dp4a ? "gate_up_q4k_dp4a" : "gate_up_q4k", gate, n),
       MatmulStamp("", up, n)));
-  fns_.vkCmdDispatch(cmd_, uint32_t((gate.rows + 3) / 4), uint32_t(n), 1);
+  fns_.vkCmdDispatch(
+      cmd_, uint32_t(MatvecGroups(uint64_t(gate.rows), tuning_.matvec_rows)),
+      uint32_t(n), 1);
   StampEnd();
   Barrier();
   ++tensors_[out.id].version;
@@ -1319,7 +1325,8 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
       fns_.vkCmdPushConstants(cmd_, p_qkv_q4k_.layout(),
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
       StampBegin(QkvStamp("qkv_q4k", wq, wk, wv, fuse_v, n));
-      fns_.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
+      fns_.vkCmdDispatch(cmd_, uint32_t(MatvecGroups(uint64_t(wq.rows + wk.rows + v_rows),
+                                      tuning_.matvec_rows)),
                          uint32_t(n), 1);
       StampEnd();
       if (fuse_v) {
@@ -1374,7 +1381,8 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
                             sizeof(pc), &pc);
     StampBegin(
         QkvStamp(use_dp4a ? "qkv_q4k_dp4a" : "qkv_q4k", wq, wk, wv, fuse_v, n));
-    fns_.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
+    fns_.vkCmdDispatch(cmd_, uint32_t(MatvecGroups(uint64_t(wq.rows + wk.rows + v_rows),
+                                      tuning_.matvec_rows)),
                        uint32_t(n), 1);
     StampEnd();
     if (fuse_v) {

@@ -190,6 +190,18 @@ static_assert(TuningFor(kShared16).mmq_threads == 64 &&
 static_assert(!TuningValid(With(128, TuningFor(kShared16)), kShared16));
 static_assert(!TuningValid(Tuning{}, kShared16));  // default MMQ tile
 static_assert(TuningFor(kRdna).mmq_threads == 128);  // limit unknown here
+
+// Matvec rows per workgroup: 4 (the old (rows + 3) / 4 grid) everywhere.
+static_assert(TuningFor(kRdna).matvec_rows == 4 && TuningFor(kV3d).matvec_rows == 4);
+static_assert(MatvecGroups(10, 4) == (10 + 3) / 4 && MatvecGroups(10, 1) == 10);
+static_assert(MatvecRowsValid(1) && MatvecRowsValid(16) && !MatvecRowsValid(3) &&
+              !MatvecRowsValid(32) && !MatvecRowsValid(0));
+constexpr Tuning RowsTuned(const char* text) {
+  bool ok = false;
+  return Tuned(text, &ok);
+}
+static_assert(RowsTuned("matvec_rows=8").matvec_rows == 8);
+static_assert(!TuningValid(RowsTuned("matvec_rows=8"), Small(128)));  // 256 threads
 static_assert(GemmSharedBytes(64) == 8704);
 // The values the separate macro builds used (build.zig before the
 // specialization constants), so tile 32/64/128 run the same grid as then.
