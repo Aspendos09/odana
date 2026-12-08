@@ -628,6 +628,7 @@ Devam (2026-12-07, aynı makine, ARCHITECTURE 5.3.6 "Bariyer bütçesi"):
   `gated_delta_net` 0,28, 48 Q8_0 α/β 0,23. Duvar süresi (10,5 ms) ile GPU süresi arasındaki ~0,8 ms bariyer/dispatch.
 - **İnce ayarlı model farkı:** `Qwen3.5-4B-FT-v3` birleşik `attn_qkv_gate` (Q4_K/Q6_K) ve 33 `ffn_gate` taşıyor
   (temel modelde ayrı `attn_qkv` + `attn_gate`, 32 blok). Motor bu dosyayı henüz yükleyemez. [D] (başlık taraması)
+  Güncelleme (2026-12-08): ayrıntı ve yükleyici bölüm 27 / ARCHITECTURE 4.6.1; test ve gerçek dosyada doğrulama bekliyor.
 
 - Ders: büyük yazmaç dizisi, çalışma zamanı koşullu 128 adımlık döngüde derleyiciyle açılmıyor ve taşıyor; koşulu
   sıfır dolgusuyla kaldırmak ve diziyi 32'ye indirmek (anahtar boyutunu dalgalar arasında bölmek) ikisini birden çözdü.
@@ -1704,3 +1705,21 @@ Prefill değişmedi (508–641 ms). Hızlanmanın olası nedeni şu: çift paket
   - `layer_norm` %1,3, `add_bias` %2,0, `mul_mm_f32_f16` (yama conv) %0,7.
   - Profil turunda encode 265,6 ms ile GPU etkin 201,6 ms arasında **~64 ms** CPU ön işleme / yükleme / gönderim payı var (önce ~51,8 ms); bu artık encode süresinin ~%24'ü.
 - **Tavana uzaklık:** Kodlayıcı GPU süresinde GEMM tavanın ~%40'ında, dikkat ~%18'inde; %80 hedefi için en büyük pay sırasıyla `full_attention_f16_d64` (~2×+ alan), GEMM (~2×) ve CPU tarafındaki ~64 ms.
+
+## 27. Qwen3.5 GGUF paketleme varyantları: birleşik tensörler ve MTP bloğu (2026-12-08)
+
+- **Qwen3.5-4B-FT-v3 başlığı** (Q4_K_M, `scratch/qwen35_v3_blocks.py`, yalnız başlık): `block_count = 33`,
+  `nextn_predict_layers = 1`, 393 tensör. DeltaNet bloklarında `attn_qkv_gate` [2560 → 12288] (Q6_K) ve
+  `ssm_beta_alpha` [2560 → 64] (Q4_K); dikkat blokları temel modelle aynı (`attn_q` 8192, `attn_k`, `attn_v`, ...).
+  `blk.32`: dikkat bloğu + FFN + `nextn.eh_proj`, `nextn.enorm`, `nextn.hnorm`, `nextn.shared_head_norm` (15 tensör).
+  Temel `Qwen3.5-4B-Q4_K_M`: `block_count = 32`, ayrı `attn_qkv` (8192, Q5_K) + `attn_gate` (4096, Q4_K), ayrı
+  `ssm_alpha` / `ssm_beta` (32'şer, Q8_0). [D]
+- **Satır düzeni:** `attn_qkv_gate = [attn_qkv | attn_gate]`, `ssm_beta_alpha = [ssm_beta | ssm_alpha]` (çıkış
+  boyutunda düz birleştirme, baş başına iç içe değil); GGUF blokları satır sınırını aşmadığından her parça satır
+  dilimidir. Kaynak: Unsloth `gguf_packed` PR açıklaması ve frink sorunu; llama.cpp kodunda (`ggml_view` ofsetleri)
+  **doğrulanmadı**. [U] https://github.com/unslothai/unsloth/pull/20070 ,
+  https://github.com/antonellof/frink/issues/705 . Odana'da eşdeğerlik testi:
+  `tests/test_qwen35_layout.py` (ayrı = birleşik logit'leri birebir).
+- **MTP:** llama.cpp MTP birleştirmesi 2026-05'te (bölüm 1'deki kaynak); spekülatif çözümleme kapalıyken MTP
+  blokları ana gövdeden ayrılır. Hangi Qwen ailesinde MTP var: bölüm 24-25 ve satır 1531-1541 (Qwen3.6–4, Bonsai,
+  Gemma 4 12B yan dosya). [U]

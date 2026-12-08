@@ -51,6 +51,7 @@ constexpr KeySpec<int64_t> kIntKeys[] = {
     {"qwen35.ssm.inner_size"_str, &Qwen35Config::inner, true},
     {"qwen35.full_attention_interval"_str,
      &Qwen35Config::full_attention_interval, false},
+    {"qwen35.nextn_predict_layers"_str, &Qwen35Config::nextn_layers, false},
 };
 constexpr KeySpec<double> kFloatKeys[] = {
     {"qwen35.rope.freq_base"_str, &Qwen35Config::rope_base, true},
@@ -164,6 +165,11 @@ InitStatus ReadQwen35Config(const gguf::File& file, Qwen35Config* config,
   if (config->rope_dims == 0) config->rope_dims = config->head_dim;
   if (config->full_attention_interval == 0)
     config->full_attention_interval = kDefaultFullAttentionInterval;
+  // block_count counts the MTP blocks too; the main body is the rest
+  // (llama.cpp skips them unless MTP drafting is on).
+  if (config->nextn_layers < 0 || config->nextn_layers >= config->layers)
+    return InitStatus::kMissingKey;
+  config->layers -= config->nextn_layers;
   for (uint64_t i = 0; i < 3; ++i) {  // optional: text-only files lack it
     double v = 0;
     if (ArrayNumber(file, "qwen35.rope.dimension_sections"_str, i, &v)) {

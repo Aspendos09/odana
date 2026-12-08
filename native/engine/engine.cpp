@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "models/gguf_lookup.h"
+#include "models/qwen35_layout.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -117,6 +118,16 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
   const auto status = gguf::Parse(bytes, bytes.size, Heap(), &file_);
   if (status != gguf::Status::kOk) {
     return std::string("GGUF: ") + gguf::StatusName(status);
+  }
+  // Converter variants (fused tensors, MTP blocks) become the layout the
+  // model reads, before any backend uploads the table (ARCHITECTURE 4.6.1).
+  if (models::SameText(Architecture(file_), "qwen35"_str)) {
+    const models::InitStatus layout =
+        models::NormalizeQwen35Layout(&file_, Heap(), overrides_.view());
+    if (layout != models::InitStatus::kOk) {
+      return "qwen35 tensor layout failed (" + std::to_string(int(layout)) +
+             ")";
+    }
   }
   const Bytes tensor_data{bytes.data + file_.data_offset,
                           bytes.size - file_.data_offset};

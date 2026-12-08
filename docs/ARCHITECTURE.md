@@ -716,6 +716,40 @@ yükleme raporu sonraki adımdır. Qwen3 şimdilik eski okuyucuyla kalır.
 **Motor.** `native/engine` mimariyi `general.architecture`'dan seçer; iki model ortak küçük bir arayüz
 (`models::Model`: `Forward`, `Logits`, `vocab`) üzerinden çağrılır.
 
+#### 4.6.1 GGUF paketleme varyantları: birleşik tensörler ve MTP bloğu (2026-12-08)
+
+Aynı `qwen35` mimarisi iki dönüştürücü düzeninde gelir (RESEARCH 27):
+
+| | eski düzen (temel Qwen3.5-4B) | yeni düzen (Qwen3.5-4B-FT v3, güncel llama.cpp / Unsloth) |
+|---|---|---|
+| DeltaNet girişi | `attn_qkv` (8192 satır) + `attn_gate` (4096) | `attn_qkv_gate` = `[attn_qkv \| attn_gate]` (12288) |
+| α / β | `ssm_beta` (32) + `ssm_alpha` (32) | `ssm_beta_alpha` = `[ssm_beta \| ssm_alpha]` (64) |
+| blok sayısı | `block_count = 32` | `block_count = 33`, `nextn_predict_layers = 1`: `blk.32` MTP (NextN) bloğu (dikkat + FFN + `nextn.eh_proj`, `nextn.enorm`, `nextn.hnorm`, `nextn.shared_head_norm`) |
+
+```mermaid
+flowchart LR
+  P[gguf::Parse] --> L["NormalizeQwen35Layout\n(core/models/qwen35_layout)"]
+  L -->|"birleşik → iki satır dilimi\n(aynı baytlar, kopya yok)"| T[tensör tablosu]
+  L -->|"blk.i ≥ ana gövde\n(MTP) tablodan çıkar"| T
+  T --> B[Backend::Init / Attach]
+  T --> M[Qwen35::Init\nyalnız eski adlar]
+```
+
+- **Neden tablo düzeyinde:** GGUF bloğu hiçbir zaman satır sınırını aşmaz; birleşik tensör iki parçasının alt alta
+  konmuş hâlidir. Bu yüzden `attn_qkv` = ilk `conv_channels` satır, `attn_gate` = sonraki `inner` satır; `ssm_beta` =
+  ilk `v_heads`, `ssm_alpha` = sonraki `v_heads` satır. Tablo yeniden yazılınca **hiçbir arka uç ve model kodu
+  değişmez** (CPU, Vulkan, WebGL aynı `TensorInfo`'ları yükler), bellek de iki katına çıkmaz. Ayrı iki matvec'in tek
+  birleşik matvec'e karşı küçük hız farkı ayrı bir ölçüm konusudur.
+- **Adlar:** yeni `TensorInfo`'nun adı dosyada yoktur; `TensorInfo::alias` (boş değilse) adı taşır ve
+  `FindWeight` / `HasWeight` onu kullanır. Ad dizgileri `NormalizeQwen35Layout`'un ayırıcısından gelir ve `File` ile
+  yaşar.
+- **MTP:** ana gövde `block_count − nextn_predict_layers` katmandır (`Qwen35Config::layers`; `nextn_layers` ayrı
+  tutulur). MTP bloklarının tensörleri şimdilik tablodan çıkarılır (yüklenmez, VRAM harcamaz); MTP spekülatif çözümleme
+  (ayrı adım) onları tutacak ve DeltaNet/konvolüsyon durumunu `SaveState`/`RestoreState` ile kabul edilen son tokene
+  geri saracak.
+- **Test:** `tests/test_qwen35_layout.py`: küçük Qwen3.5 (`tests/tiny_qwen35.py`) aynı ağırlıklarla eski düzende,
+  birleşik düzende ve birleşik + MTP bloğu ile yazılır; üçünün logit'leri birebir eşit olmalı (CPU arka ucu).
+
 ### 4.7 Yerel sunucu: `native/server` (taslak, 2026-12-06)
 
 Amaç (sahibinin önceliği): evde çevrimdışı sohbet ve kod asistanı (Cline, Open WebUI) için

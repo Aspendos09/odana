@@ -40,6 +40,9 @@ struct Qwen35Config {
   int64_t heads = 0, kv_heads = 0, head_dim = 0, rope_dims = 0;
   int64_t conv_kernel = 0, state = 0, k_heads = 0, v_heads = 0, inner = 0;
   int64_t full_attention_interval = 0;
+  // MTP (NextN) blocks stored after the main body (nextn_predict_layers);
+  // `layers` excludes them (ARCHITECTURE 4.6.1).
+  int64_t nextn_layers = 0;
   double rope_base = 0, eps = 0;
   // M-RoPE pairs for t, h, w (rope.dimension_sections; image tokens,
   // ARCHITECTURE 4.8). All zero: every pair uses t.

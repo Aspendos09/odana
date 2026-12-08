@@ -73,7 +73,9 @@ inline backend::Weight FindWeight(const gguf::File& file, Str name,
                                   bool& found) {
   for (uint64_t i = 0; i < file.tensors.size; ++i) {
     const gguf::TensorInfo& t = file.tensors[i];
-    if (BytesEqual(file.bytes.data + t.name_offset, t.name_size, name)) {
+    const uint8_t* text =
+        t.alias != nullptr ? t.alias : file.bytes.data + t.name_offset;
+    if (BytesEqual(text, t.name_size, name)) {
       return {uint32_t(i), t.type, t.dims[0],
               t.dims[1] * t.dims[2] * t.dims[3]};
     }

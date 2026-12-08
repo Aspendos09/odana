@@ -97,6 +97,7 @@ const core_sources: []const []const u8 = &.{
     "core/gguf/gguf_static_tests.cpp",
     "core/models/qwen3.cpp",
     "core/models/qwen35.cpp",
+    "core/models/qwen35_layout.cpp",
     "core/models/inkling2.cpp",
     "core/models/inkling2_vision.cpp",
     "core/models/qwen35_vision.cpp",

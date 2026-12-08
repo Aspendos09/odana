@@ -198,6 +198,10 @@ struct TensorInfo {
   uint64_t offset;
   uint64_t nbytes;
   uint64_t info_offset;  // where this tensor info starts in the file
+  // Null for tensors read from the file. A model's layout rewrite (e.g.
+  // models/qwen35_layout) sets it for tensors it synthesizes: their name is
+  // then alias[0 .. name_size), not file bytes at name_offset.
+  const uint8_t* alias;
 };
 
 static_assert(__is_trivially_copyable(Kv) && __is_trivially_constructible(Kv));
@@ -535,6 +539,7 @@ constexpr Status ParseInto(Bytes bytes, uint64_t file_size, Span<Kv> kvs,
     const uint64_t start = c.pos;
     TensorInfo& t = tensors[i];
     t.info_offset = start;
+    t.alias = nullptr;
     if (!c.ReadString(&t.name_offset, &t.name_size)) {
       return detail::Fail(c, file, int64_t(i), start);
     }
