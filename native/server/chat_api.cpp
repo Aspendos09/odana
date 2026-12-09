@@ -498,7 +498,8 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
   // Feeds prompt[start, end) and records it; false (consumed_ cleared: the
   // KV rows are then unknown) on failure.
   const auto feed_to = [&](size_t end) {
-    if (FeedRange(prompt, start, end) < 0) {
+    next_greedy_ = FeedRange(prompt, start, end);
+    if (next_greedy_ < 0) {
       consumed_.clear();
       return false;
     }
@@ -649,8 +650,13 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
                        : ParseQwen35Reply(text, opt.tools, opt.thinking);
   };
   const auto logits = [&] { return engine_.Logits(); };
+  // Greedy needs no logits on the host: Forward and Step already return the
+  // argmax, and reading a vocabulary row back costs a full GPU round trip.
+  const bool greedy =
+      opt.sampling.temperature <= 0.0f || opt.sampling.top_k == 1;
   while (generated < budget) {
-    const int32_t token = sampler.Sample(logits(), opt.sampling);
+    const int32_t token =
+        greedy ? next_greedy_ : sampler.Sample(logits(), opt.sampling);
     if (std::ranges::find(stop_ids_, token) != stop_ids_.end()) {
       finish = "stop";
       break;
@@ -683,7 +689,8 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
         out.Event(json::Dump(chunk(std::move(delta), Null())));
     }
     if (generated == budget) break;  // not fed: its logits are not needed
-    if (engine_.Step(token, int32_t(consumed_.size())) < 0) {
+    next_greedy_ = engine_.Step(token, int32_t(consumed_.size()));
+    if (next_greedy_ < 0) {
       finish = "error";
       break;
     }

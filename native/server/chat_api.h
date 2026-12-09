@@ -106,6 +106,9 @@ class ChatApi {
   std::map<int32_t, Image> images_;   // by pseudo id (kept for the cache)
   std::vector<int32_t> image_order_;  // images_ ids, oldest first
   int64_t cached_tokens_ = 0;         // prompt tokens the last Prefill reused
+  // The greedy token after the last fed one (what Forward / Step returned),
+  // used instead of host sampling when the request is greedy; -1 = none.
+  int32_t next_greedy_ = -1;
 };
 
 }  // namespace odana::server
