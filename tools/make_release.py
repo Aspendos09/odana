@@ -60,10 +60,10 @@ param(
   [string]$MmProj = ""
 )
 $exe = Join-Path $PSScriptRoot "odana_server.exe"
-$args = @($Model, "--vulkan", "--fast", "--kv-q8", "--ctx", $Ctx, "--port", $Port)
-if ($Alias -ne "") {{ $args += @("--alias", $Alias) }}
-if ($MmProj -ne "") {{ $args += @("--mmproj", $MmProj) }}
-& $exe @args
+$argv = @($Model, "--vulkan", "--fast", "--kv-q8", "--ctx", $Ctx, "--port", $Port)
+if ($Alias -ne "") {{ $argv += @("--alias", $Alias) }}
+if ($MmProj -ne "") {{ $argv += @("--mmproj", $MmProj) }}
+& $exe @argv
 """
 
 README = f"""# Od Ana yerel sürüm (Windows, Vulkan)
