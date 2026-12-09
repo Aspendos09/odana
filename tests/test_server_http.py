@@ -95,7 +95,9 @@ def _get(url: str) -> dict:
 
 def _post(url: str, body: dict) -> tuple[int, bytes]:
     request = urllib.request.Request(
-        url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
+        url,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
     )
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
@@ -112,7 +114,10 @@ def reference(native, model):
     lib.odana_chat_render.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_double]
     lib.odana_chat_render.restype = ctypes.c_double
     lib.odana_tokenize.argtypes = [
-        ctypes.c_char_p, ctypes.c_double, ctypes.c_void_p, ctypes.c_double
+        ctypes.c_char_p,
+        ctypes.c_double,
+        ctypes.c_void_p,
+        ctypes.c_double,
     ]
     lib.odana_tokenize.restype = ctypes.c_double
     lib.odana_token_text.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_double]
@@ -120,7 +125,11 @@ def reference(native, model):
     lib.odana_model_forward.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]
     lib.odana_model_step.argtypes = [ctypes.c_int32, ctypes.c_int32]
     lib.odana_chat_parse.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_double
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_double,
     ]
     lib.odana_chat_parse.restype = ctypes.c_double
     assert lib.odana_model_load(str(model).encode()) == 0
@@ -151,8 +160,11 @@ def reference(native, model):
         out = ctypes.create_string_buffer(TEXT_CAPACITY)
         size = int(
             lib.odana_chat_parse(
-                text.decode("utf-8", errors="replace").encode(), b"", int(thinking),
-                out, TEXT_CAPACITY,
+                text.decode("utf-8", errors="replace").encode(),
+                b"",
+                int(thinking),
+                out,
+                TEXT_CAPACITY,
             )
         )
         return json.loads(out.raw[:size]), finish, count, len(generated)
@@ -199,9 +211,9 @@ def test_thinking_off_uses_the_template_switch(server, reference):
     status, body = _post(server + "/v1/chat/completions", request)
     assert status == 200, body
     message, *_ = reference(request)
-    assert _message_fields(json.loads(body)["choices"][0]["message"]) == _message_fields(
-        message
-    )
+    assert _message_fields(
+        json.loads(body)["choices"][0]["message"]
+    ) == _message_fields(message)
 
 
 def test_stream_deltas_join_to_the_reply(server):
@@ -225,9 +237,10 @@ def test_stream_deltas_join_to_the_reply(server):
     want = json.loads(plain)["choices"][0]
     assert joined == _message_fields(want["message"])
     assert finish == want["finish_reason"]
-    assert chunks[-1]["usage"]["completion_tokens"] == json.loads(plain)["usage"][
-        "completion_tokens"
-    ]
+    assert (
+        chunks[-1]["usage"]["completion_tokens"]
+        == json.loads(plain)["usage"]["completion_tokens"]
+    )
 
 
 def test_second_turn_reuses_the_prefix_and_matches_a_fresh_run(server, reference):
@@ -244,16 +257,18 @@ def test_second_turn_reuses_the_prefix_and_matches_a_fresh_run(server, reference
     status, body = _post(server + "/v1/chat/completions", second)
     assert status == 200, body
     message, *_ = reference(second)
-    assert _message_fields(json.loads(body)["choices"][0]["message"]) == _message_fields(
-        message
-    )
+    assert _message_fields(
+        json.loads(body)["choices"][0]["message"]
+    ) == _message_fields(message)
 
 
 def test_seeded_sampling_repeats(server):
     request = _request(temperature=0.9, top_p=0.95, seed=7)
     _, a = _post(server + "/v1/chat/completions", request)
     _, b = _post(server + "/v1/chat/completions", request)
-    assert json.loads(a)["choices"][0]["message"] == json.loads(b)["choices"][0]["message"]
+    assert (
+        json.loads(a)["choices"][0]["message"] == json.loads(b)["choices"][0]["message"]
+    )
 
 
 def test_unsupported_field_is_an_error(server):
@@ -280,8 +295,11 @@ def test_checkpoint_restore_with_stripped_thinking_matches_fresh_run(server, ref
         messages=[
             sys_msg,
             {"role": "user", "content": "First question"},
-            {"role": "assistant", "content": ans1.get("content") or "ok",
-             "reasoning_content": ans1.get("reasoning_content") or ""},
+            {
+                "role": "assistant",
+                "content": ans1.get("content") or "ok",
+                "reasoning_content": ans1.get("reasoning_content") or "",
+            },
             {"role": "user", "content": "Follow up question"},
         ],
         chat_template_kwargs={"enable_thinking": True},
@@ -289,7 +307,9 @@ def test_checkpoint_restore_with_stripped_thinking_matches_fresh_run(server, ref
     status, body2 = _post(server + "/v1/chat/completions", turn2)
     assert status == 200, body2
     ref2, *_ = reference(turn2)
-    assert _message_fields(json.loads(body2)["choices"][0]["message"]) == _message_fields(ref2)
+    assert _message_fields(
+        json.loads(body2)["choices"][0]["message"]
+    ) == _message_fields(ref2)
 
     # Turn 3: alters trailing message while sharing sys_msg -> sticky checkpoint restore.
     turn3 = _request(
@@ -299,4 +319,74 @@ def test_checkpoint_restore_with_stripped_thinking_matches_fresh_run(server, ref
     status, body3 = _post(server + "/v1/chat/completions", turn3)
     assert status == 200, body3
     ref3, *_ = reference(turn3)
-    assert _message_fields(json.loads(body3)["choices"][0]["message"]) == _message_fields(ref3)
+    assert _message_fields(
+        json.loads(body3)["choices"][0]["message"]
+    ) == _message_fields(ref3)
+
+
+# Agent-style turns (ARCHITECTURE 4.7, "Geçmiş sınırı"): thinking on (the agent
+# default) and a fixed reply whose reasoning the template strips from history, so
+# turn 2 shares turn 1's history up to the end of its user message but not turn 1's
+# generation header.
+_KW = {"chat_template_kwargs": {"enable_thinking": True}}
+_SYS_A = {"role": "system", "content": "You are a helpful coding assistant."}
+# Long user message: the system-prompt (sticky) checkpoint alone must not reach
+# the history threshold below.
+_TURN1 = [
+    _SYS_A,
+    {
+        "role": "user",
+        "content": "Sort these records by date, then by name, and explain the key.",
+    },
+]
+# Byte vocabulary: "<|im_start|>assistant\n<think>\n" is at most this many tokens.
+_GEN_HEADER_MAX_TOKENS = 24
+_TURN2 = _TURN1 + [
+    {
+        "role": "assistant",
+        "content": "Here is the answer.",
+        "reasoning_content": "Let me think about it.",
+    },
+    {"role": "user", "content": "Follow up question"},
+]
+_SIDE = [
+    {"role": "system", "content": "Summarize the conversation as a short title. " * 4},
+    {"role": "user", "content": "Something else entirely, long enough to cover."},
+]
+
+
+def _chat(server: str, messages: list) -> dict:
+    status, body = _post(
+        server + "/v1/chat/completions", _request(messages=messages, **_KW)
+    )
+    assert status == 200, body
+    return json.loads(body)
+
+
+def test_next_turn_restores_the_history_boundary_checkpoint(server, reference):
+    """Turn 2 re-renders turn 1's reply without the generation header, so the strict
+    prefix fails; the checkpoint taken where turn 1's history ended must serve it."""
+    first = _chat(server, _TURN1)
+    second = _chat(server, _TURN2)
+    history = first["usage"]["prompt_tokens"] - _GEN_HEADER_MAX_TOKENS
+    assert second["usage"]["prompt_tokens_details"]["cached_tokens"] >= history
+    ref, *_ = reference(_request(messages=_TURN2, **_KW))
+    assert _message_fields(second["choices"][0]["message"]) == _message_fields(ref)
+
+
+def test_checkpoint_is_not_used_after_another_request_overwrote_its_kv(
+    server, reference
+):
+    """A side request (other system prompt, e.g. an agent title call) rewrites the
+    attention KV rows; a later turn of the first chat must not restore that chat's
+    checkpoint on top of the foreign KV rows (checkpoints hold only recurrent and
+    sliding states). Its reply must equal a fresh run."""
+    first = _chat(server, _TURN1)
+    _chat(server, _SIDE)
+    second = _chat(server, _TURN2)
+    # The tiny model's replies barely depend on the prompt, so also check the
+    # path: turn 1's history checkpoint was not restored.
+    history = first["usage"]["prompt_tokens"] - _GEN_HEADER_MAX_TOKENS
+    assert second["usage"]["prompt_tokens_details"]["cached_tokens"] < history
+    ref, *_ = reference(_request(messages=_TURN2, **_KW))
+    assert _message_fields(second["choices"][0]["message"]) == _message_fields(ref)

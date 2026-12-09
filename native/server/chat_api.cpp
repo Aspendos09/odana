@@ -81,8 +81,8 @@ Value Arr(std::vector<Value> items) {
 
 /// {"error": {"message": ..., "type": ...}} as OpenAI sends it.
 std::string ErrorBody(const std::string& message, const char* type) {
-  return json::Dump(Obj({{"error", Obj({{"message", Str(message)},
-                                        {"type", Str(type)}})}}));
+  return json::Dump(
+      Obj({{"error", Obj({{"message", Str(message)}, {"type", Str(type)}})}}));
 }
 
 const std::string* StringField(const Value& v, std::string_view key) {
@@ -133,11 +133,12 @@ namespace {
 /// meaning would silently change are errors, ARCHITECTURE 4.7).
 template <class Options>
 std::string ReadOptions(const Value& req, Options* o) {
-  if (const Value* n = req.Find("n"); n && n->kind == Kind::kNumber &&
-                                      n->number != 1) {
+  if (const Value* n = req.Find("n");
+      n && n->kind == Kind::kNumber && n->number != 1) {
     return "n > 1 is not supported";
   }
-  if (const Value* lp = req.Find("logprobs"); lp && lp->IsBool() && lp->boolean) {
+  if (const Value* lp = req.Find("logprobs");
+      lp && lp->IsBool() && lp->boolean) {
     return "logprobs is not supported";
   }
   if (const Value* rf = req.Find("response_format"); rf && rf->IsObject()) {
@@ -149,29 +150,33 @@ std::string ReadOptions(const Value& req, Options* o) {
       return std::string(penalty) + " is not supported";
     }
   }
-  if (const Value* s = req.Find("stream"); s && s->IsBool()) o->stream = s->boolean;
+  if (const Value* s = req.Find("stream"); s && s->IsBool())
+    o->stream = s->boolean;
   if (const Value* so = req.Find("stream_options"); so && so->IsObject()) {
     if (const Value* u = so->Find("include_usage"); u && u->IsBool()) {
       o->include_usage = u->boolean;
     }
   }
-  if (const Value* kw = req.Find("chat_template_kwargs"); kw && kw->IsObject()) {
+  if (const Value* kw = req.Find("chat_template_kwargs");
+      kw && kw->IsObject()) {
     if (const Value* t = kw->Find("enable_thinking"); t && t->IsBool()) {
       o->thinking = t->boolean;
     }
   }
   for (const char* key : {"max_tokens", "max_completion_tokens"}) {
-    if (auto m = NumberField(req, key); m && *m > 0) o->max_tokens = int64_t(*m);
+    if (auto m = NumberField(req, key); m && *m > 0)
+      o->max_tokens = int64_t(*m);
   }
-  if (auto t = NumberField(req, "temperature")) o->sampling.temperature = float(*t);
+  if (auto t = NumberField(req, "temperature"))
+    o->sampling.temperature = float(*t);
   if (auto k = NumberField(req, "top_k")) o->sampling.top_k = int32_t(*k);
   if (auto p = NumberField(req, "top_p")) o->sampling.top_p = float(*p);
   if (auto p = NumberField(req, "min_p")) o->sampling.min_p = float(*p);
   if (auto s = NumberField(req, "seed")) {
     o->seed = uint64_t(int64_t(*s));
   } else {
-    o->seed = uint64_t(
-        std::chrono::steady_clock::now().time_since_epoch().count());
+    o->seed =
+        uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
   }
   if (const Value* stop = req.Find("stop")) {
     if (stop->IsString() && !stop->text.empty()) o->stop.push_back(stop->text);
@@ -257,12 +262,12 @@ void ChatApi::Handle(const http::Request& request, http::Responder& out) {
   if (request.path == "/health") {
     out.Send(200, kJson, R"({"status": "ok"})");
   } else if (request.path == "/v1/models" || request.path == "/models") {
-    const Value models = Obj(
-        {{"object", Str("list")},
-         {"data", Arr({Obj({{"id", Str(model_id_)},
-                            {"object", Str("model")},
-                            {"created", Int(UnixTime())},
-                            {"owned_by", Str("odana")}})})}});
+    const Value models =
+        Obj({{"object", Str("list")},
+             {"data", Arr({Obj({{"id", Str(model_id_)},
+                                {"object", Str("model")},
+                                {"created", Int(UnixTime())},
+                                {"owned_by", Str("odana")}})})}});
     out.Send(200, kJson, json::Dump(models));
   } else if (request.path == "/v1/chat/completions" ||
              request.path == "/chat/completions") {
@@ -344,8 +349,8 @@ std::string ChatApi::AddImage(const std::string& url, int32_t* id) {
   if (tokens <= 0) return "image too large or empty";
   Image image;
   image.rows.resize(size_t(tokens * c.projection));
-  if (vision_->EncodeImage({rgb.data(), rgb.size()}, size,
-                           kMinImageTokens * px, kMaxImageTokens * px,
+  if (vision_->EncodeImage({rgb.data(), rgb.size()}, size, kMinImageTokens * px,
+                           kMaxImageTokens * px,
                            {image.rows.data(), image.rows.size()}) < 0) {
     return "image encoding failed";
   }
@@ -378,6 +383,16 @@ void ChatApi::EvictImages(const std::vector<int32_t>& keep) {
     ForgetImage(id);
     image_order_.erase(image_order_.begin() + ptrdiff_t(i));
   }
+}
+
+size_t ChatApi::PrefixTokens(const std::string& text, size_t bytes,
+                             const std::vector<int32_t>& prompt) const {
+  if (bytes == 0 || bytes > text.size()) return 0;
+  const std::vector<int32_t> head =
+      engine_.tokenizer().Encode(std::string_view(text).substr(0, bytes));
+  size_t n = 0;
+  while (n < head.size() && n < prompt.size() && head[n] == prompt[n]) ++n;
+  return n;
 }
 
 int32_t ChatApi::FeedRange(const std::vector<int32_t>& prompt, size_t start,
@@ -434,8 +449,33 @@ bool ChatApi::SaveCheckpoint(std::vector<int32_t> tokens, Checkpoint* out) {
   return true;
 }
 
+bool ChatApi::CheckpointUsable(const Checkpoint& cp,
+                               const std::vector<int32_t>& prompt) const {
+  const size_t n = cp.tokens.size();
+  // Its tokens must start the prompt, and the attention KV rows [0, n) must
+  // still hold them: checkpoints keep only recurrent and sliding states, and
+  // another request may have rewritten those rows since (ARCHITECTURE 4.7).
+  return n > 0 && n < prompt.size() && n <= consumed_.size() &&
+         std::equal(cp.tokens.begin(), cp.tokens.end(), prompt.begin()) &&
+         std::equal(cp.tokens.begin(), cp.tokens.end(), consumed_.begin());
+}
+
+void ChatApi::SaveRolling(const std::vector<int32_t>& prompt, size_t end) {
+  const std::vector<int32_t> tokens(prompt.begin(),
+                                    prompt.begin() + ptrdiff_t(end));
+  for (const Checkpoint& cp : rolling_cps_) {
+    if (cp.tokens == tokens) return;  // already cached at this sequence
+  }
+  Checkpoint cp;
+  if (!SaveCheckpoint(tokens, &cp)) return;
+  if (rolling_cps_.size() >= kMaxRollingCheckpoints) {
+    rolling_cps_.erase(rolling_cps_.begin());
+  }
+  rolling_cps_.push_back(std::move(cp));
+}
+
 bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
-                      size_t sticky_prefix_tokens) {
+                      size_t sticky_prefix_tokens, size_t history_tokens) {
   size_t start = 0;
   if (!consumed_.empty() && consumed_.size() < prompt.size() &&
       std::equal(consumed_.begin(), consumed_.end(), prompt.begin())) {
@@ -443,63 +483,46 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
   } else {
     const Checkpoint* best = nullptr;
     const auto consider = [&](const Checkpoint& cp) {
-      if (cp.tokens.empty() || cp.tokens.size() >= prompt.size()) return;
       if (best && cp.tokens.size() <= best->tokens.size()) return;
-      if (std::equal(cp.tokens.begin(), cp.tokens.end(), prompt.begin())) {
-        best = &cp;
-      }
+      if (CheckpointUsable(cp, prompt)) best = &cp;
     };
     consider(sticky_cp_);
     for (const Checkpoint& cp : rolling_cps_) consider(cp);
-    if (best && engine_.RestoreState(best->state, int32_t(best->tokens.size()))) {
+    if (best &&
+        engine_.RestoreState(best->state, int32_t(best->tokens.size()))) {
       start = best->tokens.size();
     }
   }
   cached_tokens_ = int64_t(start);
 
+  // Feeds prompt[start, end) and records it; false (consumed_ cleared: the
+  // KV rows are then unknown) on failure.
+  const auto feed_to = [&](size_t end) {
+    if (FeedRange(prompt, start, end) < 0) {
+      consumed_.clear();
+      return false;
+    }
+    consumed_.assign(prompt.begin(), prompt.begin() + ptrdiff_t(end));
+    start = end;
+    return true;
+  };
   if (sticky_prefix_tokens > start && sticky_prefix_tokens < prompt.size() &&
       (sticky_cp_.tokens.size() != sticky_prefix_tokens ||
        !std::equal(sticky_cp_.tokens.begin(), sticky_cp_.tokens.end(),
                    prompt.begin()))) {
-    const std::span<const int32_t> prefix(prompt.data() + start,
-                                          sticky_prefix_tokens - start);
-    (void)prefix;
-    if (FeedRange(prompt, start, sticky_prefix_tokens) < 0) {
-      consumed_.clear();
-      return false;
-    }
-    start = sticky_prefix_tokens;
-    SaveCheckpoint(
-        std::vector<int32_t>(prompt.begin(),
-                             prompt.begin() + ptrdiff_t(sticky_prefix_tokens)),
-        &sticky_cp_);
+    if (!feed_to(sticky_prefix_tokens)) return false;
+    SaveCheckpoint(consumed_, &sticky_cp_);
   }
-
-  if (FeedRange(prompt, start, prompt.size()) < 0) {
-    consumed_.clear();
-    return false;
+  // The rolling checkpoint sits where the history ends (before the
+  // generation header): the next turn of this chat shares that prefix.
+  const size_t boundary = history_tokens > 0 && history_tokens <= prompt.size()
+                              ? history_tokens
+                              : prompt.size();
+  if (boundary > start) {
+    if (!feed_to(boundary)) return false;
+    SaveRolling(prompt, boundary);
   }
-  consumed_ = prompt;
-
-  // Save/update rolling pre-generation checkpoint (unless already cached at
-  // this exact token sequence).
-  bool have_rolling = false;
-  for (const Checkpoint& cp : rolling_cps_) {
-    if (cp.tokens == prompt) {
-      have_rolling = true;
-      break;
-    }
-  }
-  if (!have_rolling) {
-    Checkpoint cp;
-    if (SaveCheckpoint(prompt, &cp)) {
-      if (rolling_cps_.size() >= kMaxRollingCheckpoints) {
-        rolling_cps_.erase(rolling_cps_.begin());
-      }
-      rolling_cps_.push_back(std::move(cp));
-    }
-  }
-  return true;
+  return start == prompt.size() || feed_to(prompt.size());
 }
 
 void ChatApi::Chat(const std::string& body, http::Responder& out) {
@@ -525,11 +548,13 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
       return b;
     }());
   }
-  size_t prefix_bytes = 0;
+  size_t prefix_bytes = 0, history_bytes = 0;
   std::vector<std::string> image_urls;
   std::optional<std::string> prompt_text =
-      is_inkling_ ? RenderInkling2(render, &error, &prefix_bytes)
-                  : RenderQwen35(render, &error, &prefix_bytes, &image_urls);
+      is_inkling_
+          ? RenderInkling2(render, &error, &prefix_bytes, &history_bytes)
+          : RenderQwen35(render, &error, &prefix_bytes, &image_urls,
+                         &history_bytes);
   if (!prompt_text) return bad(error);
   if (!image_urls.empty() && vision_ == nullptr) {
     return bad("images need the server to run with --mmproj");
@@ -574,40 +599,34 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
                " tokens does not fit the context of " +
                std::to_string(max_context_));
   }
-  size_t sticky_prefix_tokens = 0;
-  if (prefix_bytes > 0 && prefix_bytes <= prompt_text->size()) {
-    const std::vector<int32_t> pfx = engine_.tokenizer().Encode(
-        std::string_view(*prompt_text).substr(0, prefix_bytes));
-    while (sticky_prefix_tokens < pfx.size() &&
-           sticky_prefix_tokens < prompt.size() &&
-           pfx[sticky_prefix_tokens] == prompt[sticky_prefix_tokens]) {
-      ++sticky_prefix_tokens;
-    }
-  }
+  const size_t sticky_prefix_tokens =
+      PrefixTokens(*prompt_text, prefix_bytes, prompt);
+  const size_t history_tokens =
+      PrefixTokens(*prompt_text, history_bytes, prompt);
   const int64_t budget =
       std::min(opt.max_tokens, max_context_ - int64_t(prompt.size()));
 
   const std::string id = "chatcmpl-" + std::to_string(++request_count_);
   const int64_t created = UnixTime();
   const auto chunk = [&](Value delta, Value finish) {
-    return Obj({{"id", Str(id)},
-                {"object", Str("chat.completion.chunk")},
-                {"created", Int(created)},
-                {"model", Str(model_id_)},
-                {"choices", Arr({Obj({{"index", Int(0)},
-                                      {"delta", std::move(delta)},
-                                      {"finish_reason", std::move(finish)}})})}});
+    return Obj(
+        {{"id", Str(id)},
+         {"object", Str("chat.completion.chunk")},
+         {"created", Int(created)},
+         {"model", Str(model_id_)},
+         {"choices", Arr({Obj({{"index", Int(0)},
+                               {"delta", std::move(delta)},
+                               {"finish_reason", std::move(finish)}})})}});
   };
 
-  if (!Prefill(prompt, sticky_prefix_tokens)) {
+  if (!Prefill(prompt, sticky_prefix_tokens, history_tokens)) {
     out.Send(500, kJson, ErrorBody("forward failed", "server_error"));
     return;
   }
   if (opt.stream) {
     out.BeginStream();
-    out.Event(json::Dump(chunk(Obj({{"role", Str("assistant")},
-                                    {"content", Str("")}}),
-                               Null())));
+    out.Event(json::Dump(chunk(
+        Obj({{"role", Str("assistant")}, {"content", Str("")}}), Null())));
   }
 
   // Generation loop: sample, check stops, feed the token back.
@@ -619,8 +638,8 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   std::vector<std::string_view> markers;
   if (is_inkling_) {
     markers = {"<|message_model|>", "<|content_thinking|>",
-               "<|content_text|>", "<|content_invoke_tool_json|>",
-               "<|end_message|>", "<|content_model_end_sampling|>"};
+               "<|content_text|>",  "<|content_invoke_tool_json|>",
+               "<|end_message|>",   "<|content_model_end_sampling|>"};
   } else {
     markers = {kThinkEnd, kToolCall};
   }
@@ -653,13 +672,15 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
       std::string_view visible(raw.data(), text::CompleteUtf8Prefix(raw));
       visible.remove_suffix(PartialMarkerTail(visible, markers));
       if (!is_inkling_) {
-        if (const size_t at = visible.find(kToolCall); at != std::string::npos) {
+        if (const size_t at = visible.find(kToolCall);
+            at != std::string::npos) {
           visible = visible.substr(0, at);
         }
       }
       const Value partial = parse_reply(text::ReplaceInvalidUtf8(visible));
       Value delta = tracker.Next(partial);
-      if (!delta.members.empty()) out.Event(json::Dump(chunk(std::move(delta), Null())));
+      if (!delta.members.empty())
+        out.Event(json::Dump(chunk(std::move(delta), Null())));
     }
     if (generated == budget) break;  // not fed: its logits are not needed
     if (engine_.Step(token, int32_t(consumed_.size())) < 0) {
@@ -670,15 +691,15 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   }
 
   Value message = parse_reply(text::ReplaceInvalidUtf8(raw));
-  if (const Value* calls = message.Find("tool_calls"); calls && calls->IsArray()) {
+  if (const Value* calls = message.Find("tool_calls");
+      calls && calls->IsArray()) {
     finish = "tool_calls";
   }
-  const Value usage =
-      Obj({{"prompt_tokens", Int(int64_t(prompt.size()))},
-           {"prompt_tokens_details",
-            Obj({{"cached_tokens", Int(cached_tokens_)}})},
-           {"completion_tokens", Int(generated)},
-           {"total_tokens", Int(int64_t(prompt.size()) + generated)}});
+  const Value usage = Obj(
+      {{"prompt_tokens", Int(int64_t(prompt.size()))},
+       {"prompt_tokens_details", Obj({{"cached_tokens", Int(cached_tokens_)}})},
+       {"completion_tokens", Int(generated)},
+       {"total_tokens", Int(int64_t(prompt.size()) + generated)}});
 
   if (!opt.stream) {
     message.members.emplace(message.members.begin(), "role", Str("assistant"));
@@ -703,7 +724,8 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
 
   // Stream tail: what the final parse adds, the tool calls, the finish.
   Value delta = tracker.Next(message);
-  if (const Value* calls = message.Find("tool_calls"); calls && calls->IsArray()) {
+  if (const Value* calls = message.Find("tool_calls");
+      calls && calls->IsArray()) {
     Value streamed = Arr({});
     for (size_t i = 0; i < calls->items.size(); ++i) {
       Value call = calls->items[i];
@@ -714,7 +736,8 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
     }
     delta.members.emplace_back("tool_calls", std::move(streamed));
   }
-  if (!delta.members.empty()) out.Event(json::Dump(chunk(std::move(delta), Null())));
+  if (!delta.members.empty())
+    out.Event(json::Dump(chunk(std::move(delta), Null())));
   out.Event(json::Dump(chunk(Obj({}), Str(finish))));
   if (opt.include_usage) {
     out.Event(json::Dump(Obj({{"id", Str(id)},

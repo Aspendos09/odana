@@ -104,8 +104,8 @@ bool RenderContent(const Value* content, std::string& out, std::string* error,
       out += "<|vision_end|>";
       continue;
     }
-    if (Member(item, "image") || image_url != nullptr ||
-        type_is("image") || Member(item, "video") || type_is("video")) {
+    if (Member(item, "image") || image_url != nullptr || type_is("image") ||
+        Member(item, "video") || type_is("video")) {
       *error = "images and video are not supported";
       return false;
     }
@@ -195,7 +195,8 @@ bool RenderToolCall(const Value& call, bool first, bool has_content,
     return false;
   }
   if (first)
-    out += has_content ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function=";
+    out +=
+        has_content ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function=";
   else
     out += "\n<tool_call>\n<function=";
   out += name->text + ">\n";
@@ -278,7 +279,8 @@ bool RenderMessages(const Value& messages, size_t last_query, std::string& out,
       if (!RenderAssistant(items[i], content, i > last_query, out, error))
         return false;
     } else if (role == "tool") {
-      if (i > 0 && Role(items[i - 1]) != "tool") out += std::string(kImStart) + "user";
+      if (i > 0 && Role(items[i - 1]) != "tool")
+        out += std::string(kImStart) + "user";
       out += "\n<tool_response>\n" + content + "\n</tool_response>";
       bool last = i + 1 == items.size();
       if (last || Role(items[i + 1]) != "tool") out += kImEnd;
@@ -295,7 +297,8 @@ bool RenderMessages(const Value& messages, size_t last_query, std::string& out,
 std::optional<std::string> RenderQwen35(const json::Value& request,
                                         std::string* error,
                                         size_t* prefix_bytes,
-                                        std::vector<std::string>* image_urls) {
+                                        std::vector<std::string>* image_urls,
+                                        size_t* history_bytes) {
   const Value* messages = request.Find("messages");
   if (!messages || !messages->IsArray()) {
     *error = "request has no messages array";
@@ -313,6 +316,7 @@ std::optional<std::string> RenderQwen35(const json::Value& request,
   if (!LastQueryIndex(*messages, last_query, error, image_urls) ||
       !RenderMessages(*messages, last_query, out, error, image_urls))
     return std::nullopt;
+  if (history_bytes) *history_bytes = out.size();
   const Value* add = request.Find("add_generation_prompt");
   if (!add || !add->IsBool() || add->boolean) {
     const Value* thinking = request.Find("enable_thinking");
@@ -349,12 +353,18 @@ bool EmitInklingThinkingEffort(const Value& request, std::string& out,
   if (eff && !eff->IsNull()) {
     if (eff->IsString()) {
       std::string key = Trim(eff->text);
-      if (key == "none") num = 0.0;
-      else if (key == "minimal") num = 0.1;
-      else if (key == "low") num = 0.2;
-      else if (key == "medium") num = 0.7;
-      else if (key == "high") num = 0.9;
-      else if (key == "xhigh" || key == "max") num = 0.99;
+      if (key == "none")
+        num = 0.0;
+      else if (key == "minimal")
+        num = 0.1;
+      else if (key == "low")
+        num = 0.2;
+      else if (key == "medium")
+        num = 0.7;
+      else if (key == "high")
+        num = 0.9;
+      else if (key == "xhigh" || key == "max")
+        num = 0.99;
       else {
         *error = "Unknown reasoning_effort: " + eff->text;
         return false;
@@ -398,17 +408,15 @@ bool RenderInklingTools(const Value* tools, std::string& out,
     const Value* params = Member(*fn, "parameters");
     const Value* type = Member(tool, "type");
     Value spec = EmptyObj();
-    spec.members.emplace_back(
-        "description",
-        IsTruthyString(desc) ? *desc : MakeStr(""));
+    spec.members.emplace_back("description",
+                              IsTruthyString(desc) ? *desc : MakeStr(""));
     spec.members.emplace_back("name", *name);
     spec.members.emplace_back(
-        "parameters",
-        (params && !params->IsNull()) ? *params : EmptyObj());
-    spec.members.emplace_back(
-        "type",
-        (type && type->IsString() && !type->text.empty()) ? *type
-                                                          : MakeStr("function"));
+        "parameters", (params && !params->IsNull()) ? *params : EmptyObj());
+    spec.members.emplace_back("type",
+                              (type && type->IsString() && !type->text.empty())
+                                  ? *type
+                                  : MakeStr("function"));
     specs.items.push_back(std::move(spec));
   }
   out += "<|message_system|>tool_declare<|content_xml|>";
@@ -452,7 +460,8 @@ std::string LookupToolNameForCallId(const Value& messages,
 
 std::optional<std::string> RenderInkling2(const json::Value& request,
                                           std::string* error,
-                                          size_t* prefix_bytes) {
+                                          size_t* prefix_bytes,
+                                          size_t* history_bytes) {
   const Value* messages = request.Find("messages");
   if (!messages || !messages->IsArray()) {
     *error = "request has no messages array";
@@ -505,7 +514,8 @@ std::optional<std::string> RenderInkling2(const json::Value& request,
     const Value* rc = Member(message, "reasoning_content");
     const Value* tcs = Member(message, "tool_calls");
     bool has_reasoning = (role == "assistant" && IsTruthyString(rc));
-    bool has_tcs = (role == "assistant" && tcs && tcs->IsArray() && !tcs->items.empty());
+    bool has_tcs =
+        (role == "assistant" && tcs && tcs->IsArray() && !tcs->items.empty());
 
     if (has_reasoning) {
       out += rtok + "<|content_thinking|>" + rc->text + "<|end_message|>";
@@ -604,6 +614,7 @@ std::optional<std::string> RenderInkling2(const json::Value& request,
     if (!EmitInklingThinkingEffort(request, out, error)) return std::nullopt;
   }
   if (prefix_bytes && !prefix_marked) *prefix_bytes = out.size();
+  if (history_bytes) *history_bytes = out.size();
   return out;
 }
 

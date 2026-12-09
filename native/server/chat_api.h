@@ -17,10 +17,9 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
-
-#include <map>
 
 #include "engine/engine.h"
 #include "engine/vision.h"
@@ -51,10 +50,23 @@ class ChatApi {
   };
 
   void Chat(const std::string& body, http::Responder& out);
-  /// Feeds prompt tokens, reusing the consumed prefix or a saved state
+  /// Feeds prompt tokens, reusing the consumed prefix or a usable state
   /// checkpoint; saves a sticky checkpoint at sticky_prefix_tokens (when > 0)
-  /// and a rolling checkpoint at prompt.size().
-  bool Prefill(const std::vector<int32_t>& prompt, size_t sticky_prefix_tokens);
+  /// and a rolling checkpoint at history_tokens (where the last message
+  /// ends; 0 = prompt.size()). Token counts, not bytes.
+  bool Prefill(const std::vector<int32_t>& prompt, size_t sticky_prefix_tokens,
+               size_t history_tokens);
+  /// Whether cp can be restored for prompt: its tokens start the prompt and
+  /// the KV rows still hold them (they are a prefix of consumed_).
+  [[nodiscard]] bool CheckpointUsable(const Checkpoint& cp,
+                                      const std::vector<int32_t>& prompt) const;
+  /// Saves a rolling checkpoint of prompt[0, end) (the model's current
+  /// state) unless one exists; drops the oldest beyond kMaxRollingCheckpoints.
+  void SaveRolling(const std::vector<int32_t>& prompt, size_t end);
+  /// How many leading tokens of prompt the first `bytes` of text encode to
+  /// (0 when bytes is 0): turns a template boundary into a token count.
+  [[nodiscard]] size_t PrefixTokens(const std::string& text, size_t bytes,
+                                    const std::vector<int32_t>& prompt) const;
   bool SaveCheckpoint(std::vector<int32_t> tokens, Checkpoint* out);
   /// One encoded image: rows (tokens x hidden), its merged-token grid, and
   /// the file bytes it came from (to tell hash collisions apart).
@@ -83,15 +95,17 @@ class ChatApi {
   std::string model_id_;
   int64_t max_context_;
   bool is_inkling_ = false;
-  std::vector<int32_t> consumed_;  // tokens whose effect the model holds
-  Checkpoint sticky_cp_;           // system+tools prefix checkpoint
-  std::vector<Checkpoint> rolling_cps_;  // recent pre-generation checkpoints
-  std::vector<int32_t> stop_ids_;  // EOS and end-of-turn specials
+  // Tokens whose effect the model holds; also the tokens in the attention KV
+  // rows [0, size) (cleared when unknown), which decides CheckpointUsable.
+  std::vector<int32_t> consumed_;
+  Checkpoint sticky_cp_;                 // system+tools prefix checkpoint
+  std::vector<Checkpoint> rolling_cps_;  // recent history-boundary checkpoints
+  std::vector<int32_t> stop_ids_;        // EOS and end-of-turn specials
   uint64_t request_count_ = 0;
   engine::VisionEngine* vision_ = nullptr;
-  std::map<int32_t, Image> images_;  // by pseudo id (kept for the cache)
+  std::map<int32_t, Image> images_;   // by pseudo id (kept for the cache)
   std::vector<int32_t> image_order_;  // images_ ids, oldest first
-  int64_t cached_tokens_ = 0;  // prompt tokens the last Prefill reused
+  int64_t cached_tokens_ = 0;         // prompt tokens the last Prefill reused
 };
 
 }  // namespace odana::server

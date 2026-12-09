@@ -767,7 +767,20 @@ flowchart LR
 - **Önek önbelleği ve durum kontrol noktaları (bölüm 6):** yalnızca sıkı önek eşleşmesini (`consumed_`) değil, eski
   asistan `<think>` blokları soyulsa bile öneki koruyan GPU/CPU durum kopyalarını (`Backend::ReadBytes`/`UploadBytes`,
   `Model::StateBytes`/`SaveState`/`RestoreState`) kullanır: sabit `system + tools` sınırında kalıcı `sticky_cp_` ve
-  yanıt öncesi son 3 konumda dönen `rolling_cps_`.
+  son 3 isteğin **geçmiş sınırında** dönen `rolling_cps_`.
+- **Geçmiş sınırı (2026-12-09):** kayan checkpoint, prompt'un sonunda değil, son mesajın bittiği ve üretim başlığının
+  (`<|im_start|>assistant\n` + düşünme açılışı; Inkling'de model mesajı başlığı) başladığı yerde alınır. Şablon bu
+  sınırı `history_bytes` ile bildirir. Neden: şablon, geçmişteki asistan turunu üretim başlığından farklı yazar (boş
+  `<think>` bloğu, düşünme soyma). Bu yüzden prompt sonundaki checkpoint bir sonraki turun öneki olmaz ve ajan
+  turlarında hiç kullanılmıyordu (ölçüm: `scratch/cache_probe.py`, 3. turda `cached_tokens = 0`). Geçmiş sınırındaki
+  checkpoint'ten sonraki tur yalnız asistan cevabını ve yeni mesajları işler.
+- **Geçerlilik: KV satırları kimde? (2026-12-09)** Checkpoint'ler yalnız özyinelemeli durumları ve kayan pencere
+  KV'sini tutar; global dikkatin KV satırları konumsaldır ve checkpoint'te yoktur. Araya giren başka bir istek (ör.
+  ajanın başlık üretme çağrısı) bu satırların üzerine yazar. Sunucu `kv_tokens_` ile her KV satırında hangi token'ın
+  durduğunu izler (son yazılan dizi; bilinmiyorsa boş). Bir checkpoint ancak token'ları `kv_tokens_`'ın önekiyse
+  geri yüklenir; değilse atlanır ve daha kısa bir geçerli checkpoint (genellikle `sticky_cp_`) ya da baştan işleme
+  seçilir. Yanlış çıktı yerine yavaş ama doğru yol. Birden çok sohbetin KV'sini aynı anda tutmak (ör. yan istekler
+  için ayrı yuva) sonraki iş.
 - **Mimari seçimi (`Engine::architecture()`):** Qwen3.5 yanında `inkling2_loop` mimarisi (`RenderInkling2` /
   `odana_chat_render_inkling2`, `<|message_system|>` / `<|content_invoke_tool_json|>` / `Thinking effort level:` ve
   `ParseInkling2Reply` / `odana_chat_parse_inkling2`, `<|content_model_end_sampling|>` durdurucu) tam desteklenir.

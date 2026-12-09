@@ -36,17 +36,24 @@ inline constexpr std::string_view kImageMarker = "\x1dodana-image\x1d";
 
 /// image_urls: when non-null, image_url parts are accepted and their URLs
 /// appended in prompt order (ARCHITECTURE 4.9 A); otherwise they are an
-/// error.
+/// error. history_bytes: when non-null, the byte length before the
+/// generation prompt (where the last message ends; ARCHITECTURE 4.7
+/// "Geçmiş sınırı"): the server's rolling checkpoint goes there because the
+/// next turn renders this turn's reply without the generation header.
 std::optional<std::string> RenderQwen35(
     const json::Value& request, std::string* error,
     size_t* prefix_bytes = nullptr,
-    std::vector<std::string>* image_urls = nullptr);
+    std::vector<std::string>* image_urls = nullptr,
+    size_t* history_bytes = nullptr);
 
 /// Inkling-2-Mini's template (inkling2_loop GGUF chat_template). nullopt on
 /// error, with the reason in *error. When prefix_bytes is non-null, sets it to
-/// the byte length of the static tools+system+effort prefix.
+/// the byte length of the static tools+system+effort prefix. history_bytes as
+/// for RenderQwen35: Inkling has no generation header, so it is the whole
+/// prompt.
 std::optional<std::string> RenderInkling2(const json::Value& request,
                                           std::string* error,
-                                          size_t* prefix_bytes = nullptr);
+                                          size_t* prefix_bytes = nullptr,
+                                          size_t* history_bytes = nullptr);
 
 }  // namespace odana::server
