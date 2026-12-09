@@ -1875,3 +1875,65 @@ bağlam, 200 token, dönüşümlü 2 tur):
 
 Kaynaklar: logit okuma tamponu (30), greedy'de logit okumama, `LinearMany` (30.1), tembel bariyer (30.2), dönüşümlü
 DepthMix tamponu. Inkling decode tavanın (~123 tok/s) ~%60'ında; hedef %80.
+
+### 30.4 Q8_0 matvec DP4A denemesi: alınmadı (2026-12-10) [D]
+
+RESEARCH 23.2'deki "~0,8 ms kazanç olabilir" tahmini denendi: `linear_q8_0_dp4a.comp` (Q8_1 giriş,
+`dotPacked4x8EXT`, `4314310`). Testler geçti (gerçek GPU: quant türleri 18, model 98, diğer 132). Ölçüm (Inkling
+decode ~7,4K bağlam, dönüşümlü):
+
+| Çekirdek | tok/s |
+|---|---|
+| FP32 `linear_q8_0` (temel) | 73,92 / 73,99 / 74,00 |
+| DP4A, şerit başına 2 int8 dörtlüsü | 72,74 / 72,80 / 72,80 (−%1,6) |
+| DP4A, şerit başına 1 dörtlü | 72,26 / 72,19 (−%2,4) |
+
+Geri alındı (`7f13c36`, `git revert`). FP32 çekirdek bu kartta zaten okuma tavanına yakın (23.2: 290–325 GB/s).
+X okuması L1'den geliyor, darboğaz değil. DP4A sürümü 34 baytlık hizasız blokları 2 bayt hizalı yüklemelerle
+okuyor; bunun maliyeti kazancı aşıyor. Yeniden denenecekse önce ağırlıkları yükleme anında 36 bayta hizalayan
+(repack) bir düzen düşünülmeli.
+
+## 31. HumanEval+ (EvalPlus) ile Inkling 2 Mini (2026-12-10) [D]
+
+Düzenek: `scratch/humaneval_plus_run.py` (OpenAI uyumlu `/v1/chat/completions`, greedy, düşünme açık,
+`max_tokens` 6144; EvalPlus'ın kendi 768'i düşünen model için az), `odana_server --vulkan --fast --kv-q8 --ctx
+16384`. Üretim Windows'ta (`E:\odana_tmp\bench\venv`, WSL'den Windows sunucusuna ağ yok). Puanlama **Linux'ta**
+yapılmalı: EvalPlus'ın `reliability_guard`'ı Windows'ta her örneği düşürüyor (sahte 0,000). Puan reponun `.venv`'inde
+(`evalplus` paketi).
+
+| Quant | HumanEval (base) pass@1 | HumanEval+ pass@1 | 6144'te kesilen |
+|---|---|---|---|
+| UD-IQ2_XXS (8,49 GB) | **0,835** | **0,823** | 27 / 164 |
+
+Kesilen 27 örnek (çoğu uzun düşünme döngüsü) başarısız sayılıyor; daha yüksek `max_tokens` ile puan biraz artabilir.
+Toplam üretim süresi ~1,5 saat (164 görev, kesintiyle).
+
+## 32. Inkling 2 Mini için daha iyi quant: adaylar ve tür desteği (2026-12-10) [D]
+
+Sahibin onayıyla (bağlam büyük kalmalı: 64K). Adayların GGUF başlıkları HTTP Range ile ilk 40 MB okunarak incelendi
+(`scratch/gguf_raw_header.py`). Motorun bilmediği türler:
+
+| Dosya | Boyut | Desteklenmeyen tensörler |
+|---|---:|---|
+| unsloth UD-IQ2_XXS (bugünkü) | 8,49 GB | yok |
+| **unsloth UD-Q2_K_XL** | **9,14 GB** | **yalnız 1 `ffn_down_exps`, MXFP4 (39)** |
+| unsloth UD-IQ3_XXS | 11,66 GB | 4 `ffn_down_exps` IQ4_NL (20); 64K KV ile 12 GB'a sığmaz |
+| ISTA-DASLab GSQ-RCO IQ2_S | 8,98 GB | 9 `ffn_down_exps` IQ4_NL, 3 `ffn_gate_up_exps` IQ1_M (29) |
+| ISTA-DASLab GSQ-RCO Q2_K_XL | 9,79 GB | 13 IQ4_NL, 2 IQ1_M |
+| ISTA-DASLab GSQ-RCO IQ3_XXS | 10,61 GB | 18 IQ4_NL |
+
+Seçim: **UD-Q2_K_XL**. Ek iş yalnız MXFP4 oldu (ARCHITECTURE 5.3.8, `c8f993e`). Dosya
+`E:\local-llm\models\inkling-2-mini-mainline\Inkling-2-Mini-UD-Q2_K_XL.gguf`, SHA256 `b4284160…2fc6c1`
+(Hugging Face LFS kaydıyla aynı). Kaynak: https://huggingface.co/unsloth/Inkling-2-Mini-GGUF ,
+https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF
+
+**Hız, 64K bağlam ayrılmış** (`ODANA_MAX_CONTEXT=65536`, `--fast --kv-q8 --bench --depth 32768`, RX 6700 XT, aynı exe
+`7f13c36`):
+
+| Quant | pp512 @ d0 | tg128 @ d0 | pp512 @ d32768 | tg128 @ d32768 |
+|---|---|---|---|---|
+| UD-IQ2_XXS | 779,6 | 77,95 | 603,0 | 67,55 |
+| UD-Q2_K_XL | 770,9 | 72,78 (−%6,6) | 597,7 | 63,79 (−%5,6) |
+
+64K bağlam ve 32K derinlikte Q2_K_XL sığıyor; sistem belleğine taşma belirtisi yok (derinlikle düşüş IQ2_XXS ile
+aynı oranda). Decode farkı ağırlık baytlarından (+%7,6). Kalite: HumanEval+ (RESEARCH 31).
