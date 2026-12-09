@@ -282,13 +282,6 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }
-  // Q8_0 matvecs on Q8_1 input (--fast): linear_q8_0_dp4a.
-  if (w.type == kGgmlQ8_0 && UseQ8_0Dp4a(w)) {
-    DispatchLinearDp4a(w, p_linear_q8_0_dp4a_, "linear_q8_0_dp4a", in, n, mode,
-                       dst_buf, uint32_t(y.first), with_barrier, q8_buf);
-    if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
-    return;
-  }
   const bool k_quant = (w.type == kGgmlQ4K || w.type == kGgmlQ6K);
   if (n >= 4 && (k_quant || w.type == kGgmlQ5K)) {
     DispatchMulMm(w, in, n, mode, dst_buf, uint32_t(y.first), with_barrier,
@@ -1195,15 +1188,9 @@ void VkBackend::Linear(const backend::Weight& w, backend::Rows x, int64_t n,
   DispatchLinear(w, in, n, mode, y, true);
 }
 
-bool VkBackend::UseQ8_0Dp4a(const backend::Weight& w) const {
-  // Q8_1 rows are whole 32-value blocks, as Q8_0 rows always are.
-  constexpr int64_t kQ8BlockValues = 32;
-  return has_int_dot_ && w.type == kGgmlQ8_0 && w.cols % kQ8BlockValues == 0;
-}
-
 bool VkBackend::UsesQ8Input(const backend::Weight& w, int64_t n) const {
-  // Q8_0 reads Q8_1 in its prompt GEMM and, with DP4A, in its matvec.
-  if (w.type == kGgmlQ8_0) return UseMmq(w, n) || UseQ8_0Dp4a(w);
+  // Q8_0 reads Q8_1 only in its prompt GEMM: its matvec takes floats.
+  if (w.type == kGgmlQ8_0) return UseMmq(w, n);
   return has_int_dot_ && (w.cols % 256 == 0) &&
          (w.type == kGgmlQ4K || w.type == kGgmlQ5K || w.type == kGgmlQ6K);
 }

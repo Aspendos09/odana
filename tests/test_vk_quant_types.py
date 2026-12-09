@@ -194,15 +194,8 @@ def run_check(
     write_weight_gguf(w_path, qtype, raw)
     x_path.write_bytes(x.astype("<f4").tobytes())
     result = subprocess.run(
-        [
-            *command,
-            convert(w_path),
-            convert(x_path),
-            str(TOKENS),
-            convert(y_path),
-            "--vulkan",
-            *flags,
-        ],
+        [*command, convert(w_path), convert(x_path), str(TOKENS), convert(y_path),
+         "--vulkan", *flags],
         capture_output=True,
         text=True,
         timeout=RUN_TIMEOUT_S,
@@ -264,31 +257,6 @@ def test_vulkan_iq4_xs_fast_matvec_uses_q8_1_input(checker, tmp_path):
     assert exact_error > Q8_INPUT_MIN_ERROR, f"FP32 path ran: {exact_error:.3g}"
 
 
-def test_vulkan_q8_0_fast_matvec_uses_q8_1_input(checker, tmp_path):
-    """--fast Q8_0 matvec (linear_q8_0_dp4a, Inkling's attention and dense
-    projections) equals W . q8_1(X): the DP4A kernel, not FP32."""
-    from tests.test_vk_moe import q8_1_round  # lazy: test_vk_moe imports this module
-
-    rng = np.random.default_rng(SEED + 201)
-    raw = weight_bytes(rng, Q8_0)
-    x = rng.standard_normal((TOKENS, COLS)).astype(np.float32)
-    w = reference_weight(Q8_0, raw)
-
-    y, log = run_check(checker, tmp_path, Q8_0, raw, x, "--fast")
-
-    assert y is not None, log
-    if _device() == "gpu":
-        assert not any(name in log.lower() for name in SOFTWARE_DEVICES), log
-    errors = []
-    for toward_zero in (False, True):  # fp16 scale rounding: nearest or RTZ
-        expected = q8_1_round(x, toward_zero) @ w.T
-        errors.append(np.abs(y - expected).max() / np.abs(expected).max())
-    exact = x.astype(np.float64) @ w.T
-    exact_error = np.abs(y - exact).max() / np.abs(exact).max()
-    assert min(errors) < FAST_DP4A_TOLERANCE, f"relative errors {errors}"
-    assert exact_error > Q8_INPUT_MIN_ERROR, f"FP32 path ran: {exact_error:.3g}"
-
-
 # Types the Inkling file stores its embedding in (token_embd is IQ4_XS); Embed
 # dequantizes rows on the CPU (quants::Dequantize) and uploads them.
 EMBED_TYPES = [IQ4_XS, BF16]
@@ -300,9 +268,7 @@ def test_vulkan_embed_rows_match_dequantized_rows(checker, tmp_path, qtype):
     raw = weight_bytes(rng, qtype)
     expected = reference_weight(qtype, raw)[:TOKENS]
 
-    y, log = run_check(
-        checker, tmp_path, qtype, raw, np.zeros((TOKENS, COLS)), "--embed"
-    )
+    y, log = run_check(checker, tmp_path, qtype, raw, np.zeros((TOKENS, COLS)), "--embed")
 
     assert y is not None, log
     np.testing.assert_allclose(y, expected, rtol=1e-6, atol=1e-7)
@@ -319,10 +285,8 @@ MATVEC_TUNES = ["matvec_rows=1", "matvec_rows=8"]
 def test_vulkan_matvec_rows_per_workgroup(checker, tmp_path, monkeypatch, tune):
     monkeypatch.setenv("ODANA_VK_TUNE", tune)
     # WSL passes ODANA_* to Windows programs only through WSLENV.
-    monkeypatch.setenv(
-        "WSLENV",
-        ":".join(v for v in (os.environ.get("WSLENV", ""), "ODANA_VK_TUNE") if v),
-    )
+    monkeypatch.setenv("WSLENV", ":".join(
+        v for v in (os.environ.get("WSLENV", ""), "ODANA_VK_TUNE") if v))
     rng = np.random.default_rng(SEED + IQ4_XS)
     raw = weight_bytes(rng, IQ4_XS)
     x = rng.standard_normal((TOKENS, COLS)).astype(np.float32)
