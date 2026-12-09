@@ -86,6 +86,12 @@ powershell -ExecutionPolicy Bypass -File start_server.ps1 -Model D:\\modeller\\Q
 
 Hazır olunca `listening on http://127.0.0.1:{DEFAULT_PORT}` yazar.
 
+Inkling'in daha kaliteli quant'ı (unsloth UD-Q2_K_XL, 9,14 GB; ~%6 daha yavaş decode, 64K bağlam sığıyor):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File start_inkling.ps1 -Model E:\\local-llm\\models\\inkling-2-mini-mainline\\Inkling-2-Mini-UD-Q2_K_XL.gguf
+```
+
 ## Cline (VS Code)
 
 - API Provider: **OpenAI Compatible**
