@@ -1814,3 +1814,20 @@ yüklenmesi. Ayrıca greedy isteklerde logit hiç okunmuyor: `Forward` / `Step` 
 **Sonraki:** (1) sunucuda zincirli greedy decode (fazladan adım `consumed_`'a doğru yazılırsa durum tutarlı kalır),
 (2) örneklemeli isteklerde GPU'da top-k + örnekleme (logit okumasını tamamen kaldırır), (3) checkpoint kaydı
 (`ReadBytes`) da hızlandı; ilk token süresine etkisi ölçülmedi.
+
+### 30.1 Inkling dikkat izdüşümleri `LinearMany` ile (2026-12-10) [D]
+
+Değişiklik: aynı girdi satırını ve normu okuyan izdüşümler (kayan pencereli katmanda q, rel, sink, gate, k, v; diğer
+katmanlarda {q, rel, sink, gate}, {k, k_conv_proj}, {v, v_conv_proj}) tek `LinearMany` çağrısı (ARCHITECTURE 5.3.8).
+Önce her `Linear` girdiyi yeniden hazırlıyordu (norm + Q8_1 niceleme dispatch'i) ve her ürün arasında bariyer vardı;
+küçük matvec'ler (384×2304 Q8_0 ~96 GB/s) tek başına çalışıyordu. Model kodu değişikliği, yeni çekirdek yok.
+
+| Ölçüm (RX 6700 XT, `--fast --kv-q8`) | önce (`16c81c5`) | `LinearMany` |
+|---|---|---|
+| decode ~7,4K bağlam (`bench_exe_ab.ps1`, 3 tur) | 66,15 / 66,20 / 66,21 | **71,24 / 71,29 / 71,32 (+%7,7)** |
+| `--bench` tg128 @ d0 (2 tur) | 69,54 / 70,62 | **75,19 / 76,39** |
+| tg128 @ d1024 | 68,32 / 69,40 | **73,71 / 74,80** |
+| pp512 @ d0 | 765,1 / 754,4 | 777,8 / 777,1 |
+| pp512 @ d1024 | 811,6 / 815,7 | 826,0 / 835,3 |
+
+Doğruluk: `tests/test_vk_inkling.py` 3/3 (oracle ile, gerçek GPU). Tavana (~123 tok/s) göre decode ~%58'den ~%62'ye.

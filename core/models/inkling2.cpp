@@ -46,32 +46,32 @@ Name LayerName(int64_t layer, Str suffix) {
 
 InitStatus ReadInkling2Config(const gguf::File& file, Inkling2Config* config) {
   Inkling2Config c;
-  bool ok = ReadInt(file, "block_count"_str, &c.layers) &&
-            ReadInt(file, "embedding_length"_str, &c.dim) &&
-            ReadInt(file, "attention.key_length"_str, &c.head_dim) &&
-            ReadInt(file, "expert_count"_str, &c.experts) &&
-            ReadInt(file, "expert_used_count"_str, &c.used) &&
-            ReadInt(file, "expert_feed_forward_length"_str, &c.ff) &&
-            ReadInt(file, "vocab_size"_str, &c.vocab) &&
-            ReadInt(file, "vocab_size_unpadded"_str, &c.vocab_unpadded) &&
-            ReadInt(file, "context_length"_str, &c.context) &&
-            ReadInt(file, "loop.start"_str, &c.loop_start) &&
-            ReadInt(file, "loop.end"_str, &c.loop_end) &&
-            ReadInt(file, "loop.count"_str, &c.loop_count) &&
-            ReadInt(file, "loop.gate_rank"_str, &c.gate_rank) &&
-            ReadInt(file, "attention.sliding_window"_str, &c.window) &&
-            ReadInt(file, "shortconv.l_cache"_str, &c.conv) &&
-            ReadInt(file, "attn_res.block_size"_str, &c.block_size) &&
-            ReadInt(file, "attention.relative_length"_str, &c.n_rel) &&
-            ReadInt(file, "attention.relative_extent"_str, &c.extent) &&
-            ReadInt(file, "attention.log_scale_floor"_str, &c.log_floor) &&
-            ReadReal(file, "attention.layer_norm_rms_epsilon"_str, &c.eps) &&
-            ReadReal(file, "attention.qk_clip"_str, &c.qk_clip) &&
-            ReadReal(file, "attention.relative_clip"_str, &c.rel_clip) &&
-            ReadReal(file, "attention.log_scale_alpha"_str, &c.log_alpha) &&
-            ReadReal(file, "activation.situ_beta"_str, &c.situ_beta) &&
-            ReadReal(file, "activation.situ_linear_beta"_str,
-                     &c.situ_linear_beta);
+  bool ok =
+      ReadInt(file, "block_count"_str, &c.layers) &&
+      ReadInt(file, "embedding_length"_str, &c.dim) &&
+      ReadInt(file, "attention.key_length"_str, &c.head_dim) &&
+      ReadInt(file, "expert_count"_str, &c.experts) &&
+      ReadInt(file, "expert_used_count"_str, &c.used) &&
+      ReadInt(file, "expert_feed_forward_length"_str, &c.ff) &&
+      ReadInt(file, "vocab_size"_str, &c.vocab) &&
+      ReadInt(file, "vocab_size_unpadded"_str, &c.vocab_unpadded) &&
+      ReadInt(file, "context_length"_str, &c.context) &&
+      ReadInt(file, "loop.start"_str, &c.loop_start) &&
+      ReadInt(file, "loop.end"_str, &c.loop_end) &&
+      ReadInt(file, "loop.count"_str, &c.loop_count) &&
+      ReadInt(file, "loop.gate_rank"_str, &c.gate_rank) &&
+      ReadInt(file, "attention.sliding_window"_str, &c.window) &&
+      ReadInt(file, "shortconv.l_cache"_str, &c.conv) &&
+      ReadInt(file, "attn_res.block_size"_str, &c.block_size) &&
+      ReadInt(file, "attention.relative_length"_str, &c.n_rel) &&
+      ReadInt(file, "attention.relative_extent"_str, &c.extent) &&
+      ReadInt(file, "attention.log_scale_floor"_str, &c.log_floor) &&
+      ReadReal(file, "attention.layer_norm_rms_epsilon"_str, &c.eps) &&
+      ReadReal(file, "attention.qk_clip"_str, &c.qk_clip) &&
+      ReadReal(file, "attention.relative_clip"_str, &c.rel_clip) &&
+      ReadReal(file, "attention.log_scale_alpha"_str, &c.log_alpha) &&
+      ReadReal(file, "activation.situ_beta"_str, &c.situ_beta) &&
+      ReadReal(file, "activation.situ_linear_beta"_str, &c.situ_linear_beta);
   if (!ok) return InitStatus::kMissingKey;
   if (!ReadReal(file, "final_logit_softcapping"_str, &c.softcap)) c.softcap = 0;
   if (!ReadReal(file, "expert_weights_scale"_str, &c.weights_scale)) {
@@ -118,9 +118,9 @@ InitStatus Inkling2::Init(const gguf::File& file, backend::Backend& backend,
   if (InitStatus s = ReadInkling2Config(file, &config_); s != InitStatus::kOk) {
     return s;
   }
-  max_context_ = int32_t(config_.context < int64_t(max_context)
-                              ? config_.context
-                              : int64_t(max_context));
+  max_context_ =
+      int32_t(config_.context < int64_t(max_context) ? config_.context
+                                                     : int64_t(max_context));
   max_batch_ = max_batch;
   layers_ = AllocateSpan<Layer>(allocator, uint64_t(config_.layers));
   slots_ = AllocateSpan<Slot>(allocator, uint64_t(config_.applications()));
@@ -208,8 +208,8 @@ InitStatus Inkling2::FindWeights(const gguf::File& file) {
       output_.rows == c.vocab && l0.q.rows == c.heads * c.head_dim &&
       l0.k.rows == c.kv_heads * c.head_dim &&
       l0.rel.rows == c.heads * c.n_rel && l0.sink.rows == c.heads &&
-      l0.router.rows == c.experts &&
-      l0.gate_up.rows == c.experts * 2 * c.ff && l0.down.cols == c.ff;
+      l0.router.rows == c.experts && l0.gate_up.rows == c.experts * 2 * c.ff &&
+      l0.down.cols == c.ff;
   return shapes ? InitStatus::kOk : InitStatus::kShapeMismatch;
 }
 
@@ -315,7 +315,8 @@ bool Inkling2::SaveState(Span<uint8_t> dst) {
   uint64_t off = 0;
   const bool ok = VisitStateTensors([&](backend::Tensor t) {
     const uint64_t bytes = uint64_t(backend_->TensorBytes(t));
-    if (off + bytes > dst.size || !backend_->ReadBytes(t, dst.Sub(off, bytes))) {
+    if (off + bytes > dst.size ||
+        !backend_->ReadBytes(t, dst.Sub(off, bytes))) {
       return false;
     }
     off += bytes;
@@ -365,8 +366,8 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
   // Attention inputs: the depth mix (one query, or Q/K/V on full layers).
   Rows in[kInputs] = {{x_, 0}, {x_, 0}, {x_, 0}};
   if (l.attn_res_query.rows != 0) {
-    b.DepthMix(stack_, blocks_, batch, x_, n, l.attn_res_query, kMixEps,
-               mixed_, batch);
+    b.DepthMix(stack_, blocks_, batch, x_, n, l.attn_res_query, kMixEps, mixed_,
+               batch);
     for (int64_t j = 0; j < kInputs; ++j) {
       in[j] = {mixed_, (l.sliding ? 0 : j) * batch};
     }
@@ -376,8 +377,8 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
     // can run them together (ARCHITECTURE 5.3.8, LoopControlMany).
     backend::Backend::ControlJob jobs[kInputs];
     for (int j = 0; j < kInputs; ++j) {
-      jobs[j] = {in[j],          {messages_, j * batch}, &l.ctrl_down[j],
-                 &l.ctrl_gain[j], &l.ctrl_forget[j],     {ctl_, j * batch}};
+      jobs[j] = {in[j],           {messages_, j * batch}, &l.ctrl_down[j],
+                 &l.ctrl_gain[j], &l.ctrl_forget[j],      {ctl_, j * batch}};
     }
     b.LoopControlMany({jobs, uint64_t(kInputs)}, n, kMixEps);
     for (int j = 0; j < kInputs; ++j) in[j] = jobs[j].out;
@@ -386,17 +387,32 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
   const backend::Norm nk = NormOf(l.sliding ? l.attn_norm : l.k_norm);
   const backend::Norm nv = NormOf(l.sliding ? l.attn_norm : l.v_norm);
 
-  // Projections.
-  b.Linear(l.q, in[0], n, nq, Output::kOverwrite, {q_});
-  b.Linear(l.rel, in[0], n, nq, Output::kOverwrite, {r_});
-  b.Linear(l.sink, in[0], n, nq, Output::kOverwrite, {sinks_});
-  b.Linear(l.gate, in[0], n, nq, Output::kOverwrite, {gate_});
-  b.Linear(l.k, in[1], n, nk, Output::kOverwrite, {k_raw_});
-  b.Linear(l.v, in[2], n, nv, Output::kOverwrite, {v_raw_});
+  // Projections: one LinearMany per input row and norm, so a backend
+  // prepares each input once and runs the products back to back
+  // (ARCHITECTURE 5.3.8, "Dikkat izdüşümleri").
+  using backend::Weight;
   Tensor k_dyn{}, v_dyn{};
+  const auto same = [](Rows a, Rows b2) {
+    return a.tensor.id == b2.tensor.id && a.first == b2.first;
+  };
+  if (l.sliding && same(in[0], in[1]) && same(in[0], in[2])) {
+    // Sliding layers norm all three with attn_norm: one shared input.
+    const Weight weights[] = {l.q, l.rel, l.sink, l.gate, l.k, l.v};
+    const Rows outputs[] = {{q_}, {r_}, {sinks_}, {gate_}, {k_raw_}, {v_raw_}};
+    b.LinearMany({weights, 6}, in[0], n, nq, {outputs, 6});
+  } else {
+    const Weight wq[] = {l.q, l.rel, l.sink, l.gate};
+    const Rows oq[] = {{q_}, {r_}, {sinks_}, {gate_}};
+    b.LinearMany({wq, 4}, in[0], n, nq, {oq, 4});
+    const uint64_t kv = l.sliding ? 1 : 2;  // full layers add conv_proj
+    const Weight wk[] = {l.k, l.k_conv_proj};
+    const Rows ok[] = {{k_raw_}, {k_dyn_}};
+    b.LinearMany({wk, kv}, in[1], n, nk, {ok, kv});
+    const Weight wv[] = {l.v, l.v_conv_proj};
+    const Rows ov[] = {{v_raw_}, {v_dyn_}};
+    b.LinearMany({wv, kv}, in[2], n, nv, {ov, kv});
+  }
   if (!l.sliding) {
-    b.Linear(l.k_conv_proj, in[1], n, nk, Output::kOverwrite, {k_dyn_});
-    b.Linear(l.v_conv_proj, in[2], n, nv, Output::kOverwrite, {v_dyn_});
     k_dyn = k_dyn_;
     v_dyn = v_dyn_;
   }
@@ -406,15 +422,10 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
               {v_});
 
   // Clipping, the KV cache, attention, gate, output projection.
-  const backend::ClipShape clip{c.heads,
-                                c.kv_heads,
-                                c.n_rel,
-                                float(c.qk_clip),
-                                float(c.rel_clip),
-                                float(c.eps),
-                                !l.sliding,
-                                float(c.log_alpha),
-                                float(c.log_floor)};
+  const backend::ClipShape clip{
+      c.heads,          c.kv_heads,         c.n_rel,
+      float(c.qk_clip), float(c.rel_clip),  float(c.eps),
+      !l.sliding,       float(c.log_alpha), float(c.log_floor)};
   b.ClipQKV(q_, r_, k_, v_, n, l.q_clip, l.rel_clip, clip, first_position,
             s.keys, s.values);
   const backend::RelAttentionShape attention{
@@ -550,9 +561,8 @@ int32_t Inkling2::ForwardEmbeddings(const EmbeddingInput& input,
   if (first_position == 0) ResetStates();
   for (int64_t done = 0; done < n;) {
     const int64_t count = n - done < max_batch_ ? n - done : max_batch_;
-    backend_->UploadRows(x_, 0,
-                         input.rows.Sub(uint64_t(done * dim),
-                                        uint64_t(count * dim)));
+    backend_->UploadRows(
+        x_, 0, input.rows.Sub(uint64_t(done * dim), uint64_t(count * dim)));
     Layers(count, first_position + int32_t(done));
     done += count;
   }
@@ -571,8 +581,8 @@ int32_t Inkling2::ForwardEmbeddings(const EmbeddingInput& input,
 void Inkling2::Head() {
   backend::Backend& b = *backend_;
   // The output depth mix of the last token only, then lm_head and softcap.
-  b.DepthMix(stack_, blocks_, max_batch_, x_, last_row_ + 1,
-             output_res_query_, kMixEps, mixed_, max_batch_);
+  b.DepthMix(stack_, blocks_, max_batch_, x_, last_row_ + 1, output_res_query_,
+             kMixEps, mixed_, max_batch_);
   b.Linear(output_, {mixed_, last_row_}, 1, NormOf(output_norm_),
            backend::Output::kOverwrite, {logits_});
   if (config_.softcap > 0) {

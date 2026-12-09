@@ -1621,6 +1621,7 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
       - Satır başlangıçları push constant dizilerindedir.
       - Ağırlıklar 3 + 3 + 3 ayrı bağlamadır; iş grubu kendi işininkini `switch` ile seçer (dal iş grubu içinde tek tip).
     - Koşullar: işler aynı x, m ve çıkış tensörlerini ve aynı dim / rank'ı kullanmalı. Birden çok işte çıkış tensörü x ya da m tensörü olamaz (bir iş diğerinin girdisini ezebilir). Uymayan liste tek tek çalışır.
+  - **Dikkat izdüşümleri `LinearMany` ile (2026-12-10):** aynı girdi satırını ve aynı normu okuyan izdüşümler tek çağrıda istenir; Vulkan girdiyi bir kez hazırlar (norm + Q8_1) ve matvec'leri aralarında bariyer olmadan kaydeder, küçük matrisler (sink, rel, k/v) birbiriyle örtüşür. Kayan pencereli katmanda (üç girdi aynı satır, normlar `attn_norm`, denetleyici yok) altı izdüşüm (q, rel, sink, gate, k, v) tek çağrı; diğerlerinde üç grup: {q, rel, sink, gate} `in[0]`, {k, k_conv_proj} `in[1]`, {v, v_conv_proj} `in[2]`.
     - Tek iş `LoopControl` da aynı yoldan gider.
     - Token başına 96 → 48 denetleyici çağrısı, ~96 dispatch eksik.
     - `kMaxBindings` 9 → 10 (apply geçişi: x, m, g, 3 gain, 3 forget, out).
