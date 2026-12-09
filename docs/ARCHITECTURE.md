@@ -1633,6 +1633,15 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
   iki seviye), iki `dotPacked4x8EXT`, ölçek `d·(ls − 32)·d_x`. Exact yol `linear_iq.comp` (FP32) olarak kalır.
   Test: `tests/test_vk_quant_types.py::test_vulkan_iq4_xs_fast_matvec_uses_q8_1_input`. Ölçüm (2026-12-07): lm_head
   1,42 → 0,67 ms (369 GB/s, okuma tavanı); Inkling decode 57,38 → 59,95 tok/s.
+- **Q8_0 matvec DP4A (`--fast`, 2026-12-10):** `linear_q8_0_dp4a.comp`. Inkling'in en çok bayt okuyan sınıfı
+  (RESEARCH 23.2: token başına ~933 MB, ~3,3 ms). FP32 çekirdek `linear_q8_0` her ağırlık baytı için 4 baytlık bir X
+  değeri okuyor; DP4A sürümü Q8_1 girişte bayt başına 1 bayt okur. Dağılım `linear_q8_0` ile aynı (iş grubu başına
+  `matvec_rows` satır, satır başına bir wave32, token = iş grubu z). Bir blok (34 B) 4 şeride düşer, her şerit iki
+  int8 dörtlüsü (8 değer) alır, dolayısıyla tur başına 8 blok işlenir. 34 B'lık bloklar 2 bayta hizalı; kelimeler
+  `LoadU32HalfAligned` ile okunur. Ölçek `d_w·d_x`. Seçim: `has_int_dot_` (yalnız `--fast`) ve MMQ GEMM'in
+  almadığı her Q8_0 çarpımı; `UsesQ8Input` bunları Q8_1 girişli sayar (`LinearMany` girişi bir kez niceler).
+  Exact yol `linear_q8_0` (FP32) olarak kalır. Test:
+  `tests/test_vk_quant_types.py::test_vulkan_q8_0_fast_matvec_uses_q8_1_input`.
 - **Çıkış:** `output` yalnız son tokenin satırı için koşar; argmax ilk 200 058 logit üzerinde (dolgu satırları
   sıfırdır ve negatif logitleri yenebilirdi).
 

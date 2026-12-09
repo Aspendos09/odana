@@ -195,6 +195,7 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/linear_q5k_dp4a.comp", .header = "spv_linear_q5k_dp4a.h", .symbol = "kSpvLinearQ5kDp4a" },
     .{ .file = "native/vulkan/shaders/mul_mmq_q5k.comp", .header = "spv_mul_mmq_q5k.h", .symbol = "kSpvMulMmqQ5k" },
     .{ .file = "native/vulkan/shaders/linear_q8_0.comp", .header = "spv_linear_q8_0.h", .symbol = "kSpvLinearQ8_0" },
+    .{ .file = "native/vulkan/shaders/linear_q8_0_dp4a.comp", .header = "spv_linear_q8_0_dp4a.h", .symbol = "kSpvLinearQ8_0Dp4a" },
     .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq2_xxs.h", .symbol = "kSpvLinearIq2Xxs", .define = "-DQTYPE_IQ2_XXS" },
     .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq2_xs.h", .symbol = "kSpvLinearIq2Xs", .define = "-DQTYPE_IQ2_XS" },
     .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq1_s.h", .symbol = "kSpvLinearIq1S", .define = "-DQTYPE_IQ1_S" },

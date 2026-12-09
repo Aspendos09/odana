@@ -190,6 +190,7 @@ VkBackend::~VkBackend() {
     p_linear_q6k_.Reset();
     p_linear_q4k_dp4a_.Reset();
     p_linear_q6k_dp4a_.Reset();
+    p_linear_q8_0_dp4a_.Reset();
     p_linear_iq4_xs_dp4a_.Reset();
     p_mul_mm_q4k_.Reset();
     p_mul_mm_q4k_f16_.Reset();

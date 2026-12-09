@@ -123,23 +123,23 @@ def k_block_mins(raw: np.ndarray, rows: int, block_bytes: int) -> np.ndarray:
     return mins.reshape(rows, -1)
 
 
+# Values per Q8_1 block: a Q8_0 product reads Q8_1 inputs when its columns
+# are whole blocks.
+Q8_BLOCK_VALUES = 32
+
+
 class Q8InputMatrix:
     """A weight matrix whose matrix-vector products see Q8_1 inputs, as the
     DP4A / int8 MMQ paths of --fast compute them: x rounded to Q8_1, and for
     Q4_K / Q5_K the min term uses the stored fp16 block sum s instead of the exact
     sum (w = d sc q - dmin m, so the product gains -dmin m (s - d sum q) per
-    block). Row lookup is unchanged. prompt_only matches Q8_0 (MMQ >= 4 tokens,
-    matvec in decode uses FP32)."""
+    block). Row lookup is unchanged."""
 
-    def __init__(self, matrix: np.ndarray, block_mins: np.ndarray | None, prompt_only: bool = False):
+    def __init__(self, matrix: np.ndarray, block_mins: np.ndarray | None):
         self.matrix = matrix
         self.block_mins = block_mins
-        self.prompt_only = prompt_only
-        self.enabled = not prompt_only
 
     def __matmul__(self, x: np.ndarray) -> np.ndarray:
-        if not self.enabled:
-            return self.matrix @ x
         rounded, sum_error = quantize_q8_1(x)
         out = self.matrix @ rounded
         if self.block_mins is not None:
@@ -176,9 +176,11 @@ class Weights:
                 q8_types
                 and t.tensor_type == GGMLQuantizationType.Q8_0
                 and matrix.shape[0] > 1
-                and matrix.shape[1] % 128 == 0
+                and matrix.shape[1] % Q8_BLOCK_VALUES == 0
             ):
-                matrix = Q8InputMatrix(matrix, None, prompt_only=True)
+                # --fast Q8_0: int8 MMQ in prompts, linear_q8_0_dp4a in decode
+                # (ARCHITECTURE 5.3.8); both read Q8_1 inputs.
+                matrix = Q8InputMatrix(matrix, None)
             self._tensors[t.name] = matrix
 
     def __getitem__(self, name: str) -> np.ndarray:
@@ -221,11 +223,15 @@ def mrope_positions(position, dims: int, sections) -> np.ndarray:
     return out
 
 
-def neox_rope(x: np.ndarray, position, dims: int, base: float, sections=(0, 0, 0)) -> np.ndarray:
+def neox_rope(
+    x: np.ndarray, position, dims: int, base: float, sections=(0, 0, 0)
+) -> np.ndarray:
     """x: (heads, head_dim); rotates pairs (i, i + dims/2) for i < dims/2 at
     position (an int, or (t, h, w) for M-RoPE)."""
     half = dims // 2
-    angles = mrope_positions(position, dims, sections) * base ** (-2.0 * np.arange(half) / dims)
+    angles = mrope_positions(position, dims, sections) * base ** (
+        -2.0 * np.arange(half) / dims
+    )
     c, s = np.cos(angles), np.sin(angles)
     out = x.copy()
     a, b = x[:, :half], x[:, half:dims]
@@ -245,7 +251,7 @@ class Qwen35Reference:
         fp16_kv: bool = False,
     ):
         """q8_activations: round the inputs of Q4_K/Q5_K/Q6_K matrix products to
-        Q8_1, as --fast does (Q8_0 and the recurrent operations stay FP32,
+        Q8_1, as --fast does (Q8_0 too; the recurrent operations stay FP32,
         ARCHITECTURE 5.3.6). fp16_kv: keys and values enter the cache rounded
         to FP16 (the --fast FP16 KV cache)."""
         self.fp16_kv = fp16_kv
@@ -317,7 +323,10 @@ class Qwen35Reference:
         q = neox_rope(q, self.rope_position, c.rope_dims, c.rope_base, c.sections)
         k = neox_rope(k, self.rope_position, c.rope_dims, c.rope_base, c.sections)
         if self.fp16_kv:
-            k, v = k.astype(np.float16).astype(np.float64), v.astype(np.float16).astype(np.float64)
+            k, v = (
+                k.astype(np.float16).astype(np.float64),
+                v.astype(np.float16).astype(np.float64),
+            )
         self.keys[layer].append(k)
         self.values[layer].append(v)
         keys, values = np.stack(self.keys[layer]), np.stack(self.values[layer])
@@ -373,13 +382,4 @@ class Qwen35Reference:
 
     def run(self, tokens: list[int]) -> np.ndarray:
         """Logits after each token, (len(tokens), vocab)."""
-        prompt_q8 = len(tokens) >= 4
-        for w in self.w._tensors.values():
-            if isinstance(w, Q8InputMatrix) and w.prompt_only:
-                w.enabled = prompt_q8
-        try:
-            return np.stack([self.step(t) for t in tokens])
-        finally:
-            for w in self.w._tensors.values():
-                if isinstance(w, Q8InputMatrix) and w.prompt_only:
-                    w.enabled = False
+        return np.stack([self.step(t) for t in tokens])

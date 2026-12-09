@@ -1,0 +1,92 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+// Q8_0 matvec on Q8_1 activations with DP4A (--fast, ARCHITECTURE 5.3.8):
+// Y[t][row] (+)= W[row] . X[t]. Inputs: W Q8_0 rows (34-byte blocks: fp16 d,
+// 32 int8), Xq Q8_1 rows (9 words per 32 values: word 0 holds fp16 d_x,
+// words 1..8 the int8 quads), Y FP32. Dispatch as linear_q8_0 (rows per
+// workgroup = specialization constant 0, one wave32 per row, token t =
+// workgroup z). The FP32 kernel read a 4-byte X float per weight byte; here X
+// costs one byte per value, so the loop is bound by the weight stream.
+// Lane mapping: kLanesPerBlock lanes share a block, kQuadsPerLane int8 quads
+// each, so a wave covers kBlocksPerTrip consecutive blocks per trip.
+// Extending: another 32-value int8 format changes only the weight loads.
+layout(local_size_x = 32, local_size_y = 4, local_size_y_id = 0) in;
+const uint kRowsPerGroup = gl_WorkGroupSize.y;
+
+layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint x_first;
+  uint y_first;
+  uint add;
+} pc;
+
+const uint kBlockBytes = 34u;      // fp16 d + 32 int8
+const uint kBlockValues = 32u;
+const uint kXqWordsPerBlock = 9u;  // Q8_1: d_x word + 8 int8 quads
+const uint kQuadsPerLane = 2u;     // 8 values per lane per block
+const uint kLanesPerBlock = kBlockValues / (4u * kQuadsPerLane);
+const uint kBlocksPerTrip = 32u / kLanesPerBlock;
+
+// 4 bytes at an even byte offset (Q8_0 blocks are 2-byte aligned).
+uint LoadU32HalfAligned(uint off) {
+  uint idx = off >> 2u;
+  if ((off & 2u) == 0u) return W[idx];
+  return (W[idx] >> 16u) | (W[idx + 1u] << 16u);
+}
+
+float LoadHalf(uint off) {  // off is even
+  uint idx = off >> 2u;
+  uint h = ((off & 2u) == 0u) ? (W[idx] & 0xffffu) : (W[idx] >> 16u);
+  return unpackHalf2x16(h).x;
+}
+
+shared float s_acc[kRowsPerGroup][32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * kRowsPerGroup + ry;
+  uint t = gl_WorkGroupID.z;
+  uint blocks = pc.cols / kBlockValues;
+  uint xq_row = (pc.x_first + t) * blocks;
+  uint lane = tid % kLanesPerBlock;
+
+  float acc = 0.0;
+  if (row < pc.rows) {
+    uint row_base = row * blocks * kBlockBytes;
+    for (uint b = tid / kLanesPerBlock; b < blocks; b += kBlocksPerTrip) {
+      uint base = row_base + b * kBlockBytes;
+      uint q_at = base + 2u + lane * (4u * kQuadsPerLane);
+      uint xq_at = (xq_row + b) * kXqWordsPerBlock;
+      int dot = 0;
+      for (uint i = 0u; i < kQuadsPerLane; ++i) {
+        uint w = LoadU32HalfAligned(q_at + 4u * i);
+        uint x = Xq[xq_at + 1u + lane * kQuadsPerLane + i];
+        dot += dotPacked4x8EXT(int(w), int(x));
+      }
+      acc += LoadHalf(base) * unpackHalf2x16(Xq[xq_at]).x * float(dot);
+    }
+  }
+
+  float total;
+  if (gl_SubgroupSize == 32u) {
+    total = subgroupAdd(acc);
+  } else {
+    s_acc[ry][tid] = acc;
+    barrier();
+    total = 0.0;
+    if (tid == 0u) {
+      for (uint i = 0u; i < 32u; ++i) total += s_acc[ry][i];
+    }
+  }
+  if (tid == 0u && row < pc.rows) {
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
+  }
+}
