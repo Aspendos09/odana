@@ -13,8 +13,6 @@
 // buffers (BindBuffers), pushes its constants (vk_internal.h) and dispatches,
 // with a StampBegin/StampEnd pair for the profile.
 
-#include "vulkan/vk_backend.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -24,6 +22,7 @@
 #include <limits>
 #include <vector>
 
+#include "vulkan/vk_backend.h"
 #include "vulkan/vk_internal.h"
 
 namespace odana::vulkan {
@@ -179,7 +178,7 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
   // FP32 tiles.
   const bool mmq = (q8_buf != VK_NULL_HANDLE) && UseMmq(w, n);
   const bool q6 = (w.type == kGgmlQ6K);
-  const bool q5 = (w.type == kGgmlQ5K);  // no FP16 tiles (5.3.6)
+  const bool q5 = (w.type == kGgmlQ5K);   // no FP16 tiles (5.3.6)
   const bool q8 = (w.type == kGgmlQ8_0);  // MMQ only (DispatchLinear routes)
   const VkPipelineObj& p = q8    ? p_mul_mmq_q8_0_
                            : q5  ? (mmq ? p_mul_mmq_q5k_ : p_mul_mm_q5k_)
@@ -239,15 +238,16 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }
-  const bool f32_gemm =
-      fast_math_ && has_fp16_ && w.type == kGgmlF32 && n >= kBf16GemmMinRows &&
-      w.cols % 4 == 0;
+  const bool f32_gemm = fast_math_ && has_fp16_ && w.type == kGgmlF32 &&
+                        n >= kBf16GemmMinRows && w.cols % 4 == 0;
   if (f32_gemm || (bf16_gemm_ && w.type == kIqGgmlTypes[7] &&
                    n >= kBf16GemmMinRows && w.cols % 2 == 0)) {
     const bool f16 = fast_math_ && has_fp16_ && (w.cols % 4 == 0);
     const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(),
                                           in.buffer, dst_buf};
-    const MulMmBf16PC pc{uint32_t(w.rows), uint32_t(w.cols), in.x_first,
+    const MulMmBf16PC pc{uint32_t(w.rows),
+                         uint32_t(w.cols),
+                         in.x_first,
                          uint32_t(y.first),
                          mode == backend::Output::kAdd ? 1u : 0u,
                          uint32_t(n)};
@@ -255,13 +255,12 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
         f32_gemm ? p_mul_mm_f32_f16_
                  : (f16 ? p_mul_mm_bf16_f16_ : p_mul_mm_bf16_);
     const char* name =
-        f32_gemm ? "mul_mm_f32_f16"
-                 : (f16 ? "mul_mm_bf16_f16" : "mul_mm_bf16");
+        f32_gemm ? "mul_mm_f32_f16" : (f16 ? "mul_mm_bf16_f16" : "mul_mm_bf16");
     // FP16 builds use the tuned tile; the exact mul_mm_bf16 keeps its 64.
     // The default tile is the one the grid always used (same dispatch).
     static_assert(kDefaultGemmTile == kBf16GemmTile);
-    const int64_t tile = (f32_gemm || f16) ? int64_t(tuning_.gemm_tile)
-                                           : kBf16GemmTile;
+    const int64_t tile =
+        (f32_gemm || f16) ? int64_t(tuning_.gemm_tile) : kBf16GemmTile;
     DispatchSimple(pipe, bufs, std::as_bytes(std::span{&pc, 1}),
                    MatmulStamp(name, w, n),
                    uint32_t((w.rows + tile - 1) / tile),
@@ -458,11 +457,13 @@ void VkBackend::DepthMix(backend::Tensor stack, int64_t blocks,
   // Two passes over dim slices (depth_mix.comp): partial sums, then the
   // softmaxes and weighted sums; a decode token spans dim / 256 workgroups.
   const int64_t slices = (cur.cols + kDepthMixSlice - 1) / kDepthMixSlice;
-  EnsureScratch(depth_partials_, n * slices, kDepthMixValues);
+  depth_slot_ ^= 1u;
+  backend::Tensor& partials = depth_partials_[depth_slot_];
+  EnsureScratch(partials, n * slices, kDepthMixValues);
   const std::array<VkBuffer, 5> bufs = {
       tensors_[stack.id].buf.handle(), tensors_[cur.id].buf.handle(),
       weights_[query.index].buf.handle(), tensors_[out.id].buf.handle(),
-      tensors_[depth_partials_.id].buf.handle()};
+      tensors_[partials.id].buf.handle()};
   const DepthMixPC pc{uint32_t(cur.cols),     uint32_t(blocks),
                       uint32_t(stack_stride), uint32_t(query.rows),
                       uint32_t(out_stride),   eps};
@@ -519,36 +520,40 @@ void VkBackend::ClipQKV(backend::Tensor q, backend::Tensor r, backend::Tensor k,
                         backend::Tensor v, int64_t n,
                         const backend::Weight& q_clip,
                         const backend::Weight& r_clip,
-                        const backend::ClipShape& shape,
-                        int32_t first_position, backend::Tensor keys,
-                        backend::Tensor values) {
+                        const backend::ClipShape& shape, int32_t first_position,
+                        backend::Tensor keys, backend::Tensor values) {
   const auto kv_fmt = tensors_[keys.id].kv_fmt;
-  const VkPipelineObj& p = kv_fmt == TensorRecord::KvFormat::kQ8
-                               ? p_clip_qkv_kv8_
-                               : (kv_fmt == TensorRecord::KvFormat::kF16
-                                      ? p_clip_qkv_kv16_
-                                      : p_clip_qkv_);
-  const char* kname = kv_fmt == TensorRecord::KvFormat::kQ8
-                          ? "clip_qkv_kv8"
-                          : (kv_fmt == TensorRecord::KvFormat::kF16
-                                 ? "clip_qkv_kv16"
-                                 : "clip_qkv");
+  const VkPipelineObj& p =
+      kv_fmt == TensorRecord::KvFormat::kQ8
+          ? p_clip_qkv_kv8_
+          : (kv_fmt == TensorRecord::KvFormat::kF16 ? p_clip_qkv_kv16_
+                                                    : p_clip_qkv_);
+  const char* kname =
+      kv_fmt == TensorRecord::KvFormat::kQ8
+          ? "clip_qkv_kv8"
+          : (kv_fmt == TensorRecord::KvFormat::kF16 ? "clip_qkv_kv16"
+                                                    : "clip_qkv");
   const std::array<VkBuffer, 8> bufs = {
-      tensors_[q.id].buf.handle(),          tensors_[r.id].buf.handle(),
-      tensors_[k.id].buf.handle(),          tensors_[v.id].buf.handle(),
-      weights_[q_clip.index].buf.handle(),  weights_[r_clip.index].buf.handle(),
-      tensors_[keys.id].buf.handle(),       tensors_[values.id].buf.handle()};
-  const ClipQkvPC pc{uint32_t(shape.heads),     uint32_t(shape.kv_heads),
-                     uint32_t(shape.n_rel),     uint32_t(first_position),
-                     uint32_t(keys.rows),       shape.log_scale ? 1u : 0u,
-                     shape.qk_clip,             shape.r_clip,
-                     shape.eps,                 shape.scale_alpha,
+      tensors_[q.id].buf.handle(),         tensors_[r.id].buf.handle(),
+      tensors_[k.id].buf.handle(),         tensors_[v.id].buf.handle(),
+      weights_[q_clip.index].buf.handle(), weights_[r_clip.index].buf.handle(),
+      tensors_[keys.id].buf.handle(),      tensors_[values.id].buf.handle()};
+  const ClipQkvPC pc{uint32_t(shape.heads),
+                     uint32_t(shape.kv_heads),
+                     uint32_t(shape.n_rel),
+                     uint32_t(first_position),
+                     uint32_t(keys.rows),
+                     shape.log_scale ? 1u : 0u,
+                     shape.qk_clip,
+                     shape.r_clip,
+                     shape.eps,
+                     shape.scale_alpha,
                      shape.scale_floor};
   const int64_t slots = 2 * shape.heads + 2 * shape.kv_heads;
-  DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}),
-                 RowsStamp(kname, ProfileKind::kNorm, n,
-                           slots * kInklingHeadDim),
-                 uint32_t(slots), uint32_t(n), 1);
+  DispatchSimple(
+      p, bufs, std::as_bytes(std::span{&pc, 1}),
+      RowsStamp(kname, ProfileKind::kNorm, n, slots * kInklingHeadDim),
+      uint32_t(slots), uint32_t(n), 1);
   ++tensors_[q.id].version;
   ++tensors_[r.id].version;
   ++tensors_[keys.id].version;
@@ -582,15 +587,15 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
                               first_position, out, kv_fmt);
     return;
   }
-  const VkPipelineObj& p = kv_fmt == TensorRecord::KvFormat::kQ8
-                               ? p_rel_attention_kv8_
-                               : (kv_fmt == TensorRecord::KvFormat::kF16
-                                      ? p_rel_attention_kv16_
-                                      : p_rel_attention_);
+  const VkPipelineObj& p =
+      kv_fmt == TensorRecord::KvFormat::kQ8
+          ? p_rel_attention_kv8_
+          : (kv_fmt == TensorRecord::KvFormat::kF16 ? p_rel_attention_kv16_
+                                                    : p_rel_attention_);
   const std::array<VkBuffer, 7> bufs = {
-      tensors_[q.id].buf.handle(),     tensors_[keys.id].buf.handle(),
+      tensors_[q.id].buf.handle(),      tensors_[keys.id].buf.handle(),
       tensors_[values.id].buf.handle(), tensors_[out.id].buf.handle(),
-      tensors_[r.id].buf.handle(),     weights_[rel_bias.index].buf.handle(),
+      tensors_[r.id].buf.handle(),      weights_[rel_bias.index].buf.handle(),
       tensors_[sinks.id].buf.handle()};
   const RelAttentionPC pc{uint32_t(shape.heads),
                           group,
@@ -605,25 +610,23 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
   const int64_t last = first_position + n;
   const int64_t span =
       shape.window > 0 && shape.window < last ? shape.window : last;
-  const double bytes_per_elem = kv_fmt == TensorRecord::KvFormat::kQ8
-                                    ? 1.125
-                                    : (kv_fmt == TensorRecord::KvFormat::kF16
-                                           ? 2.0
-                                           : 4.0);
+  const double bytes_per_elem =
+      kv_fmt == TensorRecord::KvFormat::kQ8
+          ? 1.125
+          : (kv_fmt == TensorRecord::KvFormat::kF16 ? 2.0 : 4.0);
   Stamp stamp{};
-  stamp.kernel = kv_fmt == TensorRecord::KvFormat::kQ8
-                     ? "rel_attention_kv8"
-                     : (kv_fmt == TensorRecord::KvFormat::kF16
-                            ? "rel_attention_kv16"
-                            : "rel_attention");
+  stamp.kernel =
+      kv_fmt == TensorRecord::KvFormat::kQ8
+          ? "rel_attention_kv8"
+          : (kv_fmt == TensorRecord::KvFormat::kF16 ? "rel_attention_kv16"
+                                                    : "rel_attention");
   stamp.kind = ProfileKind::kAttention;
   stamp.rows = shape.heads;
   stamp.cols = span;
   stamp.n = n;
   stamp.flops = 4.0 * double(shape.heads * kInklingHeadDim) * double(span * n);
-  stamp.bytes =
-      double(2 * shape.kv_heads * kInklingHeadDim) * double(span) *
-      bytes_per_elem;
+  stamp.bytes = double(2 * shape.kv_heads * kInklingHeadDim) * double(span) *
+                bytes_per_elem;
   DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}), stamp,
                  uint32_t(shape.heads), uint32_t(n), 1);
   ++tensors_[out.id].version;
@@ -677,7 +680,8 @@ void VkBackend::RelAttentionDecode(backend::Tensor q, backend::Tensor r,
                                    backend::Tensor values,
                                    const backend::Weight& rel_bias,
                                    const backend::RelAttentionShape& shape,
-                                   int32_t first_position, backend::Tensor out) {
+                                   int32_t first_position,
+                                   backend::Tensor out) {
   const bool is_q8 = tensors_[keys.id].kv_fmt == TensorRecord::KvFormat::kQ8;
   const int64_t last = int64_t(first_position) + 1;
   const int64_t span =
@@ -753,7 +757,8 @@ void VkBackend::LoopControlMany(Span<const ControlJob> jobs, int64_t n,
                                 float eps) {
   if (jobs.empty()) return;
   if (!CanMergeControls(jobs)) {
-    for (uint64_t i = 0; i < jobs.size; ++i) LoopControlMany(jobs.Sub(i, 1), n, eps);
+    for (uint64_t i = 0; i < jobs.size; ++i)
+      LoopControlMany(jobs.Sub(i, 1), n, eps);
     return;
   }
   const ControlJob& first = jobs[0];
@@ -804,8 +809,11 @@ void VkBackend::LoopControlMany(Span<const ControlJob> jobs, int64_t n,
     // out = x - tanh(forget g) x + tanh(gain g) m: workgroup (columns,
     // token, job).
     const std::array<VkBuffer, kLoopCtrlApplyBindings> bufs = {
-        x_buf,   m_buf,   gate_buf, w[0][1], w[1][1], w[2][1],
-        w[0][2], w[1][2], w[2][2],  tensors_[first.out.tensor.id].buf.handle()};
+        x_buf,    m_buf,
+        gate_buf, w[0][1],
+        w[1][1],  w[2][1],
+        w[0][2],  w[1][2],
+        w[2][2],  tensors_[first.out.tensor.id].buf.handle()};
     DispatchSimple(bf16 ? p_loop_ctrl_apply_bf16_ : p_loop_ctrl_apply_, bufs,
                    pc_bytes,
                    RowsStamp(bf16 ? "loop_ctrl_apply_bf16" : "loop_ctrl_apply",
@@ -867,15 +875,12 @@ void VkBackend::Softcap(backend::Tensor x, int64_t count, float cap) {
   ++tensors_[x.id].version;
 }
 
-void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
-                       const backend::Weight& router,
-                       const backend::Weight& probs_bias,
-                       const backend::Weight& gate_up,
-                       const backend::Weight& gate_up_scale,
-                       const backend::Weight& down,
-                       const backend::Weight& down_scale,
-                       const backend::MoeShape& shape, backend::Output mode,
-                       backend::Rows out) {
+void VkBackend::MoeFfn(
+    backend::Tensor x, int64_t n, backend::Norm norm,
+    const backend::Weight& router, const backend::Weight& probs_bias,
+    const backend::Weight& gate_up, const backend::Weight& gate_up_scale,
+    const backend::Weight& down, const backend::Weight& down_scale,
+    const backend::MoeShape& shape, backend::Output mode, backend::Rows out) {
   const int gate_slot = IqSlot(gate_up.type);
   const int down_slot = IqSlot(down.type);
   if (gate_slot < 0 || down_slot < 0 || shape.experts > kMaxMoeExperts ||
@@ -891,8 +896,8 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
 
   // 1. Router logits from the normed input (F32 matvec).
   const InputBinding in = PrepareInput(x.id, 0, n, norm);
-  DispatchLinear(router, in, n, backend::Output::kOverwrite,
-                 {moe_logits_, 0}, true);
+  DispatchLinear(router, in, n, backend::Output::kOverwrite, {moe_logits_, 0},
+                 true);
 
   // 2. Top-k selection and weights.
   const VkBuffer logits_buf = tensors_[moe_logits_.id].buf.handle();
@@ -929,45 +934,64 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
     return s.rows != 0 ? weights_[s.index].buf.handle() : wts_buf;
   };
   if (n >= kMoeGemmMinTokens) {
-    MoePrompt(in, n, gate_up, gate_up_scale, down, down_scale, shape, mode,
-              out, gate_slot, down_slot);
+    MoePrompt(in, n, gate_up, gate_up_scale, down, down_scale, shape, mode, out,
+              gate_slot, down_slot);
     ++tensors_[moe_h_.id].version;
     ++tensors_[out.tensor.id].version;
     return;
   }
   if (UseMoeDec(gate_slot, down_slot, gate_up.cols, shape.ff, used)) {
-    MoeDecode(in, n, gate_up, gate_up_scale, down, down_scale, shape, mode,
-              out, gate_slot, down_slot);
+    MoeDecode(in, n, gate_up, gate_up_scale, down, down_scale, shape, mode, out,
+              gate_slot, down_slot);
     ++tensors_[moe_h_.id].version;
     ++tensors_[out.tensor.id].version;
     return;
   }
   {
-    const std::array<VkBuffer, 7> bufs = {
-        weights_[gate_up.index].buf.handle(), in.buffer, h_buf,
-        iq_grid_.handle(), ids_buf, wts_buf, scale_buf(gate_up_scale)};
-    const MoePC pc{uint32_t(shape.ff), uint32_t(gate_up.cols), uint32_t(used),
-                   gate_up_scale.rows != 0 ? 1u : 0u, in.x_first, 0u, 0u,
-                   shape.situ_beta, shape.situ_linear_beta};
+    const std::array<VkBuffer, 7> bufs = {weights_[gate_up.index].buf.handle(),
+                                          in.buffer,
+                                          h_buf,
+                                          iq_grid_.handle(),
+                                          ids_buf,
+                                          wts_buf,
+                                          scale_buf(gate_up_scale)};
+    const MoePC pc{uint32_t(shape.ff),
+                   uint32_t(gate_up.cols),
+                   uint32_t(used),
+                   gate_up_scale.rows != 0 ? 1u : 0u,
+                   in.x_first,
+                   0u,
+                   0u,
+                   shape.situ_beta,
+                   shape.situ_linear_beta};
     DispatchMoe(p_moe_gate_up_[size_t(gate_slot)], bufs, &pc, sizeof(pc),
-                uint32_t(MatvecGroups(uint64_t(shape.ff), tuning_.matvec_rows)), uint32_t(used), uint32_t(n),
+                uint32_t(MatvecGroups(uint64_t(shape.ff), tuning_.matvec_rows)),
+                uint32_t(used), uint32_t(n),
                 MoeStamp("moe_gate_up", gate_up, shape, n));
   }
 
   // 4. Selected experts' down rows, weighted sum -> out.
   const int64_t rows = down.rows / shape.experts;
   {
-    const std::array<VkBuffer, 7> bufs = {
-        weights_[down.index].buf.handle(), h_buf,
-        tensors_[out.tensor.id].buf.handle(), iq_grid_.handle(), ids_buf,
-        wts_buf, scale_buf(down_scale)};
-    const MoePC pc{uint32_t(rows), uint32_t(shape.ff), uint32_t(used),
-                   down_scale.rows != 0 ? 1u : 0u, 0u, uint32_t(out.first),
-                   mode == backend::Output::kAdd ? 1u : 0u, 0.0f, 0.0f};
+    const std::array<VkBuffer, 7> bufs = {weights_[down.index].buf.handle(),
+                                          h_buf,
+                                          tensors_[out.tensor.id].buf.handle(),
+                                          iq_grid_.handle(),
+                                          ids_buf,
+                                          wts_buf,
+                                          scale_buf(down_scale)};
+    const MoePC pc{uint32_t(rows),
+                   uint32_t(shape.ff),
+                   uint32_t(used),
+                   down_scale.rows != 0 ? 1u : 0u,
+                   0u,
+                   uint32_t(out.first),
+                   mode == backend::Output::kAdd ? 1u : 0u,
+                   0.0f,
+                   0.0f};
     DispatchMoe(p_moe_down_[size_t(down_slot)], bufs, &pc, sizeof(pc),
                 uint32_t(MatvecGroups(uint64_t(rows), tuning_.matvec_rows)), 1,
-                uint32_t(n),
-                MoeStamp("moe_down", down, shape, n));
+                uint32_t(n), MoeStamp("moe_down", down, shape, n));
   }
   ++tensors_[moe_h_.id].version;
   ++tensors_[out.tensor.id].version;
@@ -978,7 +1002,8 @@ bool VkBackend::UseMoeDec(int gate_slot, int down_slot, int64_t cols,
   // moe_dec.comp's LDS activation copies (kActWords): 9 words per 32 values.
   constexpr int64_t kGateActWords = 2304, kDownActWords = 4608;
   return fast_math_ && has_int_dot_ && cols % 32 == 0 && ff % 32 == 0 &&
-         cols / 32 * 9 <= kGateActWords && used * ff / 32 * 9 <= kDownActWords &&
+         cols / 32 * 9 <= kGateActWords &&
+         used * ff / 32 * 9 <= kDownActWords &&
          p_moe_dec_gate_up_[size_t(gate_slot)].handle() != VK_NULL_HANDLE &&
          p_moe_dec_down_[size_t(down_slot)].handle() != VK_NULL_HANDLE;
 }
@@ -1002,33 +1027,53 @@ void VkBackend::MoeDecode(const InputBinding& in, int64_t n,
   // larger (H: used rows of ff per token) first so it is not reallocated
   // between the two stages.
   constexpr int64_t kQ8BlockBytes = 9 * sizeof(uint32_t);  // per 32 values
-  EnsureQ8Scratch(VkDeviceSize(
-      std::max(n * gate_up.cols, n * used * shape.ff) / 32 * kQ8BlockBytes));
+  EnsureQ8Scratch(VkDeviceSize(std::max(n * gate_up.cols, n * used * shape.ff) /
+                               32 * kQ8BlockBytes));
   constexpr uint32_t kGateRowsPerGroup = 32;  // moe_dec.comp: 8 waves x 4
   constexpr uint32_t kDownRowsPerGroup = 8;   // moe_dec.comp: 32 / 4 lanes
   {
     const VkBuffer xq = QuantizeInputQ8(in, gate_up.cols, n);
-    const std::array<VkBuffer, 7> bufs = {
-        weights_[gate_up.index].buf.handle(), xq, h_buf,
-        iq_grid_.handle(), ids_buf, wts_buf, scale_buf(gate_up_scale)};
-    const MoePC pc{uint32_t(shape.ff), uint32_t(gate_up.cols), uint32_t(used),
-                   gate_up_scale.rows != 0 ? 1u : 0u, 0u, 0u, 0u,
-                   shape.situ_beta, shape.situ_linear_beta};
-    DispatchMoe(p_moe_dec_gate_up_[size_t(gate_slot)], bufs, &pc, sizeof(pc),
-                uint32_t((shape.ff + kGateRowsPerGroup - 1) / kGateRowsPerGroup),
-                uint32_t(used), uint32_t(n),
-                MoeStamp("moe_gate_up_dp4a", gate_up, shape, n));
+    const std::array<VkBuffer, 7> bufs = {weights_[gate_up.index].buf.handle(),
+                                          xq,
+                                          h_buf,
+                                          iq_grid_.handle(),
+                                          ids_buf,
+                                          wts_buf,
+                                          scale_buf(gate_up_scale)};
+    const MoePC pc{uint32_t(shape.ff),
+                   uint32_t(gate_up.cols),
+                   uint32_t(used),
+                   gate_up_scale.rows != 0 ? 1u : 0u,
+                   0u,
+                   0u,
+                   0u,
+                   shape.situ_beta,
+                   shape.situ_linear_beta};
+    DispatchMoe(
+        p_moe_dec_gate_up_[size_t(gate_slot)], bufs, &pc, sizeof(pc),
+        uint32_t((shape.ff + kGateRowsPerGroup - 1) / kGateRowsPerGroup),
+        uint32_t(used), uint32_t(n),
+        MoeStamp("moe_gate_up_dp4a", gate_up, shape, n));
   }
   {
     const VkBuffer hq =
         QuantizeInputQ8(InputBinding{h_buf, 0u}, shape.ff, n * used);
-    const std::array<VkBuffer, 7> bufs = {
-        weights_[down.index].buf.handle(), hq,
-        tensors_[out.tensor.id].buf.handle(), iq_grid_.handle(), ids_buf,
-        wts_buf, scale_buf(down_scale)};
-    const MoePC pc{uint32_t(rows), uint32_t(shape.ff), uint32_t(used),
-                   down_scale.rows != 0 ? 1u : 0u, 0u, uint32_t(out.first),
-                   mode == backend::Output::kAdd ? 1u : 0u, 0.0f, 0.0f};
+    const std::array<VkBuffer, 7> bufs = {weights_[down.index].buf.handle(),
+                                          hq,
+                                          tensors_[out.tensor.id].buf.handle(),
+                                          iq_grid_.handle(),
+                                          ids_buf,
+                                          wts_buf,
+                                          scale_buf(down_scale)};
+    const MoePC pc{uint32_t(rows),
+                   uint32_t(shape.ff),
+                   uint32_t(used),
+                   down_scale.rows != 0 ? 1u : 0u,
+                   0u,
+                   uint32_t(out.first),
+                   mode == backend::Output::kAdd ? 1u : 0u,
+                   0.0f,
+                   0.0f};
     DispatchMoe(p_moe_dec_down_[size_t(down_slot)], bufs, &pc, sizeof(pc),
                 uint32_t((rows + kDownRowsPerGroup - 1) / kDownRowsPerGroup), 1,
                 uint32_t(n), MoeStamp("moe_down_dp4a", down, shape, n));
@@ -1070,28 +1115,42 @@ void VkBackend::MoePrompt(const InputBinding& in, int64_t n,
   }
   const bool use_fp16 = fast_math_ && has_fp16_;
   {
-    const std::array<VkBuffer, 7> bufs = {
-        weights_[gate_up.index].buf.handle(), in.buffer, h_buf,
-        iq_grid_.handle(), order_buf, offsets_buf, scale_buf(gate_up_scale)};
-    const MoeMmPC pc{uint32_t(shape.ff),     uint32_t(gate_up.cols),
-                     uint32_t(used),         gate_up_scale.rows != 0 ? 1u : 0u,
-                     in.x_first,             uint32_t(shape.experts),
-                     shape.situ_beta,        shape.situ_linear_beta};
+    const std::array<VkBuffer, 7> bufs = {weights_[gate_up.index].buf.handle(),
+                                          in.buffer,
+                                          h_buf,
+                                          iq_grid_.handle(),
+                                          order_buf,
+                                          offsets_buf,
+                                          scale_buf(gate_up_scale)};
+    const MoeMmPC pc{uint32_t(shape.ff), uint32_t(gate_up.cols),
+                     uint32_t(used),     gate_up_scale.rows != 0 ? 1u : 0u,
+                     in.x_first,         uint32_t(shape.experts),
+                     shape.situ_beta,    shape.situ_linear_beta};
     const VkPipelineObj& p = use_fp16 ? p_moe_mm_gate_up_f16_[size_t(gate_slot)]
                                       : p_moe_mm_gate_up_[size_t(gate_slot)];
     const char* name = use_fp16 ? "moe_mm_gate_up_f16" : "moe_mm_gate_up";
-    DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}),
-                   MoeStamp(name, gate_up, shape, n),
-                   uint32_t((shape.ff + kMoeTileRows / 2 - 1) /
-                            (kMoeTileRows / 2)),
-                   tiles, 1);
+    DispatchSimple(
+        p, bufs, std::as_bytes(std::span{&pc, 1}),
+        MoeStamp(name, gate_up, shape, n),
+        uint32_t((shape.ff + kMoeTileRows / 2 - 1) / (kMoeTileRows / 2)), tiles,
+        1);
   }
   {
-    const std::array<VkBuffer, 7> bufs = {
-        weights_[down.index].buf.handle(), h_buf, d_buf, iq_grid_.handle(),
-        order_buf, offsets_buf, wts_buf};
-    const MoeMmPC pc{uint32_t(rows), uint32_t(shape.ff), uint32_t(used), 0u,
-                     0u, uint32_t(shape.experts), 0.0f, 0.0f};
+    const std::array<VkBuffer, 7> bufs = {weights_[down.index].buf.handle(),
+                                          h_buf,
+                                          d_buf,
+                                          iq_grid_.handle(),
+                                          order_buf,
+                                          offsets_buf,
+                                          wts_buf};
+    const MoeMmPC pc{uint32_t(rows),
+                     uint32_t(shape.ff),
+                     uint32_t(used),
+                     0u,
+                     0u,
+                     uint32_t(shape.experts),
+                     0.0f,
+                     0.0f};
     const VkPipelineObj& p = use_fp16 ? p_moe_mm_down_f16_[size_t(down_slot)]
                                       : p_moe_mm_down_[size_t(down_slot)];
     const char* name = use_fp16 ? "moe_mm_down_f16" : "moe_mm_down";
@@ -1107,11 +1166,11 @@ void VkBackend::MoePrompt(const InputBinding& in, int64_t n,
     const MoeCombinePC pc{uint32_t(rows), uint32_t(used),
                           down_scale.rows != 0 ? 1u : 0u, uint32_t(out.first),
                           mode == backend::Output::kAdd ? 1u : 0u};
-    DispatchSimple(p_moe_combine_, bufs, std::as_bytes(std::span{&pc, 1}),
-                   RowsStamp("moe_combine", ProfileKind::kOther, n, rows),
-                   uint32_t((rows + kMoeCombineThreads - 1) /
-                            kMoeCombineThreads),
-                   uint32_t(n), 1);
+    DispatchSimple(
+        p_moe_combine_, bufs, std::as_bytes(std::span{&pc, 1}),
+        RowsStamp("moe_combine", ProfileKind::kOther, n, rows),
+        uint32_t((rows + kMoeCombineThreads - 1) / kMoeCombineThreads),
+        uint32_t(n), 1);
   }
   ++tensors_[moe_d_.id].version;
 }
@@ -1231,12 +1290,11 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
   const VkBuffer w_up = weights_[up.index].buf.handle();
   const VkBuffer out_buf = tensors_[out.id].buf.handle();
   const VkDescriptorSet set =
-      use_dp4a ? BindBuffers(p, std::array<VkBuffer, 6>{w_gate, w_up, x_buf,
-                                                        out_buf,
-                                                        q8_shadow_.handle(),
-                                                        count_buf})
-               : BindBuffers(p, std::array<VkBuffer, 4>{w_gate, w_up, x_buf,
-                                                        out_buf});
+      use_dp4a ? BindBuffers(
+                     p, std::array<VkBuffer, 6>{w_gate, w_up, x_buf, out_buf,
+                                                q8_shadow_.handle(), count_buf})
+               : BindBuffers(
+                     p, std::array<VkBuffer, 4>{w_gate, w_up, x_buf, out_buf});
   fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
   fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout(),
                                0, 1, &set, 0, nullptr);
@@ -1327,9 +1385,11 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
       fns_.vkCmdPushConstants(cmd_, p_qkv_q4k_.layout(),
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
       StampBegin(QkvStamp("qkv_q4k", wq, wk, wv, fuse_v, n));
-      fns_.vkCmdDispatch(cmd_, uint32_t(MatvecGroups(uint64_t(wq.rows + wk.rows + v_rows),
-                                      tuning_.matvec_rows)),
-                         uint32_t(n), 1);
+      fns_.vkCmdDispatch(
+          cmd_,
+          uint32_t(MatvecGroups(uint64_t(wq.rows + wk.rows + v_rows),
+                                tuning_.matvec_rows)),
+          uint32_t(n), 1);
       StampEnd();
       if (fuse_v) {
         Barrier();
@@ -1383,9 +1443,11 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
                             sizeof(pc), &pc);
     StampBegin(
         QkvStamp(use_dp4a ? "qkv_q4k_dp4a" : "qkv_q4k", wq, wk, wv, fuse_v, n));
-    fns_.vkCmdDispatch(cmd_, uint32_t(MatvecGroups(uint64_t(wq.rows + wk.rows + v_rows),
-                                      tuning_.matvec_rows)),
-                       uint32_t(n), 1);
+    fns_.vkCmdDispatch(
+        cmd_,
+        uint32_t(MatvecGroups(uint64_t(wq.rows + wk.rows + v_rows),
+                              tuning_.matvec_rows)),
+        uint32_t(n), 1);
     StampEnd();
     if (fuse_v) {
       Barrier();
@@ -1440,7 +1502,8 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
   fns_.vkCmdDispatch(cmd_, q_heads + 2u * kv_heads, uint32_t(n), 1);
   StampEnd();
   Barrier();
-  tensors_[keys.id].kv_fmt = TensorRecord::KvFormat::kF16;  // qk_norm_rope_kv16 wrote FP16 K and V
+  tensors_[keys.id].kv_fmt =
+      TensorRecord::KvFormat::kF16;  // qk_norm_rope_kv16 wrote FP16 K and V
   tensors_[values.id].kv_fmt = TensorRecord::KvFormat::kF16;
   ++tensors_[q.id].version;
   ++tensors_[keys.id].version;
@@ -1480,10 +1543,9 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
         tensors_[values.id].buf.handle(), attn_scratch_.handle()};
     const bool wide = shape.head_dim == kFaHeadDimWide;
     const VkPipelineObj& p_split =
-        dec ? (is_q8 ? (wide ? p_attention_dec_kv8_d256_
-                             : p_attention_dec_kv8_)
-                     : (wide ? p_attention_dec_f16_d256_
-                             : p_attention_dec_f16_))
+        dec ? (is_q8
+                   ? (wide ? p_attention_dec_kv8_d256_ : p_attention_dec_kv8_)
+                   : (wide ? p_attention_dec_f16_d256_ : p_attention_dec_f16_))
             : (compressed_kv ? p_attention_split_f16_ : p_attention_split_);
     const VkDescriptorSet split_set = BindBuffers(p_split, split_bufs);
     fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1668,12 +1730,11 @@ void VkBackend::HeadNormRopeQKV(backend::Heads q, backend::Norm q_norm,
                                 backend::Norm k_norm, backend::Rows k_out,
                                 backend::Tensor v, backend::Rows v_out,
                                 int64_t n, int64_t head_dim, int64_t rope_dims,
-                                backend::Tensor table,
-                                int32_t first_position) {
+                                backend::Tensor table, int32_t first_position) {
   // The cache rows must be the ones Attention reads: k_out and v_out start at
   // first_position (the kernel addresses the cache by position).
   const TensorRecord::KvFormat kv_fmt =
-      !fast_math_ ? TensorRecord::KvFormat::kF32
+      !fast_math_                       ? TensorRecord::KvFormat::kF32
       : (kv_q8_ && head_dim % 128 == 0) ? TensorRecord::KvFormat::kQ8
                                         : TensorRecord::KvFormat::kF16;
   const VkPipelineObj& p =
@@ -1698,13 +1759,20 @@ void VkBackend::HeadNormRopeQKV(backend::Heads q, backend::Norm q_norm,
       tensors_[v_out.tensor.id].buf.handle()};
   const uint32_t q_heads = uint32_t(q_out.tensor.cols / head_dim);
   const uint32_t kv_heads = uint32_t(k_out.tensor.cols / head_dim);
-  const HeadNormRopeKvPC pc{uint32_t(q.tensor.cols), uint32_t(q.offset),
-                            uint32_t(q.stride),      uint32_t(k.tensor.cols),
-                            uint32_t(k.offset),      uint32_t(k.stride),
-                            q_heads,                 kv_heads,
-                            uint32_t(head_dim),      uint32_t(rope_dims),
-                            uint32_t(k_out.first),   uint32_t(q_out.first),
-                            q_norm.eps,              k_norm.eps,
+  const HeadNormRopeKvPC pc{uint32_t(q.tensor.cols),
+                            uint32_t(q.offset),
+                            uint32_t(q.stride),
+                            uint32_t(k.tensor.cols),
+                            uint32_t(k.offset),
+                            uint32_t(k.stride),
+                            q_heads,
+                            kv_heads,
+                            uint32_t(head_dim),
+                            uint32_t(rope_dims),
+                            uint32_t(k_out.first),
+                            uint32_t(q_out.first),
+                            q_norm.eps,
+                            k_norm.eps,
                             uint32_t(first_position)};
   DispatchSimple(p, bufs, std::as_bytes(std::span{&pc, 1}),
                  RowsStamp(hname, ProfileKind::kNorm, n,

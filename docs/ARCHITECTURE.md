@@ -1918,6 +1918,8 @@ ve Inkling decode'unu %7,7 hızlandırdı (RESEARCH 30.1).
   bekleyeni ve `touched_`'ı siler). Kopyalar zaten `Flush` ya da `TransferBarrier` arasında kaydediliyor.
 - Erken gönderim (5.3.7) **istenen** bariyerleri sayar, ritmi değişmez.
 - Profil açıkken kapalıdır (zaman damgaları dispatch başına); `ODANA_VK_LAZY_BARRIER=0` kapatır (hata ayıklama, A/B).
+- Ortak ara tampon örtüşmeyi engeller: `DepthMix` kısmi toplamları dönüşümlü iki tampon (`depth_partials_[2]`), böylece
+  ardışık bağımsız karışımlar (Inkling'de mesaj ve dikkat) örtüşür.
 
 **Doğruluk:** aynı tamponu paylaşmayan iki dispatch arasında veri bağımlılığı olamaz (tüm erişim bağlı tamponlardan);
 bariyerin yalnız bu durumda atlanması sonucu değiştirmez. Testler: tüm Vulkan testleri tembel bariyerle (varsayılan)

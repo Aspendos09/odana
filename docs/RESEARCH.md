@@ -1858,3 +1858,20 @@ Ayrı bulgu (bu değişiklikten önce de var, `5bc6052`): Lavapipe'ta (`ODANA_TE
 Bu oturumda Inkling decode (~7,4K bağlam, CLI): 66,2 → **73,4 tok/s** (+%11); tg128 @ d0 ~70 → ~77; tavanın (~123)
 ~%60'ı. Sunucu yolunda ayrıca logit okuma düzeltmesi (RESEARCH 30): 49,9 → 65,2 (LinearMany ve tembel bariyer
 öncesi).
+
+### 30.3 DepthMix ara tamponu dönüşümlü + gecenin toplamı (2026-12-10) [D]
+
+`depth_partials_` iki tampon, çağrı başına dönüşümlü (ARCHITECTURE 5.3.12): Inkling'in mesaj ve dikkat karışımları
+artık ortak tampon yüzünden beklemiyor. Decode ~7,4K bağlam (3 tur): 73,38 / 73,39 / 73,33 → **73,92 / 73,96 /
+73,97 tok/s (+%0,8)**. Testler gerçek GPU'da: `test_vk_depth_mix`, `test_vk_inkling`, `test_vk_loop_control` 43/43.
+
+**Sunucu yolu, gecenin başı (`5bc6052`) ile sonu** (`scratch/server_decode_bench.py`, Inkling UD-IQ2_XXS, ~7,4K
+bağlam, 200 token, dönüşümlü 2 tur):
+
+| | önce | sonra |
+|---|---:|---:|
+| greedy | 50,30 / 50,50 | **73,75 / 73,76 (+%46)** |
+| sıcaklık 0,7 | 47,67 (RESEARCH 30) | **70,02** |
+
+Kaynaklar: logit okuma tamponu (30), greedy'de logit okumama, `LinearMany` (30.1), tembel bariyer (30.2), dönüşümlü
+DepthMix tamponu. Inkling decode tavanın (~123 tok/s) ~%60'ında; hedef %80.

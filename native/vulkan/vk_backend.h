@@ -880,7 +880,11 @@ class VkBackend final : public backend::Backend {
   // [n * used x ff].
   backend::Tensor moe_logits_{}, moe_ids_{}, moe_weights_{}, moe_h_{};
   // depth_mix.comp DEPTH_PARTIAL sums: [tokens * slices][kDepthMixValues].
-  backend::Tensor depth_partials_{};
+  // Two partial-sum scratches used in turn, so consecutive independent
+  // DepthMix calls (Inkling's message and attention mixes) share no buffer
+  // and lazy barriers let them overlap (ARCHITECTURE 5.3.12).
+  std::array<backend::Tensor, 2> depth_partials_{};
+  uint32_t depth_slot_ = 0;
   // Prompt path: expert offsets and tile offsets (2 x (experts + 1)
   // uints), entries grouped by expert (n x used uints), and each
   // entry's down output before the slot sum (n x used x dim).

@@ -105,7 +105,7 @@ Hazır olunca `listening on http://127.0.0.1:{DEFAULT_PORT}` yazar.
 
 ## Ölçülen hızlar (RX 6700 XT, Inkling 2 Mini UD-IQ2_XXS, `--fast --kv-q8`)
 
-- Üretim (decode): ~7,4K bağlamda ~73 token/s; boş bağlamda ~77 token/s.
+- Üretim (decode): ~7,4K bağlamda ~74 token/s (sunucu, greedy; sıcaklık 0,7 ile ~70); boş bağlamda ~77 token/s.
 - Prompt işleme: ~785–845 token/s (512 token, 0–1K derinlik).
 - Ayrıntı: depodaki `docs/RESEARCH.md` bölüm 30.
 """
