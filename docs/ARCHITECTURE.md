@@ -2239,6 +2239,22 @@ WASM bayrakları (`build.zig`): `-target wasm32-freestanding -O3 -msimd128 -fno-
 -Werror`, `max_memory = 4294901760` (4 GiB'dan bir sayfa eksik: tam 4294967296 bağlayıcıda taşma verir). Yerel ve
 Vulkan hedeflerinde `-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Werror`.
 
+### 14.1 Yerel sürüm paketi (2026-12-10)
+
+Amaç: sahibin evdeki Windows kurulumuna (kodlama ajanları: Cline, OpenAI uyumlu istemciler) kopyalanıp çalışan,
+kurulum gerektirmeyen bir klasör. `tools/make_release.py OUT_DIR` şunları üretir:
+
+| Dosya | İçerik |
+|---|---|
+| `odana_server.exe`, `odana_vk.exe`, `odana_kernel_check.exe` | `build_vulkan_win` çıktısı (tek dosya, bağımlılıksız; Vulkan sürücüsü sistemde) |
+| `start_inkling.ps1` | Inkling 2 Mini sunucusu: `--vulkan --fast --kv-q8 --ctx 65536 --port 8080 --alias inkling-2-mini`; model yolu ve bağlam parametre |
+| `start_server.ps1` | Herhangi bir GGUF için aynı sunucu (parametreler: `-Model`, `-Ctx`, `-Port`, `-Alias`) |
+| `BENIOKU.md` | Türkçe: başlatma, Cline ayarı, bilinen sınırlar, ölçülen hızlar |
+| `VERSION.txt` | commit kısa hash'i, çalışma ağacı temiz mi, UTC tarih |
+
+Model dosyaları pakete girmez; betikler modeli parametreyle alır. Paket `dist/`'e değil, verilen klasöre
+yazılır. Test: `tests/test_make_release.py` (derleme taklit edilerek dosya düzeni, betik bayrakları, sürüm bilgisi).
+
 ## 15. Ev sahibi uygulamalara gömme
 
 Motor kendisini kullanan uygulamalara iki yoldan girer:
