@@ -572,6 +572,9 @@ bool VkBackend::CreateDevice() {
   if (const char* env = std::getenv("ODANA_VK_SUBMIT_FIRST")) {
     submit_first_ = uint32_t(std::max(0, std::atoi(env)));
   }
+  if (const char* env = std::getenv("ODANA_VK_LAZY_BARRIER")) {
+    lazy_barriers_ = std::strcmp(env, "0") != 0;
+  }
   if (const char* env = std::getenv("ODANA_VK_HOST_TIMING")) {
     host_timing_.on = std::strcmp(env, "1") == 0;
   }
@@ -1062,17 +1065,17 @@ void VkBackend::BeginCmd() {
 }
 
 void VkBackend::Barrier() {
-  // Compute to compute only: no transfer stage or access, so the driver need
-  // not wait for or flush copy traffic (~300 of these per decoded token).
-  VkMemoryBarrier mb{};
-  mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  fns_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                            nullptr, 0, nullptr);
-  // Early submit (ARCHITECTURE 5.3.7). Off while profiling: the timestamp
-  // queries of a step live in one command buffer.
+  // Timestamps need every dispatch on its own: no lazy barriers while
+  // profiling.
+  if (lazy_barriers_ && !profiling_) {
+    barrier_pending_ = true;
+  } else {
+    EmitBarrier();
+  }
+  // Early submit (ARCHITECTURE 5.3.7) counts requested barriers, so its
+  // cadence does not depend on how many are elided; SubmitCurrent records a
+  // pending one first. Off while profiling: the timestamp queries of a step
+  // live in one command buffer.
   ++barriers_since_submit_;
   const bool every =
       submit_every_ > 0 && barriers_since_submit_ >= submit_every_;
@@ -1086,7 +1089,28 @@ void VkBackend::Barrier() {
   }
 }
 
+void VkBackend::EmitBarrier() {
+  // Compute to compute only: no transfer stage or access, so the driver need
+  // not wait for or flush copy traffic (~300 of these per decoded token).
+  VkMemoryBarrier mb{};
+  mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  // Nothing recorded since the last submit: nothing to order.
+  if (recording_) {
+    fns_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                              0, nullptr, 0, nullptr);
+  }
+  barrier_pending_ = false;
+  touched_.clear();
+}
+
 void VkBackend::SubmitCurrent() {
+  // A requested barrier also orders this command buffer before the next
+  // one (barriers act across command buffers in submission order).
+  EmitPendingBarrier();
+  touched_.clear();
   using Clock = std::chrono::steady_clock;
   const Clock::time_point t0 = Clock::now();
   fns_.vkEndCommandBuffer(cmd_);
@@ -1122,6 +1146,8 @@ void VkBackend::NextCmdSlot() {
 }
 
 void VkBackend::TransferBarrier() {
+  barrier_pending_ = false;  // the barrier below covers compute to compute
+  touched_.clear();
   VkMemoryBarrier mb{};
   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1193,6 +1219,23 @@ void VkBackend::ClearDescCache() {
 
 VkDescriptorSet VkBackend::BindBuffers(const VkPipelineObj& p,
                                        std::span<const VkBuffer> bufs) {
+  // Lazy barrier: record the pending one only if this dispatch shares a
+  // buffer with the dispatches since the last barrier (any shared buffer,
+  // read or write: conservative). Every dispatch binds its buffers here
+  // right before vkCmdDispatch.
+  if (barrier_pending_) {
+    for (const VkBuffer b : bufs) {
+      if (std::find(touched_.begin(), touched_.end(), b) != touched_.end()) {
+        EmitBarrier();
+        break;
+      }
+    }
+  }
+  for (const VkBuffer b : bufs) {
+    if (std::find(touched_.begin(), touched_.end(), b) == touched_.end()) {
+      touched_.push_back(b);
+    }
+  }
   const VkDescriptorSetLayout layout = p.set_layout();
   const uint8_t count = uint8_t(bufs.size());
   uint64_t h =
@@ -1424,6 +1467,7 @@ int32_t VkBackend::Argmax(backend::Tensor t, int64_t row) {
 }
 
 void VkBackend::HostReadBarrier() {
+  EmitPendingBarrier();
   VkMemoryBarrier mb{};
   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

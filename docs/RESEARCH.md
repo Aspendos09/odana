@@ -1831,3 +1831,30 @@ küçük matvec'ler (384×2304 Q8_0 ~96 GB/s) tek başına çalışıyordu. Mode
 | pp512 @ d1024 | 811,6 / 815,7 | 826,0 / 835,3 |
 
 Doğruluk: `tests/test_vk_inkling.py` 3/3 (oracle ile, gerçek GPU). Tavana (~123 tok/s) göre decode ~%58'den ~%62'ye.
+
+### 30.2 Tembel bariyer (2026-12-10) [D]
+
+ARCHITECTURE 5.3.12: istenen compute bariyeri yalnız sonraki dispatch son bariyerden beri bağlanmış bir tampona
+dokunuyorsa kaydedilir. Sayım (Lavapipe, küçük Inkling, `scratch/barrier_count_run.sh`): `--fast`'ta istenen
+bariyerlerin ~%21,5'i atlanabilir (86/400; sayım temkinli).
+
+Ölçüm (RX 6700 XT, Inkling UD-IQ2_XXS `--fast --kv-q8`, aynı exe `ODANA_VK_LAZY_BARRIER=0/1` dönüşümlü):
+
+| Ölçüm | kapalı | açık |
+|---|---|---|
+| decode ~7,4K bağlam (3 tur) | 72,46 / 72,52 / 72,52 | **73,38 / 73,38 / 73,32 (+%1,2)** |
+| tg128 @ d0 (2 tur) | 76,36 / 76,14 | 77,18 / 77,30 |
+| tg128 @ d1024 | 74,81 / 74,80 | 75,71 / 75,72 |
+| pp512 @ d0 | 776,0 / 776,1 | 784,5 / 786,5 |
+| pp512 @ d1024 | 835,0 / 831,7 | 844,1 / 844,3 |
+
+Doğruluk: gerçek GPU'da (Windows derlemesi) Vulkan testleri 87 + 76 + 59 = 222/222 tembel bariyerle geçti
+(Inkling, MoE, döngü denetleyicisi, depth_mix, Qwen3.5, dikkat çekirdekleri, görüntü, quant türleri).
+
+Ayrı bulgu (bu değişiklikten önce de var, `5bc6052`): Lavapipe'ta (`ODANA_TEST_DEVICE=lavapipe`)
+`test_vk_moe.py` `decode-loop` durumları ve `test_vk_inkling.py` `odana_kernel_check` / `odana_eval` çöküyor
+(segfault, -11). Tam takım bu testleri varsayılan olarak gerçek GPU'da koşuyor, bu yüzden görülmemişti.
+
+Bu oturumda Inkling decode (~7,4K bağlam, CLI): 66,2 → **73,4 tok/s** (+%11); tg128 @ d0 ~70 → ~77; tavanın (~123)
+~%60'ı. Sunucu yolunda ayrıca logit okuma düzeltmesi (RESEARCH 30): 49,9 → 65,2 (LinearMany ve tembel bariyer
+öncesi).

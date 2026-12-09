@@ -498,7 +498,18 @@ class VkBackend final : public backend::Backend {
       int32_t first_position, int64_t kv_cols, double kv_bytes_per_elem);
 
   void BeginCmd();
+  /// Requests a compute-to-compute barrier after the dispatches recorded so
+  /// far. With lazy barriers (ARCHITECTURE 5.3.12) it is only recorded when
+  /// the next dispatch touches a buffer one of those dispatches touched
+  /// (BindBuffers), or before any other command, submit or host read.
   void Barrier();
+  /// Records the compute-to-compute barrier now and forgets the touched
+  /// buffers (the body of the eager Barrier).
+  void EmitBarrier();
+  /// Records the requested barrier if one is pending.
+  void EmitPendingBarrier() {
+    if (barrier_pending_) EmitBarrier();
+  }
   /// Barrier() plus the transfer stage: around buffer copies and fills.
   void TransferBarrier();
   void Flush();
@@ -698,6 +709,12 @@ class VkBackend final : public backend::Backend {
                                               VkDeviceSize bytes,
                                               TensorRecord::KvFormat kv_fmt);
   uint32_t barriers_since_submit_ = 0;
+  // Lazy barriers (ARCHITECTURE 5.3.12; ODANA_VK_LAZY_BARRIER=0 turns them
+  // off, profiling turns them off): a requested barrier not yet recorded, and
+  // the buffers bound by the dispatches since the last recorded barrier.
+  bool lazy_barriers_ = true;
+  bool barrier_pending_ = false;
+  std::vector<VkBuffer> touched_;
   // ODANA_VK_SUBMIT_EVERY; 0 (default) = one submit per Flush. Early submit
   // measured no clear gain on 9B decode (RESEARCH 11.14), so it is opt-in.
   uint32_t submit_every_ = 0;

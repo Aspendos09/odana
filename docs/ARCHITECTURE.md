@@ -1899,6 +1899,31 @@ flowchart LR
   `full_attention_f16` satır sayısı) aynı yolla `Tuning`'e; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`)
   otomatik ayar (autotune) ile aile tablosunun doldurulması.
 
+### 5.3.12 Tembel bariyer: bağımsız dispatch'ler örtüşür (2026-12-10)
+
+**Sorun:** her işlem kendi dispatch'inden sonra tam bir compute→compute bariyeri kaydediyordu (`Barrier()`), işlemler
+birbirinden bağımsız olsa bile (Inkling'de k ve v kısa konvolüsyonları, mesaj ve dikkat `DepthMix`'leri, ...).
+Bariyer GPU'yu boşaltır; küçük dispatch'lerde süre bundan oluşur. `LinearMany` (5.3.8) aynı fikrin elle yapılmış hâli
+ve Inkling decode'unu %7,7 hızlandırdı (RESEARCH 30.1).
+
+**Tasarım (yalnız Vulkan arka ucu; model ve arayüz değişmez):**
+- `Barrier()` bariyeri hemen kaydetmez, **bekleyen** olarak işaretler (`barrier_pending_`).
+- Her dispatch tamponlarını kaydedilmeden hemen önce `BindBuffers`'ta bağlar. Orada: bekleyen bir bariyer varsa ve
+  bu dispatch, son kaydedilen bariyerden beri bağlanmış bir tampona (`touched_`) dokunuyorsa bariyer kaydedilir
+  (`EmitBarrier`, `touched_` boşalır). Dokunmuyorsa bariyer atlanır ve iki dispatch örtüşebilir.
+- Okuma/yazma ayrımı yapılmaz: ortak herhangi bir tampon bariyer ister (RAW, WAR, WAW hepsi kapsanır; aynı ağırlığı
+  okuyan iki dispatch gereksiz yere bekler, bu nadir).
+- Dispatch dışındaki her komut ve sınır bekleyen bariyeri önce kaydeder: `SubmitCurrent` (komut tamponu sonu; bariyer
+  gönderim sırasıyla sonraki tampona da etki eder), `HostReadBarrier`, `TransferBarrier` (kendisi tam bariyer;
+  bekleyeni ve `touched_`'ı siler). Kopyalar zaten `Flush` ya da `TransferBarrier` arasında kaydediliyor.
+- Erken gönderim (5.3.7) **istenen** bariyerleri sayar, ritmi değişmez.
+- Profil açıkken kapalıdır (zaman damgaları dispatch başına); `ODANA_VK_LAZY_BARRIER=0` kapatır (hata ayıklama, A/B).
+
+**Doğruluk:** aynı tamponu paylaşmayan iki dispatch arasında veri bağımlılığı olamaz (tüm erişim bağlı tamponlardan);
+bariyerin yalnız bu durumda atlanması sonucu değiştirmez. Testler: tüm Vulkan testleri tembel bariyerle (varsayılan)
+geçmeli; ölçüm, Lavapipe'ta küçük Inkling decode'unda istenen bariyerlerin ~%21'inin atlanabildiğini gösterdi
+(`scratch/barrier_count_run.sh`).
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.
