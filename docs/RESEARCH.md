@@ -1704,3 +1704,17 @@ Prefill değişmedi (508–641 ms). Hızlanmanın olası nedeni şu: çift paket
   - `layer_norm` %1,3, `add_bias` %2,0, `mul_mm_f32_f16` (yama conv) %0,7.
   - Profil turunda encode 265,6 ms ile GPU etkin 201,6 ms arasında **~64 ms** CPU ön işleme / yükleme / gönderim payı var (önce ~51,8 ms); bu artık encode süresinin ~%24'ü.
 - **Tavana uzaklık:** Kodlayıcı GPU süresinde GEMM tavanın ~%40'ında, dikkat ~%18'inde; %80 hedefi için en büyük pay sırasıyla `full_attention_f16_d64` (~2×+ alan), GEMM (~2×) ve CPU tarafındaki ~64 ms.
+
+### 26.7 Kodlayıcı dikkat çekirdeği `full_attention_f16_d64` (2026-12-08, sürüyor) [D]
+
+Düzenek: `odana_kernel_check --full-attention --repeat 50 --profile` (Inkling `1024×768` şekli: 1977 token, 16 baş × 64), `scratch/fa_vision_bench.py`, dönüşümlü 3 tur. Doğruluk: `tests/test_vk_full_attention.py` (20 durum, `exact` + `--fast`; tabanda 20/20).
+
+| Varyant | çağrı başına µs | TFLOPS | not |
+|---|---:|---:|---|
+| taban (32 satır, seri yükle-bekle-yaz) | 3631–3644 | 4,40 | 71 VGPR, `v_dot2` kullanılıyor, 16,9 KB LDS |
+| 64 satır (4×4 yazmaç döşemesi) | 3609–3611 (bir tur 4025) | 4,43 | **etkisiz**: LDS / K-V trafiği darboğaz değil |
+| 64 satır + K/V yazmaç önden getirme | 3337–3352 | 4,79 | **−%8**; ama **239 VGPR**: tam açılan döngülerde derleyici tüm Q/K okumalarını yazmaçlara çekiyor |
+| 32 satır + K/V önden getirme (`pf32`) | 3426–3446 | 4,66 | −%4; 126 VGPR |
+| + `dot2` döngüleri `[[dont_unroll]]` (çalışma ağacı) | 3331–3347 | 4,80 | `pf` ile aynı; **VGPR 239'da kaldı**: `dont_unroll` etkisiz |
+
+2026-12-09 ölçümü (dönüşümlü 3 tur; taban bu oturumda 3575–3586 µs): en iyi varyant tabana göre yalnız **−%7** (tavanın ~%19'u). Yan etki: önden getirme genel `full_attention_f16` çekirdeğini (Qwen3.5 görüntü yolu) 85 → **236 VGPR** ve **464 B scratch taşmasına** götürüyor. Karar: bu hâliyle commit yok. Kazanç küçük, yazmaç maliyeti büyük ve satır sayısı `-DROWS` makrosu (specialization constant kuralına aykırı). Doğru yol: `portable-tuning` dalının `fa_rows` specialization constant'ı üzerine, yalnız d64'e uygulanan ve yazmaç bütçeli bir önden getirme. Daha büyük kazanç için yapısal değişiklik gerekir (ör. skorların `dot2` yerine matris yoluyla hesaplanması).

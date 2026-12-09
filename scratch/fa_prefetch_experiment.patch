@@ -1,0 +1,215 @@
+diff --git a/build.zig b/build.zig
+index 7ad98b4..b6d790e 100644
+--- a/build.zig
++++ b/build.zig
+@@ -311,7 +311,7 @@ const vk_shaders: []const ShaderSpec = &.{
+     .{ .file = "native/vulkan/shaders/bias_gelu.comp", .header = "spv_gelu.h", .symbol = "kSpvGelu", .define = "-DGELU" },
+     .{ .file = "native/vulkan/shaders/full_attention.comp", .header = "spv_full_attention.h", .symbol = "kSpvFullAttention" },
+     .{ .file = "native/vulkan/shaders/full_attention_f16.comp", .header = "spv_full_attention_f16.h", .symbol = "kSpvFullAttentionF16" },
+-    .{ .file = "native/vulkan/shaders/full_attention_f16.comp", .header = "spv_full_attention_f16_d64.h", .symbol = "kSpvFullAttentionF16D64", .define = "-DHEAD_DIM=64" },
++    .{ .file = "native/vulkan/shaders/full_attention_f16.comp", .header = "spv_full_attention_f16_d64.h", .symbol = "kSpvFullAttentionF16D64", .define = "-DHEAD_DIM=64", .define2 = "-DROWS=64" },
+     .{ .file = "native/vulkan/shaders/mul_mm_bf16.comp", .header = "spv_mul_mm_bf16.h", .symbol = "kSpvMulMmBf16" },
+     .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_bf16_f16.h", .symbol = "kSpvMulMmBf16F16" },
+     .{ .file = "native/vulkan/shaders/mul_mm_bf16_f16.comp", .header = "spv_mul_mm_f32_f16.h", .symbol = "kSpvMulMmF32F16", .define = "-DW_F32" },
+diff --git a/native/vulkan/shaders/full_attention_f16.comp b/native/vulkan/shaders/full_attention_f16.comp
+index c8bd187..e8eed81 100644
+--- a/native/vulkan/shaders/full_attention_f16.comp
++++ b/native/vulkan/shaders/full_attention_f16.comp
+@@ -5,10 +5,14 @@
+ // Backend::FullAttention (--fast, vision encoders): FP16 dot2 FlashAttention-2
+ // for non-causal attention among n tokens (mirrors attention_fa_f16.comp).
+ // Requires head_dim % 8 == 0 && head_dim <= 128; -DHEAD_DIM=64 specializes
+-// for Qwen3.5-4B / Gemma 4 / Inkling (16.9 KB LDS for 2x+ occupancy).
+-// Workgroup (head h, query tile q0..q0+31) of 128 threads:
++// for Qwen3.5-4B / Gemma 4 / Inkling and is built with -DROWS=64 (24 KB LDS).
++// Workgroup (head h, query tile q0..q0+kRows-1) of 128 threads:
+ //   - Q staged as FP16 pairs pre-scaled by scale * log2(e);
+-//   - K and V^T staged as FP16 pairs per 32-key tile;
++//   - K and V^T staged as FP16 pairs per 32-key tile; the next tile's K and
++//     V are fetched into registers before the current tile's math and
++//     stored to LDS after it, so global latency overlaps the dot2 work (the
++//     serial load-wait-store loops left the kernel at ~17% of the FP16
++//     ceiling, RESEARCH 26.7);
+ //   - Q.K^T and P.V use FP16 dot2 into FP32 accumulators (v_dot2_f32_f16),
+ //     online softmax via 8-lane clustered subgroup reductions and exp2.
+ layout(local_size_x = 128) in;
+@@ -30,7 +34,14 @@ layout(push_constant) uniform PC {
+ } pc;
+ 
+ const uint kThreads = 128u;
++// Query rows per workgroup: 32 (2 per thread) by default; -DROWS=64 gives
++// each thread a 4 x 4 (rows x keys) register tile, which halves the K/V
++// global loads and LDS reads per dot2 (d64 only: 4 x 8 FP32 outputs).
++#ifdef ROWS
++const uint kRows = uint(ROWS);
++#else
+ const uint kRows = 32u;
++#endif
+ const uint kBk = 32u;
+ #ifdef HEAD_DIM
+ const uint kMaxDim = uint(HEAD_DIM);
+@@ -41,7 +52,7 @@ const uint kKeyPairs = kBk / 2u;                  // 16
+ const uint kMaxPairs = kMaxDim / 2u;
+ const uint kRowGroups = 16u;
+ const uint kLanesPerRow = 8u;
+-const uint kRowsPerThread = kRows / kRowGroups;   // 2
++const uint kRowsPerThread = kRows / kRowGroups;   // 2 or 4
+ const uint kKeysPerThread = kBk / kLanesPerRow;   // 4
+ const uint kMaxDimsPerThread = kMaxDim / kLanesPerRow;
+ const uint kQStride = kMaxPairs + 4u;
+@@ -81,34 +92,56 @@ void LoadQ(uint h, uint q0, uint dp) {
+   }
+ }
+ 
+-void LoadK(uint g, uint k0, uint count, uint dp) {
++// Per-thread share of one K tile (kBk keys x kMaxPairs FP16 pairs) and one
++// V^T tile (kKeyPairs key pairs x kMaxDim dims), as compile-time trip counts.
++const uint kKFetch = (kBk * kMaxPairs + kThreads - 1u) / kThreads;
++const uint kVFetch = (kKeyPairs * kMaxDim + kThreads - 1u) / kThreads;
++
++// Registers holding the next tile until it is stored to LDS: K pairs and
++// V (first key, second key) pairs, already packed to FP16.
++uint fk[kKFetch];
++uint fv[kVFetch];
++
++/// Reads K and V rows k0 .. k0 + count - 1 (head group g) into fk / fv;
++/// rows past count read as zero. dp = head_dim / 2, d = head_dim.
++void FetchKV(uint g, uint k0, uint count, uint dp, uint d) {
+   uint tid = gl_LocalInvocationID.x;
+-  for (uint idx = tid; idx < kBk * dp; idx += kThreads) {
++  [[unroll]] for (uint i = 0u; i < kKFetch; ++i) {
++    uint idx = tid + i * kThreads;
+     uint j = idx / dp;
+     uint p = idx % dp;
+     uint val = 0u;
+-    if (j < count) {
++    if (idx < kBk * dp && j < count) {
+       uint at = (k0 + j) * pc.k_cols + pc.k_offset + g * pc.k_stride + 2u * p;
+       val = packHalf2x16(vec2(K[at], K[at + 1u]));
+     }
+-    shK[j * kKStride + p] = val;
++    fk[i] = val;
+   }
+-}
+-
+-void LoadV(uint g, uint k0, uint count, uint d) {
+-  uint tid = gl_LocalInvocationID.x;
+-  for (uint idx = tid; idx < kKeyPairs * d; idx += kThreads) {
++  [[unroll]] for (uint i = 0u; i < kVFetch; ++i) {
++    uint idx = tid + i * kThreads;
+     uint jp = idx / d;
+     uint dim = idx % d;
+     uint ka = PairFirst(jp);
+     uint kb = PairSecond(jp);
+-    float va = (ka < count)
+-                   ? V[(k0 + ka) * pc.v_cols + pc.v_offset + g * pc.v_stride + dim]
+-                   : 0.0;
+-    float vb = (kb < count)
+-                   ? V[(k0 + kb) * pc.v_cols + pc.v_offset + g * pc.v_stride + dim]
+-                   : 0.0;
+-    shVt[dim * kVtStride + jp] = packHalf2x16(vec2(va, vb));
++    uint base = k0 * pc.v_cols + pc.v_offset + g * pc.v_stride + dim;
++    bool live = idx < kKeyPairs * d;
++    float va = (live && ka < count) ? V[base + ka * pc.v_cols] : 0.0;
++    float vb = (live && kb < count) ? V[base + kb * pc.v_cols] : 0.0;
++    fv[i] = packHalf2x16(vec2(va, vb));
++  }
++}
++
++/// Stores the fetched tile: fk to shK (key-major pairs), fv to shVt
++/// (dim-major key pairs).
++void StoreKV(uint dp, uint d) {
++  uint tid = gl_LocalInvocationID.x;
++  [[unroll]] for (uint i = 0u; i < kKFetch; ++i) {
++    uint idx = tid + i * kThreads;
++    if (idx < kBk * dp) shK[(idx / dp) * kKStride + idx % dp] = fk[i];
++  }
++  [[unroll]] for (uint i = 0u; i < kVFetch; ++i) {
++    uint idx = tid + i * kThreads;
++    if (idx < kKeyPairs * d) shVt[(idx % d) * kVtStride + idx / d] = fv[i];
+   }
+ }
+ 
+@@ -140,18 +173,24 @@ void main() {
+     [[unroll]] for (uint dd = 0u; dd < kMaxDimsPerThread; ++dd) o[i][dd] = 0.0;
+   }
+ 
++  FetchKV(g, 0u, min(kBk, pc.n), dp, d);
+   for (uint k0 = 0u; k0 < pc.n; k0 += kBk) {
+     uint count = min(kBk, pc.n - k0);
+-    LoadK(g, k0, count, dp);
+-    LoadV(g, k0, count, d);
++    StoreKV(dp, d);
+     barrier();
++    // Next tile's loads are in flight during this tile's math.
++    uint k1 = k0 + kBk;
++    if (k1 < pc.n) FetchKV(g, k1, min(kBk, pc.n - k1), dp, d);
+ 
+     float s[kRowsPerThread][kKeysPerThread];
+     [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+       [[unroll]] for (uint jj = 0u; jj < kKeysPerThread; ++jj) s[i][jj] = 0.0;
+     }
+ 
+-    for (uint p = 0u; p < dp; p += 4u) {
++    // Rolled on purpose: fully unrolled, the compiler hoists every Q and K
++    // read of the tile into registers (239 VGPRs at 64 rows, a quarter of
++    // the occupancy); one uvec4 slice per step is enough to feed the dot2s.
++    [[dont_unroll]] for (uint p = 0u; p < dp; p += 4u) {
+       uvec4 q[kRowsPerThread];
+       uvec4 k[kKeysPerThread];
+       [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+@@ -201,7 +240,8 @@ void main() {
+     }
+     barrier();
+ 
+-    for (uint jp = 0u; jp < kKeyPairs; jp += 4u) {
++    // Rolled for the same reason (V^T reads of every key pair at once).
++    [[dont_unroll]] for (uint jp = 0u; jp < kKeyPairs; jp += 4u) {
+       uvec4 pr[kRowsPerThread];
+       [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
+         uint b = (i * kRowGroups + rg) * kPStride + jp;
+diff --git a/native/vulkan/vk_internal.h b/native/vulkan/vk_internal.h
+index 44cf7e7..b21b873 100644
+--- a/native/vulkan/vk_internal.h
++++ b/native/vulkan/vk_internal.h
+@@ -291,9 +291,12 @@ struct FullAttentionPC {
+   uint32_t out_cols;
+   float scale;
+ };
+-// full_attention.comp: 128 threads x 32 query rows per workgroup.
++// full_attention.comp / full_attention_f16.comp: 128 threads x 32 query
++// rows per workgroup; the d64 FP16 kernel (-DROWS=64) takes 64 rows, so each
++// thread holds a 4 x 4 register tile (RESEARCH 26.7).
+ constexpr int64_t kFullAttentionMaxDim = 128;
+ constexpr int64_t kFullAttentionBq = 32;
++constexpr int64_t kFullAttentionD64Bq = 64;
+ // bias_gelu.comp: threads per workgroup and workgroups per grid row.
+ constexpr int64_t kElementThreads = 256;
+ constexpr int64_t kMaxGroupsX = 65535;
+diff --git a/native/vulkan/vk_vision_ops.cpp b/native/vulkan/vk_vision_ops.cpp
+index 43dcc73..31c53d5 100644
+--- a/native/vulkan/vk_vision_ops.cpp
++++ b/native/vulkan/vk_vision_ops.cpp
+@@ -176,9 +176,9 @@ void VkBackend::FullAttention(backend::Heads q, backend::Heads k,
+   const VkPipelineObj& pipe =
+       d64 ? p_full_attention_f16_d64_
+           : (f16 ? p_full_attention_f16_ : p_full_attention_);
++  const int64_t rows = d64 ? kFullAttentionD64Bq : kFullAttentionBq;
+   DispatchSimple(pipe, bufs, std::as_bytes(std::span{&pc, 1}), stamp,
+-                 uint32_t(shape.heads),
+-                 uint32_t((n + kFullAttentionBq - 1) / kFullAttentionBq), 1);
++                 uint32_t(shape.heads), uint32_t((n + rows - 1) / rows), 1);
+   ++tensors_[out.id].version;
+ }
+ 
+diff --git a/scratch/build_win_vk.sh b/scratch/build_win_vk.sh
+index c20de88..b379660 100644
+--- a/scratch/build_win_vk.sh
++++ b/scratch/build_win_vk.sh
+@@ -6,5 +6,6 @@ cd ~/claude_zone/odana
+ out=$(mktemp -d)
+ PYTHONPATH=. .venv/bin/python -c "from pathlib import Path; from tools import build; build.build_vulkan_win(Path('$out'))" >/dev/null
+ cp "$out/odana_vk.exe" "/mnt/e/odana_tmp/${1:-odana_vk_qwen35}.exe"
++cp "$out/odana_server.exe" /mnt/e/odana_tmp/odana_server.exe
+ rm -rf "$out"
+ echo "built /mnt/e/odana_tmp/${1:-odana_vk_qwen35}.exe"
