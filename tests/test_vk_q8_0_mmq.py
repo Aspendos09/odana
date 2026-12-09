@@ -103,3 +103,50 @@ def test_vulkan_q8_0_prompt_matches_reference(checker, tmp_path, rows, mode):
         expected = x.astype(np.float64) @ w
         error = np.abs(y - expected).max() / np.abs(expected).max()
     assert error < TOLERANCE, f"relative error {error:.3g}"
+
+
+# MMQ tile values (Tuning::mmq_threads / mmq_tm / mmq_tn, specialization
+# constants, ARCHITECTURE 5.3.11). The default (128 threads = rows, 4 x 8 per
+# thread, 32 tokens) runs above; these change the row and token tiles so a
+# host grid that ignored them would skip rows or tokens: 64 rows x 16 tokens
+# and 128 rows x 64 tokens with 8 rows per thread (256 rows would exceed
+# Lavapipe's 32 KB of shared memory and is rejected, MmqSharedBytes). 300 rows
+# and 70 tokens leave partial tiles.
+MMQ_TUNES = [
+    "mmq_threads=64,mmq_tm=4,mmq_tn=4",
+    "mmq_threads=128,mmq_tm=8,mmq_tn=8",
+]
+
+
+@pytest.mark.parametrize("tune", MMQ_TUNES, ids=["small", "wide"])
+def test_vulkan_q8_0_mmq_tile_values(checker, tmp_path, tune):
+    rows = 300
+    rng = np.random.default_rng(SEED + rows)
+    raw = q8_0(rng, rows, COLS)
+    x = rng.standard_normal((TOKENS, COLS)).astype(np.float32)
+    g = gb.GgufBytes()
+    g.kv("general.architecture", gb.STRING, "kernel_check")
+    g.tensor(b"w", [COLS, rows], Q8_0, 0)
+    w_path, x_path, y_path = tmp_path / "w.gguf", tmp_path / "x.bin", tmp_path / "y.bin"
+    w_path.write_bytes(g.build(data=raw.tobytes()))
+    x_path.write_bytes(x.astype("<f4").tobytes())
+
+    command, convert, env = checker
+    extra = {"ODANA_VK_TUNE": tune}
+    # WSL passes ODANA_* to Windows programs only through WSLENV.
+    wslenv = ":".join(v for v in (os.environ.get("WSLENV", ""), *extra) if v)
+    result = subprocess.run(
+        [*command, convert(w_path), convert(x_path), str(TOKENS), convert(y_path),
+         "--vulkan", "--fast"],
+        capture_output=True, text=True, timeout=120,
+        env={**os.environ, **env, **extra, "WSLENV": wslenv},
+    )
+    log = result.stdout + result.stderr
+    assert result.returncode == 0, log
+    y = np.fromfile(y_path, dtype="<f4").reshape(TOKENS, rows)
+    w = dequantize_q8_0(raw, rows).T
+    errs = []
+    for rtz in (False, True):
+        expected = quantize_q8_1(x, rtz=rtz) @ w
+        errs.append(np.abs(y - expected).max() / np.abs(expected).max())
+    assert min(errs) < TOLERANCE, f"relative error {min(errs):.3g}"

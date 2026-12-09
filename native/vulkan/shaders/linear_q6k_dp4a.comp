@@ -3,7 +3,11 @@
 #extension GL_EXT_integer_dot_product : require
 // High-occupancy 4-rows-per-WG Wave32 DP4A Q6_K matvec (Q8_1 activations):
 //   - Branch-free signed (q - 32) conversion in 4 bitwise ops + dotPacked4x8EXT.
-layout(local_size_x = 32, local_size_y = 4) in;
+// Rows per workgroup: specialization constant 0 (Tuning::matvec_rows,
+// ARCHITECTURE 5.3.11; default 4). The 32 lanes per row are the lane
+// mapping and stay fixed.
+layout(local_size_x = 32, local_size_y = 4, local_size_y_id = 0) in;
+const uint kRowsPerGroup = gl_WorkGroupSize.y;
 
 layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
 layout(set = 0, binding = 1) readonly buffer BufXq { uint Xq[]; };
@@ -40,12 +44,12 @@ int Sub32Packed4x8(uint q) {
   return int((q & 0x1f1f1f1fu) | m | (m << 1u) | (m << 2u));
 }
 
-shared float s_acc[4][32];
+shared float s_acc[kRowsPerGroup][32];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint ry = gl_LocalInvocationID.y;
-  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4u + ry;
+  uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * kRowsPerGroup + ry;
   uint t = gl_WorkGroupID.z;
   uint sb = pc.cols >> 8u;
   uint xq_row = (pc.x_first + t) * (pc.cols >> 5u);

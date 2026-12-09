@@ -294,8 +294,8 @@ struct FullAttentionPC {
 // full_attention.comp: 128 threads x 32 query rows per workgroup.
 constexpr int64_t kFullAttentionMaxDim = 128;
 constexpr int64_t kFullAttentionBq = 32;
-// bias_gelu.comp: threads per workgroup and workgroups per grid row.
-constexpr int64_t kElementThreads = 256;
+// bias_gelu.comp: workgroups per grid row (threads per workgroup are
+// Tuning::element_threads, a specialization constant).
 constexpr int64_t kMaxGroupsX = 65535;
 
 // Inkling shader limits (their shared arrays and register windows).
@@ -337,17 +337,22 @@ struct SiluMulPC {
 // Output tile edge (rows and tokens per workgroup) of the prompt GEMMs:
 // mul_mm_* (FP32/FP16) and mul_mmq_* (int8 MMQ, ARCHITECTURE 5.3.2).
 constexpr uint32_t kMulMmTile = 64;
-constexpr uint32_t kMmqRowTile = 128;   // mul_mmq_*: kBM
-constexpr uint32_t kMmqTokenTile = 32;  // mul_mmq_*: kBN
+// mul_mmq_* default kBM / kBN; the dispatch uses Tuning::mmq_* (5.3.11).
+constexpr uint32_t kMmqRowTile = 128;
+constexpr uint32_t kMmqTokenTile = 32;
 // MMQ reads whole Q4_K/Q6_K super-blocks of this many values.
 constexpr int64_t kSuperBlockValues = 256;
 // Batches of at least this many tokens use a GEMM instead of a matvec.
 constexpr int64_t kGemmMinTokens = 4;
 // mul_mmq_q8_0 reads 4 blocks of 32 values per barrier.
 constexpr int64_t kMmqQ8_0ColStep = 128;
-// Subgroup size the MMQ GEMM asks for (wave32 on RDNA; ignored where the
-// device cannot set it).
-constexpr uint32_t kMmqSubgroupSize = 32;
+// The subgroup size kernels ask for is tuned per device (Tuning::wave,
+// vk_device_profile.h; 32 on RDNA as before).
+// Smallest subgroup (lanes) the kernels with subgroupClustered*(x, 8)
+// reductions are correct with (ARCHITECTURE 5.3.11).
+constexpr uint32_t kClusterSubgroup = 8;
+// Most specialization constants one pipeline takes.
+constexpr uint32_t kMaxSpecConstants = 8;
 
 struct GateUpPC {
   uint32_t rows;

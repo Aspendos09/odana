@@ -1737,6 +1737,154 @@ sequenceDiagram
   - Bekleme halkayı dolaşmalı (adım sayısı > `kTokenRing`).
   - Bekleme sayısı ≥ adım − 1 olmalı (zincir gerçekten önden kaydediyor).
 
+### 5.3.11 Taşınabilirlik: cihaz profili, ayar tablosu, alt grup kuralları (2026-12-08)
+
+Bugüne kadar her çekirdek RX 6700 XT (RDNA2, wave32) üzerinde ayarlandı ve bazı değerler (`kMmqSubgroupSize = 32`)
+kodun içine gömülü. Hedef: başka bir mimariye (RDNA3/4, GCN, NVIDIA, Intel Xe, Mali, Adreno, Raspberry Pi 5'in V3D'si,
+Apple/MoltenVK, Lavapipe) geçerken (1) **doğruluk** hiçbir zaman sessizce bozulmasın, (2) **RX 6700 XT'de hız
+değişmesin**, (3) yeni bir mimari için ayar **tek bir tabloda** ve **çalışma anında** (yeniden derlemeden) yapılabilsin.
+
+```mermaid
+flowchart LR
+  A[VkPhysicalDevice\nözellikleri] --> B[DeviceFacts\nsaf veri]
+  B --> C[ClassifyFamily\nconstexpr]
+  B --> D[TuningFor\nconstexpr tablo]
+  C --> D
+  E[ODANA_VK_TUNE\nanahtar=değer] --> F[ApplyTuneOverrides]
+  D --> F
+  F --> G[Tuning]
+  G --> H[CreatePipelines:\nalt grup isteği]
+  B --> I[PickSubgroup\nconstexpr kural]
+  H --> I
+  I -->|olmuyor| J[çekirdek yok:\nyedek yol / Init hatası]
+```
+
+- **`native/vulkan/vk_device_profile.h` (saf, Vulkan başlığı yok):**
+  - `DeviceFacts`: vendor/device kimliği, CPU mu, alt grup boyu ve `[min, max]` (subgroup size control varsa),
+    paylaşımlı bellek, FP16 ve tam sayı nokta çarpımı desteği. `CreateDevice` bir kez doldurur.
+  - `ClassifyFamily(facts)`: ailenin kaba sınıfı. **Kimlik tablosu yerine yeteneklerden** çıkarılır (AMD +
+    `[32, 64]` alt grup → RDNA, AMD yalnız 64 → GCN; NVIDIA, Intel, ARM, Qualcomm, Broadcom, Apple, Imagination;
+    CPU aygıtı → yazılım). Yeni bir kart kimliği tabloya eklenmeden doğru aileye düşer.
+  - `TuningFor(family, facts)`: aile başına ayar. Bugün tek alan `wave`: "wave32 için ayarlı" çekirdeklerin istediği
+    alt grup boyu (RDNA/NVIDIA/Apple 32, GCN/Adreno 64, Intel/Mali/V3D 16, yazılım 0 = sürücünün seçimi). RDNA2
+    değerleri bugünkü sabitlerle aynıdır, yani RX 6700 XT'de davranış değişmez.
+  - `ApplyTuneOverrides(text, tuning)`: `ODANA_VK_TUNE="wave=64"` gibi virgülle ayrılmış `anahtar=değer`; bilinmeyen
+    anahtar hata döner (yazım hatası sessizce yutulmaz). `ODANA_VK_MMQ_SUBGROUP` geriye uyumluluk için `wave` olarak
+    okunur.
+  - `PickSubgroup(want, min_needed, facts)`: bir boru hattı için istenecek alt grup boyunu ve **çalışıp
+    çalışamayacağını** verir. Kural: `want` aralıktaysa istenir; değilse `min_needed`'i karşılayan en küçük
+    desteklenen boy istenir; boy kontrolü yoksa cihazın sabit boyu `min_needed`'den küçük olmamalı. Karşılanamıyorsa
+    boru hattı **oluşturulmaz**: isteğe bağlı çekirdeklerde (ör. `moe_dec`) mevcut yedek yol çalışır, zorunlu
+    çekirdeklerde `Init` açık bir hata verir. Sessiz yanlış sonuç yerine ret (bölüm 4'teki `Supports()` ilkesi).
+- **Alt grup alt sınırları (`min_needed`):** kümeli indirgemeler (`subgroupClustered*(x, L)`) alt grup ≥ `L` ister.
+  Bugünkü en büyük küme 8 (`attention_fa_f16`, `full_attention_f16`, `rel_attention_fa`, `clip_qkv`,
+  `head_norm_rope_kv8`, `moe_dec`, `attention_dec_f16` d256; `rel_attention_dec` ve `attention_dec_f16` d128 için 4),
+  bu yüzden bu çekirdekler `kClusterSubgroup = 8` ile işaretlenir; `loop_ctrl`'ün 16 kanalı paylaşımlı bellekle
+  toplandığından sınır yoktur. Paylaşımlı `s_part[]` dizileri iş grubu / 4'e kadar yeter. Pratikte: Lavapipe (8),
+  Mali / V3D (16), Intel (8–32), AMD/NVIDIA (32/64) hepsini çalıştırır; 4 ya da 1 kanallı alt grup bildiren sürücülerde
+  (bazı PowerVR) bu çekirdekler oluşturulmaz: DP4A / FP16 grubundakilerde grup kapanır ve `exact` yol çalışır;
+  temel listedekilerde (`clip_qkv*`, `head_norm_rope_kv8`) `Init` açık bir hatayla durur
+  (denetim: `scratch/subgroup_audit.sh`).
+- **Ölçüm:** RX 6700 XT'de istenen alt grup boyları değişmedi (RDNA `wave = 32`, eski `kMmqSubgroupSize`); hız etkisi
+  beklenmez, GPU'da doğrulaması bekliyor.
+- **Test:** `vk_device_profile.cpp` içindeki `static_assert`'ler sınıflandırmayı, tabloyu, geçersiz kılma ayrıştırmasını
+  ve `PickSubgroup`'u derleme anında sınar; `odana_kernel_check --device-profile` profili yazdırır ve
+  `tests/test_vk_device_profile.py` bunu (ve `ODANA_VK_TUNE`'u) gerçek sürücüde denetler.
+- **Ayarın shader'a inmesi: specialization constant.** `CreateComputePipeline(..., spec)` bir `uint32` dizisini
+  0, 1, ... kimlikli sabitler olarak verir (`VkSpecializationInfo`, en çok `kMaxSpecConstants`). İlk kullanan:
+  `bias_gelu.comp` (`add_bias`, `add_scaled`, `gelu`) `layout(local_size_x_id = 0)` ile iş grubu boyunu
+  `Tuning::element_threads`'ten alır; ana makine ızgarayı (`ElementGrid`) aynı değerle hesaplar. Varsayılan her
+  ailede 256 (bugünkü değer), cihazın `maxComputeWorkGroupInvocations`'ına kırpılır (Vulkan yalnız 128'i garanti
+  eder); `ODANA_VK_TUNE=element_threads=N` ile değişir, ikinin kuvveti olmayan ya da sınır dışı değer `Init` hatası
+  (`TuningValid`). Bir çekirdeği ayarlanabilir yapmak: sabiti `layout(constant_id = k) const uint ... = <bugünkü
+  değer>;` yap, `Tuning`'e alan + `TuningFor` + `ApplyItem` anahtarı ekle, `Spec`'e `spec` dizisini ver, ana makinedeki
+  ızgara hesabını aynı alana bağla, `static_assert` + `ODANA_VK_TUNE` ile bir test koşusu ekle.
+- **CPU mimarisi:** C++ kodunda ISA'ya özgü intrinsic yok (`immintrin` / NEON yok; SIMD yalnız WASM `simd128`'de).
+  Linux `native` ve `vulkan` derlemeleri `-Dlinux-arch=aarch64` ile Raspberry Pi 5 için çapraz derlenir
+  (`tools/build.py` `arch="aarch64"`); `tests/test_build_arm64.py` çıktıların AArch64 ELF olduğunu denetler. Pi'de
+  çalıştırma ve V3D Vulkan ölçümü bekliyor.
+- **KURAL (2026-12-08, sahibinin kararı): sayılar specialization constant, yapı makro.** Bir çekirdekte döşeme boyu,
+  iş grubu iş parçacığı sayısı, iş parçacığı başına satır/token, sorgu satırı sayısı gibi **saf sayılar**
+  `layout(constant_id = k) const uint ... = <RX 6700 XT değeri>;` (iş grubu boyu `local_size_x_id`) olur; türetilmiş
+  değerler (`kBN = kTN * ...`, paylaşımlı dizi boyları, yerel dizi boyları, döngü sınırları) bu sabitlerden ifadeyle
+  yazılır. **Makro** (`#ifdef` / `-D`, ayrı SPIR-V) yalnızca kodun yapısı değişiyorsa: veri türü (BF16/F32 ağırlık,
+  FP16/FP32 birikim), farklı algoritma ya da yükleme düzeni, gereken eklenti (subgroup, tamsayı nokta çarpımı, cooperative
+  matrix). Gerekçe: tek SPIR-V her cihaza her değeri verir (llama.cpp Vulkan'ın `warptile` düzeni), exe şişmez,
+  ayar yeniden derlemesiz çalışma anında yapılır. glslang'ı `-s -V` ile, `spirv-opt` olmadan çalıştırıyoruz; yani
+  döngü açma ve sabit katlama zaten sürücüde yapılıyordu ve specialization sabitleri sürücüde, boru hattı
+  oluşturulurken sabite dönüşür. Bu yüzden hız kaybı beklenmez, yine de her dönüşüm RX 6700 XT'de eski/yeni A/B ile
+  ölçülür. Ölçüm kayıp gösterirse o çekirdek sabit değerine geri döner ve bulgu buraya yazılır.
+  Ana makine her sabit kümesini `constexpr` bir `...Valid()` işleviyle denetler (shader'daki eski `#error`'ların
+  yerine), varsayılan için `static_assert` yazılır, ızgara hesabı aynı `Tuning` alanından gelir. Yeni çekirdekler bu
+  kurala göre yazılır; gözden geçirmede (review) sabit gömülü sayı bulunursa düzeltilir.
+- **Geçici ilke (makro değişkeleri, 2026-12-08 öğleden önce):** GPU yasakken "RDNA2'de hız değişmez" ancak
+  varsayılan SPIR-V'nin `main` ile bayt bayt aynı kalmasıyla GPU'suz kanıtlanabiliyordu; bu yüzden ilk değişkeler
+  ayrı makro derlemeleriydi (`scratch/spirv_compare.sh REF WORKTREE`, `main`'in 181 shader'ı aynı). Ana makine
+  tarafındaki `static_assert`'ler (`SameAsOld`, `kDefaultGemmTile == kBf16GemmTile`) kalır. Yukarıdaki kural bu
+  değişkeleri specialization sabitleriyle değiştirir.
+- **`Tuning::gemm_tile` (FP16 GEMM `mul_mm_bf16_f16` / `mul_mm_f32_f16`):** sabitler 0 = iş parçacığı
+  (`local_size_x_id`), 1 = döşeme (satır = token), 2 = log2(token yönünde iş parçacığı); geçerlilik
+  `GemmTileValid()`: 16–128 arası ikinin kuvveti, iş parçacığı = 2 × döşeme, paylaşımlı bellek
+  `GemmSharedBytes()` cihazın `maxComputeSharedMemorySize`'ına sığmalı (128 döşeme 16,9 KB; Vulkan yalnız 16 KB'ı
+  garanti eder, V3D'de 128 reddedilir). Varsayılan 64 her ailede; küçük döşemeler küçük iş grubu / LDS cihazları,
+  128 büyük GPU'lar için aday. `tests/test_vk_f16_gemm.py::test_fast_gemm_tile_variants` 64, 16 ve 128'i 150
+  tokende (tam + kısmi döşemeler) sınar; Lavapipe'ta mutasyon denetimi (`scratch/gemm_mutation.sh`: ana makine
+  ızgarası 64'e zorlanınca 16 durumu düşüyor) değerin shader'a gerçekten indiğini gösterdi. `bias_gelu.comp` da
+  tek SPIR-V (`local_size_x_id = 0`, varsayılan 256). Aile başına seçim ölçümle yapılacak.
+- **`Tuning::mmq_threads / mmq_tm / mmq_tn` (int8 MMQ `mul_mmq_q4k/q5k/q6k/q8_0`):** sabitler 0 = iş parçacığı =
+  iş grubu başına satır (her iş parçacığı bir ağırlık satırı yükler), 1 = iş parçacığı başına token (`kTN`),
+  2 = iş parçacığı başına satır (`kTM`); iş grubu `threads × (tm · tn)` döşemesini hesaplar. `MmqTileValid()`:
+  `threads` 32–256 arası ikinin kuvveti, `tm` ≤ 8 ikinin kuvveti, `tn` ≤ 16, q6k/q8_0'ın Q8_1 hazırlama döngüsü
+  tam bölünür (`tm·tn·36 % threads == 0`); `MmqSharedBytes()` (en kötü q6k: 128×32'de 25 KB) cihaza sığmalı.
+  Varsayılan RX 6700 XT değeri (128 × 32, 4 × 8; RESEARCH 11.8). **Bulgu:** bu varsayılan, Vulkan'ın garanti ettiği
+  16 KB paylaşımlı belleğe sığmıyor; böyle cihazlarda (Pi 5 V3D dahil) MMQ boru hattı oluşamıyor ve tüm DP4A grubu
+  kapanıyordu. `TuningFor` artık 16 KB cihazlara 64 × 16 (4 × 4, ~12 KB) verir. Lavapipe'ta (32 KB) 256 satır
+  reddedilir. Test: `tests/test_vk_q8_0_mmq.py::test_vulkan_q8_0_mmq_tile_values` (64 × 16 ve 128 × 64, 300 satır ×
+  70 token) ve `tests/test_vulkan_qwen35.py::test_vulkan_fast_mmq_tile_values` (Q4_K/Q5_K/Q6_K, 128 × 64).
+  `scratch/mmq_mutation.sh`: ana makine ızgarası 128 × 32'ye zorlanınca 64 × 16 durumu düşüyor (128 × 64'te fazladan
+  iş grubu yalnız aynı değeri yazdığından o durum geçer, beklenen).
+- **`Tuning::matvec_rows` (decode matvec'leri: `linear_q4k/q5k/q6k/q8_0`, `linear_iq` türleri, bunların `_dp4a`
+  sürümleri, `linear_iq4_xs_dp4a`, `gate_up_q4k[_dp4a]`, `qkv_q4k[_dp4a]`, `moe_iq`):** iş grubu başına satır,
+  sabit 0 (`local_size_y_id`); satır başına 32 kanal yapısal olduğundan sabit kalır. `MatvecRowsValid()`: 1–16 arası
+  ikinin kuvveti (`gate_up_q4k_dp4a`'nın Q8_1 bloğu başına iş grubu sayacı için 32'yi bölmeli), `32 × satır` cihaz
+  sınırında; ızgara `MatvecGroups()`. Varsayılan 4 (eski `(rows + 3) / 4`). Test:
+  `tests/test_vk_quant_types.py::test_vulkan_matvec_rows_per_workgroup` (1 ve 8, IQ4_XS) ve
+  `tests/test_vulkan_qwen35.py::test_vulkan_fast_tuned_tiles` (DP4A matvec'ler, `matvec_rows=1`);
+  `scratch/matvec_mutation.sh`: ızgara 4 satıra zorlanınca 1 durumu düşüyor.
+- **`Tuning::mulmm_tile` (K-quant prompt GEMM `mul_mm_q4k/q5k/q6k` ve `mul_mm_q4k_f16/q6k_f16`; DP4A yokken ya da
+  Q5_K `--fast` dışı):** FP16 GEMM ile aynı iş parçacığı düzeni (sabit 0 = 2 × döşeme, 1 = döşeme; `GemmTileValid`),
+  paylaşımlı bellek `MulMmSharedBytes()` = 2 × 32 × (döşeme + 1) × 4. **Bulgu:** varsayılan 64 döşeme 16,6 KB ister,
+  Vulkan'ın garantisi olan 16 KB'ı aşar; `mul_mm_q4k` zorunlu boru hattı olduğundan böyle bir cihazda `Init`
+  tümden düşüyordu. `TuningFor` 16 KB cihazlara 32 verir. Test: `tests/test_vk_mul_mm_tiles.py` (döşeme 16; üç FP32
+  ve iki FP16 çekirdek, 100 satır × 70 token); `scratch/mulmm_mutation.sh`: ızgara 64'e zorlanınca düşüyor.
+- **`Tuning::fa_rows` (FlashAttention `attention_fa_f16[_d256]`, `attention_fa_kv8[_d256]`, `rel_attention_fa`):**
+  iş grubu başına sorgu satırı, sabit 0; `FaRowsValid()`: 16, 32 ya da 64 (128 iş parçacığı = 16 satır grubu × 8
+  kanal). Varsayılan 32. Ana makine `tokens_per_group = fa_rows / group` ve `group <= fa_rows` denetimini aynı
+  alandan alır. Test: `tests/test_vulkan_inference.py::test_vulkan_flash_attention_rows16_matches_serial`.
+- **Çekirdek başına paylaşımlı bellek denetimi (isteğe bağlı büyük çekirdekler):** `Spec::shared_bytes`, shader'daki
+  `shared` dizilerinden hesaplanır (`FaSharedBytesD128/D256`, `RelFaSharedBytes`, `kDecSharedBytes`;
+  `static_assert`'ler shader yorumlarındaki toplamlarla eşleşir). Cihaza sığmayan çekirdek **tek başına** atlanır
+  (boru hattı boş kalır, `UseFlashAttention` / `dec_pipe_ready` / rel yolları yedek yola düşer). Önceden sığmayan bir
+  çekirdek ya tüm FP16/DP4A grubunu kapatıyordu ya da sürücüye tanımsız davranış veriyordu. **Bulgu:**
+  FlashAttention (~30 KB, satır 16'da bile > 16 KB) ve decode dikkati (`attention_dec_f16`, 16,5 KB: skor tamponu V
+  ara toplamları için yeniden kullanıldığından 4 × 8 × 128 float sabit; saf sayı değil, yapı) 16 KB cihazlara
+  (Pi 5 V3D) sığmaz; orada bölünmüş (`attention_split_f16`) ve seri yollar çalışır. Bunları 16 KB'a sığdırmak ayrı
+  yapı işi (K/V döşemesi `kBk`'yı küçültmek, ara toplamları iki geçişte toplamak).
+- **`Tuning::shared_limit` (bayt; 0 = cihazınki):** cihazı daha küçük paylaşımlı belleğe sahipmiş gibi gösterir:
+  varsayılanlar (`TuningFor`) o boya göre yeniden seçilir, sonra geçersiz kılmalar yeniden uygulanır
+  (`ApplyDeviceTuning`). Böylece 16 KB'lık bir cihaz (Vulkan alt sınırı, V3D) Lavapipe'ta taklit edilir:
+  `tests/test_vulkan_inference.py::test_vulkan_small_shared_memory_falls_back_per_kernel` 300 token + decode'u
+  `shared_limit=16384` ile koşar; FA ve decode dikkati çalışmaz, FP16 GEMM çalışır, logit'ler seri çekirdekle aynı.
+  `scratch/fa_mutation.sh`: FA ızgarası 32'ye zorlanınca satır 16 testi, sığma denetimi kapatılınca 16 KB testi düşer.
+- **Henüz sabit sayılı kalanlar (sıradaki dönüşümler):** `full_attention_f16` satır sayısı (`main`'deki deney
+  bitince), `rel_attention_dec` / `attention_dec_f16` dilim boyu (yapı işiyle birlikte), `mul_mm_bf16` (FP32 BF16 GEMM),
+  `moe_mm`, `moe_dec` (`WAVES` makrosu), `gated_delta_net`, normlar ve eleman bazlılar
+  (`rms_norm`, `layer_norm`, `silu_mul`, `softcap`, ... 256 iş parçacığı). Envanter: `local_size_x = <sayı>` geçen
+  her shader.
+- **Sonraki adımlar (bu bölümün uzantısı):** kalan büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,
+  `full_attention_f16` satır sayısı) aynı yolla `Tuning`'e; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`)
+  otomatik ayar (autotune) ile aile tablosunun doldurulması.
+
 ### 5.4 Sonra değerlendirilecek: WebGPU f32
 
 WebGPU var ama `shader-f16` yoksa (Windows eski kart, Chrome < 155 Linux) aynı çekirdekler WGSL'de f32 ile yazılabilir.

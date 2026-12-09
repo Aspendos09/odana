@@ -1,7 +1,19 @@
 #version 450
 // Tiled Q6_K GEMM for prefill (n > 1): BM=64, BN=64, BK=32, 128 threads/WG,
 // each thread computes an 8x4 register tile (32 accumulators).
-layout(local_size_x = 128) in;
+// Tile: specialization constants (ARCHITECTURE 5.3.11; Tuning::mulmm_tile,
+// host checks GemmTileValid and MulMmSharedBytes; defaults = the RX 6700 XT
+// tuning BM = BN = 64, 128 threads, 8 x 4 per thread): 0 = threads = 2 x
+// tile (local_size_x_id), 1 = kTile rows = tokens per workgroup. Weights and
+// inputs load as 8 lanes x 4 values (BK = 32) per row.
+layout(local_size_x = 128, local_size_x_id = 0) in;
+layout(constant_id = 1) const uint kTile = 64u;
+const uint kThreads = gl_WorkGroupSize.x;
+const uint kTX = kTile / 4u;               // threads along tokens (4 each)
+const uint kTY = kThreads / kTX;           // threads along rows (8)
+const uint kTM = kTile / kTY;              // rows per thread
+const uint kLoadRows = kThreads / 8u;      // rows loaded per pass
+const uint kLoadIters = kTile / kLoadRows;  // passes per k step (4)
 
 layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
 layout(set = 0, binding = 1) readonly buffer BufX { vec4 X4[]; };
@@ -33,13 +45,13 @@ int LoadI8(uint off) {
   return v >= 128u ? int(v) - 256 : int(v);
 }
 
-shared float shW[32][65];
-shared float shX[32][65];
+shared float shW[32][kTile + 1u];
+shared float shX[32][kTile + 1u];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
-  uint r_base = gl_WorkGroupID.x * 64u;
-  uint t_base = gl_WorkGroupID.y * 64u;
+  uint r_base = gl_WorkGroupID.x * kTile;
+  uint t_base = gl_WorkGroupID.y * kTile;
   uint sb = pc.cols >> 8u;
   uint cols4 = pc.cols >> 2u;
 
@@ -47,11 +59,11 @@ void main() {
   uint lane = tid & 7u;
   uint l0 = lane * 4u;
 
-  uint ty = tid >> 4u;
-  uint tx = tid & 15u;
+  uint ty = tid / kTX;
+  uint tx = tid % kTX;
 
-  vec4 acc[8];
-  for (uint i = 0u; i < 8u; ++i) acc[i] = vec4(0.0);
+  vec4 acc[kTM];
+  for (uint i = 0u; i < kTM; ++i) acc[i] = vec4(0.0);
 
   for (uint k_base = 0u; k_base < pc.cols; k_base += 32u) {
     uint s = k_base >> 8u;
@@ -65,8 +77,8 @@ void main() {
     uint qh_shift = q_sel * 2u;
     uint k4 = k_base >> 2u;
 
-    for (uint iter = 0u; iter < 4u; ++iter) {
-      uint r_loc = load_row + iter * 16u;
+    for (uint iter = 0u; iter < kLoadIters; ++iter) {
+      uint r_loc = load_row + iter * kLoadRows;
       uint r_glob = r_base + r_loc;
       vec4 wv = vec4(0.0);
       if (r_glob < pc.rows) {
@@ -83,7 +95,7 @@ void main() {
       shW[lane * 4u + 2u][r_loc] = wv.z;
       shW[lane * 4u + 3u][r_loc] = wv.w;
 
-      uint t_loc = load_row + iter * 16u;
+      uint t_loc = load_row + iter * kLoadRows;
       uint t_glob = t_base + t_loc;
       vec4 xv = (t_glob < pc.n) ? X4[(pc.x_first + t_glob) * cols4 + k4 + lane]
                                 : vec4(0.0);
@@ -96,35 +108,35 @@ void main() {
     barrier();
 
     for (uint k = 0u; k < 32u; ++k) {
-      vec4 b = vec4(shX[k][tx + 0u], shX[k][tx + 16u],
-                    shX[k][tx + 32u], shX[k][tx + 48u]);
-      for (uint i = 0u; i < 8u; ++i) {
-        acc[i] += shW[k][ty + i * 8u] * b;
+      vec4 b = vec4(shX[k][tx], shX[k][tx + kTX],
+                    shX[k][tx + 2u * kTX], shX[k][tx + 3u * kTX]);
+      for (uint i = 0u; i < kTM; ++i) {
+        acc[i] += shW[k][ty + i * kTY] * b;
       }
     }
 
     barrier();
   }
 
-  for (uint i = 0u; i < 8u; ++i) {
-    uint r_glob = r_base + ty + i * 8u;
+  for (uint i = 0u; i < kTM; ++i) {
+    uint r_glob = r_base + ty + i * kTY;
     if (r_glob >= pc.rows) continue;
     uint t0 = t_base + tx;
     if (t0 < pc.n) {
       uint yi = (pc.y_first + t0) * pc.rows + r_glob;
       Y[yi] = (pc.add != 0u) ? (Y[yi] + acc[i].x) : acc[i].x;
     }
-    uint t1 = t_base + tx + 16u;
+    uint t1 = t_base + tx + kTX;
     if (t1 < pc.n) {
       uint yi = (pc.y_first + t1) * pc.rows + r_glob;
       Y[yi] = (pc.add != 0u) ? (Y[yi] + acc[i].y) : acc[i].y;
     }
-    uint t2 = t_base + tx + 32u;
+    uint t2 = t_base + tx + 2u * kTX;
     if (t2 < pc.n) {
       uint yi = (pc.y_first + t2) * pc.rows + r_glob;
       Y[yi] = (pc.add != 0u) ? (Y[yi] + acc[i].z) : acc[i].z;
     }
-    uint t3 = t_base + tx + 48u;
+    uint t3 = t_base + tx + 3u * kTX;
     if (t3 < pc.n) {
       uint yi = (pc.y_first + t3) * pc.rows + r_glob;
       Y[yi] = (pc.add != 0u) ? (Y[yi] + acc[i].w) : acc[i].w;

@@ -98,7 +98,17 @@ void VkBackend::PrintPipelineIsa(
 
 std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
     const char* name, std::span<const uint32_t> spv, uint32_t binding_count,
-    uint32_t push_bytes, uint32_t subgroup_size) {
+    uint32_t push_bytes, uint32_t subgroup_size, uint32_t min_subgroup,
+    std::span<const uint32_t> spec) {
+  const SubgroupChoice choice = PickSubgroup(subgroup_size, min_subgroup, facts_);
+  if (!choice.ok) {
+    std::fprintf(stderr,
+                 "[vulkan] %s needs subgroups of >= %u lanes; device has "
+                 "%u (range %u-%u): not built\n",
+                 name, min_subgroup, facts_.subgroup_size, facts_.min_subgroup,
+                 facts_.max_subgroup);
+    return std::nullopt;
+  }
   VkShaderModuleCreateInfo smci{};
   smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
   smci.codeSize = spv.size_bytes();
@@ -152,12 +162,30 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
   cpci.stage.module = mod;
   cpci.stage.pName = "main";
   cpci.layout = layout;
+  // Specialization constants: id i is spec[i] (tuning, ARCHITECTURE 5.3.11).
+  std::array<VkSpecializationMapEntry, kMaxSpecConstants> spec_map{};
+  VkSpecializationInfo spec_info{};
+  if (!spec.empty()) {
+    if (spec.size() > kMaxSpecConstants) {
+      fns_.vkDestroyPipelineLayout(device_, layout, nullptr);
+      fns_.vkDestroyDescriptorSetLayout(device_, set_layout, nullptr);
+      fns_.vkDestroyShaderModule(device_, mod, nullptr);
+      return std::nullopt;
+    }
+    for (uint32_t i = 0; i < spec.size(); ++i) {
+      spec_map[i] = {i, uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)};
+    }
+    spec_info.mapEntryCount = uint32_t(spec.size());
+    spec_info.pMapEntries = spec_map.data();
+    spec_info.dataSize = spec.size_bytes();
+    spec_info.pData = spec.data();
+    cpci.stage.pSpecializationInfo = &spec_info;
+  }
   VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT sg_size{};
   sg_size.sType =
       VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
-  if (subgroup_size != 0 && min_subgroup_size_ <= subgroup_size &&
-      subgroup_size <= max_subgroup_size_) {
-    sg_size.requiredSubgroupSize = subgroup_size;
+  if (choice.require != 0) {
+    sg_size.requiredSubgroupSize = choice.require;
     cpci.stage.pNext = &sg_size;
   }
   if (pipeline_stats_)
@@ -178,13 +206,34 @@ std::optional<VkPipelineObj> VkBackend::CreateComputePipeline(
 }
 
 bool VkBackend::CreatePipelines() {
+  const uint32_t wave = MmqSubgroupSize();  // tuned (ARCHITECTURE 5.3.11)
+  // Matvec rows per workgroup (specialization constant 0 of linear_*,
+  // gate_up_q4k*, qkv_q4k*, moe_iq).
+  const std::array<uint32_t, 1> mv = {tuning_.matvec_rows};
+  // FlashAttention query rows (specialization constant 0).
+  const std::array<uint32_t, 1> fa = {tuning_.fa_rows};
+  const uint32_t fa_d128 = FaSharedBytesD128(tuning_.fa_rows);
+  const uint32_t fa_d256 = FaSharedBytesD256(tuning_.fa_rows);
+  const uint32_t fa_rel = RelFaSharedBytes(tuning_.fa_rows);
+  // K-quant prompt GEMM tile (specialization constants 0, 1 of mul_mm_q*).
+  const std::array<uint32_t, 2> mm = {GemmThreads(tuning_.mulmm_tile),
+                                      tuning_.mulmm_tile};
   struct Spec {
     const char* name;
     VkPipelineObj* slot;
     std::span<const uint32_t> spv;
     uint32_t bindings;
     uint32_t push_bytes;
-    uint32_t subgroup_size = 0;  // 0: driver's choice
+    uint32_t subgroup_size = 0;  // preferred lanes, 0: driver's choice
+    uint32_t min_subgroup = 1;   // smallest correct lanes (kClusterSubgroup)
+    std::span<const uint32_t> spec{};  // specialization constants 0, 1, ...
+    uint32_t shared_bytes = 0;  // optional kernels: left out when above the
+                                // device's shared memory (0: always fits)
+  };
+  // True when an optional kernel's shared memory fits the device.
+  const auto fits = [&](const Spec& s) {
+    return s.shared_bytes == 0 || facts_.max_shared_bytes == 0 ||
+           s.shared_bytes <= facts_.max_shared_bytes;
   };
   const std::array<Spec, 33> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
@@ -192,13 +241,13 @@ bool VkBackend::CreatePipelines() {
        sizeof(RmsNormPC)},
       {"quantize_q8_1", &p_quantize_q8_1_, kSpvQuantizeQ8_1, 2,
        sizeof(QuantQ8PC)},
-      {"linear_q4k", &p_linear_q4k_, kSpvLinearQ4k, 3, sizeof(LinearPC)},
-      {"linear_q6k", &p_linear_q6k_, kSpvLinearQ6k, 3, sizeof(LinearPC)},
-      {"mul_mm_q4k", &p_mul_mm_q4k_, kSpvMulMmQ4k, 3, sizeof(MulMmPC)},
-      {"mul_mm_q6k", &p_mul_mm_q6k_, kSpvMulMmQ6k, 3, sizeof(MulMmPC)},
+      {"linear_q4k", &p_linear_q4k_, kSpvLinearQ4k, 3, sizeof(LinearPC), 0, 1, mv},
+      {"linear_q6k", &p_linear_q6k_, kSpvLinearQ6k, 3, sizeof(LinearPC), 0, 1, mv},
+      {"mul_mm_q4k", &p_mul_mm_q4k_, kSpvMulMmQ4k, 3, sizeof(MulMmPC), 0, 1, mm},
+      {"mul_mm_q6k", &p_mul_mm_q6k_, kSpvMulMmQ6k, 3, sizeof(MulMmPC), 0, 1, mm},
       {"silu_mul", &p_silu_mul_, kSpvSiluMul, 2, sizeof(SiluMulPC)},
-      {"gate_up_q4k", &p_gate_up_q4k_, kSpvGateUpQ4k, 4, sizeof(GateUpPC)},
-      {"qkv_q4k", &p_qkv_q4k_, kSpvQkvQ4k, 7, sizeof(QkvPC)},
+      {"gate_up_q4k", &p_gate_up_q4k_, kSpvGateUpQ4k, 4, sizeof(GateUpPC), 0, 1, mv},
+      {"qkv_q4k", &p_qkv_q4k_, kSpvQkvQ4k, 7, sizeof(QkvPC), 0, 1, mv},
       {"norm_rope", &p_norm_rope_, kSpvNormRope, 4, sizeof(NormRopePC)},
       {"qk_norm_rope_kv16", &p_qk_norm_rope_kv16_, kSpvQkNormRopeKv16, 8,
        sizeof(QkNormRopeKv16PC)},
@@ -220,9 +269,9 @@ bool VkBackend::CreatePipelines() {
        sizeof(ArgmaxFinalPC)},
       {"embed_iq4_xs", &p_embed_iq4_xs_, kSpvEmbedIq4Xs, 4,
        sizeof(EmbedPC)},
-      {"linear_q5k", &p_linear_q5k_, kSpvLinearQ5k, 3, sizeof(LinearPC)},
-      {"mul_mm_q5k", &p_mul_mm_q5k_, kSpvMulMmQ5k, 3, sizeof(MulMmPC)},
-      {"linear_q8_0", &p_linear_q8_0_, kSpvLinearQ8_0, 3, sizeof(LinearPC)},
+      {"linear_q5k", &p_linear_q5k_, kSpvLinearQ5k, 3, sizeof(LinearPC), 0, 1, mv},
+      {"mul_mm_q5k", &p_mul_mm_q5k_, kSpvMulMmQ5k, 3, sizeof(MulMmPC), 0, 1, mm},
+      {"linear_q8_0", &p_linear_q8_0_, kSpvLinearQ8_0, 3, sizeof(LinearPC), 0, 1, mv},
       {"head_norm_rope", &p_head_norm_rope_, kSpvHeadNormRope, 4,
        sizeof(HeadNormRopePC)},
       {"head_norm_rope_kv", &p_head_norm_rope_kv_, kSpvHeadNormRopeKv, 9,
@@ -230,7 +279,7 @@ bool VkBackend::CreatePipelines() {
       {"head_norm_rope_kv16", &p_head_norm_rope_kv16_, kSpvHeadNormRopeKv16, 9,
        sizeof(HeadNormRopeKvPC)},
       {"head_norm_rope_kv8", &p_head_norm_rope_kv8_, kSpvHeadNormRopeKv8, 9,
-       sizeof(HeadNormRopeKvPC), kMmqSubgroupSize},
+       sizeof(HeadNormRopeKvPC), wave, kClusterSubgroup},
       {"sigmoid_gate", &p_sigmoid_gate_, kSpvSigmoidGate, 3,
        sizeof(SigmoidGatePC)},
       {"causal_conv_silu", &p_causal_conv_silu_, kSpvCausalConvSilu, 4,
@@ -242,7 +291,8 @@ bool VkBackend::CreatePipelines() {
   }};
   for (const Spec& s : specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                      s.subgroup_size);
+                                      s.subgroup_size, s.min_subgroup,
+                                      s.spec);
     if (!pipe) return false;
     *s.slot = std::move(*pipe);
   }
@@ -252,7 +302,8 @@ bool VkBackend::CreatePipelines() {
       kSpvLinearIq2S,   kSpvLinearIq4Xs, kSpvLinearF32};
   for (size_t i = 0; i < kIqTypes; ++i) {
     auto pipe =
-        CreateComputePipeline(kIqNames[i], iq_spv[i], 4, sizeof(LinearPC), 0);
+        CreateComputePipeline(kIqNames[i], iq_spv[i], 4, sizeof(LinearPC), 0,
+                              1, mv);
     if (!pipe) return false;
     p_linear_iq_[i] = std::move(*pipe);
   }
@@ -262,9 +313,9 @@ bool VkBackend::CreatePipelines() {
       kSpvMoeDownIq2Xxs, kSpvMoeDownIq2Xs, kSpvMoeDownIq1S, kSpvMoeDownIq3Xxs, kSpvMoeDownIq3S, kSpvMoeDownNvfp4, kSpvMoeDownQ2_0, kSpvMoeDownBf16, kSpvMoeDownIq2S, kSpvMoeDownIq4Xs, kSpvMoeDownF32};
   for (size_t i = 0; i < kIqTypes; ++i) {
     auto gate = CreateComputePipeline("moe_gate_up", moe_gate_spv[i], 7,
-                                      sizeof(MoePC), 0);
+                                      sizeof(MoePC), 0, 1, mv);
     auto down = CreateComputePipeline("moe_down", moe_down_spv[i], 7,
-                                      sizeof(MoePC), 0);
+                                      sizeof(MoePC), 0, 1, mv);
     if (!gate || !down) return false;
     p_moe_gate_up_[i] = std::move(*gate);
     p_moe_down_[i] = std::move(*down);
@@ -275,9 +326,9 @@ bool VkBackend::CreatePipelines() {
       kSpvMoeMmDownIq2Xxs, kSpvMoeMmDownIq2Xs, kSpvMoeMmDownIq1S, kSpvMoeMmDownIq3Xxs, kSpvMoeMmDownIq3S, kSpvMoeMmDownNvfp4, kSpvMoeMmDownQ2_0, kSpvMoeMmDownBf16, kSpvMoeMmDownIq2S, kSpvMoeMmDownIq4Xs, kSpvMoeMmDownF32};
   for (size_t i = 0; i < kIqTypes; ++i) {
     auto gate = CreateComputePipeline("moe_mm_gate_up", moe_mm_gate_spv[i], 7,
-                                      sizeof(MoeMmPC), MmqSubgroupSize());
+                                      sizeof(MoeMmPC), wave);
     auto down = CreateComputePipeline("moe_mm_down", moe_mm_down_spv[i], 7,
-                                      sizeof(MoeMmPC), MmqSubgroupSize());
+                                      sizeof(MoeMmPC), wave);
     if (!gate || !down) return false;
     p_moe_mm_gate_up_[i] = std::move(*gate);
     p_moe_mm_down_[i] = std::move(*down);
@@ -290,12 +341,12 @@ bool VkBackend::CreatePipelines() {
   p_moe_sort_ = std::move(*sort);
   p_moe_combine_ = std::move(*combine);
   const std::array<Spec, 15> inkling_specs = {{
-      {"rel_attention", &p_rel_attention_, kSpvRelAttention, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
-      {"rel_attention_kv16", &p_rel_attention_kv16_, kSpvRelAttentionKv16, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
-      {"rel_attention_kv8", &p_rel_attention_kv8_, kSpvRelAttentionKv8, 7, sizeof(RelAttentionPC), kMmqSubgroupSize},
-      {"clip_qkv", &p_clip_qkv_, kSpvClipQkv, 8, sizeof(ClipQkvPC), kMmqSubgroupSize},
-      {"clip_qkv_kv16", &p_clip_qkv_kv16_, kSpvClipQkvKv16, 8, sizeof(ClipQkvPC), kMmqSubgroupSize},
-      {"clip_qkv_kv8", &p_clip_qkv_kv8_, kSpvClipQkvKv8, 8, sizeof(ClipQkvPC), kMmqSubgroupSize},
+      {"rel_attention", &p_rel_attention_, kSpvRelAttention, 7, sizeof(RelAttentionPC), wave},
+      {"rel_attention_kv16", &p_rel_attention_kv16_, kSpvRelAttentionKv16, 7, sizeof(RelAttentionPC), wave},
+      {"rel_attention_kv8", &p_rel_attention_kv8_, kSpvRelAttentionKv8, 7, sizeof(RelAttentionPC), wave},
+      {"clip_qkv", &p_clip_qkv_, kSpvClipQkv, 8, sizeof(ClipQkvPC), wave, kClusterSubgroup},
+      {"clip_qkv_kv16", &p_clip_qkv_kv16_, kSpvClipQkvKv16, 8, sizeof(ClipQkvPC), wave, kClusterSubgroup},
+      {"clip_qkv_kv8", &p_clip_qkv_kv8_, kSpvClipQkvKv8, 8, sizeof(ClipQkvPC), wave, kClusterSubgroup},
       {"depth_mix_partial", &p_depth_mix_partial_, kSpvDepthMixPartial, 5,
        sizeof(DepthMixPC), 0},
       {"depth_mix_apply", &p_depth_mix_apply_, kSpvDepthMixApply, 5,
@@ -312,6 +363,8 @@ bool VkBackend::CreatePipelines() {
       {"f32_to_bf16", &p_f32_to_bf16_, kSpvF32ToBf16, 2, sizeof(uint32_t), 0},
       {"softcap", &p_softcap_, kSpvSoftcap, 1, sizeof(SoftcapPC), 0},
   }};
+  // bias_gelu.comp threads per workgroup (specialization constant 0).
+  const std::array<uint32_t, 1> element_spec = {tuning_.element_threads};
   const std::array<Spec, 8> vision_specs = {{
       {"mul_mm_bf16", &p_mul_mm_bf16_, kSpvMulMmBf16, 3, sizeof(MulMmBf16PC),
        0},
@@ -320,9 +373,13 @@ bool VkBackend::CreatePipelines() {
       {"rope_only_normal", &p_rope_only_normal_, kSpvRopeOnlyNormal, 4,
        sizeof(HeadNormRopePC), 0},
       {"layer_norm", &p_layer_norm_, kSpvLayerNorm, 4, sizeof(LayerNormPC), 0},
-      {"add_bias", &p_add_bias_, kSpvAddBias, 2, sizeof(BiasGeluPC), 0},
-      {"add_scaled", &p_add_scaled_, kSpvAddScaled, 3, sizeof(BiasGeluPC), 0},
-      {"gelu", &p_gelu_, kSpvGelu, 1, sizeof(BiasGeluPC), 0},
+      {"add_bias", &p_add_bias_, kSpvAddBias, 2,
+       sizeof(BiasGeluPC), 0, 1, element_spec},
+      {"add_scaled", &p_add_scaled_,
+       kSpvAddScaled, 3, sizeof(BiasGeluPC), 0,
+       1, element_spec},
+      {"gelu", &p_gelu_, kSpvGelu, 1,
+       sizeof(BiasGeluPC), 0, 1, element_spec},
       {"full_attention", &p_full_attention_, kSpvFullAttention, 4,
        sizeof(FullAttentionPC), 0},
   }};
@@ -331,13 +388,15 @@ bool VkBackend::CreatePipelines() {
   }
   for (const Spec& s : vision_specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                      s.subgroup_size);
+                                      s.subgroup_size, s.min_subgroup,
+                                      s.spec);
     if (!pipe) return false;
     *s.slot = std::move(*pipe);
   }
   for (const Spec& s : inkling_specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                      s.subgroup_size);
+                                      s.subgroup_size, s.min_subgroup,
+                                      s.spec);
     if (!pipe) return false;
     *s.slot = std::move(*pipe);
   }
@@ -346,36 +405,44 @@ bool VkBackend::CreatePipelines() {
   if (!route) return false;
   p_moe_route_ = std::move(*route);
   if (has_int_dot_) {
+    // MMQ tile from Tuning::mmq_* (specialization constants 0-2).
+    const MmqSpec mmq = MmqSpecOf(tuning_);
+    const std::array<uint32_t, 3> mmq_spec = {mmq.threads, mmq.tn, mmq.tm};
     const std::array<Spec, 13> dp4a_specs = {{
-        {"linear_iq4_xs_dp4a", &p_linear_iq4_xs_dp4a_, kSpvLinearIq4XsDp4a,
-         3, sizeof(LinearPC)},
+        {"linear_iq4_xs_dp4a", &p_linear_iq4_xs_dp4a_, kSpvLinearIq4XsDp4a, 3,
+         sizeof(LinearPC), 0, 1, mv},
         {"linear_q4k_dp4a", &p_linear_q4k_dp4a_, kSpvLinearQ4kDp4a, 3,
-         sizeof(LinearPC)},
+         sizeof(LinearPC), 0, 1, mv},
         {"linear_q6k_dp4a", &p_linear_q6k_dp4a_, kSpvLinearQ6kDp4a, 3,
-         sizeof(LinearPC)},
+         sizeof(LinearPC), 0, 1, mv},
         {"mul_mmq_q4k", &p_mul_mmq_q4k_, kSpvMulMmqQ4k, 3, sizeof(MulMmPC),
-         MmqSubgroupSize()},
+         wave, 1, mmq_spec},
         {"mul_mmq_q6k", &p_mul_mmq_q6k_, kSpvMulMmqQ6k, 3, sizeof(MulMmPC),
-         MmqSubgroupSize()},
+         wave, 1, mmq_spec},
         {"mul_mmq_q8_0", &p_mul_mmq_q8_0_, kSpvMulMmqQ8_0, 3, sizeof(MulMmPC),
-         MmqSubgroupSize()},
+         wave, 1, mmq_spec},
         {"gate_up_q4k_dp4a", &p_gate_up_q4k_dp4a_, kSpvGateUpQ4kDp4a, 6,
-         sizeof(GateUpPC)},
-        {"qkv_q4k_dp4a", &p_qkv_q4k_dp4a_, kSpvQkvQ4kDp4a, 7, sizeof(QkvPC)},
+         sizeof(GateUpPC), 0, 1, mv},
+        {"qkv_q4k_dp4a", &p_qkv_q4k_dp4a_, kSpvQkvQ4kDp4a, 7,
+         sizeof(QkvPC), 0, 1, mv},
         {"linear_q5k_dp4a", &p_linear_q5k_dp4a_, kSpvLinearQ5kDp4a, 3,
-         sizeof(LinearPC)},
+         sizeof(LinearPC), 0, 1, mv},
         {"mul_mmq_q5k", &p_mul_mmq_q5k_, kSpvMulMmqQ5k, 3, sizeof(MulMmPC),
-         MmqSubgroupSize()},
+         wave, 1, mmq_spec},
         {"attention_dec_kv8", &p_attention_dec_kv8_, kSpvAttentionDecKv8, 4,
-         sizeof(AttentionDecPC), kMmqSubgroupSize},
+         sizeof(AttentionDecPC), wave, kClusterSubgroup, {}, kDecSharedBytes},
         {"attention_dec_kv8_d256", &p_attention_dec_kv8_d256_,
-         kSpvAttentionDecKv8D256, 4, sizeof(AttentionDecPC), kMmqSubgroupSize},
+         kSpvAttentionDecKv8D256, 4, sizeof(AttentionDecPC), wave, kClusterSubgroup,
+         {}, kDecSharedBytes},
         {"rel_attention_dec_kv8", &p_rel_attention_dec_kv8_,
-         kSpvRelAttentionDecKv8, 7, sizeof(RelAttentionDecPC), kMmqSubgroupSize},
+         kSpvRelAttentionDecKv8, 7, sizeof(RelAttentionDecPC), wave, kClusterSubgroup,
+         {}, kDecSharedBytes},
     }};
     for (const Spec& s : dp4a_specs) {
+      if (!fits(s)) continue;  // too large for the device: its fallback runs
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                        s.subgroup_size);
+                                        s.subgroup_size, s.min_subgroup,
+                                        s.spec);
       if (!pipe) {
         has_int_dot_ = false;
         break;
@@ -385,41 +452,52 @@ bool VkBackend::CreatePipelines() {
     if (has_int_dot_ && !CreateMoeDecPipelines()) has_int_dot_ = false;
   }
   if (has_fp16_) {
+    // FP16 GEMM tile from Tuning::gemm_tile (specialization constants).
+    const GemmSpec gemm = GemmSpecFor(tuning_.gemm_tile);
+    const std::array<uint32_t, 3> gemm_spec = {gemm.threads, gemm.tile,
+                                               gemm.tx_bits};
     const std::array<Spec, 15> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
-         sizeof(MulMmPC)},
+         sizeof(MulMmPC), 0, 1, mm},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
-         sizeof(MulMmPC)},
+         sizeof(MulMmPC), 0, 1, mm},
         {"mul_mm_bf16_f16", &p_mul_mm_bf16_f16_, kSpvMulMmBf16F16, 3,
-         sizeof(MulMmBf16PC)},
+         sizeof(MulMmBf16PC), 0, 1, gemm_spec},
         {"mul_mm_f32_f16", &p_mul_mm_f32_f16_, kSpvMulMmF32F16, 3,
-         sizeof(MulMmBf16PC)},
+         sizeof(MulMmBf16PC), 0, 1, gemm_spec},
         {"full_attention_f16", &p_full_attention_f16_, kSpvFullAttentionF16, 4,
-         sizeof(FullAttentionPC), kMmqSubgroupSize},
+         sizeof(FullAttentionPC), wave, kClusterSubgroup},
         {"full_attention_f16_d64", &p_full_attention_f16_d64_,
-         kSpvFullAttentionF16D64, 4, sizeof(FullAttentionPC), kMmqSubgroupSize},
+         kSpvFullAttentionF16D64, 4, sizeof(FullAttentionPC), wave, kClusterSubgroup},
         {"attention_fa_f16", &p_attention_fa_f16_, kSpvAttentionFaF16, 4,
-         sizeof(AttentionFaPC), kMmqSubgroupSize},
+         sizeof(AttentionFaPC), wave, kClusterSubgroup, fa, fa_d128},
         {"attention_fa_f16_d256", &p_attention_fa_f16_d256_,
-         kSpvAttentionFaF16D256, 4, sizeof(AttentionFaPC), kMmqSubgroupSize},
+         kSpvAttentionFaF16D256, 4, sizeof(AttentionFaPC), wave, kClusterSubgroup,
+         fa, fa_d256},
         {"attention_fa_kv8", &p_attention_fa_kv8_, kSpvAttentionFaKv8, 4,
-         sizeof(AttentionFaPC), kMmqSubgroupSize},
+         sizeof(AttentionFaPC), wave, kClusterSubgroup, fa, fa_d128},
         {"attention_fa_kv8_d256", &p_attention_fa_kv8_d256_,
-         kSpvAttentionFaKv8D256, 4, sizeof(AttentionFaPC), kMmqSubgroupSize},
+         kSpvAttentionFaKv8D256, 4, sizeof(AttentionFaPC), wave, kClusterSubgroup,
+         fa, fa_d256},
         {"attention_dec_f16", &p_attention_dec_f16_, kSpvAttentionDecF16, 4,
-         sizeof(AttentionDecPC), kMmqSubgroupSize},
+         sizeof(AttentionDecPC), wave, kClusterSubgroup, {}, kDecSharedBytes},
         {"attention_dec_f16_d256", &p_attention_dec_f16_d256_,
-         kSpvAttentionDecF16D256, 4, sizeof(AttentionDecPC), kMmqSubgroupSize},
+         kSpvAttentionDecF16D256, 4, sizeof(AttentionDecPC), wave, kClusterSubgroup,
+         {}, kDecSharedBytes},
         {"rel_attention_fa_f16", &p_rel_attention_fa_f16_,
-         kSpvRelAttentionFaF16, 7, sizeof(RelAttentionFaPC), kMmqSubgroupSize},
+         kSpvRelAttentionFaF16, 7, sizeof(RelAttentionFaPC), wave, kClusterSubgroup,
+         fa, fa_rel},
         {"rel_attention_fa_kv8", &p_rel_attention_fa_kv8_,
-         kSpvRelAttentionFaKv8, 7, sizeof(RelAttentionFaPC), kMmqSubgroupSize},
+         kSpvRelAttentionFaKv8, 7, sizeof(RelAttentionFaPC), wave, kClusterSubgroup,
+         fa, fa_rel},
         {"rel_attention_dec", &p_rel_attention_dec_, kSpvRelAttentionDec, 7,
-         sizeof(RelAttentionDecPC), kMmqSubgroupSize},
+         sizeof(RelAttentionDecPC), wave, kClusterSubgroup, {}, kDecSharedBytes},
     }};
     for (const Spec& s : f16_specs) {
+      if (!fits(s)) continue;  // too large for the device: its fallback runs
       auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
-                                        s.subgroup_size);
+                                        s.subgroup_size, s.min_subgroup,
+                                        s.spec);
       if (!pipe) {
         has_fp16_ = false;
         break;
@@ -440,9 +518,9 @@ bool VkBackend::CreatePipelines() {
         kSpvMoeMmDownIq4XsF16,  kSpvMoeMmDownF32F16};
     for (size_t i = 0; i < kIqTypes; ++i) {
       auto gate = CreateComputePipeline("moe_mm_gate_up_f16", moe_mm_gate_f16_spv[i],
-                                        7, sizeof(MoeMmPC), MmqSubgroupSize());
+                                        7, sizeof(MoeMmPC), wave);
       auto down = CreateComputePipeline("moe_mm_down_f16", moe_mm_down_f16_spv[i],
-                                        7, sizeof(MoeMmPC), MmqSubgroupSize());
+                                        7, sizeof(MoeMmPC), wave);
       if (!gate || !down) {
         has_fp16_ = false;
         break;
@@ -457,6 +535,7 @@ bool VkBackend::CreatePipelines() {
 /// moe_dec.comp pipelines (DP4A MoE decode) for the weight types it decodes,
 /// by IqSlot; other slots stay empty. Returns false if one fails to build.
 bool VkBackend::CreateMoeDecPipelines() {
+  const uint32_t wave = MmqSubgroupSize();  // tuned (ARCHITECTURE 5.3.11)
   struct DecSpv {
     int slot;
     std::span<const uint32_t> gate_up, down;
@@ -470,11 +549,11 @@ bool VkBackend::CreateMoeDecPipelines() {
       {IqSlot(kGgmlIq2S), kSpvMoeDecGateUpIq2S, kSpvMoeDecDownIq2S},
   }};
   for (const DecSpv& d : specs) {
-    // 32-lane subgroups: the row clusters of moe_dec.comp assume wave32.
+    // Tuned for wave32; correct from 8 lanes (row clusters of 8 or 4).
     auto gate = CreateComputePipeline("moe_gate_up_dp4a", d.gate_up, 7,
-                                      sizeof(MoePC), kMmqSubgroupSize);
+                                      sizeof(MoePC), wave, kClusterSubgroup);
     auto down = CreateComputePipeline("moe_down_dp4a", d.down, 7,
-                                      sizeof(MoePC), kMmqSubgroupSize);
+                                      sizeof(MoePC), wave, kClusterSubgroup);
     if (!gate || !down) return false;
     p_moe_dec_gate_up_[size_t(d.slot)] = std::move(*gate);
     p_moe_dec_down_[size_t(d.slot)] = std::move(*down);

@@ -162,11 +162,7 @@ VkBackend::InputBinding VkBackend::PrepareInput(uint32_t x_id, int64_t x_first,
   return {norm_scratch_.handle(), 0};
 }
 
-uint32_t VkBackend::MmqSubgroupSize() const {
-  // ODANA_VK_MMQ_SUBGROUP overrides for tuning (0 = driver's choice).
-  const char* env = std::getenv("ODANA_VK_MMQ_SUBGROUP");
-  return env ? uint32_t(std::atoi(env)) : kMmqSubgroupSize;
-}
+uint32_t VkBackend::MmqSubgroupSize() const { return tuning_.wave; }
 
 bool VkBackend::UseMmq(const backend::Weight& w, int64_t n) const {
   if (!has_int_dot_ || n < kGemmMinTokens) return false;
@@ -191,8 +187,13 @@ void VkBackend::DispatchMulMm(const backend::Weight& w, InputBinding in,
                            : has_fp16_
                                ? (q6 ? p_mul_mm_q6k_f16_ : p_mul_mm_q4k_f16_)
                                : (q6 ? p_mul_mm_q6k_ : p_mul_mm_q4k_);
-  const uint32_t row_tile = mmq ? kMmqRowTile : kMulMmTile;
-  const uint32_t token_tile = mmq ? kMmqTokenTile : kMulMmTile;
+  // MMQ tiles follow Tuning::mmq_* (the pipelines' specialization constants).
+  static_assert(kDefaultMmqThreads == kMmqRowTile &&
+                kDefaultMmqTm * kDefaultMmqTn == kMmqTokenTile);
+  const MmqSpec mmq_tile = MmqSpecOf(tuning_);
+  static_assert(kDefaultMulMmTile == kMulMmTile);
+  const uint32_t row_tile = mmq ? mmq_tile.threads : tuning_.mulmm_tile;
+  const uint32_t token_tile = mmq ? MmqTokenTile(mmq_tile) : tuning_.mulmm_tile;
   BeginCmd();
   const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(),
                                         mmq ? q8_buf : in.buffer, dst_buf};
@@ -256,11 +257,15 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
     const char* name =
         f32_gemm ? "mul_mm_f32_f16"
                  : (f16 ? "mul_mm_bf16_f16" : "mul_mm_bf16");
+    // FP16 builds use the tuned tile; the exact mul_mm_bf16 keeps its 64.
+    // The default tile is the one the grid always used (same dispatch).
+    static_assert(kDefaultGemmTile == kBf16GemmTile);
+    const int64_t tile = (f32_gemm || f16) ? int64_t(tuning_.gemm_tile)
+                                           : kBf16GemmTile;
     DispatchSimple(pipe, bufs, std::as_bytes(std::span{&pc, 1}),
                    MatmulStamp(name, w, n),
-                   uint32_t((w.rows + kBf16GemmTile - 1) / kBf16GemmTile),
-                   uint32_t((n + kBf16GemmTile - 1) / kBf16GemmTile), 1,
-                   with_barrier);
+                   uint32_t((w.rows + tile - 1) / tile),
+                   uint32_t((n + tile - 1) / tile), 1, with_barrier);
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }
@@ -311,7 +316,8 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
                     uint32_t(y.first), mode == backend::Output::kAdd ? 1u : 0u};
   fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  const int64_t row_groups = (w.rows + 3) / 4;
+  const int64_t row_groups =
+      int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
   const uint32_t gx =
       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
   const uint32_t gy =
@@ -347,7 +353,8 @@ void VkBackend::DispatchLinearDp4a(const backend::Weight& w,
                     mode == backend::Output::kAdd ? 1u : 0u};
   fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  const int64_t row_groups = (w.rows + 3) / 4;
+  const int64_t row_groups =
+      int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
   const uint32_t gx =
       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
   const uint32_t gy =
@@ -374,7 +381,8 @@ void VkBackend::DispatchLinearIq(const backend::Weight& w, size_t slot,
                     mode == backend::Output::kAdd ? 1u : 0u};
   fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-  const int64_t row_groups = (w.rows + 3) / 4;
+  const int64_t row_groups =
+      int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
   const uint32_t gx =
       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
   const uint32_t gy =
@@ -568,7 +576,7 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
     return;
   }
   if (kv_fmt != TensorRecord::KvFormat::kF32 && n > 1 &&
-      shape.n_rel == kRelDecNRel && group <= kFaRows && !force_serial &&
+      shape.n_rel == kRelDecNRel && group <= tuning_.fa_rows && !force_serial &&
       p_rel_attention_fa_f16_.handle() != VK_NULL_HANDLE) {
     DispatchRelFlashAttention(q, r, sinks, n, keys, values, rel_bias, shape,
                               first_position, out, kv_fmt);
@@ -628,7 +636,8 @@ void VkBackend::DispatchRelFlashAttention(
     int32_t first_position, backend::Tensor out,
     TensorRecord::KvFormat kv_fmt) {
   const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
-  const uint32_t bq = kFaRows / group;
+  static_assert(kDefaultFaRows == kFaRows);
+  const uint32_t bq = tuning_.fa_rows / group;
   const bool is_q8 = kv_fmt == TensorRecord::KvFormat::kQ8;
   const VkPipelineObj& p =
       is_q8 ? p_rel_attention_fa_kv8_ : p_rel_attention_fa_f16_;
@@ -941,7 +950,7 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
                    gate_up_scale.rows != 0 ? 1u : 0u, in.x_first, 0u, 0u,
                    shape.situ_beta, shape.situ_linear_beta};
     DispatchMoe(p_moe_gate_up_[size_t(gate_slot)], bufs, &pc, sizeof(pc),
-                uint32_t((shape.ff + 3) / 4), uint32_t(used), uint32_t(n),
+                uint32_t(MatvecGroups(uint64_t(shape.ff), tuning_.matvec_rows)), uint32_t(used), uint32_t(n),
                 MoeStamp("moe_gate_up", gate_up, shape, n));
   }
 
@@ -956,7 +965,8 @@ void VkBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
                    down_scale.rows != 0 ? 1u : 0u, 0u, uint32_t(out.first),
                    mode == backend::Output::kAdd ? 1u : 0u, 0.0f, 0.0f};
     DispatchMoe(p_moe_down_[size_t(down_slot)], bufs, &pc, sizeof(pc),
-                uint32_t((rows + 3) / 4), 1, uint32_t(n),
+                uint32_t(MatvecGroups(uint64_t(rows), tuning_.matvec_rows)), 1,
+                uint32_t(n),
                 MoeStamp("moe_down", down, shape, n));
   }
   ++tensors_[moe_h_.id].version;
@@ -1236,7 +1246,9 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
   StampBegin(SumStamps(
       MatmulStamp(use_dp4a ? "gate_up_q4k_dp4a" : "gate_up_q4k", gate, n),
       MatmulStamp("", up, n)));
-  fns_.vkCmdDispatch(cmd_, uint32_t((gate.rows + 3) / 4), uint32_t(n), 1);
+  fns_.vkCmdDispatch(
+      cmd_, uint32_t(MatvecGroups(uint64_t(gate.rows), tuning_.matvec_rows)),
+      uint32_t(n), 1);
   StampEnd();
   Barrier();
   ++tensors_[out.id].version;
@@ -1315,7 +1327,8 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
       fns_.vkCmdPushConstants(cmd_, p_qkv_q4k_.layout(),
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
       StampBegin(QkvStamp("qkv_q4k", wq, wk, wv, fuse_v, n));
-      fns_.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
+      fns_.vkCmdDispatch(cmd_, uint32_t(MatvecGroups(uint64_t(wq.rows + wk.rows + v_rows),
+                                      tuning_.matvec_rows)),
                          uint32_t(n), 1);
       StampEnd();
       if (fuse_v) {
@@ -1370,7 +1383,8 @@ void VkBackend::QkvNormRope(const backend::Weight& wq,
                             sizeof(pc), &pc);
     StampBegin(
         QkvStamp(use_dp4a ? "qkv_q4k_dp4a" : "qkv_q4k", wq, wk, wv, fuse_v, n));
-    fns_.vkCmdDispatch(cmd_, uint32_t((wq.rows + wk.rows + v_rows + 3) / 4),
+    fns_.vkCmdDispatch(cmd_, uint32_t(MatvecGroups(uint64_t(wq.rows + wk.rows + v_rows),
+                                      tuning_.matvec_rows)),
                        uint32_t(n), 1);
     StampEnd();
     if (fuse_v) {
@@ -1573,7 +1587,11 @@ bool VkBackend::UseFlashAttention(const backend::AttentionShape& shape,
   const int64_t group = shape.heads / shape.kv_heads;
   return fast_math_ && has_fp16_ && n > 1 &&
          (shape.head_dim == kFaHeadDim || shape.head_dim == kFaHeadDimWide) &&
-         group > 0 && kFaRows % uint32_t(group) == 0;
+         group > 0 && tuning_.fa_rows % uint32_t(group) == 0 &&
+         // Left out when its shared memory does not fit the device.
+         (shape.head_dim == kFaHeadDim ? p_attention_fa_f16_
+                                       : p_attention_fa_f16_d256_)
+                 .handle() != VK_NULL_HANDLE;
 }
 
 bool VkBackend::UseDecodeAttention(const backend::AttentionShape& shape,
@@ -1592,7 +1610,7 @@ void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,
                                        int64_t kv_cols,
                                        TensorRecord::KvFormat kv_fmt) {
   const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
-  const uint32_t tokens_per_group = kFaRows / group;
+  const uint32_t tokens_per_group = tuning_.fa_rows / group;
   const bool wide = shape.head_dim == kFaHeadDimWide;
   const bool is_q8 = kv_fmt == TensorRecord::KvFormat::kQ8;
   const VkPipelineObj& p =
