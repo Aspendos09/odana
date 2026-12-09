@@ -32,6 +32,7 @@ from tests.test_vk_quant_types import (  # noqa: F401 (checker is a fixture)
     IQ2_S,
     IQ2_XS,
     IQ2_XXS,
+    MXFP4,
     NVFP4,
     Q2_0,
     SOFTWARE_DEVICES,
@@ -79,6 +80,7 @@ CASES = [
     (IQ1_S, Q2_0, True),
     (IQ2_S, NVFP4, True),
     (IQ2_XXS, Q2_0, False),
+    (IQ2_XXS, MXFP4, True),  # unsloth UD-Q2_K_XL: one layer's ffn_down_exps
 ]
 
 
@@ -112,7 +114,9 @@ def q8_1_round(v: np.ndarray, toward_zero: bool) -> np.ndarray:
     return (q * d16.astype(np.float64)).reshape(v.shape)
 
 
-def reference(x, router, bias, gate_up, gu_scale, down, down_scale, q8=None) -> np.ndarray:
+def reference(
+    x, router, bias, gate_up, gu_scale, down, down_scale, q8=None
+) -> np.ndarray:
     """float64 MoE of x [TOKENS, DIM]; gate_up [E, 2FF, DIM], down [E, DIM, FF].
     q8: None, or the fp16 rounding (toward_zero) with which the expert
     inputs (x, then situ) are Q8_1-rounded first."""
@@ -203,8 +207,13 @@ def test_vulkan_moe_matches_reference(
     down = dequantized(down_type, down_raw, EXPERTS * DIM, FF).reshape(EXPERTS, DIM, FF)
     x64 = x.astype(np.float64)
     expected = reference(
-        x64, router.astype(np.float64), bias.astype(np.float64), gate_up,
-        gu_scale.astype(np.float64), down, down_scale.astype(np.float64),
+        x64,
+        router.astype(np.float64),
+        bias.astype(np.float64),
+        gate_up,
+        gu_scale.astype(np.float64),
+        down,
+        down_scale.astype(np.float64),
     )
     assert selection_margin(x64, router.astype(np.float64), bias) > 1e-5
 
@@ -219,8 +228,19 @@ def test_vulkan_moe_matches_reference(
     if fast and _device() != "gpu":
         run_env["ODANA_VK_FORCE_FP16"] = "1"
     result = subprocess.run(
-        [*command, convert(w_path), convert(x_path), str(tokens), convert(y_path), *flags],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, env=run_env,
+        [
+            *command,
+            convert(w_path),
+            convert(x_path),
+            str(tokens),
+            convert(y_path),
+            *flags,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=run_env,
     )
     log = result.stdout + result.stderr
     assert result.returncode == 0, log
@@ -236,8 +256,14 @@ def test_vulkan_moe_matches_reference(
             np.abs(y - r).max() / np.abs(r).max()
             for r in (
                 reference(
-                    x64, router.astype(np.float64), bias.astype(np.float64), gate_up,
-                    gu_scale.astype(np.float64), down, down_scale.astype(np.float64), q8=rtz,
+                    x64,
+                    router.astype(np.float64),
+                    bias.astype(np.float64),
+                    gate_up,
+                    gu_scale.astype(np.float64),
+                    down,
+                    down_scale.astype(np.float64),
+                    q8=rtz,
                 )
                 for rtz in (False, True)
             )

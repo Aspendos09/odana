@@ -41,6 +41,9 @@ const uint kBlockBytes = 136u;
 #elif defined(QTYPE_NVFP4)
 const uint kBlockValues = 64u;
 const uint kBlockBytes = 36u;
+#elif defined(QTYPE_MXFP4)
+const uint kBlockValues = 32u;
+const uint kBlockBytes = 17u;
 #elif defined(QTYPE_Q2_0)
 const uint kBlockValues = 64u;
 const uint kBlockBytes = 18u;
@@ -187,6 +190,16 @@ void Decode8(uint base, uint j, out float v[8]) {
     uint q = (ByteAt(base + 4u + 8u * s + k) >> (4u * high)) & 15u;
     v[k] = kValues[q] * d;
   }
+#elif defined(QTYPE_MXFP4)
+  // E8M0 scale byte e, then 16 bytes: low nibbles are values 0-15, high
+  // nibbles 16-31 (dequantize_row_mxfp4). The FP4 table is doubled
+  // (kvalues_mxfp4), so the scale is ggml_e8m0_to_fp32_half: 2^(e - 128).
+  const float kValues[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+                                      0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+  float d = ldexp(1.0, int(ByteAt(base)) - 128);
+  uint at = base + 1u + 8u * (j & 1u);
+  uint shift = 4u * (j >> 1u);
+  for (uint k = 0u; k < 8u; ++k) v[k] = kValues[(ByteAt(at + k) >> shift) & 15u] * d;
 #elif defined(QTYPE_Q2_0)
   // fp16 d, then 2 bits per value from the low bits up: value (q - 1) * d.
   float d = HalfAt(base);

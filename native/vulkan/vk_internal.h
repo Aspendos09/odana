@@ -35,12 +35,13 @@ constexpr uint32_t kGgmlIq2Xs = 17;
 constexpr uint32_t kGgmlIq1S = 19;
 constexpr uint32_t kGgmlIq2S = 22;
 constexpr uint32_t kGgmlIq4Xs = 23;
+constexpr uint32_t kGgmlMxfp4 = 39;
 constexpr uint32_t kGgmlNvfp4 = 40;
 constexpr uint32_t kGgmlQ2_0 = 42;
 
 // Inkling 2 Mini weight types with a linear_iq.comp pipeline (ARCHITECTURE
 // 5.3.8), in p_linear_iq_ slot order (ggml.h ids).
-constexpr std::array<uint32_t, 11> kIqGgmlTypes = {
+constexpr std::array<uint32_t, 12> kIqGgmlTypes = {
     16,  // IQ2_XXS
     17,  // IQ2_XS
     19,  // IQ1_S
@@ -52,11 +53,12 @@ constexpr std::array<uint32_t, 11> kIqGgmlTypes = {
     22,  // IQ2_S
     23,  // IQ4_XS
     0,   // F32 (router, loop controllers; cols a multiple of 8)
+    39,  // MXFP4 (unsloth UD-Q2_K_XL: one ffn_down_exps)
 };
-constexpr std::array<const char*, 11> kIqNames = {
+constexpr std::array<const char*, 12> kIqNames = {
     "linear_iq2_xxs", "linear_iq2_xs", "linear_iq1_s", "linear_iq3_xxs",
     "linear_iq3_s",   "linear_nvfp4",  "linear_q2_0",  "linear_bf16",
-    "linear_iq2_s",   "linear_iq4_xs",  "linear_f32"};
+    "linear_iq2_s",   "linear_iq4_xs", "linear_f32",   "linear_mxfp4"};
 
 /// Slot of a type in kIqGgmlTypes, or -1 when it has no linear_iq pipeline.
 constexpr int IqSlot(uint32_t type) {
@@ -95,7 +97,6 @@ constexpr uint32_t kMaxStorageBufDescs = 32768;
 constexpr uint32_t kMaxDevices = 16;
 constexpr uint32_t kMaxQueueFamilies = 16;
 constexpr uint32_t kMaxWorkgroupsX = 65535;
-
 
 struct RmsNormPC {
   uint32_t x_first;
@@ -434,7 +435,7 @@ struct AttentionDecPC {
 // max(ceil(total / max slice), min(ceil(total / min_slice), target /
 // kv_heads)).
 inline uint32_t DecodeSplits(int64_t total_kv, int64_t kv_heads,
-                      int64_t min_slice = kDecMinSlice) {
+                             int64_t min_slice = kDecMinSlice) {
   const int64_t by_lds = (total_kv + kDecMaxSlice - 1) / kDecMaxSlice;
   const int64_t by_min = (total_kv + min_slice - 1) / min_slice;
   const int64_t by_gpu = (kDecTargetWorkgroups + kv_heads - 1) / kv_heads;
@@ -544,6 +545,5 @@ constexpr uint32_t kElementwiseThreads = 256;  // sigmoid_gate, causal_conv_silu
 constexpr uint32_t kConvMaxTaps = 8;           // causal_conv_silu window size
 constexpr int64_t kDeltaNetMaxKeyDim = 128;  // gated_delta_net register column
 constexpr int64_t kDeltaNetColumns = 32;  // gated_delta_net columns per group
-
 
 }  // namespace odana::vulkan::internal

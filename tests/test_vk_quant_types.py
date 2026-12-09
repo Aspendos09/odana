@@ -2,7 +2,7 @@
 
 What it checks: for each ggml type the Inkling file uses beyond the Qwen set
 (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ3_XXS, IQ4_XS, NVFP4, Q2_0, BF16; IQ3_S
-too, which Bonsai-style mixes use), a GGUF holding one
+too, which Bonsai-style mixes use; MXFP4, in unsloth's UD-Q2_K_XL; Q8_0), a GGUF holding one
 random but valid weight `w` (ROWS x COLS) and a random input X (TOKENS rows)
 go through `odana_kernel_check`, which runs the backend's Linear. The result
 must equal float64 W . X, where W is dequantized by gguf-py (Q2_0, which
@@ -41,7 +41,7 @@ SEED = 7
 
 # ggml type ids (ggml.h; gguf-py 0.19 lacks Q2_0).
 IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS = 16, 17, 18, 19, 21, 22, 23
-F32, Q8_0, BF16, NVFP4, Q2_0 = 0, 8, 30, 40, 42
+F32, Q8_0, MXFP4, BF16, NVFP4, Q2_0 = 0, 8, 39, 30, 40, 42
 TYPE_NAMES = {
     IQ2_XXS: "iq2_xxs",
     IQ2_XS: "iq2_xs",
@@ -55,6 +55,7 @@ TYPE_NAMES = {
     BF16: "bf16",
     F32: "f32",
     Q8_0: "q8_0",
+    MXFP4: "mxfp4",
 }
 # Super-block scale d: small positive fp16 so values stay O(1).
 SCALE_LOW, SCALE_HIGH = 0.002, 0.02
@@ -85,6 +86,17 @@ def _nvfp4(rng, n_blocks: int) -> np.ndarray:
     return np.concatenate([scales, qs], axis=1)
 
 
+# MXFP4 E8M0 scale bytes: value 2^(e - 128) (the FP4 table is doubled), so
+# 120..134 keeps weights around 2^-8 .. 2^6 times the FP4 levels.
+E8M0_LOW, E8M0_HIGH = 120, 134
+
+
+def _mxfp4(rng, n_blocks: int) -> np.ndarray:
+    scales = rng.integers(E8M0_LOW, E8M0_HIGH + 1, size=(n_blocks, 1), dtype=np.uint8)
+    qs = rng.integers(0, 256, size=(n_blocks, 16), dtype=np.uint8)
+    return np.concatenate([scales, qs], axis=1)
+
+
 def _bf16(rng, n_values: int) -> np.ndarray:
     values = rng.standard_normal(n_values).astype(np.float32)
     return (values.view(np.uint32) >> 16).astype(np.uint16).view(np.uint8)
@@ -102,6 +114,7 @@ BLOCKS = {
     NVFP4: (64, 36, _nvfp4),
     Q2_0: (64, 18, _blocks_with_d(18)),
     Q8_0: (32, 34, _blocks_with_d(34)),  # fp16 d + 32 int8
+    MXFP4: (32, 17, _mxfp4),  # E8M0 scale + 16 bytes of FP4 pairs
 }
 
 

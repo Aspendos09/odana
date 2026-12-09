@@ -206,7 +206,7 @@ int GridDot8(uint g0, uint g1, uint sign_index, uint x0, uint x1) {
 }
 #endif
 
-#if defined(QTYPE_NVFP4)
+#if defined(QTYPE_NVFP4) || defined(QTYPE_MXFP4)
 // byte -> (int8 value of the low nibble) | (int8 value of the high nibble)
 // << 8 (kValues of quant_decode.glsl: twice the E2M1 values).
 shared uint s_fp4[256];
@@ -319,6 +319,16 @@ float SubDot(uint base, uint sub, Act x) {
     acc += Ue4m3(ByteAt(base + s)) * float(dot);
   }
   return x.d * acc;
+#elif defined(QTYPE_MXFP4)
+  // 32-value blocks (sub is 0): E8M0 scale byte, then 16 bytes, low nibbles
+  // values 0-15, high 16-31; scale 2^(e - 128) (the table is doubled, as
+  // quant_decode.glsl). Blocks are 17 bytes, so words come from U32At.
+  int dot = 0;
+  for (uint i = 0u; i < 4u; ++i) {
+    uvec2 b = Fp4Bytes(U32At(base + 1u + 4u * i));
+    dot += Dot4(b.x, x.q[i]) + Dot4(b.y, x.q[4u + i]);
+  }
+  return x.d * ldexp(1.0, int(ByteAt(base)) - 128) * float(dot);
 #elif defined(QTYPE_Q2_0)
   // 64-value blocks: fp16 d, then 2 bits per value from the low bits up;
   // value (q - 1) d, so sum = d (dx dot(q, xq) - s).
@@ -360,7 +370,7 @@ shared float s_part[kWaves][kRowsPerWave];
 #endif
 
 void main() {
-#if defined(QTYPE_NVFP4)
+#if defined(QTYPE_NVFP4) || defined(QTYPE_MXFP4)
   FillFp4Table();
 #endif
 #if defined(HAS_GRID)
