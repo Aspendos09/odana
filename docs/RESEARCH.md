@@ -1754,3 +1754,63 @@ aynı), `new.exe` = `portable-tuning` `b0018fa`. İkisi de `scratch/build_ab_exe
   (`scratch/gpu_new_tests.sh`).
 - **Ölçülmeyen:** varsayılan dışı değerlerin hızı (`mmq_threads=256,...`, `matvec_rows=2|8`, `gemm_tile=128`,
   `fa_rows=64`), Raspberry Pi 5. Tam test takımı 2026-12-09 gecesi dalda koşuldu: **506 geçti**, sonra `main`e merge edildi.
+
+## 29. Kodlama için yerel model seçimi (RX 6700 XT, 2026-12-09)
+
+Soru: kodlama ajanları (Claude Code, Cline) için bu kartta uygun hızda en güçlü açık model hangisi? Varsayım:
+12 GB VRAM, ~384 GB/s, 32 GB DDR4 (bölüm 24). Tüm skorlar üreticinin kendi beyanı; harness'lar farklı (bash-only,
+mini-swe-agent, Qwen iç scaffold), sürümler farklı (TB 2.0/2.1/4.x). 2–3 bitte ölçülmüş skor yok. Hız tahminleri [U].
+
+| Model | Mimari | Kodlama skorları | Sığan quant | Decode (tahmin) | Taşıma |
+|---|---|---|---|---|---|
+| **Inkling 2 Mini** (2026-11-20, Apache-2.0) | döngülü MoE 26,4B / 5,4B etkin, 128 uzman top-8, yerel/global dikkat, 1M | SWE-V (bash-only) 79,2; Terminal-Bench 2.1 71,6; MCP Atlas 82,7 [D] | IQ2_XXS (bugün, 8,5 GB); IQ3/Q4 ~11–15 GB [U] | ölçülen 60–66 (IQ2_XXS); Q4 + biraz offload ~35–45 [U] | yok |
+| Qwen3.6-35B-A3B (2026-04, Apache-2.0) | 35B / 3B MoE (256 uzman), 3:1 Gated DeltaNet : gated attention | SWE-V 73,4; TB2.0 51,5; LCB v6 80,4 [D] | IQ2_XXS 10,8 GB; IQ4_XS 17,7 GB + RAM [D] | ~100+ (IQ2) / ~45–50 (IQ4 + RAM) [U] | çok düşük (Qwen3.5 blokları + mevcut MoE) |
+| Qwen3.8-27B (2026-08) | yoğun 27B, DeltaNet + gated attention, MTP | TB2.1 73,0; SWE-V 77,8 (Inkling kartında) [D] | yalnız 2 bit (~7,6 GB) [U] | ~35–40 [U] | çok düşük (MTP başları yeni) |
+| Qwen4-35B-A3B (2026-12) | 35B / 3B MoE + n-gram gömme + sparse attention | DeepSWE 61,8 [D]; SWE-V yok | UD-IQ2_XXS 23,4 GB (n-gram tablosu RAM'de) | ~40–100 [U] | orta |
+| Qwen3-Coder-Next, Devstral Small 2, Gemma 4 26B-A4B | — | SWE-V 70,6 [U] / 68,0 [D] / 17,4 [D] | — | — | önerilmez |
+
+Kaynaklar: https://www.thinkingmachines.ai/model-card/inkling-2-mini/ ,
+https://huggingface.co/Qwen/Qwen3.6-35B-A3B , https://huggingface.co/Qwen/Qwen3.8-27B ,
+https://huggingface.co/Qwen/Qwen4-35B-A3B , https://huggingface.co/unsloth/Qwen3-Coder-Next-GGUF ,
+https://huggingface.co/mistralai/Devstral-Small-2-24B-Instruct-2512 , https://huggingface.co/Qwen/Qwen3.5-9B .
+Qwen3.5-9B kartında SWE/TB yok (LCB v6 65,6, BFCL-V4 66,1) [D]: ajan kodlamasında hepsinin altında.
+
+**Karar (2026-12-09):** kodlama için Inkling 2 Mini kalır; hızlandırma işi Inkling'e. Sonra denenecekler:
+(1) Inkling'in daha yüksek quant'ı (IQ3/Q4) ile kalite/hız ölçümü, (2) yeni model olarak Qwen3.6-35B-A3B (mevcut
+DeltaNet ve MoE çekirdekleriyle neredeyse doğrudan; Qwen4'ün de ~%90'ı).
+
+## 30. Sunucu decode'u CLI'dan %26 yavaştı: logit okuma (2026-12-10) [D]
+
+Düzenek: `scratch/server_decode_bench.py` (Windows Python ile, çünkü WSL2 NAT ağında WSL'den Windows'taki
+`127.0.0.1`'e bağlanılamıyor). `odana_server --vulkan --fast --kv-q8 --ctx 16384`, Inkling 2 Mini UD-IQ2_XXS,
+~7,4K token bağlam + kodlama sorusu, akışlı istek, 200 token; hız = (token − 1) / (ilk ile son parça arası süre).
+Aşama süreleri geçici ölçüm yamasıyla (`scratch/server_timing_patch.py`, commit edilmez) alındı.
+
+| Yol | tok/s | ms/token |
+|---|---:|---:|
+| CLI `odana_vk` (zincirli greedy, `bench_exe_ab.ps1`) | 67,4 | 14,8 |
+| Sunucu, greedy (önce) | 49,9 | 20,0 |
+| Sunucu, sıcaklık 0,7 (önce) | 47,7 | 21,0 |
+
+**Aşamalar (sunucu, token başına):** logit okuma (`Engine::Logits` → `VkBackend::ReadRows`) **4,72 ms**, örnekleme
+0,07 (greedy) / 0,44 ms (0,7), akış (ayrıştırma + JSON + soket) 0,04 ms, `Step` 15,4 ms.
+
+**Neden:** okuma ara tamponu `HOST_VISIBLE | HOST_COHERENT` istiyordu; `FindMemoryType` ilk uyan tipi seçiyor ve
+AMD sürücüsünde bu CPU önbelleği olmayan (write-combined) bellek. CPU'nun ondan okuması ~170 MB/s: Inkling'in sözlük
+satırı (~0,8 MB) her token 4,7 ms. Aynı tampon `ReadBytes` ile durum checkpoint'lerini de okuyordu.
+
+**Düzeltme:** cihazdan okumalar için ayrı `readback_` tamponu (`VkBackend::EnsureReadback`), önce
+`HOST_CACHED` ister, yoksa eskisine düşer; yüklemeler `staging_`'de kalır (yazma için write-combined uygun).
+
+| Sunucu (dönüşümlü 2 tur) | tok/s | logit okuma |
+|---|---:|---:|
+| önce | 49,79 / 50,06 | 4,72 ms |
+| `readback_` HOST_CACHED | **65,18 / 65,19** | 0,17 ms |
+
++%31; sunucu CLI'nın %3 gerisinde. Kalan fark zincirsiz adım (host her adımda bekliyor, ~0,6 ms) ve gömmenin CPU'dan
+yüklenmesi. Ayrıca greedy isteklerde logit hiç okunmuyor: `Forward` / `Step` zaten argmax döndürüyor
+(`ChatApi::next_greedy_`).
+
+**Sonraki:** (1) sunucuda zincirli greedy decode (fazladan adım `consumed_`'a doğru yazılırsa durum tutarlı kalır),
+(2) örneklemeli isteklerde GPU'da top-k + örnekleme (logit okumasını tamamen kaldırır), (3) checkpoint kaydı
+(`ReadBytes`) da hızlandı; ilk token süresine etkisi ölçülmedi.

@@ -128,6 +128,7 @@ VkBackend::~VkBackend() {
     weights_.clear();
     tensors_.clear();
     staging_.Reset();
+    readback_.Reset();
     norm_scratch_.Reset();
     attn_scratch_.Reset();
     gate_scratch_.Reset();
@@ -673,6 +674,21 @@ void VkBackend::EnsureStaging(VkDeviceSize size) {
   if (buf) staging_ = std::move(*buf);
 }
 
+void VkBackend::EnsureReadback(VkDeviceSize size) {
+  if (readback_.size() >= size) return;
+  if (recording_) Flush();
+  constexpr VkMemoryPropertyFlags kMapped =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  // Cached first (fast CPU reads); any mapped coherent memory otherwise.
+  auto buf = CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          kMapped | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true);
+  if (!buf) {
+    buf = CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kMapped, true);
+  }
+  if (buf) readback_ = std::move(*buf);
+}
+
 void VkBackend::EnsureScratchNorm(VkDeviceSize bytes) {
   if (norm_scratch_.size() >= bytes) return;
   // Recorded dispatches still bind the old buffer and descriptor sets: submit
@@ -784,8 +800,10 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
   facts_.is_cpu = is_cpu_dev;
   facts_.subgroup_size = subgroup_size_;
   facts_.size_control = max_subgroup_size_ != 0;
-  facts_.min_subgroup = facts_.size_control ? min_subgroup_size_ : subgroup_size_;
-  facts_.max_subgroup = facts_.size_control ? max_subgroup_size_ : subgroup_size_;
+  facts_.min_subgroup =
+      facts_.size_control ? min_subgroup_size_ : subgroup_size_;
+  facts_.max_subgroup =
+      facts_.size_control ? max_subgroup_size_ : subgroup_size_;
   facts_.fp16 = has_fp16_;
   facts_.int_dot = has_int_dot_;
   const char* tune = std::getenv("ODANA_VK_TUNE");
@@ -800,9 +818,10 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
     tune_ok = ApplyDeviceTuning(tune);
   }
   if (!tune_ok) {
-    tune_error_ = std::string("ODANA_VK_TUNE: unknown key or bad value in \"") +
-                  tune + "\" (keys: wave, element_threads, gemm_tile, mmq_threads, mmq_tm, "
-                  "mmq_tn, mulmm_tile, matvec_rows, fa_rows, shared_limit)";
+    tune_error_ =
+        std::string("ODANA_VK_TUNE: unknown key or bad value in \"") + tune +
+        "\" (keys: wave, element_threads, gemm_tile, mmq_threads, mmq_tm, "
+        "mmq_tn, mulmm_tile, matvec_rows, fa_rows, shared_limit)";
     return false;
   }
   if (!TuningValid(tuning_, facts_)) {
@@ -948,9 +967,11 @@ VkBackend::Stamp VkBackend::QkvStamp(const char* kernel,
   return with_v ? SumStamps(s, MatmulStamp("", wv, n)) : s;
 }
 
-VkBackend::Stamp VkBackend::AttentionStamp(
-    const char* kernel, const backend::AttentionShape& shape, int64_t n,
-    int32_t first_position, int64_t kv_cols, double kv_bytes_per_elem) {
+VkBackend::Stamp VkBackend::AttentionStamp(const char* kernel,
+                                           const backend::AttentionShape& shape,
+                                           int64_t n, int32_t first_position,
+                                           int64_t kv_cols,
+                                           double kv_bytes_per_elem) {
   // Query row r attends to first_position + r + 1 positions: QK and PV are
   // 2 FLOPs per multiply-add each. K and V are read at least once.
   const double pairs =
@@ -1030,7 +1051,8 @@ void VkBackend::BeginCmd() {
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   fns_.vkBeginCommandBuffer(cmd_, &bi);
   barriers_since_submit_ = 0;
-  if (host_timing_.on) host_timing_.record_start = std::chrono::steady_clock::now();
+  if (host_timing_.on)
+    host_timing_.record_start = std::chrono::steady_clock::now();
   if (profiling_) {
     fns_.vkCmdResetQueryPool(cmd_, query_pool_, 0,
                              uint32_t(stamp_kinds_.size() * 2));
@@ -1052,7 +1074,8 @@ void VkBackend::Barrier() {
   // Early submit (ARCHITECTURE 5.3.7). Off while profiling: the timestamp
   // queries of a step live in one command buffer.
   ++barriers_since_submit_;
-  const bool every = submit_every_ > 0 && barriers_since_submit_ >= submit_every_;
+  const bool every =
+      submit_every_ > 0 && barriers_since_submit_ >= submit_every_;
   const bool first = submit_first_ > 0 && !first_submitted_ &&
                      barriers_since_submit_ >= submit_first_;
   if (!profiling_ && (every || first)) {
@@ -1308,14 +1331,15 @@ void VkBackend::ReadRows(backend::Tensor t, int64_t first_row, int64_t rows,
   }
   const VkDeviceSize bytes = VkDeviceSize(out.size) * sizeof(float);
   const VkDeviceSize offset = VkDeviceSize(first_row * t.cols) * sizeof(float);
-  EnsureStaging(bytes);
+  EnsureReadback(bytes);
+  if (readback_.size() < bytes) return;
   BeginCmd();
   TransferBarrier();
   const VkBufferCopy region{offset, 0, bytes};
-  fns_.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), staging_.handle(), 1,
+  fns_.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), readback_.handle(), 1,
                        &region);
   Flush();
-  std::memcpy(out.data, staging_.mapped().data(), size_t(bytes));
+  std::memcpy(out.data, readback_.mapped().data(), size_t(bytes));
 }
 
 int64_t VkBackend::TensorBytes(backend::Tensor t) const {
@@ -1327,15 +1351,15 @@ bool VkBackend::ReadBytes(backend::Tensor t, Span<uint8_t> out) {
   const int64_t expected = TensorBytes(t);
   if (expected <= 0 || out.size != uint64_t(expected)) return false;
   const VkDeviceSize bytes = VkDeviceSize(expected);
-  EnsureStaging(bytes);
-  if (staging_.size() < bytes) return false;
+  EnsureReadback(bytes);
+  if (readback_.size() < bytes) return false;
   BeginCmd();
   TransferBarrier();
   const VkBufferCopy region{0, 0, bytes};
-  fns_.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), staging_.handle(), 1,
+  fns_.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), readback_.handle(), 1,
                        &region);
   Flush();
-  std::memcpy(out.data, staging_.mapped().data(), size_t(bytes));
+  std::memcpy(out.data, readback_.mapped().data(), size_t(bytes));
   return true;
 }
 
@@ -1425,8 +1449,7 @@ void VkBackend::ArgmaxToDevice(backend::Tensor t, int64_t row) {
 }
 
 bool VkBackend::CanEmbedFromDevice(uint32_t type) const {
-  return type == kGgmlIq4Xs &&
-         p_embed_iq4_xs_.handle() != VK_NULL_HANDLE;
+  return type == kGgmlIq4Xs && p_embed_iq4_xs_.handle() != VK_NULL_HANDLE;
 }
 
 void VkBackend::EmbedFromDevice(const backend::Weight& w, backend::Tensor out) {
@@ -1466,9 +1489,10 @@ int32_t VkBackend::WaitToken(backend::StepTicket ticket) {
     fns_.vkWaitForFences(device_, 1, &fences_[slot], VK_TRUE, UINT64_MAX);
   }
   uint32_t token = 0;
-  std::memcpy(&token,
-              device_tokens_.mapped().data() + ticket.token_slot * sizeof(uint32_t),
-              sizeof(token));
+  std::memcpy(
+      &token,
+      device_tokens_.mapped().data() + ticket.token_slot * sizeof(uint32_t),
+      sizeof(token));
   return int32_t(token);
 }
 

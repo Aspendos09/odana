@@ -3,7 +3,8 @@
 //
 // Modern C++20 design:
 //   - Move-only RAII types (ScopedDynLib, VkBufferAlloc, VkPipelineObj) own
-//     every OS/Vulkan handle; each backend owns its function table (VkFns) — no manual teardown loops or raw void* members.
+//     every OS/Vulkan handle; each backend owns its function table (VkFns) — no
+//     manual teardown loops or raw void* members.
 //   - Zero heap allocations during inference: fixed std::array buffers on the
 //     stack for Vulkan queries/descriptors, std::span for buffer views,
 //     std::optional for fallible creation.
@@ -34,9 +35,9 @@
 #include <vulkan/vulkan_core.h>
 
 #include "backend/backend.h"
+#include "gguf/gguf.h"
 #include "vulkan/vk_device_profile.h"
 #include "vulkan/vk_fns.h"
-#include "gguf/gguf.h"
 
 namespace odana::vulkan {
 
@@ -293,17 +294,16 @@ class VkBackend final : public backend::Backend {
                 backend::Tensor cur, int64_t n, const backend::Weight& query,
                 float eps, backend::Tensor out, int64_t out_stride) override;
   void ShortConv(backend::Tensor x, int64_t n, const backend::Weight& kernel,
-                 backend::Tensor dyn, int64_t head_size,
-                 backend::Tensor state, backend::Tensor residual,
-                 backend::Rows out) override;
+                 backend::Tensor dyn, int64_t head_size, backend::Tensor state,
+                 backend::Tensor residual, backend::Rows out) override;
   void ClipQKV(backend::Tensor q, backend::Tensor r, backend::Tensor k,
                backend::Tensor v, int64_t n, const backend::Weight& q_clip,
                const backend::Weight& r_clip, const backend::ClipShape& shape,
                int32_t first_position, backend::Tensor keys,
                backend::Tensor values) override;
-  void RelAttention(backend::Tensor q, backend::Tensor r,
-                    backend::Tensor sinks, int64_t n, backend::Tensor keys,
-                    backend::Tensor values, const backend::Weight& rel_bias,
+  void RelAttention(backend::Tensor q, backend::Tensor r, backend::Tensor sinks,
+                    int64_t n, backend::Tensor keys, backend::Tensor values,
+                    const backend::Weight& rel_bias,
                     const backend::RelAttentionShape& shape,
                     int32_t first_position, backend::Tensor out) override;
   using ControlJob = backend::Backend::ControlJob;
@@ -331,8 +331,8 @@ class VkBackend final : public backend::Backend {
                   Span<const float> weights, int64_t taps,
                   backend::Tensor out) override;
   void Rope(backend::Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
-            backend::Tensor table, int64_t table_first,
-            backend::Rows out, bool normal_pairs = false) override;
+            backend::Tensor table, int64_t table_first, backend::Rows out,
+            bool normal_pairs = false) override;
   void FullAttention(backend::Heads q, backend::Heads k, backend::Heads v,
                      int64_t n, const backend::AttentionShape& shape,
                      backend::Tensor out) override;
@@ -340,14 +340,11 @@ class VkBackend final : public backend::Backend {
   void CopyRows(backend::Tensor src, int64_t n, backend::Rows dst) override;
   void CopyRowRange(backend::Rows src, int64_t n, backend::Rows dst) override;
   void MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
-              const backend::Weight& router,
-              const backend::Weight& probs_bias,
+              const backend::Weight& router, const backend::Weight& probs_bias,
               const backend::Weight& gate_up,
-              const backend::Weight& gate_up_scale,
-              const backend::Weight& down,
-              const backend::Weight& down_scale,
-              const backend::MoeShape& shape, backend::Output mode,
-              backend::Rows out) override;
+              const backend::Weight& gate_up_scale, const backend::Weight& down,
+              const backend::Weight& down_scale, const backend::MoeShape& shape,
+              backend::Output mode, backend::Rows out) override;
   void SigmoidGate(backend::Tensor y, int64_t n, backend::Heads gate,
                    int64_t head_dim) override;
   void CausalConvSilu(backend::Tensor x, int64_t n,
@@ -418,6 +415,11 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] std::optional<VkBufferAlloc> UploadBytes(
       std::span<const std::byte> src);
   void EnsureStaging(VkDeviceSize size);
+  /// Grows readback_ (device -> host copies: Read, ReadRows, ReadBytes) to at
+  /// least size bytes. Prefers HOST_CACHED memory: the CPU reads uncached
+  /// (write-combined) memory at ~170 MB/s on the RX 6700 XT, which made one
+  /// logits row of Inkling 2 Mini cost 4.7 ms per token (RESEARCH 30).
+  void EnsureReadback(VkDeviceSize size);
   void EnsureScratchNorm(VkDeviceSize bytes);
   void EnsureAttnScratch(VkDeviceSize bytes);
   // MoeFfn for n >= kMoeGemmMinTokens: moe_sort, moe_mm gate_up and down,
@@ -425,8 +427,7 @@ class VkBackend final : public backend::Backend {
   void MoePrompt(const InputBinding& in, int64_t n,
                  const backend::Weight& gate_up,
                  const backend::Weight& gate_up_scale,
-                 const backend::Weight& down,
-                 const backend::Weight& down_scale,
+                 const backend::Weight& down, const backend::Weight& down_scale,
                  const backend::MoeShape& shape, backend::Output mode,
                  backend::Rows out, int gate_slot, int down_slot);
   // RelAttention for one token on FP16 ring caches: rel_attention_dec over
@@ -772,11 +773,11 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_attention_split_{};
   VkPipelineObj p_attention_f16_{};
   VkPipelineObj p_attention_kv8_{};
-  VkPipelineObj p_attention_fa_f16_{};   // FlashAttention prompt (5.3.4)
+  VkPipelineObj p_attention_fa_f16_{};       // FlashAttention prompt (5.3.4)
   VkPipelineObj p_attention_fa_f16_d256_{};  // same, head_dim 256 (Qwen3.5)
   VkPipelineObj p_attention_fa_kv8_{};
   VkPipelineObj p_attention_fa_kv8_d256_{};
-  VkPipelineObj p_attention_dec_f16_{};  // split-KV decode (5.3.5)
+  VkPipelineObj p_attention_dec_f16_{};       // split-KV decode (5.3.5)
   VkPipelineObj p_attention_dec_f16_d256_{};  // the same for head_dim 256
   VkPipelineObj p_attention_dec_kv8_{};
   VkPipelineObj p_attention_dec_kv8_d256_{};
@@ -869,7 +870,8 @@ class VkBackend final : public backend::Backend {
   backend::Tensor moe_offsets_{}, moe_order_{}, moe_d_{};
   VkBufferAlloc iq_grid_{};
 
-  VkBufferAlloc staging_{};
+  VkBufferAlloc staging_{};   // host -> device uploads (write-combined is fine)
+  VkBufferAlloc readback_{};  // device -> host copies, HOST_CACHED if offered
   VkBufferAlloc norm_scratch_{};
   VkBufferAlloc attn_scratch_{};
   VkBufferAlloc gate_scratch_{};
