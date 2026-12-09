@@ -1524,6 +1524,11 @@ Bonsai ile ortak), BF16. Tek kaynak `linear_iq.comp`, her tür `-DQTYPE_<TÜR>` 
 `Decode8(blok, grup)` işlevleri `quant_decode.glsl`'de toplanır: bir dalga bir satır, her şerit 8'lik değer grupları
 alır (IQ türlerinin ızgara satırı 8 değer). Dağıtım ve itme sabitleri `linear_q4k` ile aynı (`LinearPC`), yani
 `Linear`/`LinearMany` türe göre yalnız boru hattı seçer. İlk sürüm exact (X float32); DP4A ve MMQ sonra, ölçümle.
+- **MXFP4 (39, 2026-12-10):** unsloth UD-Q2_K_XL'de bir katmanın `ffn_down_exps`'i. Blok 32 değer, 17 bayt: E8M0 ölçek
+  baytı `e` + 16 bayt (alt nibble değer `j`, üst `j + 16`). Değer tablosu NVFP4'ünkü (iki katı E2M1), ölçek
+  `2^(e − 128)` (`ggml_e8m0_to_fp32_half`). Slot 11: `linear_iq`, `moe_iq`, `moe_mm` (FP32/FP16), `moe_dec` (NVFP4'ün
+  bayt tablosu `s_fp4` ortak). 17 baytlık bloklar hizasız: kelimeler `U32At` ile. Test: `test_vk_quant_types`
+  (`mxfp4`), `test_vk_moe` (`16-39-*`), referans gguf-py.
 - **Izgara tabloları** (iq2xxs 256×8, iq2xs 512×8, iq1s 2048×8, iq3xxs 256×4, iq3s 512×4 değer, ksigns 128 bayt)
   bir depolama tamponunda (bağ 3), `Init`'te bir kez yüklenir. Kaynak `core/quants/iq_grids.h`;
   `tools/gen_iq_grids.py` bunu gguf-py'nin tablolarından üretir (MIT; llama.cpp `ggml-common.h` ile aynı).
