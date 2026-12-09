@@ -1,12 +1,14 @@
 // odana_server: the local OpenAI-compatible server (ARCHITECTURE 4.7).
 //
 // Usage: odana_server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--vulkan]
-//        [--fast] [--ctx N] [--alias NAME] [--mmproj FILE]
+//        [--fast] [--ctx N] [--alias NAME] [--mmproj FILE] [--max-tokens N]
 // Loads the model, prints "listening on http://HOST:PORT" when ready (tests
 // and scripts wait for that line) and serves until killed.
 // --ctx sets the context length (ODANA_MAX_CONTEXT); --alias the model id
 // clients see (default: the file name without .gguf); --mmproj loads a vision
-// encoder so image_url parts work (ARCHITECTURE 4.9 A).
+// encoder so image_url parts work (ARCHITECTURE 4.9 A); --max-tokens caps
+// replies of requests that give no max_tokens (a model stuck in a reasoning
+// loop would otherwise run to the context end).
 // Leaves to others: everything per request (chat_api), sockets (http).
 //
 // Extending: options that llama-server has (--threads, -np) map here.
@@ -61,19 +63,30 @@ int main(int argc, char** argv) {
   uint16_t port = kDefaultPort;
   bool use_vulkan = false, fast = false;
   std::string alias = ModelName(model_path);
-  std::string mmproj;  // --mmproj: vision encoder for image_url parts
+  std::string mmproj;      // --mmproj: vision encoder for image_url parts
+  int64_t max_tokens = 0;  // --max-tokens: default cap per request, 0 = none
   for (int i = 2; i < argc; ++i) {
     const auto value = [&]() -> std::string {
       return i + 1 < argc ? argv[++i] : std::string();
     };
-    if (std::strcmp(argv[i], "--host") == 0) host = value();
-    else if (std::strcmp(argv[i], "--port") == 0) port = uint16_t(std::atoi(value().c_str()));
-    else if (std::strcmp(argv[i], "--vulkan") == 0) use_vulkan = true;
-    else if (std::strcmp(argv[i], "--fast") == 0) fast = true;
-    else if (std::strcmp(argv[i], "--kv-q8") == 0) SetEnv("ODANA_KV_Q8", "1");
-    else if (std::strcmp(argv[i], "--ctx") == 0) SetEnv("ODANA_MAX_CONTEXT", value());
-    else if (std::strcmp(argv[i], "--alias") == 0) alias = value();
-    else if (std::strcmp(argv[i], "--mmproj") == 0) mmproj = value();
+    if (std::strcmp(argv[i], "--host") == 0)
+      host = value();
+    else if (std::strcmp(argv[i], "--port") == 0)
+      port = uint16_t(std::atoi(value().c_str()));
+    else if (std::strcmp(argv[i], "--vulkan") == 0)
+      use_vulkan = true;
+    else if (std::strcmp(argv[i], "--fast") == 0)
+      fast = true;
+    else if (std::strcmp(argv[i], "--kv-q8") == 0)
+      SetEnv("ODANA_KV_Q8", "1");
+    else if (std::strcmp(argv[i], "--ctx") == 0)
+      SetEnv("ODANA_MAX_CONTEXT", value());
+    else if (std::strcmp(argv[i], "--alias") == 0)
+      alias = value();
+    else if (std::strcmp(argv[i], "--mmproj") == 0)
+      mmproj = value();
+    else if (std::strcmp(argv[i], "--max-tokens") == 0)
+      max_tokens = std::atoll(value().c_str());
     else {
       std::fprintf(stderr, "unknown option %s\n", argv[i]);
       return 2;
@@ -81,16 +94,17 @@ int main(int argc, char** argv) {
   }
 
   static odana::engine::Engine engine;  // large: keep it off the stack
-  if (const std::string error = engine.Load(model_path.c_str(), use_vulkan, fast);
+  if (const std::string error =
+          engine.Load(model_path.c_str(), use_vulkan, fast);
       !error.empty()) {
     std::fprintf(stderr, "load failed: %s\n", error.c_str());
     return 1;
   }
   odana::server::ChatApi api(engine, alias, engine.max_context());
+  if (max_tokens > 0) api.SetDefaultMaxTokens(max_tokens);
   static odana::engine::VisionEngine vision;  // --mmproj (ARCHITECTURE 4.9 A)
   if (!mmproj.empty()) {
-    if (const std::string error =
-            vision.Load(mmproj.c_str(), use_vulkan, fast);
+    if (const std::string error = vision.Load(mmproj.c_str(), use_vulkan, fast);
         !error.empty()) {
       std::fprintf(stderr, "mmproj load failed: %s\n", error.c_str());
       return 1;
@@ -111,8 +125,7 @@ int main(int argc, char** argv) {
               static_cast<long long>(engine.max_context()), host.c_str(),
               unsigned(port));
   std::fflush(stdout);
-  server.Serve([&](const odana::server::http::Request& request,
-                   odana::server::http::Responder& out) {
-    api.Handle(request, out);
-  });
+  server.Serve(
+      [&](const odana::server::http::Request& request,
+          odana::server::http::Responder& out) { api.Handle(request, out); });
 }

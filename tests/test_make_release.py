@@ -44,7 +44,15 @@ def test_package_layout_and_scripts(tmp_path):
 
     inkling = (out / "start_inkling.ps1").read_text(encoding="utf-8")
     assert "odana_server.exe" in inkling
-    for flag in ("--vulkan", "--fast", "--kv-q8", "--ctx", "--port", "--alias"):
+    for flag in (
+        "--vulkan",
+        "--fast",
+        "--kv-q8",
+        "--ctx",
+        "--port",
+        "--alias",
+        "--max-tokens",
+    ):
         assert flag in inkling, flag
     assert re.search(r"param\(.*\$Model", inkling, re.S)
     assert "65536" in inkling and "inkling-2-mini" in inkling

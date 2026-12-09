@@ -34,6 +34,9 @@ EXE_KEYS = ("server", "cli", "kernel_check")
 INKLING_CTX = 65536
 DEFAULT_PORT = 8080
 INKLING_ALIAS = "inkling-2-mini"
+# Default reply cap for requests without max_tokens: Inkling can loop in its
+# reasoning (model card); 16K tokens is ~4 minutes at ~70 tok/s.
+INKLING_MAX_TOKENS = 16384
 INKLING_MODEL = (
     r"E:\local-llm\models\inkling-2-mini-mainline\Inkling-2-Mini-UD-IQ2_XXS.gguf"
 )
@@ -44,10 +47,11 @@ param(
   [string]$Model = "{INKLING_MODEL}",
   [int]$Ctx = {INKLING_CTX},
   [int]$Port = {DEFAULT_PORT},
-  [string]$Alias = "{INKLING_ALIAS}"
+  [string]$Alias = "{INKLING_ALIAS}",
+  [int]$MaxTokens = {INKLING_MAX_TOKENS}
 )
 $exe = Join-Path $PSScriptRoot "odana_server.exe"
-& $exe $Model --vulkan --fast --kv-q8 --ctx $Ctx --port $Port --alias $Alias
+& $exe $Model --vulkan --fast --kv-q8 --ctx $Ctx --port $Port --alias $Alias --max-tokens $MaxTokens
 """
 
 START_SERVER = f"""# Starts odana_server with any supported GGUF (Qwen3.5, Inkling 2 Mini).
@@ -94,8 +98,8 @@ Hazır olunca `listening on http://127.0.0.1:{DEFAULT_PORT}` yazar.
 
 - Aynı anda tek istek; sıradakiler bekler.
 - Anthropic `/v1/messages` yok: Claude Code doğrudan bağlanamaz (OpenAI uyumlu yollar çalışır).
-- Inkling 2 Mini bazen uzun düşünme döngüsüne girer (model kartı da uyarıyor): istemcide en fazla çıktı token
-  sınırı koyun (ör. 8192).
+- Inkling 2 Mini bazen uzun düşünme döngüsüne girer (model kartı da uyarıyor). `start_inkling.ps1`, kendi
+  `max_tokens`'ını göndermeyen isteklerde cevabı {INKLING_MAX_TOKENS} token'la sınırlar (`-MaxTokens`).
 - Önek önbelleği tek sohbet içindir: araya başka bir sohbetin isteği girerse ana sohbetin sonraki turu baştan
   işlenir (doğru ama yavaş).
 

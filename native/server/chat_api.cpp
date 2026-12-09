@@ -534,6 +534,7 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   std::optional<Value> req = json::Parse(body, &error);
   if (!req || !req->IsObject()) return bad("invalid JSON: " + error);
   Options opt;
+  opt.max_tokens = default_max_tokens_;  // the request's own value wins
   if (std::string why = ReadOptions(*req, &opt); !why.empty()) return bad(why);
 
   Value render = *req;

@@ -390,3 +390,40 @@ def test_checkpoint_is_not_used_after_another_request_overwrote_its_kv(
     assert second["usage"]["prompt_tokens_details"]["cached_tokens"] < history
     ref, *_ = reference(_request(messages=_TURN2, **_KW))
     assert _message_fields(second["choices"][0]["message"]) == _message_fields(ref)
+
+
+def test_server_max_tokens_flag_caps_requests_without_their_own(native, model):
+    """--max-tokens N is the default cap for requests that give none (agents that
+    send no max_tokens and a model stuck in a reasoning loop); a request's own
+    max_tokens still wins."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [str(native["server"]), str(model), "--port", str(port), "--max-tokens", "5"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        for line in proc.stdout:
+            if READY_LINE in line:
+                break
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        body = _request()
+        del body["max_tokens"]
+        status, raw = _post(url, body)
+        assert status == 200, raw
+        assert json.loads(raw)["usage"]["completion_tokens"] <= 5
+        status, raw = _post(url, _request(max_tokens=7))
+        assert status == 200, raw
+        reply = json.loads(raw)
+        assert (
+            reply["usage"]["completion_tokens"] == 7
+            or reply["choices"][0]["finish_reason"] == "stop"
+        )
+        assert (
+            reply["usage"]["completion_tokens"] > 5
+            or reply["choices"][0]["finish_reason"] == "stop"
+        )
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

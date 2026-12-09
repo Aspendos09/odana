@@ -38,6 +38,9 @@ class ChatApi {
   /// Accepts image_url parts, encoded by vision (non-owning; it must
   /// project to the model's width). ARCHITECTURE 4.9 A.
   void SetVision(engine::VisionEngine* vision) { vision_ = vision; }
+  /// Cap for requests that give no max_tokens (odana_server --max-tokens);
+  /// tokens, > 0. Default: up to the context end.
+  void SetDefaultMaxTokens(int64_t tokens) { default_max_tokens_ = tokens; }
 
   /// Routes one request and writes its reply.
   void Handle(const http::Request& request, http::Responder& out);
@@ -103,9 +106,10 @@ class ChatApi {
   std::vector<int32_t> stop_ids_;        // EOS and end-of-turn specials
   uint64_t request_count_ = 0;
   engine::VisionEngine* vision_ = nullptr;
-  std::map<int32_t, Image> images_;   // by pseudo id (kept for the cache)
-  std::vector<int32_t> image_order_;  // images_ ids, oldest first
-  int64_t cached_tokens_ = 0;         // prompt tokens the last Prefill reused
+  std::map<int32_t, Image> images_;         // by pseudo id (kept for the cache)
+  std::vector<int32_t> image_order_;        // images_ ids, oldest first
+  int64_t default_max_tokens_ = INT64_MAX;  // SetDefaultMaxTokens
+  int64_t cached_tokens_ = 0;  // prompt tokens the last Prefill reused
   // The greedy token after the last fed one (what Forward / Step returned),
   // used instead of host sampling when the request is greedy; -1 = none.
   int32_t next_greedy_ = -1;
