@@ -1,6 +1,14 @@
 // Sampler (sampler.h). Sample() reads as the chain: candidates (top_k or a
 // logit window), softmax, top_p, min_p, temperature, draw.
 //
+// Speed: a model's logit row is ~150k-250k floats and nearly all of it lies
+// within the logit window, so sorting the window costs ~20 ms per token (more
+// than the GPU's whole decode step). Only the tokens the chain can keep are
+// sorted: with min_p, those at most -ln(min_p) logits below the best; with
+// top_p, the best-first prefix that reaches top_p (grown until it does). The
+// softmax sum for top_p still runs over the whole window in one linear pass,
+// so the result is the same as sorting everything.
+//
 // Extending: see sampler.h.
 
 #include "server/sampler.h"
@@ -17,6 +25,13 @@ namespace {
 // a 250k vocabulary in total), and sorting 250k logits per token would cost
 // ~10 ms. Units: logit (natural log of probability ratio).
 constexpr float kLogitWindow = 40.0f;
+// Slack on the min_p cut in logits: the cut is applied exactly afterwards on
+// the probabilities, so this only has to cover float rounding.
+constexpr double kMinPCutSlack = 1e-3;
+// First best-first prefix sorted for top_p; grown by kTopPGrowth until its
+// mass reaches top_p (most rows need only the first few dozen tokens).
+constexpr size_t kTopPFirstPrefix = 64;
+constexpr size_t kTopPGrowth = 4;
 // 2^-53: turns 53 random bits into a double in [0, 1).
 constexpr double kTwoToMinus53 = 1.0 / 9007199254740992.0;
 
@@ -30,7 +45,8 @@ uint64_t SplitMix64(uint64_t& x) {
 uint64_t Rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
 
 int32_t Argmax(std::span<const float> logits) {
-  return int32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+  return int32_t(std::max_element(logits.begin(), logits.end()) -
+                 logits.begin());
 }
 
 /// Normalizes probs[0..n) to sum 1.
@@ -59,30 +75,79 @@ uint64_t Sampler::Next() {  // xoshiro256**
 
 double Sampler::Uniform() { return double(Next() >> 11) * kTwoToMinus53; }
 
-int32_t Sampler::Sample(std::span<const float> logits,
-                        const SamplingParams& params) {
-  if (params.temperature <= 0.0f || params.top_k == 1) return Argmax(logits);
-  // Candidates, best first (ties by id, like a stable sort).
-  const float best = logits[size_t(Argmax(logits))];
-  ids_.clear();
-  for (int32_t i = 0; i < int32_t(logits.size()); ++i)
-    if (params.top_k > 0 || logits[size_t(i)] >= best - kLogitWindow)
-      ids_.push_back(i);
-  auto better = [&](int32_t a, int32_t b) {
+double Sampler::Candidates(std::span<const float> logits,
+                           const SamplingParams& params, float best) {
+  const auto better = [&](int32_t a, int32_t b) {
     return logits[size_t(a)] > logits[size_t(b)] ||
            (logits[size_t(a)] == logits[size_t(b)] && a < b);
   };
-  if (params.top_k > 0 && size_t(params.top_k) < ids_.size()) {
-    std::partial_sort(ids_.begin(), ids_.begin() + params.top_k, ids_.end(), better);
-    ids_.resize(size_t(params.top_k));
-  } else {
-    std::sort(ids_.begin(), ids_.end(), better);
+  ids_.clear();
+  if (params.top_k > 0) {  // the top_k best of the whole row
+    ids_.resize(logits.size());
+    std::iota(ids_.begin(), ids_.end(), 0);
+    const size_t k = std::min(size_t(params.top_k), ids_.size());
+    std::partial_sort(ids_.begin(), ids_.begin() + ptrdiff_t(k), ids_.end(),
+                      better);
+    ids_.resize(k);
+    double sum = 0.0;
+    for (const int32_t id : ids_)
+      sum += std::exp(double(logits[size_t(id)]) - best);
+    return sum;
   }
+  // The logit window: the softmax sum over all of it, and the ids the chain
+  // can keep (min_p's cut, else the whole window).
+  const double window_floor = double(best) - kLogitWindow;
+  const double keep_floor =
+      params.min_p > 0.0f
+          ? std::max(
+                window_floor,
+                double(best) + std::log(double(params.min_p)) - kMinPCutSlack)
+          : window_floor;
+  // Without top_p no step needs the window's sum (min_p compares to the best
+  // token, temperature renormalizes): the candidates' own sum will do.
+  const bool need_window_sum = params.top_p < 1.0f;
+  double sum = 0.0;
+  for (int32_t i = 0; i < int32_t(logits.size()); ++i) {
+    const double l = double(logits[size_t(i)]);
+    if (l < window_floor) continue;
+    if (need_window_sum) sum += std::exp(l - double(best));
+    if (l >= keep_floor) ids_.push_back(i);
+  }
+  if (!need_window_sum) {
+    for (const int32_t id : ids_)
+      sum += std::exp(double(logits[size_t(id)]) - best);
+  }
+  if (!need_window_sum || ids_.size() <= kTopPFirstPrefix) {
+    std::sort(ids_.begin(), ids_.end(), better);
+    return sum;
+  }
+  // top_p: sort a best-first prefix, grow it until its mass reaches top_p.
+  for (size_t k = kTopPFirstPrefix;; k *= kTopPGrowth) {
+    k = std::min(k, ids_.size());
+    std::partial_sort(ids_.begin(), ids_.begin() + ptrdiff_t(k), ids_.end(),
+                      better);
+    double mass = 0.0;
+    for (size_t i = 0; i < k; ++i) {
+      mass += std::exp(double(logits[size_t(ids_[i])]) - double(best)) / sum;
+    }
+    if (mass >= double(params.top_p) || k == ids_.size()) {
+      ids_.resize(k);
+      return sum;
+    }
+  }
+}
+
+int32_t Sampler::Sample(std::span<const float> logits,
+                        const SamplingParams& params) {
+  if (params.temperature <= 0.0f || params.top_k == 1) return Argmax(logits);
+  const float best = logits[size_t(Argmax(logits))];
+  // Candidates, best first (ties by id, like a stable sort), and the softmax
+  // sum at temperature 1 they are normalized by.
+  const double sum = Candidates(logits, params, best);
   // Softmax at temperature 1 for the top_p / min_p filters.
   probs_.resize(ids_.size());
   for (size_t i = 0; i < ids_.size(); ++i)
-    probs_[i] = std::exp(double(logits[size_t(ids_[i])]) - double(best));
-  Normalize(probs_);
+    probs_[i] = std::exp(double(logits[size_t(ids_[i])]) - double(best)) / sum;
   size_t n = ids_.size();
   if (params.top_p < 1.0f) {  // smallest prefix whose mass reaches top_p
     double mass = 0.0;

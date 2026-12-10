@@ -375,6 +375,23 @@ def test_next_turn_restores_the_history_boundary_checkpoint(server, reference):
     assert _message_fields(second["choices"][0]["message"]) == _message_fields(ref)
 
 
+def test_same_prompt_again_reuses_all_but_one_token(server, reference):
+    """A template with no generation header (Inkling's; Qwen's with
+    add_generation_prompt false) ends its history at the prompt's end. The history
+    checkpoint must sit one token before it, so the same prompt again (a retry, a
+    regenerate) feeds one token instead of the whole prompt."""
+    body = _request(messages=_TURN1, add_generation_prompt=False, **_KW)
+    replies = []
+    for _ in range(2):
+        status, raw = _post(server + "/v1/chat/completions", body)
+        assert status == 200, raw
+        replies.append(json.loads(raw))
+    usage = replies[1]["usage"]
+    assert usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"] - 1
+    ref, *_ = reference(body)
+    assert _message_fields(replies[1]["choices"][0]["message"]) == _message_fields(ref)
+
+
 # A second side request that diverges from the others earlier (no system
 # message): its rows start below where the first side request's did.
 _SIDE2 = [{"role": "user", "content": "Classify this as a new topic or not. " * 3}]

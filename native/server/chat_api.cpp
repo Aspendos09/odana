@@ -741,10 +741,14 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
     SaveCheckpoint(consumed_, &sticky_cp_);
   }
   // The rolling checkpoint sits where the history ends (before the
-  // generation header): the next turn of this chat shares that prefix.
-  const size_t boundary = history_tokens > 0 && history_tokens <= prompt.size()
-                              ? history_tokens
-                              : prompt.size();
+  // generation header): the next turn of this chat shares that prefix. At
+  // most one token before the prompt's end: a template with no generation
+  // header (Inkling's) ends its history there, and the same prompt again (a
+  // retry) needs one token fed for its logits.
+  const size_t boundary = std::min(
+      history_tokens > 0 && history_tokens <= prompt.size() ? history_tokens
+                                                            : prompt.size(),
+      prompt.size() - 1);
   if (boundary > start) {
     if (!feed_to(boundary)) return false;
     SaveRolling(prompt, boundary);

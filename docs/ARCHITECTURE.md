@@ -773,7 +773,15 @@ flowchart LR
   sınırı `history_bytes` ile bildirir. Neden: şablon, geçmişteki asistan turunu üretim başlığından farklı yazar (boş
   `<think>` bloğu, düşünme soyma). Bu yüzden prompt sonundaki checkpoint bir sonraki turun öneki olmaz ve ajan
   turlarında hiç kullanılmıyordu (ölçüm: `scratch/cache_probe.py`, 3. turda `cached_tokens = 0`). Geçmiş sınırındaki
-  checkpoint'ten sonraki tur yalnız asistan cevabını ve yeni mesajları işler.
+  checkpoint'ten sonraki tur yalnız asistan cevabını ve yeni mesajları işler. Sınır en fazla prompt'un son
+  token'ından bir önce olur (2026-12-10): üretim başlığı olmayan şablonda (Inkling; Qwen'de
+  `add_generation_prompt: false`) geçmiş prompt'un sonunda biter, ve aynı prompt tekrar geldiğinde (yeniden deneme)
+  son token'ın logit'leri için en az bir token işlenmelidir. Önce bu checkpoint kullanılamıyordu: 33K'lık aynı prompt
+  yalnız 22 token önbellekle baştan işlendi (~59 sn).
+- **Örnekleme hızı (2026-12-10):** `Sampler` yalnız zincirin tutabileceği token'ları sıralar: min_p varsa en iyinin
+  `-ln(min_p)` logit altına kadar olanlar; top_p varsa top_p'ye ulaşan en iyi önek (64'ten 4 katla büyür). Pencere
+  toplamı yalnız top_p için tek doğrusal geçişte hesaplanır. Önce 40 logit'lik pencerenin tamamı (gerçek satırlarda
+  neredeyse tüm sözlük, ~200K) her token'da sıralanıyordu: 20,6 ms/token, Inkling'de 35K derinlikte 63 → 32 t/s.
 - **Geçerlilik: KV satırları kimde? (2026-12-09)** Checkpoint'ler yalnız özyinelemeli durumları ve kayan pencere
   KV'sini tutar; global dikkatin KV satırları konumsaldır ve checkpoint'te yoktur. Araya giren başka bir istek (ör.
   ajanın başlık üretme çağrısı) bu satırların üzerine yazar. Sunucu `kv_tokens_` ile her KV satırında hangi token'ın
