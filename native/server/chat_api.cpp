@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
 #include <ctime>
 #include <optional>
 #include <span>
@@ -523,6 +525,32 @@ bool ChatApi::ShouldPark(size_t current_tokens, size_t shared_tokens,
   return current_tokens > parked_tokens;
 }
 
+namespace {
+
+/// Writes one log line to stdout and flushes it (llama-swap shows the
+/// upstream's output as it comes).
+void LogLine(const char* format, ...) __attribute__((format(printf, 1, 2)));
+void LogLine(const char* format, ...) {
+  va_list args;
+  va_start(args, format);
+  std::vfprintf(stdout, format, args);
+  va_end(args);
+  std::fputc('\n', stdout);
+  std::fflush(stdout);
+}
+
+/// Milliseconds since `start`.
+int64_t MsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+/// Bytes as MB for log lines.
+double Mb(size_t bytes) { return double(bytes) / (1024.0 * 1024.0); }
+
+}  // namespace
+
 bool ChatApi::SaveParkedRows(size_t first, size_t end) {
   if (end <= first) return true;
   const int64_t row_bytes = engine_.KvRowBytes();
@@ -548,7 +576,16 @@ void ChatApi::ParkCurrent(size_t start) {
       parked_.checkpoint = cp;
     }
   }
-  if (!SaveParkedRows(start, consumed_.size())) parked_ = Parked{};
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!SaveParkedRows(start, consumed_.size())) {
+    parked_ = Parked{};
+    LogLine("park failed tokens=%zu", consumed_.size());
+    return;
+  }
+  LogLine("park tokens=%zu rows=%zu..%zu mb=%.1f ms=%lld", consumed_.size(),
+          start, consumed_.size(),
+          Mb(parked_.rows.empty() ? 0 : parked_.rows.back().bytes.size()),
+          (long long)MsSince(t0));
 }
 
 void ChatApi::ProtectRows(const std::vector<int32_t>& prompt, size_t start) {
@@ -562,6 +599,8 @@ void ChatApi::ProtectRows(const std::vector<int32_t>& prompt, size_t start) {
   // are saved first.
   if (!parked_.tokens.empty() && start < parked_.lo) {
     if (SaveParkedRows(start, parked_.lo)) {
+      LogLine("park extend tokens=%zu rows=%zu..%zu", parked_.tokens.size(),
+              start, parked_.lo);
       parked_.lo = start;
     } else {
       parked_ = Parked{};
@@ -582,12 +621,18 @@ bool ChatApi::Unpark(const std::vector<int32_t>& prompt) {
       ShouldPark(consumed_.size(), SharedPrefix(consumed_, prompt), 0)) {
     ParkCurrent(resumed.lo);
   }
+  const auto t0 = std::chrono::steady_clock::now();
+  size_t restored = 0;
   for (const Parked::Rows& part : resumed.rows) {
     if (!engine_.RestoreKvRows(part.first, part.count, part.bytes)) {
       consumed_.clear();  // rows unknown
+      LogLine("resume failed tokens=%zu", resumed.tokens.size());
       return true;
     }
+    restored += part.bytes.size();
   }
+  LogLine("resume tokens=%zu rows=%zu.. mb=%.1f ms=%lld", resumed.tokens.size(),
+          resumed.lo, Mb(restored), (long long)MsSince(t0));
   consumed_ = std::move(resumed.tokens);
   if (!resumed.checkpoint.tokens.empty() &&
       std::ranges::find_if(rolling_cps_, [&](const Checkpoint& cp) {
@@ -690,6 +735,9 @@ class ReplyWriter {
                       const ReplyUsage& usage) = 0;
   /// False once the client has gone (no point preparing deltas).
   [[nodiscard]] virtual bool alive() const = 0;
+  /// The reply id and the route name ("chat", "messages") for log lines.
+  [[nodiscard]] virtual const std::string& id() const = 0;
+  [[nodiscard]] virtual const char* route() const = 0;
 };
 
 namespace {
@@ -777,6 +825,8 @@ class OpenAiWriter final : public ReplyWriter {
   }
 
   [[nodiscard]] bool alive() const override { return out_.alive(); }
+  [[nodiscard]] const std::string& id() const override { return id_; }
+  [[nodiscard]] const char* route() const override { return "chat"; }
 
  private:
   Value Chunk(Value delta, Value finish) const {
@@ -872,6 +922,8 @@ class AnthropicWriter final : public ReplyWriter {
   }
 
   [[nodiscard]] bool alive() const override { return out_.alive(); }
+  [[nodiscard]] const std::string& id() const override { return id_; }
+  [[nodiscard]] const char* route() const override { return "messages"; }
 
  private:
   /// Sends event `name` with data {"type": name, ...members of body}.
@@ -1058,10 +1110,15 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
   const int64_t budget =
       std::min(opt.max_tokens, max_context_ - int64_t(prompt.size()));
 
+  const auto prefill_start = std::chrono::steady_clock::now();
   if (!Prefill(prompt, prepared.sticky_tokens, prepared.history_tokens)) {
+    LogLine("request id=%s route=%s prompt=%zu failed=prefill",
+            writer.id().c_str(), writer.route(), prompt.size());
     writer.Fail(500, "forward failed", "server_error");
     return;
   }
+  const int64_t prefill_ms = MsSince(prefill_start);
+  const auto decode_start = std::chrono::steady_clock::now();
   ReplyUsage usage{int64_t(prompt.size()), cached_tokens_, 0};
   writer.Begin(opt.stream, opt.include_usage, usage);
 
@@ -1136,6 +1193,15 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
     finish = "tool_calls";
   }
   usage.completion = generated;
+  const double decode_s = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - decode_start)
+                              .count();
+  LogLine(
+      "request id=%s route=%s prompt=%lld cached=%lld gen=%lld finish=%s "
+      "prefill_ms=%lld decode_tps=%.1f",
+      writer.id().c_str(), writer.route(), (long long)usage.prompt,
+      (long long)usage.cached, (long long)generated, finish.c_str(),
+      (long long)prefill_ms, decode_s > 0 ? double(generated) / decode_s : 0.0);
   // What the final parse adds beyond the streamed text.
   if (opt.stream) writer.Delta(tracker.Next(message));
   writer.Finish(std::move(message), finish, stop_sequence, usage);

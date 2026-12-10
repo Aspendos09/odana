@@ -19,6 +19,7 @@ Extending: the Anthropic Messages endpoint gets its own tests here.
 
 import ctypes
 import json
+import re
 import socket
 import subprocess
 import time
@@ -438,6 +439,49 @@ def test_side_request_after_resume_still_matches_fresh_runs(server, reference):
     )
     ref, *_ = reference(_request(messages=_SIDE, **_KW))
     assert _message_fields(again["choices"][0]["message"]) == _message_fields(ref)
+
+
+_LOG_LINE = re.compile(
+    r"^request id=(?P<id>\S+) route=(?P<route>\S+) prompt=(?P<prompt>\d+) "
+    r"cached=(?P<cached>\d+) gen=(?P<gen>\d+) finish=(?P<finish>\S+) "
+    r"prefill_ms=(?P<prefill_ms>\d+) decode_tps=(?P<decode_tps>[\d.]+)$"
+)
+
+
+def test_server_logs_one_line_per_request_and_parking(native, model):
+    """Each request leaves one log line on stdout (what llama-swap shows), with the
+    counts its usage reports; parking and resuming the main chat are logged too
+    (ARCHITECTURE 4.7.2), so a GPU run can be checked from the log."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [str(native["server"]), str(model), "--port", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        for line in proc.stdout:
+            if READY_LINE in line:
+                break
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        usages = []
+        for messages in (_MAIN1, _SIDE, _MAIN2):
+            status, raw = _post(url, _request(messages=messages, **_KW))
+            assert status == 200, raw
+            usages.append(json.loads(raw)["usage"])
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    lines = out.splitlines()
+    requests = [m for m in map(_LOG_LINE.match, lines) if m]
+    assert len(requests) == 3, out
+    for match, usage in zip(requests, usages):
+        assert match["route"] == "chat"
+        assert int(match["prompt"]) == usage["prompt_tokens"]
+        assert int(match["cached"]) == usage["prompt_tokens_details"]["cached_tokens"]
+        assert int(match["gen"]) == usage["completion_tokens"]
+    assert any(line.startswith("park ") for line in lines), out
+    assert any(line.startswith("resume ") for line in lines), out
 
 
 def test_server_sampling_and_thinking_flags_set_defaults(native, model, reference):
