@@ -854,6 +854,16 @@ Sorun: kodlama ajanları ana sohbetin arasına kısa yan istekler sokar (başlı
 - Motor arayüzü: `Model::KvRowBytes()`, `SaveKvRows(first, count, dst)`, `RestoreKvRows(first, count, src)`.
   Backend tarafı: tensörün bayt aralığını okuma/yazma (`ReadBytesAt` / `UploadBytesAt`). Hem CPU hem Vulkan.
 - Tek park yeri (en son ana sohbet). Birden çok sohbeti aynı anda tutmak gerekmiyor: ajanlar tek ana sohbet sürer.
+- Uygulamada (2026-12-10) iki inceltme:
+  - Kaydedilen satırlar her zaman parkın sonuna kadar: `[lo, n)`. `e` sınırı yok; bunun yerine yan isteklerin her biri
+    `lo`'nun altına yazacaksa, o an hâlâ parkın token'larını tutan `[start, lo)` satırları ayrı bir parça olarak
+    eklenir. Böylece art arda gelen yan istekler parkı geçersiz kılmaz. Değişmez: cihazdaki `[0, lo)` satırları parkın
+    token'larıdır.
+  - Park, sohbetin en uzun rolling checkpoint'ini (özyinelemeli durum) yanında taşır: `kMaxRollingCheckpoints = 3`
+    olduğu için yan istek dalgası onu `rolling_cps_`'ten düşürebilir. Geri dönüşte checkpoint listeye geri konur.
+  - Geri dönüşte canlı özyinelemeli durum yan isteğindir: `consumed_` satırlar için geri yüklenir ama "kaldığı
+    yerden devam" yolu kapatılır; başlangıç yalnız checkpoint'ten seçilir.
+  - Hangi dizinin park edileceği (mevcut mu, zaten parktaki mi) `ShouldPark` politikası.
 - Test: sunucu testinde ana sohbet → yan istek → ana sohbetin sonraki turu: `cached_tokens` ana sohbetin uzunluğuna
   eşit, çıktı baştan işlenmiş çalıştırmayla aynı.
 

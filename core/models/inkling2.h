@@ -85,6 +85,11 @@ class Inkling2 final : public Model {
   [[nodiscard]] bool SaveState(Span<uint8_t> dst) override;
   [[nodiscard]] bool RestoreState(Span<const uint8_t> src,
                                   int32_t position) override;
+  [[nodiscard]] int64_t KvRowBytes() const override;
+  [[nodiscard]] bool SaveKvRows(int64_t first, int64_t count,
+                                Span<uint8_t> dst) override;
+  [[nodiscard]] bool RestoreKvRows(int64_t first, int64_t count,
+                                   Span<const uint8_t> src) override;
   [[nodiscard]] bool CanChain() const override;
   [[nodiscard]] bool ChainStep(int32_t position) override;
   [[nodiscard]] int32_t ChainWait() override;
@@ -148,6 +153,8 @@ class Inkling2 final : public Model {
   Inkling2Config config_;
   Span<Layer> layers_;
   Span<Slot> slots_;
+  // Full-attention slots' keys and values, in slot order (KvRowBytes).
+  Span<backend::Tensor> kv_caches_;
   backend::Weight embed_{}, embed_norm_{}, output_{}, output_norm_{};
   backend::Weight output_res_query_{};
   int32_t max_context_ = 0, max_batch_ = 0;
@@ -156,9 +163,9 @@ class Inkling2 final : public Model {
   int64_t bank_blocks_ = 0;  // blocks in bank_ (loop passes > 0)
   // Activations (max_batch rows unless noted).
   backend::Tensor x_{}, embed_rows_{};
-  backend::Tensor stack_{};    // kMaxBlocks * max_batch rows: block b at b * B
-  backend::Tensor mixed_{};    // 3 * max_batch rows: depth-mix outputs
-  backend::Tensor ctl_{};      // 3 * max_batch rows: controlled inputs
+  backend::Tensor stack_{};     // kMaxBlocks * max_batch rows: block b at b * B
+  backend::Tensor mixed_{};     // 3 * max_batch rows: depth-mix outputs
+  backend::Tensor ctl_{};       // 3 * max_batch rows: controlled inputs
   backend::Tensor messages_{};  // kControllers * max_batch rows
   backend::Tensor bank_{}, bank_out_{}, prelude_x_{};
   backend::Tensor q_{}, k_raw_{}, v_raw_{}, k_{}, v_{}, k_dyn_{}, v_dyn_{};

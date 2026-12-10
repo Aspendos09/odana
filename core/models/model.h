@@ -64,6 +64,25 @@ class Model {
     (void)position;
     return src.empty();
   }
+  /// Bytes one position takes across the full-attention KV caches (those
+  /// StateBytes leaves out); 0 when the model has none.
+  [[nodiscard]] virtual int64_t KvRowBytes() const { return 0; }
+  /// Copies KV positions [first, first + count) of every full-attention
+  /// cache into `dst` (dst.size == count * KvRowBytes()): what a parked
+  /// sequence keeps while another request rewrites those rows
+  /// (ARCHITECTURE 4.7.2).
+  [[nodiscard]] virtual bool SaveKvRows(int64_t first, int64_t count,
+                                        Span<uint8_t> dst) {
+    (void)first;
+    return count == 0 && dst.empty();
+  }
+  /// Writes positions [first, first + count) back from `src` (SaveKvRows'
+  /// layout). Does not move the next position (RestoreState does).
+  [[nodiscard]] virtual bool RestoreKvRows(int64_t first, int64_t count,
+                                           Span<const uint8_t> src) {
+    (void)first;
+    return count == 0 && src.empty();
+  }
   /// Forward of input rows at cache rows first_position .. first_position +
   /// n - 1 (same rules for first_position as Forward); returns the greedy
   /// next token after the last row, or kInvalidInput (also when the model

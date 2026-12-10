@@ -124,23 +124,24 @@ void CpuBackend::ReadRows(Tensor t, int64_t first_row, int64_t rows,
   for (uint64_t i = 0; i < out.size; ++i) out[i] = data[base + i];
 }
 
-bool CpuBackend::ReadBytes(Tensor t, Span<uint8_t> out) {
+bool CpuBackend::ReadBytesAt(Tensor t, uint64_t offset, Span<uint8_t> out) {
   if (t.id == 0 || t.id >= count_) return false;
   const Span<float> data = tensors_[t.id];
   const uint64_t bytes = data.size * sizeof(float);
-  if (out.size != bytes) return false;
-  const auto* src = reinterpret_cast<const uint8_t*>(data.data);
-  for (uint64_t i = 0; i < bytes; ++i) out[i] = src[i];
+  if (offset > bytes || out.size > bytes - offset) return false;
+  const auto* src = reinterpret_cast<const uint8_t*>(data.data) + offset;
+  for (uint64_t i = 0; i < out.size; ++i) out[i] = src[i];
   return true;
 }
 
-bool CpuBackend::UploadBytes(Tensor t, Span<const uint8_t> src) {
+bool CpuBackend::UploadBytesAt(Tensor t, uint64_t offset,
+                               Span<const uint8_t> src) {
   if (t.id == 0 || t.id >= count_) return false;
   const Span<float> data = tensors_[t.id];
   const uint64_t bytes = data.size * sizeof(float);
-  if (src.size != bytes) return false;
-  auto* dst = reinterpret_cast<uint8_t*>(data.data);
-  for (uint64_t i = 0; i < bytes; ++i) dst[i] = src[i];
+  if (offset > bytes || src.size > bytes - offset) return false;
+  auto* dst = reinterpret_cast<uint8_t*>(data.data) + offset;
+  for (uint64_t i = 0; i < src.size; ++i) dst[i] = src[i];
   return true;
 }
 

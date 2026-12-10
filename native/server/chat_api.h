@@ -81,6 +81,38 @@ class ChatApi {
   /// ends; 0 = prompt.size()). Token counts, not bytes.
   bool Prefill(const std::vector<int32_t>& prompt, size_t sticky_prefix_tokens,
                size_t history_tokens);
+  /// A sequence set aside while other requests run (ARCHITECTURE 4.7.2): its
+  /// tokens, the KV rows other requests would overwrite (device rows
+  /// [0, lo) still hold its tokens), and its longest history checkpoint.
+  struct Parked {
+    struct Rows {
+      int64_t first = 0, count = 0;
+      std::vector<uint8_t> bytes;  // Engine::SaveKvRows layout
+    };
+    std::vector<int32_t> tokens;
+    size_t lo = 0;
+    std::vector<Rows> rows;
+    Checkpoint checkpoint;
+  };
+  /// Before Prefill writes KV rows from `start` on for prompt: parks the
+  /// current sequence (ShouldPark), or else extends the parked rows down to
+  /// start.
+  void ProtectRows(const std::vector<int32_t>& prompt, size_t start);
+  /// Parks consumed_ with its rows [start, size) and its longest history
+  /// checkpoint, replacing whatever was parked.
+  void ParkCurrent(size_t start);
+  /// Swaps the parked sequence back in when prompt continues it further than
+  /// it continues consumed_ (the current sequence may be parked in turn);
+  /// true when it did (the live recurrent state is then not consumed_'s).
+  bool Unpark(const std::vector<int32_t>& prompt);
+  /// Copies device rows [first, end) into a new part of parked_.rows.
+  bool SaveParkedRows(size_t first, size_t end);
+  /// Policy: whether to park the current sequence (current_tokens long, of
+  /// which the next prompt keeps the first shared_tokens), dropping the
+  /// parked one (parked_tokens long; 0 = nothing parked).
+  [[nodiscard]] static bool ShouldPark(size_t current_tokens,
+                                       size_t shared_tokens,
+                                       size_t parked_tokens);
   /// Whether cp can be restored for prompt: its tokens start the prompt and
   /// the KV rows still hold them (they are a prefix of consumed_).
   [[nodiscard]] bool CheckpointUsable(const Checkpoint& cp,
@@ -125,6 +157,7 @@ class ChatApi {
   std::vector<int32_t> consumed_;
   Checkpoint sticky_cp_;                 // system+tools prefix checkpoint
   std::vector<Checkpoint> rolling_cps_;  // recent history-boundary checkpoints
+  Parked parked_;                        // tokens empty = nothing parked
   std::vector<int32_t> stop_ids_;        // EOS and end-of-turn specials
   uint64_t request_count_ = 0;
   engine::VisionEngine* vision_ = nullptr;

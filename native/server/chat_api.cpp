@@ -38,6 +38,12 @@ constexpr std::string_view kQwenEndTokens[] = {"<|im_end|>", "<|endoftext|>"};
 constexpr std::string_view kInklingEndTokens[] = {
     "<|content_model_end_sampling|>"};
 constexpr size_t kMaxRollingCheckpoints = 3;
+// Parking (ARCHITECTURE 4.7.2): a prompt that keeps at least 1/2 of the
+// current sequence continues it (no parking); sequences under 256 tokens
+// are not parked (re-prefilling them takes < ~0.5 s even on Inkling at
+// ~600 tok/s).
+constexpr size_t kContinuationShare = 2;
+constexpr size_t kMinParkTokens = 256;
 // Encoded images kept between requests (for prefix reuse). One image is up
 // to kMaxImageTokens x hidden floats (~10 MB for a 4B model), so 16 bound the
 // cache near 160 MB; a request with more images keeps all of its own.
@@ -378,6 +384,7 @@ void ChatApi::ForgetImage(int32_t id) {
     return std::find(tokens.begin(), tokens.end(), id) != tokens.end();
   };
   if (holds(consumed_)) consumed_.clear();
+  if (holds(parked_.tokens)) parked_ = Parked{};
   if (holds(sticky_cp_.tokens)) sticky_cp_ = Checkpoint{};
   std::erase_if(rolling_cps_,
                 [&](const Checkpoint& cp) { return holds(cp.tokens); });
@@ -486,10 +493,120 @@ void ChatApi::SaveRolling(const std::vector<int32_t>& prompt, size_t end) {
   rolling_cps_.push_back(std::move(cp));
 }
 
+namespace {
+
+/// Length of the common prefix of a and b (tokens).
+size_t SharedPrefix(const std::vector<int32_t>& a,
+                    const std::vector<int32_t>& b) {
+  return size_t(
+      std::mismatch(a.begin(),
+                    a.begin() + ptrdiff_t(std::min(a.size(), b.size())),
+                    b.begin())
+          .first -
+      a.begin());
+}
+
+}  // namespace
+
+bool ChatApi::ShouldPark(size_t current_tokens, size_t shared_tokens,
+                         size_t parked_tokens) {
+  // The next prompt continues this sequence (a later turn of the same chat):
+  // its own rows are rewritten by its own continuation, nothing to keep.
+  if (shared_tokens * kContinuationShare >= current_tokens) return false;
+  // Too short to be worth a copy: prefilling it again costs well under a
+  // second.
+  if (current_tokens < kMinParkTokens) return false;
+  // One slot: the longer sequence (an agent's main chat) is the one whose
+  // loss costs the most prefill.
+  return current_tokens > parked_tokens;
+}
+
+bool ChatApi::SaveParkedRows(size_t first, size_t end) {
+  if (end <= first) return true;
+  const int64_t row_bytes = engine_.KvRowBytes();
+  Parked::Rows part;
+  part.first = int64_t(first);
+  part.count = int64_t(end - first);
+  part.bytes.resize(size_t(part.count * row_bytes));
+  if (!engine_.SaveKvRows(part.first, part.count, part.bytes)) return false;
+  parked_.rows.push_back(std::move(part));
+  return true;
+}
+
+void ChatApi::ParkCurrent(size_t start) {
+  parked_ = Parked{};
+  parked_.tokens = consumed_;
+  parked_.lo = start;
+  // Its history checkpoint goes along: side requests may push it out of
+  // rolling_cps_ (kMaxRollingCheckpoints).
+  for (const Checkpoint& cp : rolling_cps_) {
+    if (cp.tokens.size() > parked_.checkpoint.tokens.size() &&
+        cp.tokens.size() <= consumed_.size() &&
+        std::equal(cp.tokens.begin(), cp.tokens.end(), consumed_.begin())) {
+      parked_.checkpoint = cp;
+    }
+  }
+  if (!SaveParkedRows(start, consumed_.size())) parked_ = Parked{};
+}
+
+void ChatApi::ProtectRows(const std::vector<int32_t>& prompt, size_t start) {
+  if (start < consumed_.size() &&
+      ShouldPark(consumed_.size(), SharedPrefix(consumed_, prompt),
+                 parked_.tokens.size())) {
+    ParkCurrent(start);
+    return;
+  }
+  // Device rows [0, lo) hold the parked tokens; those about to be written
+  // are saved first.
+  if (!parked_.tokens.empty() && start < parked_.lo) {
+    if (SaveParkedRows(start, parked_.lo)) {
+      parked_.lo = start;
+    } else {
+      parked_ = Parked{};
+    }
+  }
+}
+
+bool ChatApi::Unpark(const std::vector<int32_t>& prompt) {
+  if (parked_.tokens.empty() ||
+      SharedPrefix(parked_.tokens, prompt) <= SharedPrefix(consumed_, prompt)) {
+    return false;
+  }
+  Parked resumed = std::move(parked_);
+  parked_ = Parked{};
+  // Restoring rewrites rows from resumed.lo: the current sequence may be
+  // parked in its place.
+  if (resumed.lo < consumed_.size() &&
+      ShouldPark(consumed_.size(), SharedPrefix(consumed_, prompt), 0)) {
+    ParkCurrent(resumed.lo);
+  }
+  for (const Parked::Rows& part : resumed.rows) {
+    if (!engine_.RestoreKvRows(part.first, part.count, part.bytes)) {
+      consumed_.clear();  // rows unknown
+      return true;
+    }
+  }
+  consumed_ = std::move(resumed.tokens);
+  if (!resumed.checkpoint.tokens.empty() &&
+      std::ranges::find_if(rolling_cps_, [&](const Checkpoint& cp) {
+        return cp.tokens == resumed.checkpoint.tokens;
+      }) == rolling_cps_.end()) {
+    if (rolling_cps_.size() >= kMaxRollingCheckpoints) {
+      rolling_cps_.erase(rolling_cps_.begin());
+    }
+    rolling_cps_.push_back(std::move(resumed.checkpoint));
+  }
+  return true;
+}
+
 bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
                       size_t sticky_prefix_tokens, size_t history_tokens) {
+  // After an unpark the KV rows hold consumed_ but the live recurrent state
+  // is the previous request's: only a checkpoint can start this prompt.
+  const bool state_follows_consumed = !Unpark(prompt);
   size_t start = 0;
-  if (!consumed_.empty() && consumed_.size() < prompt.size() &&
+  if (state_follows_consumed && !consumed_.empty() &&
+      consumed_.size() < prompt.size() &&
       std::equal(consumed_.begin(), consumed_.end(), prompt.begin())) {
     start = consumed_.size();
   } else {
@@ -506,6 +623,7 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
     }
   }
   cached_tokens_ = int64_t(start);
+  ProtectRows(prompt, start);
 
   // Feeds prompt[start, end) and records it; false (consumed_ cleared: the
   // KV rows are then unknown) on failure.

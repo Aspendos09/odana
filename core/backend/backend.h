@@ -148,8 +148,8 @@ enum class Feature : uint8_t {
   kInkling,    // MoeFfn and the Inkling 2 Mini operations (ARCHITECTURE 5.3.8)
   kDeviceTokens,  // ArgmaxToDevice, EmbedFromDevice, SubmitStep, WaitToken
                   // (chained greedy decode, ARCHITECTURE 5.3.10)
-  kVision,  // LayerNorm, AddBias, Gelu, EmbedBlend, Rope, FullAttention
-            // (vision encoders, ARCHITECTURE 4.8)
+  kVision,        // LayerNorm, AddBias, Gelu, EmbedBlend, Rope, FullAttention
+                  // (vision encoders, ARCHITECTURE 4.8)
 };
 
 /// GELU form: tanh approximation (gelu_pytorch_tanh) or exact erf (nn.GELU).
@@ -203,17 +203,33 @@ class Backend {
   [[nodiscard]] virtual int64_t TensorBytes(Tensor t) const {
     return t.size() * int64_t(sizeof(float));
   }
-  /// Copies TensorBytes(t) raw bytes from t to host `out`.
-  [[nodiscard]] virtual bool ReadBytes(Tensor t, Span<uint8_t> out) {
+  /// Copies out.size raw bytes of t, starting `offset` bytes in, to host
+  /// `out`; false when the range leaves [0, TensorBytes(t)) or the backend
+  /// cannot. Every cache format stores whole rows one after another, so rows
+  /// [r, r + n) of t are the bytes [r, r + n) * TensorBytes(t) / t.rows
+  /// (saving KV rows of a parked sequence, ARCHITECTURE 4.7.2).
+  [[nodiscard]] virtual bool ReadBytesAt(Tensor t, uint64_t offset,
+                                         Span<uint8_t> out) {
     (void)t;
+    (void)offset;
     (void)out;
     return false;
   }
-  /// Copies TensorBytes(t) raw bytes from host `src` into t.
-  [[nodiscard]] virtual bool UploadBytes(Tensor t, Span<const uint8_t> src) {
+  /// Copies host `src` into t's raw bytes starting `offset` bytes in.
+  [[nodiscard]] virtual bool UploadBytesAt(Tensor t, uint64_t offset,
+                                           Span<const uint8_t> src) {
     (void)t;
+    (void)offset;
     (void)src;
     return false;
+  }
+  /// Copies all TensorBytes(t) raw bytes of t to host `out` (state snapshots).
+  [[nodiscard]] bool ReadBytes(Tensor t, Span<uint8_t> out) {
+    return out.size == uint64_t(TensorBytes(t)) && ReadBytesAt(t, 0, out);
+  }
+  /// Copies TensorBytes(t) raw bytes from host `src` into t.
+  [[nodiscard]] bool UploadBytes(Tensor t, Span<const uint8_t> src) {
+    return src.size == uint64_t(TensorBytes(t)) && UploadBytesAt(t, 0, src);
   }
   /// Index of the largest value in row `row` of t (first one on ties).
   [[nodiscard]] virtual int32_t Argmax(Tensor t, int64_t row) = 0;
@@ -436,8 +452,7 @@ class Backend {
   /// d < extent (else 0), keys within the window, plus a zero-logit sink with
   /// no value. out: n rows of heads * 128.
   virtual void RelAttention(Tensor q, Tensor r, Tensor sinks, int64_t n,
-                            Tensor keys, Tensor values,
-                            const Weight& rel_bias,
+                            Tensor keys, Tensor values, const Weight& rel_bias,
                             const RelAttentionShape& shape,
                             int32_t first_position, Tensor out) {
     (void)q, (void)r, (void)sinks, (void)n, (void)keys, (void)values;
@@ -507,8 +522,7 @@ class Backend {
   /// * row index[r * taps + k] of table (F32). Indices and weights are host
   /// values (e.g. a learned position table interpolated to a patch grid).
   virtual void EmbedBlend(const Weight& table, Span<const int32_t> index,
-                          Span<const float> weights, int64_t taps,
-                          Tensor out) {
+                          Span<const float> weights, int64_t taps, Tensor out) {
     (void)table, (void)index, (void)weights, (void)taps, (void)out;
   }
   /// HeadNormRope without the norm: for r < n and each head h of out

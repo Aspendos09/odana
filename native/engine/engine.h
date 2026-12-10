@@ -21,8 +21,8 @@
 #include "backend/cpu_backend.h"
 #include "engine/tokenizer.h"
 #include "gguf/gguf.h"
-#include "models/qwen3.h"
 #include "models/inkling2.h"
+#include "models/qwen3.h"
 #include "models/qwen35.h"
 #ifdef ODANA_WITH_VULKAN
 #include "vulkan/vk_backend.h"
@@ -167,6 +167,16 @@ class Engine {
                                   int32_t position) {
     return model_->RestoreState({src.data(), src.size()}, position);
   }
+  /// Model::KvRowBytes / SaveKvRows / RestoreKvRows (ARCHITECTURE 4.7.2).
+  [[nodiscard]] int64_t KvRowBytes() const { return model_->KvRowBytes(); }
+  [[nodiscard]] bool SaveKvRows(int64_t first, int64_t count,
+                                std::span<uint8_t> dst) {
+    return model_->SaveKvRows(first, count, {dst.data(), dst.size()});
+  }
+  [[nodiscard]] bool RestoreKvRows(int64_t first, int64_t count,
+                                   std::span<const uint8_t> src) {
+    return model_->RestoreKvRows(first, count, {src.data(), src.size()});
+  }
   [[nodiscard]] const Tokenizer& tokenizer() const { return tokenizer_; }
 
  private:
@@ -174,7 +184,7 @@ class Engine {
   [[nodiscard]] std::string ParseOverrides();
 
   MappedFile map_;
-  std::string overrides_text_;      // owns the text overrides_ points into
+  std::string overrides_text_;     // owns the text overrides_ points into
   models::KvOverrides overrides_;  // parsed override-kv lines
   gguf::File file_;
   backend::CpuBackend cpu_backend_;

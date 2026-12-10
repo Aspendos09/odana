@@ -4,6 +4,7 @@
 
 #include "base/math.h"
 #include "models/gguf_lookup.h"
+#include "models/kv_rows.h"
 #include "models/rope_table.h"
 
 namespace odana::models {
@@ -285,10 +286,17 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
   logits_ = tensor(1, output_.rows);
   rope_ = tensor(max_context_, c.rope_dims);
   mrope_ = tensor(batch, c.rope_dims);
+  uint64_t full_layers = 0;
+  for (const Layer& l : layers_) full_layers += l.full_attention ? 1 : 0;
+  kv_caches_ = AllocateSpan<Tensor>(allocator, 2 * full_layers);
+  if (full_layers > 0 && kv_caches_.empty()) return InitStatus::kOutOfMemory;
+  uint64_t next_cache = 0;
   for (Layer& l : layers_) {
     if (l.full_attention) {
       l.keys = kv_cache(max_context_, c.kv_heads * c.head_dim);
       l.values = kv_cache(max_context_, c.kv_heads * c.head_dim);
+      kv_caches_[next_cache++] = l.keys;
+      kv_caches_[next_cache++] = l.values;
     } else {
       l.conv_state = tensor(c.conv_kernel - 1, c.conv_channels());
       l.state = tensor(c.v_heads, c.state * c.state);
@@ -346,7 +354,8 @@ bool Qwen35::SaveState(Span<uint8_t> dst) {
   uint64_t off = 0;
   const bool ok = VisitStateTensors([&](backend::Tensor t) {
     const uint64_t bytes = uint64_t(backend_->TensorBytes(t));
-    if (off + bytes > dst.size || !backend_->ReadBytes(t, dst.Sub(off, bytes))) {
+    if (off + bytes > dst.size ||
+        !backend_->ReadBytes(t, dst.Sub(off, bytes))) {
       return false;
     }
     off += bytes;
@@ -357,6 +366,19 @@ bool Qwen35::SaveState(Span<uint8_t> dst) {
   const auto* from = reinterpret_cast<const uint8_t*>(&offset);
   for (uint64_t i = 0; i < kOffsetBytes; ++i) dst[off + i] = from[i];
   return true;
+}
+
+int64_t Qwen35::KvRowBytes() const {
+  return KvRowBytesOf(*backend_, kv_caches_);
+}
+
+bool Qwen35::SaveKvRows(int64_t first, int64_t count, Span<uint8_t> dst) {
+  return SaveKvRowsOf(*backend_, kv_caches_, first, count, dst);
+}
+
+bool Qwen35::RestoreKvRows(int64_t first, int64_t count,
+                           Span<const uint8_t> src) {
+  return RestoreKvRowsOf(*backend_, kv_caches_, first, count, src);
 }
 
 bool Qwen35::RestoreState(Span<const uint8_t> src, int32_t position) {
@@ -469,7 +491,8 @@ void Qwen35::FillImageRope(Span<const int32_t> positions, int64_t n,
       int64_t axis = 0;
       if (i % 3 == 1 && i < 3 * c.sections[1]) axis = 1;
       if (i % 3 == 2 && i < 3 * c.sections[2]) axis = 2;
-      const double frequency = Pow(c.rope_base, -2.0 * double(i) / double(dims));
+      const double frequency =
+          Pow(c.rope_base, -2.0 * double(i) / double(dims));
       const double angle = double(start + p[axis]) * frequency;
       mrope_host_[uint64_t(r * dims + i)] = float(Cos(angle));
       mrope_host_[uint64_t(r * dims + half + i)] = float(Sin(angle));
@@ -500,8 +523,7 @@ int32_t Qwen35::Forward(Span<const int32_t> tokens, int32_t first_position) {
 int32_t Qwen35::ForwardEmbeddings(const EmbeddingInput& input,
                                   int32_t first_position) {
   const int64_t n = input.n, dim = config_.dim;
-  if (!ValidStart(n, first_position) ||
-      input.rows.size != uint64_t(n * dim) ||
+  if (!ValidStart(n, first_position) || input.rows.size != uint64_t(n * dim) ||
       input.positions.size != uint64_t(3 * n) || input.advance < 1 ||
       input.advance > n) {
     return kInvalidInput;

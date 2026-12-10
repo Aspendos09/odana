@@ -90,6 +90,11 @@ class Qwen35 final : public Model {
   [[nodiscard]] bool SaveState(Span<uint8_t> dst) override;
   [[nodiscard]] bool RestoreState(Span<const uint8_t> src,
                                   int32_t position) override;
+  [[nodiscard]] int64_t KvRowBytes() const override;
+  [[nodiscard]] bool SaveKvRows(int64_t first, int64_t count,
+                                Span<uint8_t> dst) override;
+  [[nodiscard]] bool RestoreKvRows(int64_t first, int64_t count,
+                                   Span<const uint8_t> src) override;
 
  private:
   struct Layer {  // trivial, so the array comes from AllocateSpan
@@ -131,6 +136,8 @@ class Qwen35 final : public Model {
   backend::Backend* backend_ = nullptr;  // non-owning; set by Init
   Qwen35Config config_;
   Span<Layer> layers_;
+  // The full-attention layers' keys and values, in layer order (KvRowBytes).
+  Span<backend::Tensor> kv_caches_;
   backend::Weight embed_{}, output_norm_{}, output_{};
   int32_t max_context_ = 0, max_batch_ = 0;
   int32_t next_position_ = 0;  // the only first_position > 0 Forward accepts
@@ -146,9 +153,9 @@ class Qwen35 final : public Model {
   backend::Tensor rope_{};    // max_context x rope_dims: cosines, then sines
   backend::Tensor mrope_{};   // max_batch x rope_dims: one image chunk's angles
   Span<float> mrope_host_, embed_host_;  // staging for mrope_ and x_
-  Span<float> logits_host_;   // filled by Logits()
-  Span<const float> zeros_;   // host zeros, as large as the largest state
-  int32_t last_row_ = 0;      // row of x_ holding the last token
+  Span<float> logits_host_;              // filled by Logits()
+  Span<const float> zeros_;  // host zeros, as large as the largest state
+  int32_t last_row_ = 0;     // row of x_ holding the last token
 };
 
 }  // namespace odana::models

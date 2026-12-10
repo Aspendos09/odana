@@ -34,8 +34,10 @@ class CpuBackend final : public Backend {
   void Read(Tensor t, int64_t row, Span<float> out) override;
   void ReadRows(Tensor t, int64_t first_row, int64_t rows,
                 Span<float> out) override;
-  [[nodiscard]] bool ReadBytes(Tensor t, Span<uint8_t> out) override;
-  [[nodiscard]] bool UploadBytes(Tensor t, Span<const uint8_t> src) override;
+  [[nodiscard]] bool ReadBytesAt(Tensor t, uint64_t offset,
+                                 Span<uint8_t> out) override;
+  [[nodiscard]] bool UploadBytesAt(Tensor t, uint64_t offset,
+                                   Span<const uint8_t> src) override;
   [[nodiscard]] int32_t Argmax(Tensor t, int64_t row) override;
   void Embed(const Weight& w, Span<const int32_t> tokens, Tensor out) override;
   void Linear(const Weight& w, Rows x, int64_t n, Norm norm, Output mode,
@@ -72,8 +74,7 @@ class CpuBackend final : public Backend {
   void AddScaled(Tensor x, int64_t n, const Weight& scale, Rows y) override;
   void Gelu(Tensor x, int64_t n, GeluKind kind) override;
   void EmbedBlend(const Weight& table, Span<const int32_t> index,
-                  Span<const float> weights, int64_t taps,
-                  Tensor out) override;
+                  Span<const float> weights, int64_t taps, Tensor out) override;
   void Rope(Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
             Tensor table, int64_t table_first, Rows out,
             bool normal_pairs = false) override;

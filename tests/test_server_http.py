@@ -374,22 +374,70 @@ def test_next_turn_restores_the_history_boundary_checkpoint(server, reference):
     assert _message_fields(second["choices"][0]["message"]) == _message_fields(ref)
 
 
-def test_checkpoint_is_not_used_after_another_request_overwrote_its_kv(
-    server, reference
-):
+# A second side request that diverges from the others earlier (no system
+# message): its rows start below where the first side request's did.
+_SIDE2 = [{"role": "user", "content": "Classify this as a new topic or not. " * 3}]
+# An agent's main chat is much longer than its side requests (here ~4x).
+_MAIN1 = [
+    _SYS_A,
+    {
+        "role": "user",
+        "content": "Review this function and list every bug you find. " * 20,
+    },
+]
+_MAIN2 = _MAIN1 + [
+    {
+        "role": "assistant",
+        "content": "Two bugs.",
+        "reasoning_content": "Checking the loop bounds.",
+    },
+    {"role": "user", "content": "Fix the first one"},
+]
+
+
+def test_side_request_parks_the_main_chat(server, reference):
     """A side request (other system prompt, e.g. an agent title call) rewrites the
-    attention KV rows; a later turn of the first chat must not restore that chat's
-    checkpoint on top of the foreign KV rows (checkpoints hold only recurrent and
-    sliding states). Its reply must equal a fresh run."""
-    first = _chat(server, _TURN1)
+    attention KV rows past the shared prefix. The server parks the main chat's rows
+    first (ARCHITECTURE 4.7.2), so the chat's next turn still resumes from its
+    history checkpoint, and its reply equals a fresh run."""
+    first = _chat(server, _MAIN1)
     _chat(server, _SIDE)
-    second = _chat(server, _TURN2)
+    second = _chat(server, _MAIN2)
     # The tiny model's replies barely depend on the prompt, so also check the
-    # path: turn 1's history checkpoint was not restored.
+    # path: turn 1's history checkpoint was restored.
     history = first["usage"]["prompt_tokens"] - _GEN_HEADER_MAX_TOKENS
-    assert second["usage"]["prompt_tokens_details"]["cached_tokens"] < history
-    ref, *_ = reference(_request(messages=_TURN2, **_KW))
+    assert second["usage"]["prompt_tokens_details"]["cached_tokens"] >= history
+    ref, *_ = reference(_request(messages=_MAIN2, **_KW))
     assert _message_fields(second["choices"][0]["message"]) == _message_fields(ref)
+
+
+def test_parked_chat_survives_several_side_requests(server, reference):
+    """Agents send side requests in bursts; the second one starts writing rows
+    below the first one's start. The main chat (the longest sequence) stays
+    parked, its saved rows extended down to where the second one writes."""
+    first = _chat(server, _MAIN1)
+    _chat(server, _SIDE)
+    _chat(server, _SIDE2)
+    second = _chat(server, _MAIN2)
+    history = first["usage"]["prompt_tokens"] - _GEN_HEADER_MAX_TOKENS
+    assert second["usage"]["prompt_tokens_details"]["cached_tokens"] >= history
+    ref, *_ = reference(_request(messages=_MAIN2, **_KW))
+    assert _message_fields(second["choices"][0]["message"]) == _message_fields(ref)
+
+
+def test_side_request_after_resume_still_matches_fresh_runs(server, reference):
+    """After the main chat resumes from its parked rows, a repeat of the side
+    request (now itself diverging from the main chat) gives a fresh-run reply:
+    restoring never leaves foreign rows behind."""
+    _chat(server, _MAIN1)
+    side = _chat(server, _SIDE)
+    _chat(server, _MAIN2)
+    again = _chat(server, _SIDE)
+    assert _message_fields(again["choices"][0]["message"]) == _message_fields(
+        side["choices"][0]["message"]
+    )
+    ref, *_ = reference(_request(messages=_SIDE, **_KW))
+    assert _message_fields(again["choices"][0]["message"]) == _message_fields(ref)
 
 
 def test_server_max_tokens_flag_caps_requests_without_their_own(native, model):

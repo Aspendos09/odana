@@ -1390,15 +1390,20 @@ int64_t VkBackend::TensorBytes(backend::Tensor t) const {
   return int64_t(tensors_[t.id].buf.size());
 }
 
-bool VkBackend::ReadBytes(backend::Tensor t, Span<uint8_t> out) {
-  const int64_t expected = TensorBytes(t);
-  if (expected <= 0 || out.size != uint64_t(expected)) return false;
-  const VkDeviceSize bytes = VkDeviceSize(expected);
+bool VkBackend::ReadBytesAt(backend::Tensor t, uint64_t offset,
+                            Span<uint8_t> out) {
+  const int64_t total = TensorBytes(t);
+  if (total <= 0 || offset > uint64_t(total) ||
+      out.size > uint64_t(total) - offset) {
+    return false;
+  }
+  if (out.empty()) return true;
+  const VkDeviceSize bytes = VkDeviceSize(out.size);
   EnsureReadback(bytes);
   if (readback_.size() < bytes) return false;
   BeginCmd();
   TransferBarrier();
-  const VkBufferCopy region{0, 0, bytes};
+  const VkBufferCopy region{VkDeviceSize(offset), 0, bytes};
   fns_.vkCmdCopyBuffer(cmd_, tensors_[t.id].buf.handle(), readback_.handle(), 1,
                        &region);
   Flush();
@@ -1406,16 +1411,21 @@ bool VkBackend::ReadBytes(backend::Tensor t, Span<uint8_t> out) {
   return true;
 }
 
-bool VkBackend::UploadBytes(backend::Tensor t, Span<const uint8_t> src) {
-  const int64_t expected = TensorBytes(t);
-  if (expected <= 0 || src.size != uint64_t(expected)) return false;
-  const VkDeviceSize bytes = VkDeviceSize(expected);
+bool VkBackend::UploadBytesAt(backend::Tensor t, uint64_t offset,
+                              Span<const uint8_t> src) {
+  const int64_t total = TensorBytes(t);
+  if (total <= 0 || offset > uint64_t(total) ||
+      src.size > uint64_t(total) - offset) {
+    return false;
+  }
+  if (src.empty()) return true;
+  const VkDeviceSize bytes = VkDeviceSize(src.size);
   EnsureStaging(bytes);
   if (staging_.size() < bytes) return false;
   Flush();
   std::memcpy(staging_.mapped().data(), src.data, size_t(bytes));
   BeginCmd();
-  const VkBufferCopy region{0, 0, bytes};
+  const VkBufferCopy region{0, VkDeviceSize(offset), bytes};
   fns_.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[t.id].buf.handle(), 1,
                        &region);
   TransferBarrier();

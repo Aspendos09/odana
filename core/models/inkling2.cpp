@@ -3,6 +3,7 @@
 #include "models/inkling2.h"
 
 #include "base/math.h"
+#include "models/kv_rows.h"
 
 namespace odana::models {
 namespace {
@@ -256,6 +257,16 @@ InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
   logits_ = tensor(1, c.vocab);
   // Slot s applies physical layer s (s < layers) or a loop core layer.
   const int64_t core = c.loop_end - c.loop_start;
+  const auto layer_of = [&](int64_t s) {
+    return s < c.layers ? s : c.loop_start + (s - c.layers) % core;
+  };
+  uint64_t full_slots = 0;
+  for (int64_t s = 0; s < c.applications(); ++s) {
+    full_slots += c.sliding[layer_of(s)] ? 0 : 1;
+  }
+  kv_caches_ = AllocateSpan<backend::Tensor>(allocator, 2 * full_slots);
+  if (full_slots > 0 && kv_caches_.empty()) return InitStatus::kOutOfMemory;
+  uint64_t next_cache = 0;
   for (int64_t s = 0; s < c.applications(); ++s) {
     const int64_t layer =
         s < c.layers ? s : c.loop_start + (s - c.layers) % core;
@@ -267,6 +278,10 @@ InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
     slot.sliding = sliding;
     slot.keys = cache(rows, kv_cols);
     slot.values = cache(rows, kv_cols);
+    if (!sliding) {
+      kv_caches_[next_cache++] = slot.keys;
+      kv_caches_[next_cache++] = slot.values;
+    }
     slot.k_state = tensor(c.conv - 1, kv_cols);
     slot.v_state = tensor(c.conv - 1, kv_cols);
     slot.attn_state = tensor(c.conv - 1, c.dim);
@@ -323,6 +338,19 @@ bool Inkling2::SaveState(Span<uint8_t> dst) {
     return true;
   });
   return ok && off == dst.size;
+}
+
+int64_t Inkling2::KvRowBytes() const {
+  return KvRowBytesOf(*backend_, kv_caches_);
+}
+
+bool Inkling2::SaveKvRows(int64_t first, int64_t count, Span<uint8_t> dst) {
+  return SaveKvRowsOf(*backend_, kv_caches_, first, count, dst);
+}
+
+bool Inkling2::RestoreKvRows(int64_t first, int64_t count,
+                             Span<const uint8_t> src) {
+  return RestoreKvRowsOf(*backend_, kv_caches_, first, count, src);
 }
 
 bool Inkling2::RestoreState(Span<const uint8_t> src, int32_t position) {
