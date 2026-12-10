@@ -250,7 +250,12 @@ std::optional<Value> AnthropicToChat(const Value& req, std::string* error) {
   return chat;
 }
 
-Value AnthropicContent(const Value& message) {
+std::string_view ReplyIdBase(std::string_view id) {
+  const size_t at = id.find_first_of("_-");
+  return at == std::string_view::npos ? id : id.substr(at + 1);
+}
+
+Value AnthropicContent(const Value& message, std::string_view id_base) {
   Value blocks = Arr();
   if (std::string r = TextOf(message.Find("reasoning_content")); !r.empty()) {
     blocks.items.push_back(Obj({{"type", Str("thinking")},
@@ -278,7 +283,8 @@ Value AnthropicContent(const Value& message) {
       }
       blocks.items.push_back(
           Obj({{"type", Str("tool_use")},
-               {"id", Str("toolu_" + std::to_string(i))},
+               {"id",
+                Str("toolu_" + std::string(id_base) + "_" + std::to_string(i))},
                {"name", Str(fn ? TextOf(fn->Find("name")) : std::string())},
                {"input", std::move(input)}}));
     }
@@ -311,7 +317,7 @@ Value AnthropicMessage(const std::string& id, const std::string& model,
        {"type", Str("message")},
        {"role", Str("assistant")},
        {"model", Str(model)},
-       {"content", AnthropicContent(message)},
+       {"content", AnthropicContent(message, ReplyIdBase(id))},
        {"stop_reason", Str(reason)},
        {"stop_sequence",
         reason == "stop_sequence" ? Str(std::string(stop_sequence)) : Value{}},

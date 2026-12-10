@@ -375,6 +375,27 @@ def test_next_turn_restores_the_history_boundary_checkpoint(server, reference):
     assert _message_fields(second["choices"][0]["message"]) == _message_fields(ref)
 
 
+def test_reply_ids_are_unique_across_requests_and_restarts(native, model):
+    """Tool call ids are built from the reply id (call_<unique>_<i>), and clients
+    send them back in their history: the Inkling template looks a tool's name up
+    by id and joins every match, so ids repeated across replies (call_0 each
+    time) corrupt the prompt and break the prefix cache. Reply ids must differ
+    between requests and between server runs (llama-swap restarts servers)."""
+    ids = []
+    for _ in range(2):
+        proc, url = _start_server(native, model)
+        try:
+            for _ in range(2):
+                status, raw = _post(url, _request())
+                assert status == 200, raw
+                ids.append(json.loads(raw)["id"])
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=30)
+    assert len(set(ids)) == len(ids), ids
+    assert all(re.fullmatch(r"chatcmpl-[A-Za-z0-9-]+", i) for i in ids), ids
+
+
 def test_same_prompt_again_reuses_all_but_one_token(server, reference):
     """A template with no generation header (Inkling's; Qwen's with
     add_generation_prompt false) ends its history at the prompt's end. The history
@@ -465,10 +486,9 @@ _LOG_LINE = re.compile(
 )
 
 
-def test_server_logs_one_line_per_request_and_parking(native, model):
-    """Each request leaves one log line on stdout (what llama-swap shows), with the
-    counts its usage reports; parking and resuming the main chat are logged too
-    (ARCHITECTURE 4.7.2), so a GPU run can be checked from the log."""
+def _start_server(native, model):
+    """A fresh server with stdout piped; returns (process, chat completions URL)
+    once it listens."""
     port = _free_port()
     proc = subprocess.Popen(
         [str(native["server"]), str(model), "--port", str(port)],
@@ -476,11 +496,18 @@ def test_server_logs_one_line_per_request_and_parking(native, model):
         stderr=subprocess.STDOUT,
         text=True,
     )
+    for line in proc.stdout:
+        if READY_LINE in line:
+            break
+    return proc, f"http://127.0.0.1:{port}/v1/chat/completions"
+
+
+def test_server_logs_one_line_per_request_and_parking(native, model):
+    """Each request leaves one log line on stdout (what llama-swap shows), with the
+    counts its usage reports; parking and resuming the main chat are logged too
+    (ARCHITECTURE 4.7.2), so a GPU run can be checked from the log."""
+    proc, url = _start_server(native, model)
     try:
-        for line in proc.stdout:
-            if READY_LINE in line:
-                break
-        url = f"http://127.0.0.1:{port}/v1/chat/completions"
         usages = []
         for messages in (_MAIN1, _SIDE, _MAIN2):
             status, raw = _post(url, _request(messages=messages, **_KW))

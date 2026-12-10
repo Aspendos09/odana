@@ -202,7 +202,10 @@ def test_reply_translation(lib):
     assert [b["type"] for b in blocks] == ["thinking", "text", "tool_use"]
     assert blocks[0]["thinking"] == "think" and blocks[1]["text"] == "answer"
     assert blocks[2]["name"] == "read_file" and blocks[2]["input"] == {"path": "b"}
-    assert blocks[2]["id"].startswith("toolu_")
+    # Tool ids come from the message's unique id ("msg_test" here): a client
+    # sends them back in its history, and the chat template looks tools up by
+    # id, so ids repeated across replies would merge tool names.
+    assert blocks[2]["id"] == "toolu_test_0"
     assert reply["stop_reason"] == "tool_use"
     plain = {"role": "assistant", "content": "x"}
     assert _reply(lib, plain, "stop")["stop_reason"] == "end_turn"

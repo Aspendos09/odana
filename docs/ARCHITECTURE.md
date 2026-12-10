@@ -778,6 +778,12 @@ flowchart LR
   `add_generation_prompt: false`) geçmiş prompt'un sonunda biter, ve aynı prompt tekrar geldiğinde (yeniden deneme)
   son token'ın logit'leri için en az bir token işlenmelidir. Önce bu checkpoint kullanılamıyordu: 33K'lık aynı prompt
   yalnız 22 token önbellekle baştan işlendi (~59 sn).
+- **Benzersiz kimlikler (2026-12-10):** yanıt kimliği `chatcmpl-<başlangıç>-<n>` / `msg_<başlangıç>-<n>` (başlangıç:
+  sunucunun açıldığı an, unix ms, 36 tabanında); araç çağrısı kimlikleri bundan türer: `call_<başlangıç>-<n>_<i>`,
+  `toolu_<başlangıç>-<n>_<i>`. Neden: istemci kimlikleri geçmişte geri gönderir ve Inkling şablonu araç adını
+  `tool_call_id` ile arayıp **her eşleşmeyi birleştirir**. Her yanıtta `call_0` verildiğinde Cline'ın geçmişinde araç
+  mesajı `<|message_tool|>run_commandsrun_commands` oldu; istem önceki turdan ayrıldı ve önbellek kaçtı (kayıtta
+  `diverge` satırıyla bulundu). Sunucu yeniden başlasa da (llama-swap) kimlikler tekrar etmez.
 - **Örnekleme hızı (2026-12-10):** `Sampler` yalnız zincirin tutabileceği token'ları sıralar: min_p varsa en iyinin
   `-ln(min_p)` logit altına kadar olanlar; top_p varsa top_p'ye ulaşan en iyi önek (64'ten 4 katla büyür). Pencere
   toplamı yalnız top_p için tek doğrusal geçişte hesaplanır. Önce 40 logit'lik pencerenin tamamı (gerçek satırlarda

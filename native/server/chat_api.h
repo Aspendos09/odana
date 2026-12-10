@@ -118,6 +118,10 @@ class ChatApi {
   /// it continues consumed_ (the current sequence may be parked in turn);
   /// true when it did (the live recurrent state is then not consumed_'s).
   bool Unpark(const std::vector<int32_t>& prompt);
+  /// The unique part of the next reply id (id_prefix_-<n>).
+  std::string NextReplyIdBase();
+  /// This run's id prefix: unix time in ms at start, base 36.
+  static std::string StartIdPrefix();
   /// tokens[first, end) as text for one log line (images as [image];
   /// newlines, tabs, quotes and backslashes escaped).
   [[nodiscard]] std::string LogText(const std::vector<int32_t>& tokens,
@@ -177,6 +181,10 @@ class ChatApi {
   Parked parked_;                        // tokens empty = nothing parked
   std::vector<int32_t> stop_ids_;        // EOS and end-of-turn specials
   uint64_t request_count_ = 0;
+  // Start of this server run (unix ms, base 36): reply and tool call ids are
+  // <id_prefix_>-<request number>, unique across runs (llama-swap restarts
+  // servers, and clients keep old tool ids in their history).
+  std::string id_prefix_ = StartIdPrefix();
   engine::VisionEngine* vision_ = nullptr;
   std::map<int32_t, Image> images_;         // by pseudo id (kept for the cache)
   std::vector<int32_t> image_order_;        // images_ ids, oldest first

@@ -29,9 +29,15 @@ std::optional<json::Value> AnthropicToChat(const json::Value& request,
 
 /// Content blocks of an OpenAI assistant message, in Anthropic's order:
 /// thinking (reasoning_content), text (content), tool_use (tool_calls, input
-/// parsed from the arguments JSON; ids toolu_<n>). Empty fields give no
-/// block.
-json::Value AnthropicContent(const json::Value& message);
+/// parsed from the arguments JSON; ids toolu_<id_base>_<n>). Empty fields
+/// give no block. id_base: the reply's unique part (see ReplyIdBase): tool
+/// ids come back in a client's history, and templates look tools up by id.
+json::Value AnthropicContent(const json::Value& message,
+                             std::string_view id_base);
+
+/// The unique part of a reply id: what follows its first '_' or '-'
+/// ("msg_x1-3" -> "x1-3"); the whole id if it has neither.
+std::string_view ReplyIdBase(std::string_view id);
 
 /// stop_reason for the server's finish ("stop", "length", "tool_calls",
 /// "error"); a non-empty stop_sequence (the stop text that ended the reply)

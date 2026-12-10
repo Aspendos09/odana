@@ -682,6 +682,25 @@ std::string ChatApi::LogText(const std::vector<int32_t>& tokens, size_t first,
   return escaped;
 }
 
+std::string ChatApi::StartIdPrefix() {
+  constexpr char kDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+  constexpr uint64_t kBase = 36;
+  uint64_t ms =
+      uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count());
+  std::string out;
+  do {
+    out.insert(out.begin(), kDigits[ms % kBase]);
+    ms /= kBase;
+  } while (ms > 0);
+  return out;
+}
+
+std::string ChatApi::NextReplyIdBase() {
+  return id_prefix_ + "-" + std::to_string(++request_count_);
+}
+
 bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
                       size_t sticky_prefix_tokens, size_t history_tokens) {
   // A prompt that leaves the cached sequence before its end: log where and
@@ -837,7 +856,7 @@ class OpenAiWriter final : public ReplyWriter {
       if (Value* calls = MutableField(message, "tool_calls")) {
         for (size_t i = 0; i < calls->items.size(); ++i) {
           calls->items[i].members.emplace(calls->items[i].members.begin(), "id",
-                                          Str("call_" + std::to_string(i)));
+                                          Str(ToolCallId(i)));
         }
       }
       const Value reply =
@@ -858,8 +877,7 @@ class OpenAiWriter final : public ReplyWriter {
       Value streamed = Arr({});
       for (size_t i = 0; i < calls->items.size(); ++i) {
         Value call = calls->items[i];
-        call.members.emplace(call.members.begin(), "id",
-                             Str("call_" + std::to_string(i)));
+        call.members.emplace(call.members.begin(), "id", Str(ToolCallId(i)));
         call.members.emplace(call.members.begin(), "index", Int(int64_t(i)));
         streamed.items.push_back(std::move(call));
       }
@@ -883,6 +901,14 @@ class OpenAiWriter final : public ReplyWriter {
   [[nodiscard]] const std::string& id() const override { return id_; }
   [[nodiscard]] const char* route() const override { return "chat"; }
 
+ private:
+  /// call_<reply unique part>_<i>: unique across replies (clients send tool
+  /// ids back, and the Inkling template joins every tool matching an id).
+  [[nodiscard]] std::string ToolCallId(size_t i) const {
+    return "call_" + std::string(ReplyIdBase(id_)) + "_" + std::to_string(i);
+  }
+
+ public:
  private:
   Value Chunk(Value delta, Value finish) const {
     return Obj(
@@ -952,7 +978,7 @@ class AnthropicWriter final : public ReplyWriter {
     Close();
     // Tool calls are known only at the end: one block each, the input JSON
     // in a single input_json_delta.
-    const Value blocks = AnthropicContent(message);
+    const Value blocks = AnthropicContent(message, ReplyIdBase(id_));
     for (const Value& block : blocks.items) {
       const Value* type = block.Find("type");
       if (!type || type->text != "tool_use") continue;
@@ -1031,8 +1057,7 @@ class AnthropicWriter final : public ReplyWriter {
 }  // namespace
 
 void ChatApi::Chat(const std::string& body, http::Responder& out) {
-  OpenAiWriter writer(out, "chatcmpl-" + std::to_string(++request_count_),
-                      model_id_);
+  OpenAiWriter writer(out, "chatcmpl-" + NextReplyIdBase(), model_id_);
   std::string error;
   std::optional<Value> req = json::Parse(body, &error);
   if (!req || !req->IsObject()) {
@@ -1042,8 +1067,7 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
 }
 
 void ChatApi::Messages(const std::string& body, http::Responder& out) {
-  AnthropicWriter writer(out, "msg_" + std::to_string(++request_count_),
-                         model_id_);
+  AnthropicWriter writer(out, "msg_" + NextReplyIdBase(), model_id_);
   std::string error;
   std::optional<Value> req = json::Parse(body, &error);
   if (!req) {
