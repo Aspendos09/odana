@@ -100,10 +100,26 @@ powershell -ExecutionPolicy Bypass -File start_inkling.ps1 -Model E:\\local-llm\
 - Model ID: **{INKLING_ALIAS}** (`-Alias` ile değiştirilebilir)
 - Context window: {INKLING_CTX} (`-Ctx` ile aynı)
 
+## Claude Code
+
+Sunucu Anthropic Messages API'sini de konuşur (`/v1/messages`). Claude Code'u başlatmadan önce aynı PowerShell
+penceresinde:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:{DEFAULT_PORT}"
+$env:ANTHROPIC_AUTH_TOKEN = "yerel"
+$env:ANTHROPIC_MODEL = "{INKLING_ALIAS}"
+$env:ANTHROPIC_DEFAULT_HAIKU_MODEL = "{INKLING_ALIAS}"
+claude
+```
+
+Adres `/v1` olmadan verilir (Claude Code kendisi ekler). Anthropic'in Python SDK'sıyla düz, akışlı ve araç kullanan
+istekler denendi; Claude Code'un kendisiyle uzun bir oturum henüz denenmedi. İlk istek Claude Code'un uzun sistem
+istemi ve araç tanımları yüzünden yavaştır (on binlerce token, ~700 token/s); sonraki turlar önbellekten devam eder.
+
 ## Bilinen sınırlar
 
 - Aynı anda tek istek; sıradakiler bekler.
-- Anthropic `/v1/messages` yok: Claude Code doğrudan bağlanamaz (OpenAI uyumlu yollar çalışır).
 - Inkling 2 Mini bazen uzun düşünme döngüsüne girer (model kartı da uyarıyor). `start_inkling.ps1`, kendi
   `max_tokens`'ını göndermeyen isteklerde cevabı {INKLING_MAX_TOKENS} token'la sınırlar (`-MaxTokens`).
 - Önek önbelleği tek sohbet içindir: araya başka bir sohbetin isteği girerse ana sohbetin sonraki turu baştan

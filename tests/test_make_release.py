@@ -70,3 +70,6 @@ def test_package_layout_and_scripts(tmp_path):
 
     readme = (out / "BENIOKU.md").read_text(encoding="utf-8")
     assert "http://127.0.0.1:8080/v1" in readme  # the Cline base URL
+    # Claude Code: the Anthropic API root (no /v1) and a dummy token.
+    assert 'ANTHROPIC_BASE_URL = "http://127.0.0.1:8080"' in readme
+    assert "ANTHROPIC_AUTH_TOKEN" in readme
