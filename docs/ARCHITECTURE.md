@@ -836,6 +836,27 @@ flowchart LR
 - **Test:** `tests/test_server_messages.py` (küçük model, `test_server_http.py` düzeneği): akışsız ve akışlı metin,
   araç tanımı + `tool_use` / `tool_result` turu, `stop_reason`, olay sırası, `count_tokens`, `max_tokens` yokken 400.
 
+#### 4.7.2 Yan istekte ana sohbeti park etmek (taslak, 2026-12-10)
+
+Sorun: kodlama ajanları ana sohbetin arasına kısa yan istekler sokar (başlık, özet, Claude Code'un küçük model
+çağrıları). Tek dizi tutan motorda yan istek global dikkatin KV satırlarını `[d, d + m)` aralığında ezer (`d` ortak
+önek, `m` yan isteğin uzunluğu). Sonraki ana tur `kv_tokens_` kontrolüne takılır ve baştan işlenir: 30K bağlamda
+~50 s (Inkling, ~600 tok/s).
+
+Çözüm (ikinci tam KV yuvası yerine, 64K'da ~GB'larca VRAM yerine): **park edilmiş dizi**.
+- Yeni istek mevcut dizinin devamı değilse ve mevcut dizi uzunsa (politika: `ShouldPark`), ezilecek KV satırları
+  `[d, min(e, n))` (`e`: yeni prompt + `max_tokens` sonu, `n`: eski uzunluk) ve özyinelemeli/kayan durum (checkpoint)
+  host belleğine kopyalanır: `parked_ = {tokens, state, kv_first, kv_rows}`.
+- Sonraki bir istek `parked_.tokens`'ın devamıysa: o satırlar ve durum geri yüklenir, `consumed_ = parked_.tokens`,
+  prefill kaldığı yerden sürer.
+- Maliyet: satır başına KV baytı × ezilen satır sayısı. Yan istek kısa olduğu için (~1–3K satır) kopya MB düzeyinde,
+  PCIe'de ms'ler. Baştan işlemeye göre 3–4 büyüklük mertebesi ucuz.
+- Motor arayüzü: `Model::KvRowBytes()`, `SaveKvRows(first, count, dst)`, `RestoreKvRows(first, count, src)`.
+  Backend tarafı: tensörün bayt aralığını okuma/yazma (`ReadBytesAt` / `UploadBytesAt`). Hem CPU hem Vulkan.
+- Tek park yeri (en son ana sohbet). Birden çok sohbeti aynı anda tutmak gerekmiyor: ajanlar tek ana sohbet sürer.
+- Test: sunucu testinde ana sohbet → yan istek → ana sohbetin sonraki turu: `cached_tokens` ana sohbetin uzunluğuna
+  eşit, çıktı baştan işlenmiş çalıştırmayla aynı.
+
 ### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
 
 Karar (sahip, 2026-12-07): yeni model ailelerinden önce elimizdeki modellerin görüntü ve ses yetenekleri, donanım
