@@ -757,7 +757,7 @@ flowchart LR
 |---|---|
 | `http.h/.cpp` | `HttpServer::Listen(host, port)`, `Serve(handler)`: tek iş parçacığı, istek başına bir bağlantı (`Connection: close`), `Content-Length` gövdesi; `Responder` ile düz yanıt ya da SSE (`text/event-stream`, `data: …\n\n`). POSIX ve Winsock. Tüm yanıtlarda `Access-Control-Allow-Origin: *`; `OPTIONS` → 204. |
 | `chat_api.h/.cpp` | `ChatApi(Engine&, model_id)`: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`. Şablon → `Encode` → önek önbelleği → `Forward` → döngü (`Sampler`, `Step`) → `ParseQwen35Reply`. |
-| `main.cpp` | `odana_server MODEL.gguf [--host H] [--port P] [--vulkan] [--fast] [--ctx N] [--alias AD] [--max-tokens N]`; hazır olunca `listening on http://H:P` yazar. `--max-tokens` (2026-12-10): `max_tokens` vermeyen isteklerin cevap sınırı (düşünme döngüsüne giren model bağlam sonuna kadar üretmesin); isteğin kendi değeri önceliklidir. |
+| `main.cpp` | `odana_server MODEL.gguf [--host H] [--port P] [--vulkan] [--fast] [--ctx N] [--alias AD] [--max-tokens N]`; hazır olunca `listening on http://H:P` yazar. `--max-tokens` (2026-12-10): `max_tokens` vermeyen isteklerin cevap sınırı (düşünme döngüsüne giren model bağlam sonuna kadar üretmesin); isteğin kendi değeri önceliklidir. `--temp T --top-p P --top-k K --min-p P --no-thinking` (2026-12-10): llama-server biçimli varsayılanlar (ocak'ın llama-swap profilleri bunları geçer); isteğin kendi örnekleme alanları ve `enable_thinking` / Anthropic `thinking` önceliklidir. |
 
 - **İstek alanları:** `messages`, `tools`, `stream`, `stream_options.include_usage`, `max_tokens` /
   `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop` (metin ya da dizi),

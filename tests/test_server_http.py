@@ -440,6 +440,63 @@ def test_side_request_after_resume_still_matches_fresh_runs(server, reference):
     assert _message_fields(again["choices"][0]["message"]) == _message_fields(ref)
 
 
+def test_server_sampling_and_thinking_flags_set_defaults(native, model, reference):
+    """llama-server style flags (ocak's llama-swap profiles): --temp, --top-p,
+    --top-k, --min-p are the defaults for requests that send none, and
+    --no-thinking renders with thinking off unless the request asks for it."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            str(native["server"]),
+            str(model),
+            "--port",
+            str(port),
+            "--temp",
+            "0",
+            "--top-p",
+            "0.9",
+            "--top-k",
+            "20",
+            "--min-p",
+            "0.05",
+            "--no-thinking",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        for line in proc.stdout:
+            if READY_LINE in line:
+                break
+        assert proc.poll() is None, "server refused the flags"
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        body = _request()
+        del body["temperature"]
+        # --temp 0: greedy, whatever the seed.
+        replies = []
+        for seed in (1, 2):
+            status, raw = _post(url, dict(body, seed=seed))
+            assert status == 200, raw
+            replies.append(json.loads(raw))
+        no_think = {"chat_template_kwargs": {"enable_thinking": False}}
+        ref, _, prompt_tokens, _ = reference(_request(**no_think))
+        for reply in replies:
+            assert _message_fields(reply["choices"][0]["message"]) == _message_fields(ref)
+            # --no-thinking: rendered like enable_thinking false.
+            assert reply["usage"]["prompt_tokens"] == prompt_tokens
+        # The request's own setting still wins.
+        status, raw = _post(
+            url, _request(chat_template_kwargs={"enable_thinking": True})
+        )
+        assert status == 200, raw
+        _, _, thinking_prompt, _ = reference(_request())
+        assert json.loads(raw)["usage"]["prompt_tokens"] == thinking_prompt
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
 def test_server_max_tokens_flag_caps_requests_without_their_own(native, model):
     """--max-tokens N is the default cap for requests that give none (agents that
     send no max_tokens and a model stuck in a reasoning loop); a request's own

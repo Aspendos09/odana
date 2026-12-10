@@ -25,6 +25,7 @@
 #include "engine/vision.h"
 #include "server/http.h"
 #include "server/json.h"
+#include "server/sampler.h"
 #include "vision/image_decode.h"
 
 namespace odana::server {
@@ -43,6 +44,18 @@ class ChatApi {
   /// Cap for requests that give no max_tokens (odana_server --max-tokens);
   /// tokens, > 0. Default: up to the context end.
   void SetDefaultMaxTokens(int64_t tokens) { default_max_tokens_ = tokens; }
+  /// Sampling settings for requests that send none of their own (server
+  /// flags --temp, --top-p, --top-k, --min-p).
+  void SetDefaultSampling(const SamplingParams& sampling) {
+    default_sampling_ = sampling;
+  }
+  /// Whether requests without chat_template_kwargs.enable_thinking (or an
+  /// Anthropic thinking field) think (--no-thinking sets false).
+  void SetDefaultThinking(bool thinking) { default_thinking_ = thinking; }
+  /// The sampling defaults in effect (for main.cpp to change one field).
+  [[nodiscard]] const SamplingParams& default_sampling() const {
+    return default_sampling_;
+  }
 
   /// Routes one request and writes its reply.
   void Handle(const http::Request& request, http::Responder& out);
@@ -164,6 +177,8 @@ class ChatApi {
   std::map<int32_t, Image> images_;         // by pseudo id (kept for the cache)
   std::vector<int32_t> image_order_;        // images_ ids, oldest first
   int64_t default_max_tokens_ = INT64_MAX;  // SetDefaultMaxTokens
+  SamplingParams default_sampling_;         // SetDefaultSampling
+  bool default_thinking_ = true;            // SetDefaultThinking
   int64_t cached_tokens_ = 0;  // prompt tokens the last Prefill reused
   // The greedy token after the last fed one (what Forward / Step returned),
   // used instead of host sampling when the request is greedy; -1 = none.

@@ -249,7 +249,9 @@ ChatApi::ChatApi(engine::Engine& engine, std::string model_id,
     : engine_(engine),
       model_id_(std::move(model_id)),
       max_context_(max_context),
-      is_inkling_(engine.architecture() == "inkling2_loop") {
+      is_inkling_(engine.architecture() == "inkling2_loop"),
+      default_sampling_{kDefaultTemperature, kDefaultTopK, kDefaultTopP,
+                        kDefaultMinP} {
   const engine::Tokenizer& tok = engine_.tokenizer();
   if (tok.eos() >= 0) stop_ids_.push_back(tok.eos());
   const auto add_stops = [&](std::span<const std::string_view> specials) {
@@ -955,6 +957,7 @@ void ChatApi::CountTokens(const std::string& body, http::Responder& out) {
   std::optional<Value> chat = AnthropicToChat(*req, &error);
   if (!chat) return bad(error);
   Options opt;
+  opt.thinking = default_thinking_;  // decides the rendered prompt
   if (std::string why = ReadOptions(*chat, &opt); !why.empty()) return bad(why);
   Prepared prepared;
   if (std::string why = PreparePrompt(*chat, opt, &prepared); !why.empty()) {
@@ -1042,7 +1045,10 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
     writer.Fail(400, why, "invalid_request_error");
   };
   Options opt;
-  opt.max_tokens = default_max_tokens_;  // the request's own value wins
+  // Server defaults; the request's own values win.
+  opt.max_tokens = default_max_tokens_;
+  opt.sampling = default_sampling_;
+  opt.thinking = default_thinking_;
   if (std::string why = ReadOptions(req, &opt); !why.empty()) return bad(why);
   Prepared prepared;
   if (std::string why = PreparePrompt(req, opt, &prepared); !why.empty()) {

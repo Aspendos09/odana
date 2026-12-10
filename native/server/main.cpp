@@ -54,7 +54,9 @@ int main(int argc, char** argv) {
   if (argc < 2 || argv[1][0] == '-') {
     std::fprintf(stderr,
                  "usage: %s MODEL.gguf [--host H] [--port P] [--vulkan] "
-                 "[--fast] [--kv-q8] [--ctx N] [--alias NAME]\n",
+                 "[--fast] [--kv-q8] [--ctx N] [--alias NAME] [--mmproj F] "
+                 "[--max-tokens N] [--temp T] [--top-p P] [--top-k K] "
+                 "[--min-p P] [--no-thinking]\n",
                  argv[0]);
     return 2;
   }
@@ -65,6 +67,9 @@ int main(int argc, char** argv) {
   std::string alias = ModelName(model_path);
   std::string mmproj;      // --mmproj: vision encoder for image_url parts
   int64_t max_tokens = 0;  // --max-tokens: default cap per request, 0 = none
+  // --temp / --top-p / --top-k / --min-p as given ("" = keep the default).
+  std::string temperature, top_p, top_k, min_p;
+  bool thinking = true;  // --no-thinking
   for (int i = 2; i < argc; ++i) {
     const auto value = [&]() -> std::string {
       return i + 1 < argc ? argv[++i] : std::string();
@@ -87,6 +92,18 @@ int main(int argc, char** argv) {
       mmproj = value();
     else if (std::strcmp(argv[i], "--max-tokens") == 0)
       max_tokens = std::atoll(value().c_str());
+    // llama-server style defaults for requests that send none (ocak's
+    // llama-swap profiles pass them).
+    else if (std::strcmp(argv[i], "--temp") == 0)
+      temperature = value();
+    else if (std::strcmp(argv[i], "--top-p") == 0)
+      top_p = value();
+    else if (std::strcmp(argv[i], "--top-k") == 0)
+      top_k = value();
+    else if (std::strcmp(argv[i], "--min-p") == 0)
+      min_p = value();
+    else if (std::strcmp(argv[i], "--no-thinking") == 0)
+      thinking = false;
     else {
       std::fprintf(stderr, "unknown option %s\n", argv[i]);
       return 2;
@@ -102,6 +119,14 @@ int main(int argc, char** argv) {
   }
   odana::server::ChatApi api(engine, alias, engine.max_context());
   if (max_tokens > 0) api.SetDefaultMaxTokens(max_tokens);
+  odana::server::SamplingParams sampling = api.default_sampling();
+  if (!temperature.empty())
+    sampling.temperature = float(std::atof(temperature.c_str()));
+  if (!top_p.empty()) sampling.top_p = float(std::atof(top_p.c_str()));
+  if (!top_k.empty()) sampling.top_k = int32_t(std::atoi(top_k.c_str()));
+  if (!min_p.empty()) sampling.min_p = float(std::atof(min_p.c_str()));
+  api.SetDefaultSampling(sampling);
+  api.SetDefaultThinking(thinking);
   static odana::engine::VisionEngine vision;  // --mmproj (ARCHITECTURE 4.9 A)
   if (!mmproj.empty()) {
     if (const std::string error = vision.Load(mmproj.c_str(), use_vulkan, fast);
