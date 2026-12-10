@@ -1948,3 +1948,43 @@ https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF
 
 64K bağlam ve 32K derinlikte Q2_K_XL sığıyor; sistem belleğine taşma belirtisi yok (derinlikle düşüş IQ2_XXS ile
 aynı oranda). Decode farkı ağırlık baytlarından (+%7,6). Kalite: HumanEval+ (RESEARCH 31).
+
+## 33. Toplu benchmark yenilemesi: odana ve llama.cpp, dört model (2026-12-10) [D]
+
+RX 6700 XT. odana `be19997` (`odana_vk.exe MODEL x --vulkan --fast --bench --depth 8192`; Inkling `--kv-q8`),
+llama.cpp b12628 (`llama-bench.exe -p 512 -n 128 -d 0,8192 -fa 0,1`, F16 KV). Betik: `scratch/bench_all.ps1`.
+llama.cpp sütunu `-fa 0` / `-fa 1`'in iyisi. Birim token/s.
+
+**Ölçüm koşulu uyarısı:** ilk koşuda Opera (0,67 GB), Steam (0,51 GB) ve masaüstü (0,88 GB) GPU belleği tutuyordu.
+llama.cpp bundan çok etkilendi (Qwen3.5-9B tg128 60 → 11,5; Inkling IQ2_XXS pp512 @ d8192 351 → 166), odana az
+(9B tg128 60,4 → 57,1). Qwen3.5-9B ve llama.cpp Inkling IQ2_XXS satırları uygulamalar kapatılıp yeniden ölçüldü
+(yalnız masaüstü 0,69 GB). Qwen3.5-4B ve Q2_K_XL satırları ilk koşudan; llama.cpp Q2_K_XL'in d8192 satırları
+baskı altında kalmış olabilir.
+
+| Model / test | odana | llama.cpp | Oran | odana 07.12 (b. 22) |
+|---|---|---|---|---|
+| **Qwen3.5-4B Q4_K_M** pp512 | 1824 | 1420 | 1,28× | 1836 |
+| tg128 | 101,5 | 95,9 | 1,06× | 105,0 |
+| pp512 @ d8192 | 1382 | 1177 | 1,17× | 1382 |
+| tg128 @ d8192 | 94,4 | 82,7 | 1,14× | 97,4 |
+| **Qwen3.5-9B Q4_K_M** pp512 | 996 | 770 | 1,29× | 985 |
+| tg128 | 60,4 | 60,2 | 1,00× | 62,1 |
+| pp512 @ d8192 | 853 | 693 | 1,23× | 838 |
+| tg128 @ d8192 | 58,0 | 54,2 | 1,07× | 59,4 |
+| **Inkling 2 Mini UD-IQ2_XXS** pp512 | 799 | 458 | 1,74× | 731 |
+| tg128 | 75,0 | 42,3 | 1,77× | 62,6 |
+| pp512 @ d8192 | 797 | 351 | 2,27× | 726 |
+| tg128 @ d8192 | 73,8 | 35,0 | 2,11× | 59,9 |
+| **Inkling 2 Mini UD-Q2_K_XL** pp512 | 796 | 453 | 1,76× | — |
+| tg128 | 72,9 | 41,7 | 1,75× | — |
+| pp512 @ d8192 | 816 | 156 (?) | — | — |
+| tg128 @ d8192 | 69,4 | 29,5 (?) | — | — |
+
+**Sonuç:**
+- Inkling decode 3 günde %20–23 arttı (RESEARCH 30–32'deki düzeltmeler: lazy barrier, DepthMix çift scratch, MXFP4).
+  d8192'de 73,8 tok/s = ~123 tok/s tavanının **%60**'ı (07.12: %49). %80 hedefine (~98) ~24 tok/s var.
+- Qwen3.5-9B decode'da llama.cpp ile **başa baş** (1,00×, d8192'de 1,07×): bu modelde decode üstünlüğü yok. 4B'de
+  %6–14 önde. 9B'nin decode yolu ayrı bir iş kalemi.
+- Qwen 4B'deki ~%3 düşüş (105 → 101,5) ilk koşunun bellek baskısı altında ölçüldü; temiz tekrar yapılmadı, gerileme
+  olup olmadığı açık.
+- llama.cpp `-fa 1` derin prefill hatası sürüyor (`state_seq_set_data: failed to restore kv cache`).
