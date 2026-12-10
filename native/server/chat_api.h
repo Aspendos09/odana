@@ -29,6 +29,8 @@
 
 namespace odana::server {
 
+class ReplyWriter;  // a reply format: OpenAI or Anthropic (chat_api.cpp)
+
 class ChatApi {
  public:
   /// engine: loaded model; model_id: the name /v1/models reports;
@@ -52,7 +54,27 @@ class ChatApi {
     std::vector<uint8_t> state;
   };
 
+  /// A tokenized request: prompt tokens (images as pseudo-id runs), and the
+  /// token counts of the sticky (system + tools) and history boundaries.
+  struct Prepared {
+    std::vector<int32_t> prompt;
+    size_t sticky_tokens = 0;
+    size_t history_tokens = 0;
+  };
+
+  /// POST /v1/chat/completions (OpenAI body).
   void Chat(const std::string& body, http::Responder& out);
+  /// POST /v1/messages (Anthropic body, ARCHITECTURE 4.7.1).
+  void Messages(const std::string& body, http::Responder& out);
+  /// POST /v1/messages/count_tokens: the prompt's token count.
+  void CountTokens(const std::string& body, http::Responder& out);
+  /// Generates the reply to an OpenAI-form request and writes it through
+  /// writer (both routes end here).
+  void Generate(const json::Value& request, ReplyWriter& writer);
+  /// Renders and tokenizes request (encoding its images); "" or the reason
+  /// it is refused.
+  std::string PreparePrompt(const json::Value& request, const Options& opt,
+                            Prepared* out);
   /// Feeds prompt tokens, reusing the consumed prefix or a usable state
   /// checkpoint; saves a sticky checkpoint at sticky_prefix_tokens (when > 0)
   /// and a rolling checkpoint at history_tokens (where the last message

@@ -10,6 +10,7 @@
 #include <span>
 
 #include "engine/image_file.h"
+#include "server/anthropic_api.h"
 #include "server/chat_template.h"
 #include "server/sampler.h"
 #include "server/text.h"
@@ -276,6 +277,17 @@ void ChatApi::Handle(const http::Request& request, http::Responder& out) {
       return;
     }
     Chat(request.body, out);
+  } else if (request.path == "/v1/messages" ||
+             request.path == "/v1/messages/count_tokens") {
+    if (request.method != "POST") {
+      out.Send(405, kJson, AnthropicError("use POST", "invalid_request_error"));
+      return;
+    }
+    if (request.path == "/v1/messages") {
+      Messages(request.body, out);
+    } else {
+      CountTokens(request.body, out);
+    }
   } else {
     out.Send(404, kJson,
              ErrorBody("no route " + request.path, "invalid_request_error"));
@@ -526,18 +538,319 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
   return start == prompt.size() || feed_to(prompt.size());
 }
 
+/// Token counts of one request: prompt tokens (cached ones included), how
+/// many came from the prefix cache, generated tokens.
+struct ReplyUsage {
+  int64_t prompt = 0;
+  int64_t cached = 0;
+  int64_t completion = 0;
+};
+
+/// How a reply is written (OpenAI chat.completion[.chunk] or Anthropic
+/// message events). Generate calls Begin once the prompt is processed, Delta
+/// for each streamed text increment (streaming only), then Finish; or Fail
+/// instead when the request is refused.
+class ReplyWriter {
+ public:
+  virtual ~ReplyWriter() = default;
+  /// An error reply: HTTP status, message, error type.
+  virtual void Fail(int status, const std::string& message,
+                    const char* type) = 0;
+  /// stream: SSE reply; include_usage: OpenAI's stream_options; usage: the
+  /// prompt counts (completion still 0).
+  virtual void Begin(bool stream, bool include_usage,
+                     const ReplyUsage& usage) = 0;
+  /// delta: members reasoning_content and/or content holding new text only.
+  virtual void Delta(const Value& delta) = 0;
+  /// message: the parsed assistant message; finish: stop, length,
+  /// tool_calls or error; stop_sequence: the stop text that ended the reply
+  /// ("" otherwise).
+  virtual void Finish(Value message, const std::string& finish,
+                      const std::string& stop_sequence,
+                      const ReplyUsage& usage) = 0;
+  /// False once the client has gone (no point preparing deltas).
+  [[nodiscard]] virtual bool alive() const = 0;
+};
+
+namespace {
+
+/// OpenAI replies: chat.completion, or chat.completion.chunk events ending
+/// with "data: [DONE]".
+class OpenAiWriter final : public ReplyWriter {
+ public:
+  OpenAiWriter(http::Responder& out, std::string id, std::string model)
+      : out_(out),
+        id_(std::move(id)),
+        model_(std::move(model)),
+        created_(UnixTime()) {}
+
+  void Fail(int status, const std::string& message, const char* type) override {
+    out_.Send(status, kJson, ErrorBody(message, type));
+  }
+
+  void Begin(bool stream, bool include_usage, const ReplyUsage&) override {
+    stream_ = stream;
+    include_usage_ = include_usage;
+    if (!stream_) return;
+    out_.BeginStream();
+    out_.Event(json::Dump(Chunk(
+        Obj({{"role", Str("assistant")}, {"content", Str("")}}), Null())));
+  }
+
+  void Delta(const Value& delta) override {
+    if (!delta.members.empty()) out_.Event(json::Dump(Chunk(delta, Null())));
+  }
+
+  void Finish(Value message, const std::string& finish, const std::string&,
+              const ReplyUsage& u) override {
+    const Value usage =
+        Obj({{"prompt_tokens", Int(u.prompt)},
+             {"prompt_tokens_details", Obj({{"cached_tokens", Int(u.cached)}})},
+             {"completion_tokens", Int(u.completion)},
+             {"total_tokens", Int(u.prompt + u.completion)}});
+    if (!stream_) {
+      message.members.emplace(message.members.begin(), "role",
+                              Str("assistant"));
+      if (Value* calls = MutableField(message, "tool_calls")) {
+        for (size_t i = 0; i < calls->items.size(); ++i) {
+          calls->items[i].members.emplace(calls->items[i].members.begin(), "id",
+                                          Str("call_" + std::to_string(i)));
+        }
+      }
+      const Value reply =
+          Obj({{"id", Str(id_)},
+               {"object", Str("chat.completion")},
+               {"created", Int(created_)},
+               {"model", Str(model_)},
+               {"choices", Arr({Obj({{"index", Int(0)},
+                                     {"message", std::move(message)},
+                                     {"finish_reason", Str(finish)}})})},
+               {"usage", usage}});
+      out_.Send(200, kJson, json::Dump(reply));
+      return;
+    }
+    // Stream tail: the tool calls in one chunk, the finish, usage, [DONE].
+    if (const Value* calls = message.Find("tool_calls");
+        calls && calls->IsArray()) {
+      Value streamed = Arr({});
+      for (size_t i = 0; i < calls->items.size(); ++i) {
+        Value call = calls->items[i];
+        call.members.emplace(call.members.begin(), "id",
+                             Str("call_" + std::to_string(i)));
+        call.members.emplace(call.members.begin(), "index", Int(int64_t(i)));
+        streamed.items.push_back(std::move(call));
+      }
+      out_.Event(json::Dump(
+          Chunk(Obj({{"tool_calls", std::move(streamed)}}), Null())));
+    }
+    out_.Event(json::Dump(Chunk(Obj({}), Str(finish))));
+    if (include_usage_) {
+      out_.Event(json::Dump(Obj({{"id", Str(id_)},
+                                 {"object", Str("chat.completion.chunk")},
+                                 {"created", Int(created_)},
+                                 {"model", Str(model_)},
+                                 {"choices", Arr({})},
+                                 {"usage", usage}})));
+    }
+    out_.Event("[DONE]");
+    out_.EndStream();
+  }
+
+  [[nodiscard]] bool alive() const override { return out_.alive(); }
+
+ private:
+  Value Chunk(Value delta, Value finish) const {
+    return Obj(
+        {{"id", Str(id_)},
+         {"object", Str("chat.completion.chunk")},
+         {"created", Int(created_)},
+         {"model", Str(model_)},
+         {"choices", Arr({Obj({{"index", Int(0)},
+                               {"delta", std::move(delta)},
+                               {"finish_reason", std::move(finish)}})})}});
+  }
+
+  http::Responder& out_;
+  std::string id_;
+  std::string model_;
+  int64_t created_;
+  bool stream_ = false;
+  bool include_usage_ = false;
+};
+
+/// Anthropic replies (ARCHITECTURE 4.7.1): a message object, or named SSE
+/// events message_start, content_block_start / _delta / _stop per block
+/// (thinking, text, then tool_use), message_delta, message_stop.
+class AnthropicWriter final : public ReplyWriter {
+ public:
+  AnthropicWriter(http::Responder& out, std::string id, std::string model)
+      : out_(out), id_(std::move(id)), model_(std::move(model)) {}
+
+  void Fail(int status, const std::string& message, const char* type) override {
+    if (stream_) {
+      out_.Event("error", AnthropicError(message, type));
+      return;
+    }
+    out_.Send(status, kJson, AnthropicError(message, type));
+  }
+
+  void Begin(bool stream, bool, const ReplyUsage& usage) override {
+    stream_ = stream;
+    if (!stream_) return;
+    out_.BeginStream();
+    Value start = AnthropicMessage(id_, model_, Obj({}), "", "",
+                                   {usage.prompt, usage.cached, 0});
+    *MutableField(start, "stop_reason") = Null();  // not known yet
+    Send("message_start", Obj({{"message", std::move(start)}}));
+  }
+
+  void Delta(const Value& delta) override {
+    if (const Value* r = delta.Find("reasoning_content"); r && r->IsString()) {
+      Text("thinking", "thinking_delta", "thinking", r->text);
+    }
+    if (const Value* c = delta.Find("content"); c && c->IsString()) {
+      Text("text", "text_delta", "text", c->text);
+    }
+  }
+
+  void Finish(Value message, const std::string& finish,
+              const std::string& stop_sequence, const ReplyUsage& u) override {
+    const AnthropicUsage usage{u.prompt, u.cached, u.completion};
+    if (!stream_) {
+      out_.Send(200, kJson,
+                json::Dump(AnthropicMessage(id_, model_, message, finish,
+                                            stop_sequence, usage)));
+      return;
+    }
+    Close();
+    // Tool calls are known only at the end: one block each, the input JSON
+    // in a single input_json_delta.
+    const Value blocks = AnthropicContent(message);
+    for (const Value& block : blocks.items) {
+      const Value* type = block.Find("type");
+      if (!type || type->text != "tool_use") continue;
+      Value head = block;
+      *MutableField(head, "input") = Obj({});
+      Open(std::move(head), "tool_use");
+      Send("content_block_delta",
+           Obj({{"index", Int(index_)},
+                {"delta",
+                 Obj({{"type", Str("input_json_delta")},
+                      {"partial_json",
+                       Str(json::DumpCompact(*block.Find("input")))}})}}));
+      Close();
+    }
+    const std::string reason = AnthropicStopReason(finish, stop_sequence);
+    Send("message_delta",
+         Obj({{"delta", Obj({{"stop_reason", Str(reason)},
+                             {"stop_sequence", reason == "stop_sequence"
+                                                   ? Str(stop_sequence)
+                                                   : Null()}})},
+              {"usage", Obj({{"output_tokens", Int(u.completion)}})}}));
+    Send("message_stop", Obj({}));
+    out_.EndStream();
+  }
+
+  [[nodiscard]] bool alive() const override { return out_.alive(); }
+
+ private:
+  /// Sends event `name` with data {"type": name, ...members of body}.
+  void Send(const char* name, Value body) {
+    body.members.emplace(body.members.begin(), "type", Str(name));
+    out_.Event(name, json::Dump(body));
+  }
+
+  /// Streams text into a block of `type`, opening it (and closing another)
+  /// first when needed.
+  void Text(const char* type, const char* delta_type, const char* key,
+            const std::string& text) {
+    if (text.empty()) return;
+    if (open_ != type) {
+      Close();
+      Value block = Obj({{"type", Str(type)}, {key, Str("")}});
+      if (std::string_view(type) == "thinking") {
+        block.members.emplace_back("signature", Str(""));
+      }
+      Open(std::move(block), type);
+    }
+    Send("content_block_delta",
+         Obj({{"index", Int(index_)},
+              {"delta", Obj({{"type", Str(delta_type)}, {key, Str(text)}})}}));
+  }
+
+  void Open(Value block, std::string type) {
+    open_ = std::move(type);
+    Send("content_block_start",
+         Obj({{"index", Int(index_)}, {"content_block", std::move(block)}}));
+  }
+
+  void Close() {
+    if (open_.empty()) return;
+    Send("content_block_stop", Obj({{"index", Int(index_)}}));
+    ++index_;
+    open_.clear();
+  }
+
+  http::Responder& out_;
+  std::string id_;
+  std::string model_;
+  bool stream_ = false;
+  std::string open_;   // type of the open content block ("" = none)
+  int64_t index_ = 0;  // index of the open (or next) block
+};
+
+}  // namespace
+
 void ChatApi::Chat(const std::string& body, http::Responder& out) {
+  OpenAiWriter writer(out, "chatcmpl-" + std::to_string(++request_count_),
+                      model_id_);
+  std::string error;
+  std::optional<Value> req = json::Parse(body, &error);
+  if (!req || !req->IsObject()) {
+    return writer.Fail(400, "invalid JSON: " + error, "invalid_request_error");
+  }
+  Generate(*req, writer);
+}
+
+void ChatApi::Messages(const std::string& body, http::Responder& out) {
+  AnthropicWriter writer(out, "msg_" + std::to_string(++request_count_),
+                         model_id_);
+  std::string error;
+  std::optional<Value> req = json::Parse(body, &error);
+  if (!req) {
+    return writer.Fail(400, "invalid JSON: " + error, "invalid_request_error");
+  }
+  std::optional<Value> chat = AnthropicToChat(*req, &error);
+  if (!chat) return writer.Fail(400, error, "invalid_request_error");
+  Generate(*chat, writer);
+}
+
+void ChatApi::CountTokens(const std::string& body, http::Responder& out) {
   const auto bad = [&](const std::string& why) {
-    out.Send(400, kJson, ErrorBody(why, "invalid_request_error"));
+    out.Send(400, kJson, AnthropicError(why, "invalid_request_error"));
   };
   std::string error;
   std::optional<Value> req = json::Parse(body, &error);
   if (!req || !req->IsObject()) return bad("invalid JSON: " + error);
+  // count_tokens bodies carry no max_tokens; the translation needs one.
+  if (!req->Find("max_tokens")) req->members.emplace_back("max_tokens", Int(1));
+  std::optional<Value> chat = AnthropicToChat(*req, &error);
+  if (!chat) return bad(error);
   Options opt;
-  opt.max_tokens = default_max_tokens_;  // the request's own value wins
-  if (std::string why = ReadOptions(*req, &opt); !why.empty()) return bad(why);
+  if (std::string why = ReadOptions(*chat, &opt); !why.empty()) return bad(why);
+  Prepared prepared;
+  if (std::string why = PreparePrompt(*chat, opt, &prepared); !why.empty()) {
+    return bad(why);
+  }
+  out.Send(200, kJson,
+           json::Dump(
+               Obj({{"input_tokens", Int(int64_t(prepared.prompt.size()))}})));
+}
 
-  Value render = *req;
+std::string ChatApi::PreparePrompt(const Value& req, const Options& opt,
+                                   Prepared* out) {
+  std::string error;
+  Value render = req;
   if (is_inkling_) {
     if (!render.Find("reasoning_effort") && !opt.thinking) {
       render.members.emplace_back("reasoning_effort", Str("none"));
@@ -557,9 +870,9 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
           ? RenderInkling2(render, &error, &prefix_bytes, &history_bytes)
           : RenderQwen35(render, &error, &prefix_bytes, &image_urls,
                          &history_bytes);
-  if (!prompt_text) return bad(error);
+  if (!prompt_text) return error;
   if (!image_urls.empty() && vision_ == nullptr) {
-    return bad("images need the server to run with --mmproj");
+    return "images need the server to run with --mmproj";
   }
   // Every marker must be one the template wrote for an image part: text that
   // holds the marker itself (in any field) would point past image_urls.
@@ -569,11 +882,11 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
     ++marker_count;
   }
   if (marker_count != image_urls.size()) {
-    return bad("text contains the reserved image marker");
+    return "text contains the reserved image marker";
   }
   // Text pieces between image markers are tokenized one by one; each image
   // becomes a run of its pseudo id (one per image token).
-  std::vector<int32_t> prompt;
+  std::vector<int32_t>& prompt = out->prompt;
   std::vector<int32_t> request_images;
   {
     size_t from = 0, image = 0;
@@ -585,7 +898,7 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
       if (at == std::string::npos) break;
       int32_t id = 0;
       if (std::string why = AddImage(image_urls[image++], &id); !why.empty()) {
-        return bad(why);
+        return why;
       }
       request_images.push_back(id);
       const Image& img = images_.at(id);
@@ -595,41 +908,38 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
     }
   }
   EvictImages(request_images);
-  if (prompt.empty()) return bad("empty prompt");
+  if (prompt.empty()) return "empty prompt";
   if (int64_t(prompt.size()) >= max_context_) {
-    return bad("prompt of " + std::to_string(prompt.size()) +
-               " tokens does not fit the context of " +
-               std::to_string(max_context_));
+    return "prompt of " + std::to_string(prompt.size()) +
+           " tokens does not fit the context of " +
+           std::to_string(max_context_);
   }
-  const size_t sticky_prefix_tokens =
-      PrefixTokens(*prompt_text, prefix_bytes, prompt);
-  const size_t history_tokens =
-      PrefixTokens(*prompt_text, history_bytes, prompt);
+  out->sticky_tokens = PrefixTokens(*prompt_text, prefix_bytes, prompt);
+  out->history_tokens = PrefixTokens(*prompt_text, history_bytes, prompt);
+  return "";
+}
+
+void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
+  const auto bad = [&](const std::string& why) {
+    writer.Fail(400, why, "invalid_request_error");
+  };
+  Options opt;
+  opt.max_tokens = default_max_tokens_;  // the request's own value wins
+  if (std::string why = ReadOptions(req, &opt); !why.empty()) return bad(why);
+  Prepared prepared;
+  if (std::string why = PreparePrompt(req, opt, &prepared); !why.empty()) {
+    return bad(why);
+  }
+  const std::vector<int32_t>& prompt = prepared.prompt;
   const int64_t budget =
       std::min(opt.max_tokens, max_context_ - int64_t(prompt.size()));
 
-  const std::string id = "chatcmpl-" + std::to_string(++request_count_);
-  const int64_t created = UnixTime();
-  const auto chunk = [&](Value delta, Value finish) {
-    return Obj(
-        {{"id", Str(id)},
-         {"object", Str("chat.completion.chunk")},
-         {"created", Int(created)},
-         {"model", Str(model_id_)},
-         {"choices", Arr({Obj({{"index", Int(0)},
-                               {"delta", std::move(delta)},
-                               {"finish_reason", std::move(finish)}})})}});
-  };
-
-  if (!Prefill(prompt, sticky_prefix_tokens, history_tokens)) {
-    out.Send(500, kJson, ErrorBody("forward failed", "server_error"));
+  if (!Prefill(prompt, prepared.sticky_tokens, prepared.history_tokens)) {
+    writer.Fail(500, "forward failed", "server_error");
     return;
   }
-  if (opt.stream) {
-    out.BeginStream();
-    out.Event(json::Dump(chunk(
-        Obj({{"role", Str("assistant")}, {"content", Str("")}}), Null())));
-  }
+  ReplyUsage usage{int64_t(prompt.size()), cached_tokens_, 0};
+  writer.Begin(opt.stream, opt.include_usage, usage);
 
   // Generation loop: sample, check stops, feed the token back.
   Sampler sampler(opt.seed);
@@ -637,6 +947,7 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   std::string raw;  // the reply's bytes as generated
   int64_t generated = 0;
   std::string finish = "length";
+  std::string stop_sequence;  // the stop text that ended the reply
   std::vector<std::string_view> markers;
   if (is_inkling_) {
     markers = {"<|message_model|>", "<|content_thinking|>",
@@ -664,18 +975,17 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
     }
     ++generated;
     raw += engine_.tokenizer().Decode(token);
-    bool stopped = false;
     for (const std::string& s : opt.stop) {
       if (const size_t at = raw.find(s); at != std::string::npos) {
         raw.resize(at);
-        stopped = true;
+        stop_sequence = s;
       }
     }
-    if (stopped) {
+    if (!stop_sequence.empty()) {
       finish = "stop";
       break;
     }
-    if (opt.stream && out.alive()) {
+    if (opt.stream && writer.alive()) {
       std::string_view visible(raw.data(), text::CompleteUtf8Prefix(raw));
       visible.remove_suffix(PartialMarkerTail(visible, markers));
       if (!is_inkling_) {
@@ -685,9 +995,7 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
         }
       }
       const Value partial = parse_reply(text::ReplaceInvalidUtf8(visible));
-      Value delta = tracker.Next(partial);
-      if (!delta.members.empty())
-        out.Event(json::Dump(chunk(std::move(delta), Null())));
+      writer.Delta(tracker.Next(partial));
     }
     if (generated == budget) break;  // not fed: its logits are not needed
     next_greedy_ = engine_.Step(token, int32_t(consumed_.size()));
@@ -703,60 +1011,10 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
       calls && calls->IsArray()) {
     finish = "tool_calls";
   }
-  const Value usage = Obj(
-      {{"prompt_tokens", Int(int64_t(prompt.size()))},
-       {"prompt_tokens_details", Obj({{"cached_tokens", Int(cached_tokens_)}})},
-       {"completion_tokens", Int(generated)},
-       {"total_tokens", Int(int64_t(prompt.size()) + generated)}});
-
-  if (!opt.stream) {
-    message.members.emplace(message.members.begin(), "role", Str("assistant"));
-    if (Value* calls = MutableField(message, "tool_calls")) {
-      for (size_t i = 0; i < calls->items.size(); ++i) {
-        calls->items[i].members.emplace(calls->items[i].members.begin(), "id",
-                                        Str("call_" + std::to_string(i)));
-      }
-    }
-    const Value reply =
-        Obj({{"id", Str(id)},
-             {"object", Str("chat.completion")},
-             {"created", Int(created)},
-             {"model", Str(model_id_)},
-             {"choices", Arr({Obj({{"index", Int(0)},
-                                   {"message", std::move(message)},
-                                   {"finish_reason", Str(finish)}})})},
-             {"usage", usage}});
-    out.Send(200, kJson, json::Dump(reply));
-    return;
-  }
-
-  // Stream tail: what the final parse adds, the tool calls, the finish.
-  Value delta = tracker.Next(message);
-  if (const Value* calls = message.Find("tool_calls");
-      calls && calls->IsArray()) {
-    Value streamed = Arr({});
-    for (size_t i = 0; i < calls->items.size(); ++i) {
-      Value call = calls->items[i];
-      call.members.emplace(call.members.begin(), "id",
-                           Str("call_" + std::to_string(i)));
-      call.members.emplace(call.members.begin(), "index", Int(int64_t(i)));
-      streamed.items.push_back(std::move(call));
-    }
-    delta.members.emplace_back("tool_calls", std::move(streamed));
-  }
-  if (!delta.members.empty())
-    out.Event(json::Dump(chunk(std::move(delta), Null())));
-  out.Event(json::Dump(chunk(Obj({}), Str(finish))));
-  if (opt.include_usage) {
-    out.Event(json::Dump(Obj({{"id", Str(id)},
-                              {"object", Str("chat.completion.chunk")},
-                              {"created", Int(created)},
-                              {"model", Str(model_id_)},
-                              {"choices", Arr({})},
-                              {"usage", usage}})));
-  }
-  out.Event("[DONE]");
-  out.EndStream();
+  usage.completion = generated;
+  // What the final parse adds beyond the streamed text.
+  if (opt.stream) writer.Delta(tracker.Next(message));
+  writer.Finish(std::move(message), finish, stop_sequence, usage);
 }
 
 }  // namespace odana::server

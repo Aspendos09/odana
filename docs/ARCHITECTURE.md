@@ -794,6 +794,48 @@ flowchart LR
   eşleşmesi), `tests/test_server_tool_parser.py` ve `tests/test_server_http.py` (44/44; düşünme soyulmuş çoklu tur
   checkpoint geri yükleme dahil).
 
+#### 4.7.1 Anthropic Messages: `POST /v1/messages` (2026-12-10)
+
+Amaç: Claude Code (ve Anthropic SDK'sı kullanan araçlar) `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` ile doğrudan
+bağlansın. Şablon, araç ayrıştırma, önek önbelleği ve örnekleme aynı kalır. Yalnız giriş ve çıkış biçimi çevrilir:
+
+```mermaid
+flowchart LR
+  R[POST /v1/messages] --> T[anthropic_api: AnthropicToChat]
+  T -->|OpenAI biçimli istek Value| G[ChatApi::Generate]
+  O[POST /v1/chat/completions] --> G
+  G -->|ReplyWriter arayüzü| W1[OpenAiWriter: chat.completion / chunk]
+  G --> W2[AnthropicWriter: message / SSE olayları]
+```
+
+- **Çekirdek:** `ChatApi::Generate(request, options, writer)`: bugünkü `Chat`'in şablon → token → prefill → döngü
+  gövdesi. Biçime özgü her şey `ReplyWriter`'da: `Begin()`, `Delta(reasoning, content)` (akışta yeni metin),
+  `Finish(message, finish, usage)`, `Fail(status, message)`. OpenAI yolu davranışını değiştirmez (mevcut testler).
+- **İstek çevirisi (`native/server/anthropic_api.*`, `AnthropicToChat`):**
+  - `system` (metin ya da `text` blokları) → ilk `system` mesajı.
+  - `messages[].content`: metin; `text` blokları birleşir; `image` (`source.type = base64`) → `image_url` data URL;
+    asistandaki `tool_use` → `tool_calls` (`id`, `function.name`, `arguments` = `input`'un JSON'u); kullanıcıdaki
+    `tool_result` → ayrı `role: tool` mesajı (`tool_call_id`, içerik metni ya da `text` blokları); `thinking` /
+    `redacted_thinking` blokları atlanır (şablonlar eski düşünceyi zaten soyar).
+  - `tools[]` (`name`, `description`, `input_schema`) → OpenAI `function` araçları.
+  - `max_tokens` (Anthropic'te zorunlu; yoksa 400), `temperature`, `top_p`, `top_k`, `stop_sequences` → `stop`.
+  - `thinking.type`: `enabled` → düşünme açık, `disabled` → kapalı, yoksa modelin varsayılanı (açık).
+  - Yok sayılanlar: `cache_control` (önbellek zaten otomatik), `metadata`, `tool_choice: auto`, `model` (tek model).
+- **Cevap (`AnthropicWriter`):** blok sırası `thinking` → `text` → `tool_use`.
+  - Akışsız: `{id: msg_N, type: message, role: assistant, model, content: [...], stop_reason, stop_sequence,
+    usage}`.
+  - Akış (`event: <tür>` + `data:` satırları; `Responder::Event(name, data)`): `message_start` →
+    `content_block_start` / `content_block_delta` (`thinking_delta`, `text_delta`) / `content_block_stop` →
+    araç çağrıları sonda `tool_use` bloğu + tek `input_json_delta` → `message_delta` (`stop_reason`, `usage`) →
+    `message_stop`.
+  - `stop_reason`: `end_turn` (EOS), `stop_sequence` (+ `stop_sequence` alanı), `max_tokens`, `tool_use`.
+  - `usage`: `input_tokens` = prompt − önbellekten gelen, `cache_read_input_tokens` = önbellekten gelen,
+    `output_tokens`.
+  - Hata: `{type: error, error: {type: invalid_request_error | api_error, message}}`.
+- **`POST /v1/messages/count_tokens`:** aynı çeviri + şablon + tokenize; `{input_tokens}`.
+- **Test:** `tests/test_server_messages.py` (küçük model, `test_server_http.py` düzeneği): akışsız ve akışlı metin,
+  araç tanımı + `tool_use` / `tool_result` turu, `stop_reason`, olay sırası, `count_tokens`, `max_tokens` yokken 400.
+
 ### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
 
 Karar (sahip, 2026-12-07): yeni model ailelerinden önce elimizdeki modellerin görüntü ve ses yetenekleri, donanım

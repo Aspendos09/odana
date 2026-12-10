@@ -123,6 +123,7 @@ const engine_sources: []const []const u8 = &.{
     "native/engine/image_file.cpp",
     "native/engine/tokenizer.cpp",
     "native/engine/vision.cpp",
+    "native/server/anthropic_api.cpp",
     "native/server/chat_template.cpp",
     "native/server/json.cpp",
     "native/server/sampler.cpp",

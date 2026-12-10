@@ -18,19 +18,24 @@
 //   odana_model_state_save(out, cap)         -> 0 ok, 1 error
 //   odana_model_state_restore(src, n, pos)   -> 0 ok, 1 error (next pos)
 //   odana_model_eos()                        -> end-of-sequence id
-//   odana_tensor_bytes()                     -> device bytes of tensors (Vulkan)
-//   odana_model_logits(out, cap)             -> vocab size; logits of last step
-//   odana_profile_enable(on)                 Vulkan per-kernel GPU profile
-//   on/off odana_profile_report(out, cap)           -> bytes of the profile CSV
-//   odana_roofline_report(out, cap)          -> bytes of the device ceilings
-//   CSV
-//   odana_chat_render(request_json, out, cap) -> bytes of the Qwen3.5 prompt
+//   odana_tensor_bytes()                     -> device bytes of tensors
+//   (Vulkan) odana_model_logits(out, cap)             -> vocab size; logits of
+//   last step odana_profile_enable(on)                 Vulkan per-kernel GPU
+//   profile on/off odana_profile_report(out, cap)           -> bytes of the
+//   profile CSV odana_roofline_report(out, cap)          -> bytes of the device
+//   ceilings CSV odana_chat_render(request_json, out, cap) -> bytes of the
+//   Qwen3.5 prompt
 //                                               (server/chat_template), -1 on
 //                                               error (odana_chat_error)
 //   odana_chat_error(out, cap)               -> bytes of the last chat error
 //   odana_chat_parse(text, tools_json, thinking, out, cap)
 //                                            -> bytes of the OpenAI message
 //                                               (server/tool_parser)
+//   odana_anthropic_to_chat(request_json, out, cap) -> bytes of the OpenAI
+//                                               request (server/anthropic_api),
+//                                               -1 on error
+//   odana_anthropic_reply(message_json, finish, stop_sequence, out, cap)
+//                                            -> bytes of the Anthropic message
 //   odana_sample_many(logits, n, temperature, top_k, top_p, min_p, seed,
 //                     count, out_ids)        count draws (server/sampler)
 //   odana_vision_load(mmproj_path, use_vulkan) -> 0 ok, 1 error
@@ -53,6 +58,7 @@
 #include "engine/engine.h"
 #include "engine/vision.h"
 #include "quants/dequant.h"
+#include "server/anthropic_api.h"
 #include "server/chat_template.h"
 #include "server/json.h"
 #include "server/sampler.h"
@@ -235,10 +241,40 @@ ODANA_EXPORT(odana_chat_parse)
 double odana_chat_parse(const char* text, const char* tools_json,
                         int32_t thinking, uint8_t* out, double capacity) {
   std::string ignored;
-  auto tools = odana::server::json::Parse(tools_json ? tools_json : "", &ignored);
+  auto tools =
+      odana::server::json::Parse(tools_json ? tools_json : "", &ignored);
   const auto message = odana::server::ParseQwen35Reply(
       text, tools ? *tools : odana::server::json::Value{}, thinking != 0);
   return Copy(odana::server::json::Dump(message), out, capacity);
+}
+
+/// Translates an Anthropic Messages request (JSON text) into the OpenAI chat
+/// request the server generates from (server/anthropic_api); returns its
+/// bytes in out when capacity allows, or -1 (odana_chat_error explains).
+ODANA_EXPORT(odana_anthropic_to_chat)
+double odana_anthropic_to_chat(const char* request, uint8_t* out,
+                               double capacity) {
+  g_chat_error.clear();
+  auto value = odana::server::json::Parse(request, &g_chat_error);
+  if (!value) return -1;
+  auto chat = odana::server::AnthropicToChat(*value, &g_chat_error);
+  if (!chat) return -1;
+  return Copy(odana::server::json::Dump(*chat), out, capacity);
+}
+
+/// The non-streamed Anthropic message for a parsed OpenAI assistant message
+/// (JSON text), the server's finish reason and the stop text that ended it
+/// ("" for none); id "msg_test", zero usage. Returns its bytes.
+ODANA_EXPORT(odana_anthropic_reply)
+double odana_anthropic_reply(const char* message_json, const char* finish,
+                             const char* stop_sequence, uint8_t* out,
+                             double capacity) {
+  std::string ignored;
+  auto message = odana::server::json::Parse(message_json, &ignored);
+  const auto reply = odana::server::AnthropicMessage(
+      "msg_test", "", message ? *message : odana::server::json::Value{}, finish,
+      stop_sequence, {});
+  return Copy(odana::server::json::Dump(reply), out, capacity);
 }
 
 ODANA_EXPORT(odana_chat_parse_inkling2)
@@ -246,7 +282,8 @@ double odana_chat_parse_inkling2(const char* text, const char* tools_json,
                                  int32_t thinking, uint8_t* out,
                                  double capacity) {
   std::string ignored;
-  auto tools = odana::server::json::Parse(tools_json ? tools_json : "", &ignored);
+  auto tools =
+      odana::server::json::Parse(tools_json ? tools_json : "", &ignored);
   const auto message = odana::server::ParseInkling2Reply(
       text, tools ? *tools : odana::server::json::Value{}, thinking != 0);
   return Copy(odana::server::json::Dump(message), out, capacity);

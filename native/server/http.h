@@ -39,6 +39,9 @@ class Responder {
   void BeginStream();
   /// One SSE event: "data: <data>\n\n". False once the client has gone.
   bool Event(std::string_view data);
+  /// A named SSE event: "event: <name>\ndata: <data>\n\n" (Anthropic
+  /// streams name every event).
+  bool Event(std::string_view name, std::string_view data);
   void EndStream() {}
   /// False after a write failed (client disconnected).
   [[nodiscard]] bool alive() const { return alive_; }

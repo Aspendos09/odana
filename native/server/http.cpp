@@ -55,15 +55,24 @@ long SockRecv(intptr_t s, char* data, size_t n) {
 
 const char* Reason(int status) {
   switch (status) {
-    case 200: return "OK";
-    case 204: return "No Content";
-    case 400: return "Bad Request";
-    case 404: return "Not Found";
-    case 405: return "Method Not Allowed";
-    case 413: return "Payload Too Large";
-    case 500: return "Internal Server Error";
-    case 503: return "Service Unavailable";
-    default: return "Status";
+    case 200:
+      return "OK";
+    case 204:
+      return "No Content";
+    case 400:
+      return "Bad Request";
+    case 404:
+      return "Not Found";
+    case 405:
+      return "Method Not Allowed";
+    case 413:
+      return "Payload Too Large";
+    case 500:
+      return "Internal Server Error";
+    case 503:
+      return "Service Unavailable";
+    default:
+      return "Status";
   }
 }
 
@@ -101,8 +110,8 @@ bool Responder::Write(std::string_view bytes) {
 
 void Responder::Send(int status, std::string_view content_type,
                      std::string_view body) {
-  std::string head = "HTTP/1.1 " + std::to_string(status) + " " +
-                     Reason(status) + "\r\n";
+  std::string head =
+      "HTTP/1.1 " + std::to_string(status) + " " + Reason(status) + "\r\n";
   head += kCommonHeaders;
   if (!content_type.empty()) {
     head += "Content-Type: ";
@@ -125,6 +134,15 @@ void Responder::BeginStream() {
 
 bool Responder::Event(std::string_view data) {
   std::string event = "data: ";
+  event += data;
+  event += "\n\n";
+  return Write(event);
+}
+
+bool Responder::Event(std::string_view name, std::string_view data) {
+  std::string event = "event: ";
+  event += name;
+  event += "\ndata: ";
   event += data;
   event += "\n\n";
   return Write(event);
