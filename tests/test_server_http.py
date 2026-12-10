@@ -469,6 +469,9 @@ def test_server_logs_one_line_per_request_and_parking(native, model):
             status, raw = _post(url, _request(messages=messages, **_KW))
             assert status == 200, raw
             usages.append(json.loads(raw)["usage"])
+        # A refused request (e.g. a prompt past the context) is logged too.
+        status, raw = _post(url, _request(n=2))
+        assert status == 400, raw
     finally:
         proc.terminate()
         out, _ = proc.communicate(timeout=10)
@@ -480,6 +483,8 @@ def test_server_logs_one_line_per_request_and_parking(native, model):
         assert int(match["prompt"]) == usage["prompt_tokens"]
         assert int(match["cached"]) == usage["prompt_tokens_details"]["cached_tokens"]
         assert int(match["gen"]) == usage["completion_tokens"]
+    refused = [line for line in lines if " refused=" in line]
+    assert len(refused) == 1 and "n > 1" in refused[0], out
     assert any(line.startswith("park ") for line in lines), out
     assert any(line.startswith("resume ") for line in lines), out
 

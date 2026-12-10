@@ -753,6 +753,8 @@ class OpenAiWriter final : public ReplyWriter {
         created_(UnixTime()) {}
 
   void Fail(int status, const std::string& message, const char* type) override {
+    LogLine("request id=%s route=%s status=%d refused=%s", id_.c_str(), route(),
+            status, message.c_str());
     out_.Send(status, kJson, ErrorBody(message, type));
   }
 
@@ -857,6 +859,8 @@ class AnthropicWriter final : public ReplyWriter {
       : out_(out), id_(std::move(id)), model_(std::move(model)) {}
 
   void Fail(int status, const std::string& message, const char* type) override {
+    LogLine("request id=%s route=%s status=%d refused=%s", id_.c_str(), route(),
+            status, message.c_str());
     if (stream_) {
       out_.Event("error", AnthropicError(message, type));
       return;
@@ -1112,8 +1116,6 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
 
   const auto prefill_start = std::chrono::steady_clock::now();
   if (!Prefill(prompt, prepared.sticky_tokens, prepared.history_tokens)) {
-    LogLine("request id=%s route=%s prompt=%zu failed=prefill",
-            writer.id().c_str(), writer.route(), prompt.size());
     writer.Fail(500, "forward failed", "server_error");
     return;
   }
