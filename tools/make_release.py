@@ -149,6 +149,10 @@ def version_text() -> str:
 
 
 def _default_build(out: Path) -> dict[str, Path]:
+    # Run as a script (python tools/make_release.py), the repo root is not on
+    # sys.path, so `tools` would not import.
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
     from tools import build
 
     return build.build_vulkan_win(out)
