@@ -1905,6 +1905,17 @@ yapılmalı: EvalPlus'ın `reliability_guard`'ı Windows'ta her örneği düşü
 |---|---|---|---|
 | UD-IQ2_XXS (8,49 GB) | **0,835** | **0,823** | 27 / 164 |
 
+**UD-Q2_K_XL ile (2026-12-10, 03:33'te kapanış için 103/164'te durduruldu):** aynı ayarlar, aynı ilk 103 görevde
+karşılaştırma (`scratch/humaneval_subset_compare.py`):
+
+| Quant (ilk 103 görev) | HumanEval (base) | HumanEval+ | 6144'te kesilen |
+|---|---|---|---|
+| UD-IQ2_XXS | 0,845 | 0,835 | 16 |
+| **UD-Q2_K_XL** | **0,874** | **0,854** | 12 |
+
++3 / +2 puan (103 görevde 3 ve 2 görev farkı: küçük örnek, eğilim). Kalan 61 görev için
+`humaneval_plus_run.py` aynı çıktı dosyasıyla (`humaneval_inkling_q2kxl.jsonl`) kaldığı yerden devam eder.
+
 Kesilen 27 örnek (çoğu uzun düşünme döngüsü) başarısız sayılıyor; daha yüksek `max_tokens` ile puan biraz artabilir.
 Toplam üretim süresi ~1,5 saat (164 görev, kesintiyle).
 
