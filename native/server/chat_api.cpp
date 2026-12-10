@@ -46,6 +46,9 @@ constexpr size_t kMaxRollingCheckpoints = 3;
 // ~600 tok/s).
 constexpr size_t kContinuationShare = 2;
 constexpr size_t kMinParkTokens = 256;
+// Tokens of text logged on each side of a divergence point (enough to see
+// what changed, short enough for one log line).
+constexpr size_t kLogContextTokens = 24;
 // Encoded images kept between requests (for prefix reuse). One image is up
 // to kMaxImageTokens x hidden floats (~10 MB for a 4B model), so 16 bound the
 // cache near 160 MB; a request with more images keeps all of its own.
@@ -646,8 +649,54 @@ bool ChatApi::Unpark(const std::vector<int32_t>& prompt) {
   return true;
 }
 
+std::string ChatApi::LogText(const std::vector<int32_t>& tokens, size_t first,
+                             size_t end) const {
+  std::string text;
+  for (size_t i = first; i < end && i < tokens.size(); ++i) {
+    text += tokens[i] >= 0 ? engine_.tokenizer().Decode(tokens[i])
+                           : std::string("[image]");
+  }
+  // One log line: escape what would break it or the quotes around it.
+  std::string escaped;
+  for (const char c : text::ReplaceInvalidUtf8(text)) {
+    switch (c) {
+      case '\n':
+        escaped += "\\n";
+        break;
+      case '\r':
+        escaped += "\\r";
+        break;
+      case '\t':
+        escaped += "\\t";
+        break;
+      case '"':
+        escaped += "\\\"";
+        break;
+      case '\\':
+        escaped += "\\\\";
+        break;
+      default:
+        escaped += c;
+    }
+  }
+  return escaped;
+}
+
 bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
                       size_t sticky_prefix_tokens, size_t history_tokens) {
+  // A prompt that leaves the cached sequence before its end: log where and
+  // the text around it (a client rewriting its prompt shows up here).
+  if (const size_t shared = SharedPrefix(consumed_, prompt);
+      shared < consumed_.size() && shared < prompt.size()) {
+    LogLine("diverge at=%zu of=%zu before=\"%s\" old=\"%s\" new=\"%s\"", shared,
+            consumed_.size(),
+            LogText(prompt,
+                    shared > kLogContextTokens ? shared - kLogContextTokens : 0,
+                    shared)
+                .c_str(),
+            LogText(consumed_, shared, shared + kLogContextTokens).c_str(),
+            LogText(prompt, shared, shared + kLogContextTokens).c_str());
+  }
   // After an unpark the KV rows hold consumed_ but the live recurrent state
   // is the previous request's: only a checkpoint can start this prompt.
   const bool state_follows_consumed = !Unpark(prompt);

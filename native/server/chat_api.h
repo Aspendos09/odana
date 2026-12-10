@@ -118,6 +118,10 @@ class ChatApi {
   /// it continues consumed_ (the current sequence may be parked in turn);
   /// true when it did (the live recurrent state is then not consumed_'s).
   bool Unpark(const std::vector<int32_t>& prompt);
+  /// tokens[first, end) as text for one log line (images as [image];
+  /// newlines, tabs, quotes and backslashes escaped).
+  [[nodiscard]] std::string LogText(const std::vector<int32_t>& tokens,
+                                    size_t first, size_t end) const;
   /// Copies device rows [first, end) into a new part of parked_.rows.
   bool SaveParkedRows(size_t first, size_t end);
   /// Policy: whether to park the current sequence (current_tokens long, of

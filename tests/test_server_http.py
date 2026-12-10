@@ -483,6 +483,11 @@ def test_server_logs_one_line_per_request_and_parking(native, model):
         assert int(match["prompt"]) == usage["prompt_tokens"]
         assert int(match["cached"]) == usage["prompt_tokens_details"]["cached_tokens"]
         assert int(match["gen"]) == usage["completion_tokens"]
+    # Where a prompt leaves the cached sequence, with the text around it, to tell
+    # a client that rewrites its prompt from a side request.
+    diverged = [line for line in lines if line.startswith("diverge ")]
+    assert diverged, out
+    assert re.match(r'^diverge at=\d+ of=\d+ before="[^"]*" old="[^"]*" new="[^"]*"$', diverged[0])
     refused = [line for line in lines if " refused=" in line]
     assert len(refused) == 1 and "n > 1" in refused[0], out
     assert any(line.startswith("park ") for line in lines), out
