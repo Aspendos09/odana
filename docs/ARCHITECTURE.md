@@ -794,6 +794,9 @@ flowchart LR
   `-ln(min_p)` logit altına kadar olanlar; top_p varsa top_p'ye ulaşan en iyi önek (64'ten 4 katla büyür). Pencere
   toplamı yalnız top_p için tek doğrusal geçişte hesaplanır. Önce 40 logit'lik pencerenin tamamı (gerçek satırlarda
   neredeyse tüm sözlük, ~200K) her token'da sıralanıyordu: 20,6 ms/token, Inkling'de 35K derinlikte 63 → 32 t/s.
+  Hiç filtre yokken (`top_k 0`, `top_p 1`, `min_p 0`; Inkling yayıncı ayarı) sıra gerekmez: `DrawRow` satırın
+  tek geçişinde `exp((l - best) / T)` ağırlıklarıyla id sırasında çeker (2026-12-11). Önce bu ayarda da tüm pencere
+  sıralanıyordu: 23,6 ms/token (Cline kaydında 48K'da 14,5 t/s'nin ~üçte biri), sonra < 1 ms.
 - **Geçerlilik: KV satırları kimde? (2026-12-09)** Checkpoint'ler yalnız özyinelemeli durumları ve kayan pencere
   KV'sini tutar; global dikkatin KV satırları konumsaldır ve checkpoint'te yoktur. Araya giren başka bir istek (ör.
   ajanın başlık üretme çağrısı) bu satırların üzerine yazar. Sunucu `kv_tokens_` ile her KV satırında hangi token'ın

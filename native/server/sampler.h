@@ -74,12 +74,23 @@ class Sampler {
   /// are exp(logit - best) / sum. best: the row's largest logit.
   double Candidates(std::span<const float> logits, const SamplingParams& params,
                     float best);
+  /// Whether a filter in params depends on the candidates' order (top_p's
+  /// prefix, min_p's cut against the best).
+  static bool NeedsOrder(const SamplingParams& params) {
+    return params.top_p < 1.0f || params.min_p > 0.0f;
+  }
+  /// The draw when no filter is set (no top_k, top_p, min_p): weights
+  /// exp((logit - best) / T) over the whole row in id order, one pass, no
+  /// candidate list and no sort.
+  int32_t DrawRow(std::span<const float> logits, const SamplingParams& params,
+                  float best);
   uint64_t Next();
   double Uniform();  // [0, 1) with 53 random bits
 
   uint64_t state_[4];
   std::vector<int32_t> ids_;      // candidate ids, best first
   std::vector<double> probs_;     // their probabilities
+  std::vector<float> weights_;    // DrawRow's per-token weights
   std::vector<float> penalized_;  // scratch logits when penalties are active
   std::vector<int32_t> window_;  // sorted valid token ids in the penalty window
 };

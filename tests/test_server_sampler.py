@@ -117,6 +117,9 @@ def big_logits():
     {"temperature": 0.5, "min_p": 0.05},  # owner's inkling profile
     {"temperature": 0.6, "top_k": 20, "top_p": 0.95},  # owner's qwen3.5-9b profile
     {"temperature": 0.8, "min_p": 0.1},  # llama-server's defaults (no top_p cut)
+    # Inkling publisher's setting (PC profile since 2026-12-11): no filter at
+    # all, so the whole row is a candidate (was 23 ms/token in the server log).
+    {"temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0},
 ])
 def test_big_vocabulary_is_fast_and_follows_reference(lib, params):
     import time

@@ -193,6 +193,31 @@ double Sampler::Candidates(std::span<const float> logits,
   }
 }
 
+int32_t Sampler::DrawRow(std::span<const float> logits,
+                         const SamplingParams& params, float best) {
+  // One pass of weights at the request's temperature (relative to the best
+  // logit, so the largest is 1; the window's outside weighs 0 as in
+  // Candidates), then the draw over their running sum.
+  const float floor = best - kLogitWindow;
+  const float inv_temperature = 1.0f / params.temperature;
+  weights_.resize(logits.size());
+  // Weights in float (exp is the cost), running sums in double (2e5 float
+  // additions could drift by up to ~1%).
+  double total = 0.0;
+  for (size_t i = 0; i < logits.size(); ++i) {
+    const float l = logits[i];
+    const float w = l < floor ? 0.0f : std::exp((l - best) * inv_temperature);
+    weights_[i] = w;
+    total += double(w);
+  }
+  double u = Uniform() * total;
+  for (size_t i = 0; i < logits.size(); ++i) {
+    u -= double(weights_[i]);
+    if (u < 0.0) return int32_t(i);
+  }
+  return Argmax(logits);  // rounding left a sliver: the best token
+}
+
 std::span<const float> Sampler::ApplyPenalties(
     std::span<const float> logits, const SamplingParams& params,
     std::span<const int32_t> history) {
@@ -238,6 +263,11 @@ int32_t Sampler::Sample(std::span<const float> raw_logits,
       ApplyPenalties(raw_logits, params, history);
   if (params.temperature <= 0.0f || params.top_k == 1) return Argmax(logits);
   const float best = logits[size_t(Argmax(logits))];
+  // No filter at all: the draw needs no candidate list and no order (sorting
+  // a ~200K window cost ~23 ms per token).
+  if (params.top_k <= 0 && !NeedsOrder(params)) {
+    return DrawRow(logits, params, best);
+  }
   // Candidates, best first (ties by id, like a stable sort), and the softmax
   // sum at temperature 1 they are normalized by.
   const double sum = Candidates(logits, params, best);
