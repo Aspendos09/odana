@@ -126,6 +126,7 @@ const engine_sources: []const []const u8 = &.{
     "native/server/anthropic_api.cpp",
     "native/server/chat_template.cpp",
     "native/server/json.cpp",
+    "native/server/metrics.cpp",
     "native/server/sampler.cpp",
     "native/server/text.cpp",
     "native/server/tool_parser.cpp",

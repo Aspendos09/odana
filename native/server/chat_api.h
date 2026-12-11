@@ -1,8 +1,11 @@
 // OpenAI-compatible chat API over the engine (ARCHITECTURE 4.7).
 //
 // Input: HTTP requests (http::Request): GET /health, GET /v1/models,
+// GET /metrics (Prometheus text, ARCHITECTURE 4.7.3),
 // POST /v1/chat/completions with an OpenAI chat body. Output: JSON replies or
 // an SSE stream of chat.completion.chunk objects ending with "data: [DONE]".
+// Each finished request writes one "request ..." line with its phase times
+// to stdout (metrics.h FormatRequestLine).
 // One request at a time: the engine holds one sequence, and the tokens it
 // has consumed are kept so a request that extends them (the next chat turn)
 // only processes the new tokens (prefix reuse).
@@ -25,6 +28,7 @@
 #include "engine/vision.h"
 #include "server/http.h"
 #include "server/json.h"
+#include "server/metrics.h"
 #include "server/sampler.h"
 #include "vision/image_decode.h"
 
@@ -192,6 +196,20 @@ class ChatApi {
   SamplingParams default_sampling_;         // SetDefaultSampling
   bool default_thinking_ = true;            // SetDefaultThinking
   int64_t cached_tokens_ = 0;  // prompt tokens the last Prefill reused
+  // Phase times of the current request (ARCHITECTURE 4.7.3), reset by
+  // Generate; Prefill, AddImage and SaveParkedRows add to them.
+  struct PhaseTimes {
+    double image_ms = 0.0, restore_ms = 0.0, park_ms = 0.0, ckpt_ms = 0.0,
+           forward_ms = 0.0;
+    const char* cache = "none";  // prefix, ckpt, none
+    bool resumed = false;
+  };
+  PhaseTimes phase_;
+  ServerMetrics metrics_;  // GET /metrics totals
+  std::chrono::steady_clock::time_point started_ =
+      std::chrono::steady_clock::now();
+  /// Instant values for /metrics (cache memory summed on demand).
+  [[nodiscard]] ServerGauges Gauges() const;
   // The greedy token after the last fed one (what Forward / Step returned),
   // used instead of host sampling when the request is greedy; -1 = none.
   int32_t next_greedy_ = -1;

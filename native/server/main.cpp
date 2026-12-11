@@ -2,7 +2,8 @@
 //
 // Usage: odana_server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--vulkan]
 //        [--fast] [--ctx N] [--alias NAME] [--mmproj FILE] [--max-tokens N]
-// Loads the model, prints "listening on http://HOST:PORT" when ready (tests
+// Loads the model, prints a "start ..." line with the load facts
+// (ARCHITECTURE 4.7.3), then "listening on http://HOST:PORT" when ready (tests
 // and scripts wait for that line) and serves until killed.
 // --ctx sets the context length (ODANA_MAX_CONTEXT); --alias the model id
 // clients see (default: the file name without .gguf); --mmproj loads a vision
@@ -13,6 +14,7 @@
 //
 // Extending: options that llama-server has (--threads, -np) map here.
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,11 +23,13 @@
 #include "engine/engine.h"
 #include "server/chat_api.h"
 #include "server/http.h"
+#include "server/metrics.h"
 
 namespace {
 
 constexpr uint16_t kDefaultPort = 8080;
 constexpr const char* kDefaultHost = "127.0.0.1";
+constexpr double kBytesPerMb = 1024.0 * 1024.0;  // device_mb in the start line
 
 /// The file name of path without directories and a ".gguf" suffix.
 std::string ModelName(const std::string& path) {
@@ -56,7 +60,9 @@ int main(int argc, char** argv) {
                  "usage: %s MODEL.gguf [--host H] [--port P] [--vulkan] "
                  "[--fast] [--kv-q8] [--ctx N] [--alias NAME] [--mmproj F] "
                  "[--max-tokens N] [--temp T] [--top-p P] [--top-k K] "
-                 "[--min-p P] [--no-thinking]\n",
+                 "[--min-p P] [--repeat-penalty R] [--repeat-last-n N] "
+                 "[--presence-penalty P] [--frequency-penalty F] "
+                 "[--no-thinking]\n",
                  argv[0]);
     return 2;
   }
@@ -67,8 +73,10 @@ int main(int argc, char** argv) {
   std::string alias = ModelName(model_path);
   std::string mmproj;      // --mmproj: vision encoder for image_url parts
   int64_t max_tokens = 0;  // --max-tokens: default cap per request, 0 = none
-  // --temp / --top-p / --top-k / --min-p as given ("" = keep the default).
+  // --temp / --top-p / --top-k / --min-p / penalty flags ("" = keep default).
   std::string temperature, top_p, top_k, min_p;
+  std::string repeat_penalty, repeat_last_n, presence_penalty,
+      frequency_penalty;
   bool thinking = true;  // --no-thinking
   for (int i = 2; i < argc; ++i) {
     const auto value = [&]() -> std::string {
@@ -102,6 +110,14 @@ int main(int argc, char** argv) {
       top_k = value();
     else if (std::strcmp(argv[i], "--min-p") == 0)
       min_p = value();
+    else if (std::strcmp(argv[i], "--repeat-penalty") == 0)
+      repeat_penalty = value();
+    else if (std::strcmp(argv[i], "--repeat-last-n") == 0)
+      repeat_last_n = value();
+    else if (std::strcmp(argv[i], "--presence-penalty") == 0)
+      presence_penalty = value();
+    else if (std::strcmp(argv[i], "--frequency-penalty") == 0)
+      frequency_penalty = value();
     else if (std::strcmp(argv[i], "--no-thinking") == 0)
       thinking = false;
     else {
@@ -111,12 +127,15 @@ int main(int argc, char** argv) {
   }
 
   static odana::engine::Engine engine;  // large: keep it off the stack
+  const auto load_start = std::chrono::steady_clock::now();
   if (const std::string error =
           engine.Load(model_path.c_str(), use_vulkan, fast);
       !error.empty()) {
     std::fprintf(stderr, "load failed: %s\n", error.c_str());
     return 1;
   }
+  const double load_ms =
+      odana::server::MsBetween(load_start, std::chrono::steady_clock::now());
   odana::server::ChatApi api(engine, alias, engine.max_context());
   if (max_tokens > 0) api.SetDefaultMaxTokens(max_tokens);
   odana::server::SamplingParams sampling = api.default_sampling();
@@ -125,6 +144,14 @@ int main(int argc, char** argv) {
   if (!top_p.empty()) sampling.top_p = float(std::atof(top_p.c_str()));
   if (!top_k.empty()) sampling.top_k = int32_t(std::atoi(top_k.c_str()));
   if (!min_p.empty()) sampling.min_p = float(std::atof(min_p.c_str()));
+  if (!repeat_penalty.empty())
+    sampling.repeat_penalty = float(std::atof(repeat_penalty.c_str()));
+  if (!repeat_last_n.empty())
+    sampling.repeat_last_n = int32_t(std::atoi(repeat_last_n.c_str()));
+  if (!presence_penalty.empty())
+    sampling.presence_penalty = float(std::atof(presence_penalty.c_str()));
+  if (!frequency_penalty.empty())
+    sampling.frequency_penalty = float(std::atof(frequency_penalty.c_str()));
   api.SetDefaultSampling(sampling);
   api.SetDefaultThinking(thinking);
   static odana::engine::VisionEngine vision;  // --mmproj (ARCHITECTURE 4.9 A)
@@ -145,10 +172,19 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "%s\n", error.c_str());
     return 1;
   }
-  std::printf("[backend: %s, context %lld]\nlistening on http://%s:%u\n",
-              engine.backend_info().c_str(),
-              static_cast<long long>(engine.max_context()), host.c_str(),
-              unsigned(port));
+  std::printf("[backend: %s, context %lld]\n", engine.backend_info().c_str(),
+              static_cast<long long>(engine.max_context()));
+  // Load facts for the log (ARCHITECTURE 4.7.3); device_mb is 0 on the CPU
+  // backend (no device tensors).
+  std::printf(
+      "start model=%s arch=%s ctx=%lld load_ms=%.0f device_mb=%.1f "
+      "kv_row_bytes=%lld state_bytes=%lld\n",
+      alias.c_str(), engine.architecture().c_str(),
+      static_cast<long long>(engine.max_context()), load_ms,
+      double(engine.tensor_bytes()) / kBytesPerMb,
+      static_cast<long long>(engine.KvRowBytes()),
+      static_cast<long long>(engine.StateBytes()));
+  std::printf("listening on http://%s:%u\n", host.c_str(), unsigned(port));
   std::fflush(stdout);
   server.Serve(
       [&](const odana::server::http::Request& request,

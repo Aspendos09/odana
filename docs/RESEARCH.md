@@ -1988,3 +1988,23 @@ baskı altında kalmış olabilir.
 - Qwen 4B'deki ~%3 düşüş (105 → 101,5) ilk koşunun bellek baskısı altında ölçüldü; temiz tekrar yapılmadı, gerileme
   olup olmadığı açık.
 - llama.cpp `-fa 1` derin prefill hatası sürüyor (`state_seq_set_data: failed to restore kv cache`).
+
+## 34. Inkling 2 Mini önerilen örnekleme ayarları (2026-12-11) [U]
+
+Cline'da ~52,7K bağlamda görülen düşünme tekrar döngüsünün (`Let me just use range(80, 10) — no. ...`)
+ardından Inkling 2 Mini'nin önerilen örnekleme parametreleri kontrol edildi:
+
+- **Kaynaklar:**
+  - Unsloth Inkling 2 Mini çalıştırma rehberi (`https://unsloth.ai/docs/models/inkling-2-mini`) ve Hugging Face model
+    kartı / Thinking Machines Lab notları.
+- **Önerilen ayarlar:**
+  - `temperature = 1.0`
+  - `top_p = 1.0`
+  - `top_k = 0` (kapalı)
+  - `min_p = 0.0` (kapalı)
+- **Neden önemli:** Inkling 2 Mini, orta katmanların token başına yinelemeli olarak çalıştığı **looped transformer**
+  mimarisine sahip. Düşük sıcaklık (`< 0.6`, örneğin önceki profildeki `--temp 0.5 --min-p 0.05`) yinelemeli akıl
+  yürütmede kendini tekrar döngülerine girmeye yatkınlaştırıyor.
+- **Öneri:** `ocak` deposundaki `llama-swap-pc-odana.yaml` içindeki `inkling-2-mini` profili
+  `--temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0` (ve istenirse `--presence-penalty` / `--repeat-penalty`) olarak
+  güncellenmeli.

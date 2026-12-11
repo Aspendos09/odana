@@ -14,6 +14,7 @@
 #include "server/sampler.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numeric>
 
@@ -34,6 +35,18 @@ constexpr size_t kTopPFirstPrefix = 64;
 constexpr size_t kTopPGrowth = 4;
 // 2^-53: turns 53 random bits into a double in [0, 1).
 constexpr double kTwoToMinus53 = 1.0 / 9007199254740992.0;
+// Exact suffix repetition loop bounds (ARCHITECTURE 4.7): catches
+// single-token stalls and multi-token exact cycles (>= 128 tokens).
+constexpr size_t kLoopMaxPeriod = 256;       // tokens per cycle
+constexpr size_t kLoopMinRepeats = 4;        // consecutive repetitions
+constexpr size_t kLoopMinTotalTokens = 128;  // period * repeats threshold
+// Sliding-window n-gram loop bounds (ARCHITECTURE 4.7): catches noisy loops
+// with slight wording variations across iterations (~512 tokens ~= 8s).
+constexpr size_t kLoopWindowTokens = 512;
+constexpr size_t kLoopNgramLen = 4;
+constexpr size_t kLoopNgramMaxUniqueDivisor = 3;  // unique <= total / 3
+constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ull;
+constexpr uint64_t kFnvPrime = 1099511628211ull;
 
 uint64_t SplitMix64(uint64_t& x) {
   uint64_t z = (x += 0x9E3779B97F4A7C15ull);
@@ -59,6 +72,49 @@ void Normalize(std::vector<double>& probs) {
 
 Sampler::Sampler(uint64_t seed) {
   for (uint64_t& s : state_) s = SplitMix64(seed);
+}
+
+bool HasPenalties(const SamplingParams& params) {
+  return params.repeat_last_n != 0 &&
+         (params.repeat_penalty != 1.0f || params.frequency_penalty != 0.0f ||
+          params.presence_penalty != 0.0f);
+}
+
+LoopMatch DetectRepetitionLoop(std::span<const int32_t> tokens) {
+  const size_t n = tokens.size();
+  if (n >= kLoopMinTotalTokens) {
+    const size_t max_period = std::min(kLoopMaxPeriod, n / kLoopMinRepeats);
+    for (size_t p = 1; p <= max_period; ++p) {
+      if (tokens[n - 1] != tokens[n - 1 - p]) continue;
+      size_t match = 0;
+      while (match + p < n &&
+             tokens[n - 1 - match] == tokens[n - 1 - p - match]) {
+        ++match;
+      }
+      const size_t repeats = (match + p) / p;
+      if (repeats >= kLoopMinRepeats && repeats * p >= kLoopMinTotalTokens) {
+        return {p, repeats, false};
+      }
+    }
+  }
+  if (n < kLoopWindowTokens) return {};
+  constexpr size_t kTotalNgrams = kLoopWindowTokens - kLoopNgramLen + 1;
+  const auto window = tokens.subspan(n - kLoopWindowTokens);
+  std::array<uint64_t, kTotalNgrams> hashes{};
+  for (size_t i = 0; i < kTotalNgrams; ++i) {
+    uint64_t h = kFnvOffsetBasis;
+    for (size_t k = 0; k < kLoopNgramLen; ++k) {
+      h = (h ^ uint64_t(uint32_t(window[i + k]))) * kFnvPrime;
+    }
+    hashes[i] = h;
+  }
+  std::sort(hashes.begin(), hashes.end());
+  const size_t unique =
+      size_t(std::unique(hashes.begin(), hashes.end()) - hashes.begin());
+  if (unique * kLoopNgramMaxUniqueDivisor <= kTotalNgrams) {
+    return {unique, kTotalNgrams / std::max<size_t>(1, unique), true};
+  }
+  return {};
 }
 
 uint64_t Sampler::Next() {  // xoshiro256**
@@ -137,8 +193,49 @@ double Sampler::Candidates(std::span<const float> logits,
   }
 }
 
+std::span<const float> Sampler::ApplyPenalties(
+    std::span<const float> logits, const SamplingParams& params,
+    std::span<const int32_t> history) {
+  if (!HasPenalties(params) || history.empty()) return logits;
+  const size_t take =
+      params.repeat_last_n < 0
+          ? history.size()
+          : std::min(history.size(), size_t(params.repeat_last_n));
+  const auto window = history.subspan(history.size() - take);
+  window_.clear();
+  for (const int32_t id : window) {
+    if (id >= 0 && size_t(id) < logits.size()) window_.push_back(id);
+  }
+  if (window_.empty()) return logits;
+  // Sort the small penalty window instead of allocating a vocab-sized count
+  // table: O(W log W) with W <= ~64 keeps 200K-vocab sampling well under 1 ms.
+  std::sort(window_.begin(), window_.end());
+  penalized_.assign(logits.begin(), logits.end());
+  for (size_t i = 0; i < window_.size();) {
+    const int32_t id = window_[i];
+    size_t j = i + 1;
+    while (j < window_.size() && window_[j] == id) ++j;
+    const float count = float(j - i);
+    float& l = penalized_[size_t(id)];
+    if (params.repeat_penalty != 1.0f) {
+      l = l <= 0.0f ? l * params.repeat_penalty : l / params.repeat_penalty;
+    }
+    l -= count * params.frequency_penalty + params.presence_penalty;
+    i = j;
+  }
+  return penalized_;
+}
+
 int32_t Sampler::Sample(std::span<const float> logits,
                         const SamplingParams& params) {
+  return Sample(logits, params, {});
+}
+
+int32_t Sampler::Sample(std::span<const float> raw_logits,
+                        const SamplingParams& params,
+                        std::span<const int32_t> history) {
+  const std::span<const float> logits =
+      ApplyPenalties(raw_logits, params, history);
   if (params.temperature <= 0.0f || params.top_k == 1) return Argmax(logits);
   const float best = logits[size_t(Argmax(logits))];
   // Candidates, best first (ties by id, like a stable sort), and the softmax

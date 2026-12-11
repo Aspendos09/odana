@@ -727,7 +727,7 @@ flowchart LR
   C[İstemci: Cline / Open WebUI] -->|HTTP JSON, SSE| H[http: tek iş parçacığı, 127.0.0.1]
   H --> A[api: OpenAI chat + models]
   A --> T[chat_template: modele göre C++ şablonu]
-  A --> S[sampler: temp, top_k, top_p, min_p, seed]
+  A --> S[sampler: temp, top_k, top_p, min_p, cezalar, seed]
   T --> P[prefix_cache: en uzun ortak önek]
   P --> E[engine: Forward / Step / Logits]
   E --> M[models: qwen35, qwen3, ...]
@@ -737,14 +737,19 @@ flowchart LR
 - **http** (`native/server/http.*`): bağımlılıksız HTTP/1.1, POSIX/Winsock soketleri, `Content-Length` gövdeleri ve
   SSE akışı; aynı anda tek istek (`-np 1` gibi), sırada bekleyen sonraki.
 - **api**: `GET /v1/models`, `GET /health`, `POST /v1/chat/completions` (`stream`, `tools`, `max_tokens`,
-  `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`). Desteklenmeyen alan açık hata verir (bölüm 4.1 ilkesi).
+  `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`,
+  `frequency_penalty`, `seed`, `stop`). Desteklenmeyen alan açık hata verir (bölüm 4.1 ilkesi).
   Anthropic Messages (`/v1/messages`) ikinci adım.
 - **chat_template**: Jinja motoru yok; her mimarinin şablonu C++'ta (Qwen3.5: GGUF'taki şablonun birebir karşılığı:
   `<tools>` JSON satırları, XML `tool_call`, `<think>` blokları, `enable_thinking`). Test: aynı mesaj listeleri için
   çıktı, llama-server `/apply-template` çıktısıyla bayt bayt aynı.
 - **tool_parser**: üretilen metindeki `<tool_call><function=ad><parameter=p>…</parameter></function></tool_call>`
   bloklarını OpenAI `tool_calls`'a çevirir (parametre değeri JSON olarak ayrıştırılabiliyorsa JSON, değilse metin).
-- **sampler**: logitlerden; `temperature = 0` açgözlü (bugünkü yol, testlerle aynı).
+- **sampler**: logitlerden; `repeat_penalty`, `frequency_penalty`, `presence_penalty` (llama.cpp anlamıyla, son
+  `repeat_last_n` token üzerinden: `repeat_penalty` pozitif logit'i böler / negatif logit'i çarpar; ardından
+  `count * frequency_penalty + presence_penalty` çıkarılır) ve ardından `top_k -> top_p -> min_p -> temperature -> draw`.
+  Ceza etkinken açgözlü (`temperature = 0`) yol da host logit'lerini okuyup cezayı uygular. `temperature = 0` ve ceza
+  yokken açgözlü (bugünkü yol, testlerle aynı).
 - **prefix_cache** (bölüm 6): istek token'ları ile önbellekteki dizinin en uzun ortak öneki. Dikkat katmanlarının KV'si
   konumla kesilir; DeltaNet/conv durumu geri alınamadığı için mesaj sınırlarında alınan anlık görüntülerden en yakını
   yüklenir, gerisi yeniden işlenir.
@@ -757,13 +762,14 @@ flowchart LR
 |---|---|
 | `http.h/.cpp` | `HttpServer::Listen(host, port)`, `Serve(handler)`: tek iş parçacığı, istek başına bir bağlantı (`Connection: close`), `Content-Length` gövdesi; `Responder` ile düz yanıt ya da SSE (`text/event-stream`, `data: …\n\n`). POSIX ve Winsock. Tüm yanıtlarda `Access-Control-Allow-Origin: *`; `OPTIONS` → 204. |
 | `chat_api.h/.cpp` | `ChatApi(Engine&, model_id)`: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`. Şablon → `Encode` → önek önbelleği → `Forward` → döngü (`Sampler`, `Step`) → `ParseQwen35Reply`. |
-| `main.cpp` | `odana_server MODEL.gguf [--host H] [--port P] [--vulkan] [--fast] [--ctx N] [--alias AD] [--max-tokens N]`; hazır olunca `listening on http://H:P` yazar. `--max-tokens` (2026-12-10): `max_tokens` vermeyen isteklerin cevap sınırı (düşünme döngüsüne giren model bağlam sonuna kadar üretmesin); isteğin kendi değeri önceliklidir. `--temp T --top-p P --top-k K --min-p P --no-thinking` (2026-12-10): llama-server biçimli varsayılanlar (ocak'ın llama-swap profilleri bunları geçer); isteğin kendi örnekleme alanları ve `enable_thinking` / Anthropic `thinking` önceliklidir. Kayıt (2026-12-10): her istek stdout'a bir satır yazar, `request id=.. route=chat|messages prompt=N cached=N gen=N finish=.. prefill_ms=N decode_tps=X`; park olayları `park ..`, `park extend ..`, `resume ..` (llama-swap bu çıktıyı gösterir). |
+| `main.cpp` | `odana_server MODEL.gguf [--host H] [--port P] [--vulkan] [--fast] [--ctx N] [--alias AD] [--max-tokens N]`; hazır olunca `listening on http://H:P` yazar. `--max-tokens` (2026-12-10): `max_tokens` vermeyen isteklerin cevap sınırı (düşünme döngüsüne giren model bağlam sonuna kadar üretmesin); isteğin kendi değeri önceliklidir. `--temp T --top-p P --top-k K --min-p P --repeat-penalty R --repeat-last-n N --presence-penalty P --frequency-penalty F --no-thinking` (2026-12-10/11): llama-server biçimli varsayılanlar (ocak'ın llama-swap profilleri bunları geçer); isteğin kendi örnekleme alanları ve `enable_thinking` / Anthropic `thinking` önceliklidir. Kayıt (2026-12-10): her istek stdout'a bir satır yazar, `request id=.. route=chat|messages prompt=N cached=N gen=N finish=.. prefill_ms=N decode_tps=X`; park olayları `park ..`, `park extend ..`, `resume ..`; döngü durdurma `loop id=.. kind=exact|ngram period=N repeats=N gen=N` (llama-swap bu çıktıyı gösterir). Aşama süreleri, token arası süre dağılımı ve `GET /metrics`: bölüm 4.7.3. |
 
 - **İstek alanları:** `messages`, `tools`, `stream`, `stream_options.include_usage`, `max_tokens` /
-  `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop` (metin ya da dizi),
+  `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `repeat_last_n`,
+  `presence_penalty`, `frequency_penalty`, `seed`, `stop` (metin ya da dizi),
   `chat_template_kwargs.enable_thinking` (varsayılan: şablonunki, açık). Anlamı sessizce bozulacak alanlar açık 400
-  hatası verir: `n > 1`, `logprobs: true`, `response_format` (`text` dışı), sıfır olmayan `presence_penalty` /
-  `frequency_penalty`. Diğer bilinmeyen alanlar (`user`, `parallel_tool_calls`, `tool_choice: auto` …) yok sayılır.
+  hatası verir: `n > 1`, `logprobs: true`, `response_format` (`text` dışı). Diğer bilinmeyen alanlar (`user`,
+  `parallel_tool_calls`, `tool_choice: auto` …) yok sayılır.
 - **Önek önbelleği ve durum kontrol noktaları (bölüm 6):** yalnızca sıkı önek eşleşmesini (`consumed_`) değil, eski
   asistan `<think>` blokları soyulsa bile öneki koruyan GPU/CPU durum kopyalarını (`Backend::ReadBytes`/`UploadBytes`,
   `Model::StateBytes`/`SaveState`/`RestoreState`) kullanır: sabit `system + tools` sınırında kalıcı `sticky_cp_` ve
@@ -799,7 +805,13 @@ flowchart LR
   `odana_chat_render_inkling2`, `<|message_system|>` / `<|content_invoke_tool_json|>` / `Thinking effort level:` ve
   `ParseInkling2Reply` / `odana_chat_parse_inkling2`, `<|content_model_end_sampling|>` durdurucu) tam desteklenir.
 - **Durma:** EOS ya da mimariye göre `<|im_end|>` / `<|content_model_end_sampling|>` token'ları, `stop` metinleri
-  (metin kesilir), `max_tokens` (`finish_reason: length`), bağlam sonu. Araç çağrısı varsa `finish_reason: tool_calls`.
+  (metin kesilir), `max_tokens` (`finish_reason: length`), bağlam sonu, ve **iki katmanlı döngü koruması**
+  (`DetectRepetitionLoop`): (1) üretilen yanıtta aynı token döngüsü `period ∈ [1, 256]` en az `kLoopMinRepeats = 4`
+  kez tekrar edip toplamda en az `kLoopMinTotalTokens = 128` token kaplarsa (`kind=exact`); (2) son `512` token
+  penceresinde benzersiz `4`-gram sayısı toplam `4`-gram sayısının üçte birini geçmiyorsa (`unique * 3 <= total`,
+  `kind=ngram`, küçük ifade değişiklikleriyle süren gürültülü düşünme döngülerini de yakalar), üretimi durdurur,
+  `finish_reason: length` döner ve `loop` satırı yazar.
+  Araç çağrısı varsa `finish_reason: tool_calls`.
 - **Akış:** metin UTF-8 sınırında ve olası etiket/`stop` öneki tutularak ilerler; her adımda güvenli metin
   mimariye göre `ParseQwen35Reply` veya `ParseInkling2Reply` ile ayrıştırılır, `reasoning_content` ve `content` önceki
   gönderilenin uzantısıysa fark yollanır. Araç bloğu görülünce içerik akışı durur; çağrılar sonda tek parçada (`index`,
@@ -877,9 +889,64 @@ Sorun: kodlama ajanları ana sohbetin arasına kısa yan istekler sokar (başlı
     olduğu için yan istek dalgası onu `rolling_cps_`'ten düşürebilir. Geri dönüşte checkpoint listeye geri konur.
   - Geri dönüşte canlı özyinelemeli durum yan isteğindir: `consumed_` satırlar için geri yüklenir ama "kaldığı
     yerden devam" yolu kapatılır; başlangıç yalnız checkpoint'ten seçilir.
+  - `Unpark`, yalnızca yeni istem park edilmiş dizinin anlamlı bir devamıysa (`parked_shared * kContinuationShare >=
+    parked_.tokens.size()` ve `parked_shared > current_shared`) geri yükler; böylece ana sohbetin ilk birkaç token'ını
+    tesadüfen paylaşan ilgisiz yan istekler ana sohbeti gereksiz yere geri yükleyip hemen yeniden park etmez.
   - Hangi dizinin park edileceği (mevcut mu, zaten parktaki mi) `ShouldPark` politikası.
 - Test: sunucu testinde ana sohbet → yan istek → ana sohbetin sonraki turu: `cached_tokens` ana sohbetin uzunluğuna
   eşit, çıktı baştan işlenmiş çalıştırmayla aynı.
+
+#### 4.7.3 Performans kaydı ve metrikler (2026-12-11)
+
+Amaç: gerçek ajan oturumunda (Cline, Claude Code) bir yavaşlığın **nerede** olduğunu sunucuyu yeniden derlemeden ve
+GPU profiline girmeden kayıttan okumak; uzun süreli toplamları da `GET /metrics` ile almak. Kural: ölçüm sıcak yolu
+yavaşlatmaz. Token başına yalnız birkaç `steady_clock::now()` (her biri ~20–50 ns; token ≥ ~10 ms) ve bir `float`
+eklenir; sistem çağrısı, kilit, bellek ayırma (amorti dışında) ve GPU okuması yoktur. Yüzdelikler istek sonunda bir kez
+hesaplanır (`n log n`, birkaç bin token için mikro saniyeler).
+
+```mermaid
+flowchart LR
+  R[istek geldi<br/>ReplyWriter kuruldu] -->|parse_ms| P[ReadOptions + şablon + tokenize<br/>prep_ms, image_ms]
+  P --> F[Prefill<br/>restore_ms, park_ms, ckpt_ms, forward_ms]
+  F -->|ilk token: ttft_ms| D[decode döngüsü<br/>sample_ms, stream_ms, step_ms<br/>token başına süre → tpot_*]
+  D --> E[son ayrıştırma + yanıt<br/>total_ms]
+  E --> L[request satırı<br/>stdout]
+  E --> M[ServerMetrics toplamları<br/>GET /metrics]
+```
+
+- **Modül:** `native/server/metrics.h/.cpp` (C API'ye de girer, testler için). `SummarizeLatencies(ms) -> {p50, p90,
+  p99, max, mean}` (NumPy `percentile` varsayılanıyla aynı doğrusal ara değer), `RequestStats` (bir isteğin sayıları ve
+  süreleri), `FormatRequestLine(stats)` (kayıt satırı) ve `ServerMetrics` (toplamlar + Prometheus metni). `ChatApi`
+  zamanları toplar; biçim ve toplama `metrics`'tedir.
+- **`request` satırı:** mevcut alanlar aynı sırada ve aynı anlamda kalır (`prompt cached gen finish prefill_ms
+  decode_tps`); yenileri sona eklenir:
+  - `prefill_tps`: `(prompt - cached) / forward_ms` (yalnız ileri geçiş; llama.cpp'nin pp t/s'siyle karşılaştırılır).
+  - `ttft_ms`: istek gövdesi okunduktan ilk token örneklenene kadar (parse + hazırlık + prefill + ilk örnekleme).
+  - `total_ms`: istek gövdesi okunduktan son bayt yazılana kadar.
+  - `prep_ms`: `ReadOptions` + şablon + tokenize + görüntüler; `image_ms` bunun görüntü çözme/kodlama payı.
+  - `cache=prefix|ckpt|none` ve `resumed=0|1`: prefill nereden başladı (doğrudan önek, durum checkpoint'i, baştan) ve
+    park edilmiş dizi geri yüklendi mi. `restore_ms` (checkpoint + park geri yükleme), `park_ms` (park kopyası),
+    `ckpt_ms` (checkpoint kaydı), `forward_ms` (token/görüntü ileri geçişi). `prefill_ms` bunların toplamına yakındır.
+  - Decode: `decode_ms`; döngüdeki paylar `sample_ms` (logit okuma + örnekleyici; açgözlüde ~0), `stream_ms` (akışta
+    yanıtı ayrıştırma + SSE yazma), `step_ms` (motor `Step`, yani GPU/CPU ileri geçişi ve bekleme). Kalan host işi
+    (`decode_ms - sample - stream - step`) token çözme, durdurma ve döngü kontrolüdür.
+  - `tpot_p50_ms tpot_p90_ms tpot_max_ms`: token arası süre dağılımı (tek bir yavaş token ile genel yavaşlığı ayırır).
+  - `stream=0|1 greedy=0|1 gone=0|1`: akış mı, açgözlü yol mu, istemci yanıt bitmeden gitti mi.
+- **Başlangıç satırı:** `start model=.. arch=.. ctx=N load_ms=N device_mb=X kv_row_bytes=N state_bytes=N`
+  (`[backend: ..]` ve `listening on ..` satırları aynen kalır; testler ve betikler onları bekler).
+- **`GET /metrics`** (Prometheus metin biçimi, llama-server'ın `/metrics`'i gibi; sayaçlar `_total`, süreler saniye):
+  `odana_requests_total`, `odana_requests_failed_total`, `odana_prompt_tokens_total`, `odana_cached_tokens_total`,
+  `odana_prefill_tokens_total`, `odana_prefill_seconds_total`, `odana_generated_tokens_total`,
+  `odana_decode_seconds_total`, `odana_loops_total`, `odana_parks_total`, `odana_resumes_total`; anlık değerler
+  `odana_context_tokens` (motorun tuttuğu dizi), `odana_parked_tokens`, `odana_context_max`, `odana_cache_host_bytes`
+  (checkpoint + park kopyalarının host belleği), `odana_uptime_seconds`. Ortalama prefill hızı =
+  `prefill_tokens_total / prefill_seconds_total`.
+- **Yapılmayanlar (bilerek):** GPU zaman damgaları (`EnableProfiling` ayrı bir mod, sıcak yolu yavaşlatır; `odana_cli
+  --profile` işi); token başına kayıt satırı (stdout yazımı); Vulkan host bekleme sayaçları (`Engine::HostWaits`)
+  GPU testi gerektirdiği için sonraki adım.
+- **Test:** `tests/test_server_http.py` (kayıt satırının alanları ve tutarlılığı: `prompt - cached` ve `gen` usage ile
+  aynı, paylar toplamı aşmıyor, `tpot_p50 <= p90 <= max`; `/metrics` toplamları istek usage'larının toplamı;
+  başlangıç satırı) ve `tests/test_server_sampler.py` (`odana_latency_summary`'nin NumPy `percentile` ile karşılaştırması).
 
 ### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
 

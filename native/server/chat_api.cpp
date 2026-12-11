@@ -57,6 +57,9 @@ constexpr size_t kMaxCachedImages = 16;
 // Replies are UTF-8; without the charset some clients (PowerShell, older
 // HTTP libraries) read them as Latin-1.
 constexpr std::string_view kJson = "application/json; charset=utf-8";
+// Prometheus text exposition format, version 0.0.4 (what scrapers expect).
+constexpr std::string_view kPrometheusText =
+    "text/plain; version=0.0.4; charset=utf-8";
 
 Value Str(std::string s) {
   Value v;
@@ -157,11 +160,6 @@ std::string ReadOptions(const Value& req, Options* o) {
     const std::string* type = StringField(*rf, "type");
     if (!type || *type != "text") return "response_format is not supported";
   }
-  for (const char* penalty : {"presence_penalty", "frequency_penalty"}) {
-    if (auto p = NumberField(req, penalty); p && *p != 0.0) {
-      return std::string(penalty) + " is not supported";
-    }
-  }
   if (const Value* s = req.Find("stream"); s && s->IsBool())
     o->stream = s->boolean;
   if (const Value* so = req.Find("stream_options"); so && so->IsObject()) {
@@ -184,6 +182,14 @@ std::string ReadOptions(const Value& req, Options* o) {
   if (auto k = NumberField(req, "top_k")) o->sampling.top_k = int32_t(*k);
   if (auto p = NumberField(req, "top_p")) o->sampling.top_p = float(*p);
   if (auto p = NumberField(req, "min_p")) o->sampling.min_p = float(*p);
+  if (auto r = NumberField(req, "repeat_penalty"))
+    o->sampling.repeat_penalty = float(*r);
+  if (auto f = NumberField(req, "frequency_penalty"))
+    o->sampling.frequency_penalty = float(*f);
+  if (auto p = NumberField(req, "presence_penalty"))
+    o->sampling.presence_penalty = float(*p);
+  if (auto n = NumberField(req, "repeat_last_n"))
+    o->sampling.repeat_last_n = int32_t(*n);
   if (auto s = NumberField(req, "seed")) {
     o->seed = uint64_t(int64_t(*s));
   } else {
@@ -272,6 +278,24 @@ ChatApi::ChatApi(engine::Engine& engine, std::string model_id,
   }
 }
 
+ServerGauges ChatApi::Gauges() const {
+  ServerGauges g;
+  g.context_tokens = int64_t(consumed_.size());
+  g.parked_tokens = int64_t(parked_.tokens.size());
+  g.context_max = max_context_;
+  size_t bytes = sticky_cp_.state.size() + parked_.checkpoint.state.size();
+  for (const Checkpoint& cp : rolling_cps_) bytes += cp.state.size();
+  for (const Parked::Rows& part : parked_.rows) bytes += part.bytes.size();
+  for (const auto& [id, image] : images_) {
+    bytes += image.rows.size() * sizeof(float) + image.file.size();
+  }
+  g.cache_host_bytes = int64_t(bytes);
+  g.uptime_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - started_)
+          .count();
+  return g;
+}
+
 void ChatApi::Handle(const http::Request& request, http::Responder& out) {
   if (request.path == "/health") {
     out.Send(200, kJson, R"({"status": "ok"})");
@@ -283,6 +307,8 @@ void ChatApi::Handle(const http::Request& request, http::Responder& out) {
                                 {"created", Int(UnixTime())},
                                 {"owned_by", Str("odana")}})})}});
     out.Send(200, kJson, json::Dump(models));
+  } else if (request.path == "/metrics") {
+    out.Send(200, kPrometheusText, metrics_.Prometheus(Gauges()));
   } else if (request.path == "/v1/chat/completions" ||
              request.path == "/chat/completions") {
     if (request.method != "POST") {
@@ -362,6 +388,7 @@ std::string ChatApi::AddImage(const std::string& url, int32_t* id) {
     if (it->second.file == file) return "";
     *id = *id == -1 - int32_t(kImageIdMask) ? -1 : *id - 1;
   }
+  const ScopedMs timed(&phase_.image_ms);  // decode + encode (cache hits: 0)
   vision::ImageSize size;
   std::vector<uint8_t> rgb;
   if (!engine::DecodeImageFile({file.data(), file.size()}, &size, &rgb)) {
@@ -463,6 +490,7 @@ int32_t ChatApi::FeedRange(const std::vector<int32_t>& prompt, size_t start,
 }
 
 bool ChatApi::SaveCheckpoint(std::vector<int32_t> tokens, Checkpoint* out) {
+  const ScopedMs timed(&phase_.ckpt_ms);
   const int64_t bytes = engine_.StateBytes();
   if (bytes < 0) return false;
   out->state.resize(size_t(bytes));
@@ -556,6 +584,7 @@ double Mb(size_t bytes) { return double(bytes) / (1024.0 * 1024.0); }
 
 bool ChatApi::SaveParkedRows(size_t first, size_t end) {
   if (end <= first) return true;
+  const ScopedMs timed(&phase_.park_ms);
   const int64_t row_bytes = engine_.KvRowBytes();
   Parked::Rows part;
   part.first = int64_t(first);
@@ -585,6 +614,7 @@ void ChatApi::ParkCurrent(size_t start) {
     LogLine("park failed tokens=%zu", consumed_.size());
     return;
   }
+  metrics_.RecordPark();
   LogLine("park tokens=%zu rows=%zu..%zu mb=%.1f ms=%lld", consumed_.size(),
           start, consumed_.size(),
           Mb(parked_.rows.empty() ? 0 : parked_.rows.back().bytes.size()),
@@ -612,8 +642,14 @@ void ChatApi::ProtectRows(const std::vector<int32_t>& prompt, size_t start) {
 }
 
 bool ChatApi::Unpark(const std::vector<int32_t>& prompt) {
-  if (parked_.tokens.empty() ||
-      SharedPrefix(parked_.tokens, prompt) <= SharedPrefix(consumed_, prompt)) {
+  if (parked_.tokens.empty()) return false;
+  const size_t parked_shared = SharedPrefix(parked_.tokens, prompt);
+  const size_t current_shared = SharedPrefix(consumed_, prompt);
+  // Only unpark when prompt is a meaningful continuation of the parked
+  // sequence (same threshold as ShouldPark), not an unrelated side request
+  // that happens to share a few leading tokens.
+  if (parked_shared <= current_shared ||
+      parked_shared * kContinuationShare < parked_.tokens.size()) {
     return false;
   }
   Parked resumed = std::move(parked_);
@@ -629,11 +665,15 @@ bool ChatApi::Unpark(const std::vector<int32_t>& prompt) {
   for (const Parked::Rows& part : resumed.rows) {
     if (!engine_.RestoreKvRows(part.first, part.count, part.bytes)) {
       consumed_.clear();  // rows unknown
+      phase_.restore_ms += MsBetween(t0, std::chrono::steady_clock::now());
       LogLine("resume failed tokens=%zu", resumed.tokens.size());
       return true;
     }
     restored += part.bytes.size();
   }
+  phase_.restore_ms += MsBetween(t0, std::chrono::steady_clock::now());
+  phase_.resumed = true;
+  metrics_.RecordResume();
   LogLine("resume tokens=%zu rows=%zu.. mb=%.1f ms=%lld", resumed.tokens.size(),
           resumed.lo, Mb(restored), (long long)MsSince(t0));
   consumed_ = std::move(resumed.tokens);
@@ -724,6 +764,7 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
       consumed_.size() < prompt.size() &&
       std::equal(consumed_.begin(), consumed_.end(), prompt.begin())) {
     start = consumed_.size();
+    phase_.cache = "prefix";
   } else {
     const Checkpoint* best = nullptr;
     const auto consider = [&](const Checkpoint& cp) {
@@ -732,9 +773,11 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
     };
     consider(sticky_cp_);
     for (const Checkpoint& cp : rolling_cps_) consider(cp);
+    const ScopedMs timed(&phase_.restore_ms);
     if (best &&
         engine_.RestoreState(best->state, int32_t(best->tokens.size()))) {
       start = best->tokens.size();
+      phase_.cache = "ckpt";
     }
   }
   cached_tokens_ = int64_t(start);
@@ -743,7 +786,10 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
   // Feeds prompt[start, end) and records it; false (consumed_ cleared: the
   // KV rows are then unknown) on failure.
   const auto feed_to = [&](size_t end) {
-    next_greedy_ = FeedRange(prompt, start, end);
+    {
+      const ScopedMs timed(&phase_.forward_ms);
+      next_greedy_ = FeedRange(prompt, start, end);
+    }
     if (next_greedy_ < 0) {
       consumed_.clear();
       return false;
@@ -810,6 +856,20 @@ class ReplyWriter {
   /// The reply id and the route name ("chat", "messages") for log lines.
   [[nodiscard]] virtual const std::string& id() const = 0;
   [[nodiscard]] virtual const char* route() const = 0;
+  /// When the writer was made: right after the request body was read (the
+  /// zero of ttft_ms and total_ms).
+  [[nodiscard]] std::chrono::steady_clock::time_point started() const {
+    return started_;
+  }
+  /// Whether Fail was called (the request counts as failed in /metrics).
+  [[nodiscard]] bool failed() const { return failed_; }
+
+ protected:
+  bool failed_ = false;
+
+ private:
+  const std::chrono::steady_clock::time_point started_ =
+      std::chrono::steady_clock::now();
 };
 
 namespace {
@@ -825,6 +885,7 @@ class OpenAiWriter final : public ReplyWriter {
         created_(UnixTime()) {}
 
   void Fail(int status, const std::string& message, const char* type) override {
+    failed_ = true;
     LogLine("request id=%s route=%s status=%d refused=%s", id_.c_str(), route(),
             status, message.c_str());
     out_.Send(status, kJson, ErrorBody(message, type));
@@ -938,6 +999,7 @@ class AnthropicWriter final : public ReplyWriter {
       : out_(out), id_(std::move(id)), model_(std::move(model)) {}
 
   void Fail(int status, const std::string& message, const char* type) override {
+    failed_ = true;
     LogLine("request id=%s route=%s status=%d refused=%s", id_.c_str(), route(),
             status, message.c_str());
     if (stream_) {
@@ -1061,21 +1123,26 @@ void ChatApi::Chat(const std::string& body, http::Responder& out) {
   std::string error;
   std::optional<Value> req = json::Parse(body, &error);
   if (!req || !req->IsObject()) {
-    return writer.Fail(400, "invalid JSON: " + error, "invalid_request_error");
+    writer.Fail(400, "invalid JSON: " + error, "invalid_request_error");
+  } else {
+    Generate(*req, writer);
   }
-  Generate(*req, writer);
+  if (writer.failed()) metrics_.RecordFailure();
 }
 
 void ChatApi::Messages(const std::string& body, http::Responder& out) {
   AnthropicWriter writer(out, "msg_" + NextReplyIdBase(), model_id_);
   std::string error;
   std::optional<Value> req = json::Parse(body, &error);
+  std::optional<Value> chat;
   if (!req) {
-    return writer.Fail(400, "invalid JSON: " + error, "invalid_request_error");
+    writer.Fail(400, "invalid JSON: " + error, "invalid_request_error");
+  } else if (chat = AnthropicToChat(*req, &error); !chat) {
+    writer.Fail(400, error, "invalid_request_error");
+  } else {
+    Generate(*chat, writer);
   }
-  std::optional<Value> chat = AnthropicToChat(*req, &error);
-  if (!chat) return writer.Fail(400, error, "invalid_request_error");
-  Generate(*chat, writer);
+  if (writer.failed()) metrics_.RecordFailure();
 }
 
 void ChatApi::CountTokens(const std::string& body, http::Responder& out) {
@@ -1174,9 +1241,13 @@ std::string ChatApi::PreparePrompt(const Value& req, const Options& opt,
 }
 
 void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
+  using Clock = std::chrono::steady_clock;
   const auto bad = [&](const std::string& why) {
     writer.Fail(400, why, "invalid_request_error");
   };
+  phase_ = PhaseTimes{};
+  RequestStats stats;
+  const auto prep_start = Clock::now();
   Options opt;
   // Server defaults; the request's own values win.
   opt.max_tokens = default_max_tokens_;
@@ -1191,13 +1262,14 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
   const int64_t budget =
       std::min(opt.max_tokens, max_context_ - int64_t(prompt.size()));
 
-  const auto prefill_start = std::chrono::steady_clock::now();
+  const auto prefill_start = Clock::now();
+  stats.prep_ms = MsBetween(prep_start, prefill_start);
   if (!Prefill(prompt, prepared.sticky_tokens, prepared.history_tokens)) {
     writer.Fail(500, "forward failed", "server_error");
     return;
   }
-  const int64_t prefill_ms = MsSince(prefill_start);
-  const auto decode_start = std::chrono::steady_clock::now();
+  const auto decode_start = Clock::now();
+  stats.prefill_ms = MsBetween(prefill_start, decode_start);
   ReplyUsage usage{int64_t(prompt.size()), cached_tokens_, 0};
   writer.Begin(opt.stream, opt.include_usage, usage);
 
@@ -1224,16 +1296,36 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
   const auto logits = [&] { return engine_.Logits(); };
   // Greedy needs no logits on the host: Forward and Step already return the
   // argmax, and reading a vocabulary row back costs a full GPU round trip.
+  // Active repetition penalties must inspect and edit the logit row.
   const bool greedy =
-      opt.sampling.temperature <= 0.0f || opt.sampling.top_k == 1;
+      !HasPenalties(opt.sampling) &&
+      (opt.sampling.temperature <= 0.0f || opt.sampling.top_k == 1);
+  std::vector<int32_t> generated_tokens;
+  // Per-token timing (ARCHITECTURE 4.7.3): a few clock reads per token, no
+  // allocation beyond token_ms's amortized growth.
+  std::vector<float> token_ms;  // time between consecutive sampled tokens
+  Clock::time_point mark = Clock::now();  // end of the last Step (or Begin)
+  Clock::time_point last_sampled{};
+  bool sampled_any = false;
   while (generated < budget) {
     const int32_t token =
-        greedy ? next_greedy_ : sampler.Sample(logits(), opt.sampling);
+        greedy ? next_greedy_
+               : sampler.Sample(logits(), opt.sampling, consumed_);
+    const Clock::time_point sampled = Clock::now();
+    stats.sample_ms += MsBetween(mark, sampled);
+    if (sampled_any) {
+      token_ms.push_back(float(MsBetween(last_sampled, sampled)));
+    } else {
+      stats.ttft_ms = MsBetween(writer.started(), sampled);
+      sampled_any = true;
+    }
+    last_sampled = sampled;
     if (std::ranges::find(stop_ids_, token) != stop_ids_.end()) {
       finish = "stop";
       break;
     }
     ++generated;
+    generated_tokens.push_back(token);
     raw += engine_.tokenizer().Decode(token);
     for (const std::string& s : opt.stop) {
       if (const size_t at = raw.find(s); at != std::string::npos) {
@@ -1246,6 +1338,7 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
       break;
     }
     if (opt.stream && writer.alive()) {
+      const ScopedMs timed(&stats.stream_ms);
       std::string_view visible(raw.data(), text::CompleteUtf8Prefix(raw));
       visible.remove_suffix(PartialMarkerTail(visible, markers));
       if (!is_inkling_) {
@@ -1257,8 +1350,20 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
       const Value partial = parse_reply(text::ReplaceInvalidUtf8(visible));
       writer.Delta(tracker.Next(partial));
     }
+    if (const LoopMatch loop = DetectRepetitionLoop(generated_tokens);
+        loop.period > 0) {
+      finish = "length";
+      metrics_.RecordLoop();
+      LogLine("loop id=%s kind=%s period=%zu repeats=%zu gen=%lld",
+              writer.id().c_str(), loop.ngram ? "ngram" : "exact", loop.period,
+              loop.repeats, (long long)generated);
+      break;
+    }
     if (generated == budget) break;  // not fed: its logits are not needed
+    const Clock::time_point step_start = Clock::now();
     next_greedy_ = engine_.Step(token, int32_t(consumed_.size()));
+    mark = Clock::now();
+    stats.step_ms += MsBetween(step_start, mark);
     if (next_greedy_ < 0) {
       finish = "error";
       break;
@@ -1266,24 +1371,40 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
     consumed_.push_back(token);
   }
 
+  const Clock::time_point decode_end = Clock::now();
+  stats.decode_ms = MsBetween(decode_start, decode_end);
+  if (!sampled_any) stats.ttft_ms = MsBetween(writer.started(), decode_end);
+
   Value message = parse_reply(text::ReplaceInvalidUtf8(raw));
   if (const Value* calls = message.Find("tool_calls");
       calls && calls->IsArray()) {
     finish = "tool_calls";
   }
   usage.completion = generated;
-  const double decode_s = std::chrono::duration<double>(
-                              std::chrono::steady_clock::now() - decode_start)
-                              .count();
-  LogLine(
-      "request id=%s route=%s prompt=%lld cached=%lld gen=%lld finish=%s "
-      "prefill_ms=%lld decode_tps=%.1f",
-      writer.id().c_str(), writer.route(), (long long)usage.prompt,
-      (long long)usage.cached, (long long)generated, finish.c_str(),
-      (long long)prefill_ms, decode_s > 0 ? double(generated) / decode_s : 0.0);
   // What the final parse adds beyond the streamed text.
   if (opt.stream) writer.Delta(tracker.Next(message));
   writer.Finish(std::move(message), finish, stop_sequence, usage);
+
+  stats.id = writer.id();
+  stats.route = writer.route();
+  stats.prompt = usage.prompt;
+  stats.cached = usage.cached;
+  stats.generated = generated;
+  stats.finish = finish;
+  stats.image_ms = phase_.image_ms;
+  stats.restore_ms = phase_.restore_ms;
+  stats.park_ms = phase_.park_ms;
+  stats.ckpt_ms = phase_.ckpt_ms;
+  stats.forward_ms = phase_.forward_ms;
+  stats.cache = phase_.cache;
+  stats.resumed = phase_.resumed;
+  stats.tpot = SummarizeLatencies(token_ms);
+  stats.stream = opt.stream;
+  stats.greedy = greedy;
+  stats.gone = !writer.alive();
+  stats.total_ms = MsBetween(writer.started(), Clock::now());
+  metrics_.RecordRequest(stats);
+  LogLine("%s", FormatRequestLine(stats).c_str());
 }
 
 }  // namespace odana::server

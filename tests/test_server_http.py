@@ -482,8 +482,34 @@ def test_side_request_after_resume_still_matches_fresh_runs(server, reference):
 _LOG_LINE = re.compile(
     r"^request id=(?P<id>\S+) route=(?P<route>\S+) prompt=(?P<prompt>\d+) "
     r"cached=(?P<cached>\d+) gen=(?P<gen>\d+) finish=(?P<finish>\S+) "
-    r"prefill_ms=(?P<prefill_ms>\d+) decode_tps=(?P<decode_tps>[\d.]+)$"
+    r"prefill_ms=(?P<prefill_ms>\d+) decode_tps=(?P<decode_tps>[\d.]+)(?: \S+=\S+)*$"
 )
+
+# Fields the request line carries after decode_tps (ARCHITECTURE 4.7.3).
+_TIMING_FIELDS = (
+    "prefill_tps", "ttft_ms", "total_ms", "prep_ms", "image_ms", "restore_ms", "park_ms",
+    "ckpt_ms", "forward_ms", "decode_ms", "sample_ms", "stream_ms", "step_ms",
+    "tpot_p50_ms", "tpot_p90_ms", "tpot_max_ms",
+)
+_FLAG_FIELDS = ("resumed", "stream", "greedy", "gone")
+# Times are printed with two decimals: sums of rounded parts may exceed the
+# rounded whole by up to 0.005 ms per part (generous bound).
+_ROUNDING_MS = 0.3
+
+
+def _fields(line: str) -> dict:
+    """key=value pairs of one log line (the first word is the event)."""
+    return dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
+
+
+def _metrics(text: str) -> dict:
+    """Prometheus text: metric name -> value (comments skipped)."""
+    out = {}
+    for line in text.splitlines():
+        if line and not line.startswith("#"):
+            name, value = line.rsplit(" ", 1)
+            out[name] = float(value)
+    return out
 
 
 def _start_server(native, model):
@@ -536,6 +562,107 @@ def test_server_logs_one_line_per_request_and_parking(native, model):
     assert len(refused) == 1 and "n > 1" in refused[0], out
     assert any(line.startswith("park ") for line in lines), out
     assert any(line.startswith("resume ") for line in lines), out
+
+
+def test_server_logs_phase_timings_and_serves_metrics(native, model):
+    """ARCHITECTURE 4.7.3: a start line with the load facts; each request line
+    splits its time into phases (parts never exceed their whole, ttft covers
+    prefill, token-time percentiles ordered) and says where prefill started;
+    GET /metrics sums what the replies' usage reported."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [str(native["server"]), str(model), "--port", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    head = []
+    for line in proc.stdout:
+        head.append(line)
+        if READY_LINE in line:
+            break
+    base = f"http://127.0.0.1:{port}"
+    url = base + "/v1/chat/completions"
+    try:
+        usages = []
+        # Streamed main chat, a side request (parks it), the next main turn
+        # (resumes it).
+        for messages, stream in ((_MAIN1, True), (_SIDE, False), (_MAIN2, False)):
+            body = _request(messages=messages, stream=stream, **_KW)
+            if stream:
+                body["stream_options"] = {"include_usage": True}
+            status, raw = _post(url, body)
+            assert status == 200, raw
+            if stream:
+                events = [
+                    json.loads(line[len("data: "):])
+                    for line in raw.decode().splitlines()
+                    if line.startswith("data: ") and line != "data: [DONE]"
+                ]
+                usages.append(next(e["usage"] for e in events if e.get("usage")))
+            else:
+                usages.append(json.loads(raw)["usage"])
+        status, raw = _post(url, _request(n=2))
+        assert status == 400, raw
+        with urllib.request.urlopen(base + "/metrics", timeout=60) as response:
+            assert response.headers["Content-Type"].startswith("text/plain")
+            metrics = _metrics(response.read().decode())
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+
+    start = [line for line in head if line.startswith("start ")]
+    assert len(start) == 1, "".join(head)
+    facts = _fields(start[0])
+    for key in ("model", "arch", "ctx", "load_ms", "device_mb", "kv_row_bytes", "state_bytes"):
+        assert key in facts, start[0]
+    assert int(facts["ctx"]) > 0 and int(facts["kv_row_bytes"]) > 0
+
+    lines = [line for line in out.splitlines() if _LOG_LINE.match(line)]
+    assert len(lines) == 3, out
+    stats = [_fields(line) for line in lines]
+    for s, usage, stream in zip(stats, usages, (1, 0, 0)):
+        for key in _TIMING_FIELDS:
+            assert float(s[key]) >= 0.0, (key, s)
+        for key in _FLAG_FIELDS:
+            assert s[key] in ("0", "1"), (key, s)
+        assert s["cache"] in ("prefix", "ckpt", "none"), s
+        assert int(s["stream"]) == stream and s["greedy"] == "1" and s["gone"] == "0"
+        assert int(s["prompt"]) == usage["prompt_tokens"]
+        f = {k: float(s[k]) for k in _TIMING_FIELDS}
+        parts = f["sample_ms"] + f["stream_ms"] + f["step_ms"]
+        assert parts <= f["decode_ms"] + _ROUNDING_MS, s
+        assert f["restore_ms"] + f["park_ms"] + f["ckpt_ms"] + f["forward_ms"] <= (
+            int(s["prefill_ms"]) + 1 + _ROUNDING_MS
+        ), s
+        assert f["image_ms"] <= f["prep_ms"] + _ROUNDING_MS
+        assert int(s["prefill_ms"]) <= f["ttft_ms"] + 1 <= f["total_ms"] + 1 + _ROUNDING_MS, s
+        assert f["tpot_p50_ms"] <= f["tpot_p90_ms"] <= f["tpot_max_ms"], s
+        assert f["prefill_tps"] > 0 if int(s["prompt"]) > int(s["cached"]) else True
+        # Streaming parses and writes each token; a plain reply does neither.
+        assert (f["stream_ms"] > 0) == bool(stream), s
+    assert stats[0]["cache"] == "none" and stats[0]["resumed"] == "0"
+    # After the side request, the main chat comes back from its parked rows and
+    # its history checkpoint.
+    assert stats[2]["resumed"] == "1" and stats[2]["cache"] == "ckpt", stats[2]
+
+    assert metrics["odana_requests_total"] == 4
+    assert metrics["odana_requests_failed_total"] == 1
+    prompt = sum(u["prompt_tokens"] for u in usages)
+    cached = sum(u["prompt_tokens_details"]["cached_tokens"] for u in usages)
+    assert metrics["odana_prompt_tokens_total"] == prompt
+    assert metrics["odana_cached_tokens_total"] == cached
+    assert metrics["odana_prefill_tokens_total"] == prompt - cached
+    assert metrics["odana_generated_tokens_total"] == sum(u["completion_tokens"] for u in usages)
+    assert metrics["odana_prefill_seconds_total"] > 0
+    assert metrics["odana_decode_seconds_total"] > 0
+    assert metrics["odana_parks_total"] >= 1 and metrics["odana_resumes_total"] >= 1
+    assert metrics["odana_loops_total"] == 0
+    assert metrics["odana_context_max"] == int(facts["ctx"])
+    assert metrics["odana_context_tokens"] > 0
+    assert metrics["odana_cache_host_bytes"] > 0
+    assert metrics["odana_uptime_seconds"] > 0
+    assert "odana_parked_tokens" in metrics
 
 
 def test_server_sampling_and_thinking_flags_set_defaults(native, model, reference):
@@ -630,3 +757,161 @@ def test_server_max_tokens_flag_caps_requests_without_their_own(native, model):
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+def test_penalty_fields_accepted_and_affect_output(server):
+    """presence_penalty, frequency_penalty, repeat_penalty and repeat_last_n are
+    accepted (not 400) and penalize tokens already in the prompt/output."""
+    status, raw = _post(server + "/v1/chat/completions", _request())
+    assert status == 200, raw
+    base = _message_fields(json.loads(raw)["choices"][0]["message"])
+
+    status, raw = _post(
+        server + "/v1/chat/completions",
+        _request(
+            presence_penalty=100.0,
+            frequency_penalty=10.0,
+            repeat_penalty=1.5,
+            repeat_last_n=64,
+        ),
+    )
+    assert status == 200, raw
+    penalized = _message_fields(json.loads(raw)["choices"][0]["message"])
+    assert penalized != base
+
+
+def test_server_penalty_cli_flags(native, model):
+    """--repeat-penalty, --repeat-last-n, --presence-penalty, --frequency-penalty
+    set default sampling penalties and serve requests cleanly."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            str(native["server"]),
+            str(model),
+            "--port",
+            str(port),
+            "--temp",
+            "0",
+            "--repeat-penalty",
+            "1.1",
+            "--repeat-last-n",
+            "64",
+            "--presence-penalty",
+            "0.5",
+            "--frequency-penalty",
+            "0.2",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        for line in proc.stdout:
+            if READY_LINE in line:
+                break
+        assert proc.poll() is None, "server refused penalty flags"
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        body = _request()
+        del body["temperature"]
+        status, raw = _post(url, body)
+        assert status == 200, raw
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_unpark_skips_unrelated_side_request(native, model):
+    """A side request that shares only a few leading tokens with the parked
+    main chat (more than with the previous short side request, yet far below half
+    of the main chat) must not unpark and immediately re-park the main chat."""
+    side_tiny_prefix = [
+        {"role": "system", "content": "You are a classification bot."},
+        {"role": "user", "content": "Is this urgent?"},
+    ]
+    proc, url = _start_server(native, model)
+    try:
+        for messages in (_MAIN1, _SIDE, side_tiny_prefix, _MAIN2):
+            status, raw = _post(url, _request(messages=messages, **_KW))
+            assert status == 200, raw
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    lines = out.splitlines()
+    parks = [line for line in lines if line.startswith("park ")]
+    resumes = [line for line in lines if line.startswith("resume ")]
+    assert len(parks) == 1, out
+    assert len(resumes) == 1, out
+
+
+def _write_looping_model(path: Path) -> Path:
+    """Tiny byte-vocab Qwen3.5 GGUF whose zeroed embedding/head gives equal
+    logits at every step, so greedy decoding emits token 0 endlessly."""
+    import numpy as np
+    from gguf import GGMLQuantizationType as Q
+    from gguf import GGUFWriter
+
+    from tests.tiny_qwen3 import norm
+
+    rng = np.random.default_rng(1)
+    w = GGUFWriter(path, tiny_qwen35.ARCH)
+    tiny_qwen35._metadata(w, tiny_qwen35.HEAD_DIM, byte_vocab=True)
+    # Q6_K superblock = 210 bytes for 256 values -> all zeros yields 0.0 logits.
+    w.add_tensor(
+        "token_embd.weight",
+        np.zeros((tiny_qwen35.VOCAB, tiny_qwen35.HIDDEN // 256 * 210), dtype=np.uint8),
+        raw_dtype=Q.Q6_K,
+    )
+    w.add_tensor("output_norm.weight", norm(rng, tiny_qwen35.HIDDEN))
+    for layer in range(tiny_qwen35.LAYERS):
+        p = f"blk.{layer}."
+        w.add_tensor(p + "attn_norm.weight", norm(rng, tiny_qwen35.HIDDEN))
+        if tiny_qwen35.is_full_attention(layer):
+            tiny_qwen35._attention_layer(w, rng, p, tiny_qwen35.HEAD_DIM)
+        else:
+            tiny_qwen35._delta_net_layer(w, rng, p)
+        w.add_tensor(p + "post_attention_norm.weight", norm(rng, tiny_qwen35.HIDDEN))
+        w.add_tensor(
+            p + "ffn_gate.weight",
+            tiny_qwen35._q4k(rng, tiny_qwen35.FFN, tiny_qwen35.HIDDEN),
+            raw_dtype=Q.Q4_K,
+        )
+        w.add_tensor(
+            p + "ffn_up.weight",
+            tiny_qwen35._q4k(rng, tiny_qwen35.FFN, tiny_qwen35.HIDDEN),
+            raw_dtype=Q.Q4_K,
+        )
+        w.add_tensor(
+            p + "ffn_down.weight",
+            tiny_qwen35._q6k(rng, tiny_qwen35.HIDDEN, tiny_qwen35.FFN),
+            raw_dtype=Q.Q6_K,
+        )
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return path
+
+
+def test_loop_guard_stops_repeating_generation(native, tmp_path):
+    """When greedy generation loops for >= 128 tokens, the loop guard stops
+    early with finish_reason='length' and logs a loop line."""
+    loop_model = _write_looping_model(tmp_path / "looping.gguf")
+    proc, url = _start_server(native, loop_model)
+    try:
+        status, raw = _post(
+            url,
+            _request(
+                messages=[{"role": "user", "content": "Repeat."}],
+                max_tokens=512,
+                temperature=0,
+            ),
+        )
+        assert status == 200, raw
+        reply = json.loads(raw)
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    lines = out.splitlines()
+    assert any(line.startswith("loop ") for line in lines), (out, reply)
+    assert reply["choices"][0]["finish_reason"] == "length"
+    assert reply["usage"]["completion_tokens"] == 128

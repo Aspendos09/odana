@@ -38,6 +38,10 @@
 //                                            -> bytes of the Anthropic message
 //   odana_sample_many(logits, n, temperature, top_k, top_p, min_p, seed,
 //                     count, out_ids)        count draws (server/sampler)
+//   odana_sample_many_penalized(...)         count draws with penalty history
+//   odana_detect_loop(tokens, n, period, repeats) -> 1 if repeating tail loop
+//   odana_latency_summary(ms, n, out[5])     p50, p90, p99, max, mean
+//                                            (server/metrics)
 //   odana_vision_load(mmproj_path, use_vulkan) -> 0 ok, 1 error
 //                                            (odana_vision_error explains)
 //   odana_vision_encode(patches, gh, gw, out, cap) -> floats written, -1
@@ -61,6 +65,7 @@
 #include "server/anthropic_api.h"
 #include "server/chat_template.h"
 #include "server/json.h"
+#include "server/metrics.h"
 #include "server/sampler.h"
 #include "server/tool_parser.h"
 
@@ -299,6 +304,60 @@ void odana_sample_many(const float* logits, int32_t n, float temperature,
   const odana::server::SamplingParams params{temperature, top_k, top_p, min_p};
   for (int32_t i = 0; i < count; ++i)
     out[i] = sampler.Sample(std::span<const float>(logits, size_t(n)), params);
+}
+
+/// Draws count tokens with repetition/frequency/presence penalties applied
+/// from history[0..history_len).
+ODANA_EXPORT(odana_sample_many_penalized)
+void odana_sample_many_penalized(const float* logits, int32_t n,
+                                 float temperature, int32_t top_k, float top_p,
+                                 float min_p, float repeat_penalty,
+                                 float frequency_penalty,
+                                 float presence_penalty, int32_t repeat_last_n,
+                                 const int32_t* history, int32_t history_len,
+                                 uint64_t seed, int32_t count, int32_t* out) {
+  odana::server::Sampler sampler(seed);
+  const odana::server::SamplingParams params{temperature,
+                                             top_k,
+                                             top_p,
+                                             min_p,
+                                             repeat_penalty,
+                                             frequency_penalty,
+                                             presence_penalty,
+                                             repeat_last_n};
+  const std::span<const int32_t> hist(
+      history && history_len > 0 ? history : nullptr,
+      history && history_len > 0 ? size_t(history_len) : 0);
+  for (int32_t i = 0; i < count; ++i) {
+    out[i] =
+        sampler.Sample(std::span<const float>(logits, size_t(n)), params, hist);
+  }
+}
+
+/// Writes p50, p90, p99, max and mean of ms[0..n) (per-token times) to
+/// out[0..5) (server/metrics SummarizeLatencies; zeros for n <= 0).
+ODANA_EXPORT(odana_latency_summary)
+void odana_latency_summary(const float* ms, int32_t n, double* out) {
+  const auto s = odana::server::SummarizeLatencies(std::span<const float>(
+      ms && n > 0 ? ms : nullptr, ms && n > 0 ? size_t(n) : 0));
+  out[0] = s.p50;
+  out[1] = s.p90;
+  out[2] = s.p99;
+  out[3] = s.max;
+  out[4] = s.mean;
+}
+
+/// Returns 1 if tokens[0..n) ends in a repeating cycle, writing period and
+/// repeats when non-null.
+ODANA_EXPORT(odana_detect_loop)
+int32_t odana_detect_loop(const int32_t* tokens, int32_t n, int32_t* period_out,
+                          int32_t* repeats_out) {
+  const std::span<const int32_t> span(tokens && n > 0 ? tokens : nullptr,
+                                      tokens && n > 0 ? size_t(n) : 0);
+  const auto match = odana::server::DetectRepetitionLoop(span);
+  if (period_out) *period_out = int32_t(match.period);
+  if (repeats_out) *repeats_out = int32_t(match.repeats);
+  return match.period > 0 ? 1 : 0;
 }
 
 /// The reason of the last failed odana_chat_render.
