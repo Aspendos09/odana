@@ -91,6 +91,7 @@ class Sampler {
   std::vector<int32_t> ids_;      // candidate ids, best first
   std::vector<double> probs_;     // their probabilities
   std::vector<float> weights_;    // DrawRow's per-token weights
+  std::vector<double> block_sums_;  // DrawRow: weight per block of tokens
   std::vector<float> penalized_;  // scratch logits when penalties are active
   std::vector<int32_t> window_;  // sorted valid token ids in the penalty window
 };

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <numeric>
 
@@ -57,10 +58,64 @@ uint64_t SplitMix64(uint64_t& x) {
 
 uint64_t Rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
 
+// Loops over a whole logit row work on kLanes values side by side, so the
+// compiler turns them into vector code on every target (a plain running max or
+// sum has to stay in order and does not vectorize without -ffast-math).
+constexpr size_t kLanes = 16;
+// Tokens per partial sum of the unfiltered draw: small enough that a float sum
+// stays exact to ~1e-6, large enough that the walk over the blocks is short.
+constexpr size_t kDrawBlock = 512;
+static_assert(kDrawBlock % kLanes == 0);
+
+/// First index of the largest logit.
 int32_t Argmax(std::span<const float> logits) {
-  return int32_t(std::max_element(logits.begin(), logits.end()) -
-                 logits.begin());
+  std::array<float, kLanes> lanes;
+  lanes.fill(logits.empty() ? 0.0f : logits[0]);
+  size_t i = 0;
+  for (; i + kLanes <= logits.size(); i += kLanes) {
+    for (size_t j = 0; j < kLanes; ++j) {
+      const float l = logits[i + j];
+      lanes[j] = l > lanes[j] ? l : lanes[j];
+    }
+  }
+  float best = *std::max_element(lanes.begin(), lanes.end());
+  for (; i < logits.size(); ++i) best = std::max(best, logits[i]);
+  const auto at = std::find(logits.begin(), logits.end(), best);
+  return at == logits.end() ? 0 : int32_t(at - logits.begin());
 }
+
+/// e^x for x <= 0, relative error < 1e-6; below kExpMin it returns
+/// e^kExpMin (~1e-38). Branch-free, unlike std::exp, so a loop of it becomes
+/// vector code: x = n ln2 + r with |r| <= ln2 / 2, e^x = 2^n * e^r.
+constexpr float ExpNonPositive(float x) {
+  constexpr float kExpMin = -87.0f;          // 2^n stays a normal float
+  constexpr float kLog2E = 1.44269504f;      // 1 / ln2
+  constexpr float kLn2High = 0.693359375f;   // ln2 in two parts: n * kLn2High
+  constexpr float kLn2Low = -2.12194440e-4f;  // is exact, the rest is small
+  constexpr float kRound = 12582912.0f;  // 1.5 * 2^23: adding it rounds to int
+  constexpr int32_t kExponentBias = 127;
+  constexpr int32_t kMantissaBits = 23;
+  x = x < kExpMin ? kExpMin : x;
+  const float shifted = x * kLog2E + kRound;
+  const float n = shifted - kRound;
+  const float r = (x - n * kLn2High) - n * kLn2Low;
+  // Taylor series of e^r to r^6: the next term is below 2e-7 at ln2 / 2.
+  float p = 1.0f / 720.0f;
+  p = p * r + 1.0f / 120.0f;
+  p = p * r + 1.0f / 24.0f;
+  p = p * r + 1.0f / 6.0f;
+  p = p * r + 0.5f;
+  p = p * r + 1.0f;
+  p = p * r + 1.0f;
+  const int32_t exponent = std::bit_cast<int32_t>(shifted) -
+                           std::bit_cast<int32_t>(kRound) + kExponentBias;
+  return p * std::bit_cast<float>(exponent << kMantissaBits);
+}
+static_assert(ExpNonPositive(0.0f) == 1.0f);
+static_assert(ExpNonPositive(-1.0f) > 0.3678790f &&
+              ExpNonPositive(-1.0f) < 0.3678799f);
+static_assert(ExpNonPositive(-40.0f) > 4.24834e-18f &&
+              ExpNonPositive(-40.0f) < 4.24836e-18f);
 
 /// Normalizes probs[0..n) to sum 1.
 void Normalize(std::vector<double>& probs) {
@@ -195,27 +250,51 @@ double Sampler::Candidates(std::span<const float> logits,
 
 int32_t Sampler::DrawRow(std::span<const float> logits,
                          const SamplingParams& params, float best) {
-  // One pass of weights at the request's temperature (relative to the best
-  // logit, so the largest is 1; the window's outside weighs 0 as in
-  // Candidates), then the draw over their running sum.
+  // Weights at the request's temperature (relative to the best logit, so the
+  // largest is 1; the window's outside weighs 0 as in Candidates) with one
+  // partial sum per block; the draw walks the blocks, then one block's tokens.
   const float floor = best - kLogitWindow;
   const float inv_temperature = 1.0f / params.temperature;
   weights_.resize(logits.size());
-  // Weights in float (exp is the cost), running sums in double (2e5 float
-  // additions could drift by up to ~1%).
+  block_sums_.clear();
+  // Weights and a block's sum in float, the sum over blocks in double (2e5
+  // float additions could drift by up to ~1%).
   double total = 0.0;
-  for (size_t i = 0; i < logits.size(); ++i) {
-    const float l = logits[i];
-    const float w = l < floor ? 0.0f : std::exp((l - best) * inv_temperature);
-    weights_[i] = w;
-    total += double(w);
+  for (size_t begin = 0; begin < logits.size(); begin += kDrawBlock) {
+    const size_t end = std::min(begin + kDrawBlock, logits.size());
+    for (size_t i = begin; i < end; ++i) {
+      const float l = logits[i];
+      const float w = ExpNonPositive((l - best) * inv_temperature);
+      weights_[i] = l < floor ? 0.0f : w;
+    }
+    std::array<float, kLanes> lanes{};
+    size_t i = begin;
+    for (; i + kLanes <= end; i += kLanes) {
+      for (size_t j = 0; j < kLanes; ++j) lanes[j] += weights_[i + j];
+    }
+    double sum = std::accumulate(lanes.begin(), lanes.end(), 0.0);
+    for (; i < end; ++i) sum += double(weights_[i]);
+    block_sums_.push_back(sum);
+    total += sum;
   }
   double u = Uniform() * total;
-  for (size_t i = 0; i < logits.size(); ++i) {
-    u -= double(weights_[i]);
-    if (u < 0.0) return int32_t(i);
+  for (size_t b = 0; b < block_sums_.size(); ++b) {
+    if (u >= block_sums_[b]) {
+      u -= block_sums_[b];
+      continue;
+    }
+    const size_t begin = b * kDrawBlock;
+    const size_t end = std::min(begin + kDrawBlock, logits.size());
+    size_t last = begin;  // rounding can leave a sliver: the last token drawn
+    for (size_t i = begin; i < end; ++i) {
+      if (weights_[i] <= 0.0f) continue;
+      last = i;
+      u -= double(weights_[i]);
+      if (u < 0.0) break;
+    }
+    return int32_t(last);
   }
-  return Argmax(logits);  // rounding left a sliver: the best token
+  return Argmax(logits);  // the same sliver past the last block
 }
 
 std::span<const float> Sampler::ApplyPenalties(

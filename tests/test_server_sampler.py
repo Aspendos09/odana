@@ -137,6 +137,43 @@ def test_big_vocabulary_is_fast_and_follows_reference(lib, params):
     assert per_sample < SAMPLE_BUDGET_S, f"{per_sample * 1e3:.2f} ms per sample"
 
 
+# The unfiltered draw weighs every token of the row (exp is its cost): it has
+# its own, tighter budget, because agents run it on every token (it was 0.87 ms
+# of a ~19 ms token in the 2026-12-12 agent runs).
+UNFILTERED_BUDGET_S = 0.4e-3
+
+
+def test_unfiltered_draw_is_fast(lib):
+    import time
+
+    logits = big_logits()
+    count, best = 200, float("inf")
+    for seed in range(5):  # best of 5: other load on the machine only adds time
+        t = time.perf_counter()
+        sample(lib, logits, seed=seed, count=count)
+        best = min(best, (time.perf_counter() - t) / count)
+    assert best < UNFILTERED_BUDGET_S, f"{best * 1e3:.2f} ms per sample"
+
+
+@pytest.mark.parametrize("size", [1, 7, 513, 1031, 4096])
+def test_unfiltered_draw_reaches_every_token_equally(lib, size):
+    """A flat row of any length: each eighth of it gets its share, ends included."""
+    drawn = sample(lib, np.full(size, 2.5), seed=9, count=DRAWS)
+    assert drawn.min() == 0 and drawn.max() == size - 1
+    parts = min(size, 8)
+    share = np.bincount(drawn * parts // size, minlength=parts) / DRAWS
+    expected = np.bincount(np.arange(size) * parts // size, minlength=parts) / size
+    assert np.abs(share - expected).max() < FREQUENCY_TOLERANCE, share
+
+
+@pytest.mark.parametrize("temperature", [0.3, 1.0, 2.0])
+def test_unfiltered_weights_are_exact_over_the_whole_range(lib, temperature):
+    """Two tokens `gap` logits apart, for gaps up to where the rarer one is still seen."""
+    for gap in (0.0, 0.1, 0.5, 1.0, 1.7, 2.9):
+        drawn = sample(lib, [3.0, 3.0 - gap * temperature], temperature=temperature, seed=4, count=DRAWS)
+        assert abs((drawn == 1).mean() - 1 / (1 + np.exp(gap))) < FREQUENCY_TOLERANCE
+
+
 def _bind_penalized(lib):
     f = lib.odana_sample_many_penalized
     f.argtypes = [

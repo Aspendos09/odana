@@ -799,6 +799,10 @@ flowchart LR
   Hiç filtre yokken (`top_k 0`, `top_p 1`, `min_p 0`; Inkling yayıncı ayarı) sıra gerekmez: `DrawRow` satırın
   tek geçişinde `exp((l - best) / T)` ağırlıklarıyla id sırasında çeker (2026-12-11). Önce bu ayarda da tüm pencere
   sıralanıyordu: 23,6 ms/token (Cline kaydında 48K'da 14,5 t/s'nin ~üçte biri), sonra < 1 ms.
+  Satır üzerindeki döngüler (en büyük logit, ağırlıklar, 512'lik blok toplamları) dallanmasız `exp` ve yan yana
+  şeritlerle derleyicinin vektörleştirebileceği biçimdedir; çekiliş önce blokları, sonra tek bloğu yürür
+  (2026-12-12, WSL, 201K satır): 0,87 → 0,20 ms/token. Sunucu kaydındaki `sample_ms` (2,07 ms/token) bunun yanında
+  logit'lerin karttan ayrı bir gönderimle okunmasını da içerir; o kısım duruyor.
 - **Geçerlilik: KV satırları kimde? (2026-12-09)** Checkpoint'ler yalnız özyinelemeli durumları ve kayan pencere
   KV'sini tutar; global dikkatin KV satırları konumsaldır ve checkpoint'te yoktur. Araya giren başka bir istek (ör.
   ajanın başlık üretme çağrısı) bu satırların üzerine yazar. Sunucu `kv_tokens_` ile her KV satırında hangi token'ın
