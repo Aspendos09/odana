@@ -1772,6 +1772,11 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
     - Arka uç modelin adlarını bilmez: çeviriyi işlem ister.
     - F32 asıl kalır (exact yol ve diğer okuyucular için). Inkling'de bu ~57 MB ek VRAM demek.
     - Çekirdek: `loop_ctrl.comp -DCTRL_BF16`. Değişen tek şey ağırlık yüklemeleri: kelime başına iki BF16, düşük yarı çift indeks.
+- **IQ4_NL (20, 2026-12-12):** unsloth UD-IQ3_XXS'te 4 katmanın `ffn_down_exps`'i (ISTA-DASLab dosyalarında 9-18).
+  Blok 32 değer, 18 bayt: fp16 `d` + 16 bayt; alt nibble'lar değer 0-15, üst nibble'lar 16-31 (MXFP4 ile
+  aynı düzen). Değer tablosu IQ4_XS'inki (`kvalues_iq4nl`, int8 −127..113). Slot 12, MXFP4 ile aynı çekirdekler;
+  `moe_dec` bayt başına iki int8'lik LDS tablosu (`s_nl`) kullanır. Test: `test_vk_quant_types` (`iq4_nl`),
+  `test_vk_moe` (`16-20-*`), referans gguf-py.
     - Token başına okunan denetleyici verisi ~265 MB'den ~133 MB'ye iner.
     - Eleman sayısı tek olan ağırlık F32 yolda kalır.
     - Test: `--fast` durumu. Referans, ağırlıkları numpy'da aynı yuvarlamayla BF16'ya indirir, böylece tolerans dar kalır (`1e-5`).

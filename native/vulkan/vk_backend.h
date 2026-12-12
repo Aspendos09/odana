@@ -820,7 +820,7 @@ class VkBackend final : public backend::Backend {
   // Inkling 2 Mini weight types (linear_iq.comp, ARCHITECTURE 5.3.8): one
   // matvec pipeline per type, slot from IqSlot(); the i-quant grids they read
   // (core/quants/iq_grids.h, binding 3).
-  static constexpr size_t kIqTypes = 12;  // kIqGgmlTypes.size() (vk_internal.h)
+  static constexpr size_t kIqTypes = 13;  // kIqGgmlTypes.size() (vk_internal.h)
   std::array<VkPipelineObj, kIqTypes> p_linear_iq_{};
   // MoeFfn (moe_route.comp, moe_iq.comp per type and stage).
   VkPipelineObj p_moe_route_{};

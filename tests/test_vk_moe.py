@@ -32,6 +32,7 @@ from tests.test_vk_quant_types import (  # noqa: F401 (checker is a fixture)
     IQ2_S,
     IQ2_XS,
     IQ2_XXS,
+    IQ4_NL,
     MXFP4,
     NVFP4,
     Q2_0,
@@ -81,6 +82,7 @@ CASES = [
     (IQ2_S, NVFP4, True),
     (IQ2_XXS, Q2_0, False),
     (IQ2_XXS, MXFP4, True),  # unsloth UD-Q2_K_XL: one layer's ffn_down_exps
+    (IQ2_XXS, IQ4_NL, True),  # unsloth UD-IQ3_XXS: four layers' ffn_down_exps
 ]
 
 

@@ -300,7 +300,8 @@ bool VkBackend::CreatePipelines() {
   const std::array<std::span<const uint32_t>, kIqTypes> iq_spv = {
       kSpvLinearIq2Xxs, kSpvLinearIq2Xs, kSpvLinearIq1S, kSpvLinearIq3Xxs,
       kSpvLinearIq3S,   kSpvLinearNvfp4, kSpvLinearQ2_0, kSpvLinearBf16,
-      kSpvLinearIq2S,   kSpvLinearIq4Xs, kSpvLinearF32,  kSpvLinearMxfp4};
+      kSpvLinearIq2S,   kSpvLinearIq4Xs, kSpvLinearF32,  kSpvLinearMxfp4,
+      kSpvLinearIq4Nl};
   for (size_t i = 0; i < kIqTypes; ++i) {
     auto pipe =
         CreateComputePipeline(kIqNames[i], iq_spv[i], 4, sizeof(LinearPC), 0,
@@ -312,11 +313,13 @@ bool VkBackend::CreatePipelines() {
       kSpvMoeGateUpIq2Xxs, kSpvMoeGateUpIq2Xs, kSpvMoeGateUpIq1S,
       kSpvMoeGateUpIq3Xxs, kSpvMoeGateUpIq3S,  kSpvMoeGateUpNvfp4,
       kSpvMoeGateUpQ2_0,   kSpvMoeGateUpBf16,  kSpvMoeGateUpIq2S,
-      kSpvMoeGateUpIq4Xs,  kSpvMoeGateUpF32,   kSpvMoeGateUpMxfp4};
+      kSpvMoeGateUpIq4Xs,  kSpvMoeGateUpF32,   kSpvMoeGateUpMxfp4,
+      kSpvMoeGateUpIq4Nl};
   const std::array<std::span<const uint32_t>, kIqTypes> moe_down_spv = {
       kSpvMoeDownIq2Xxs, kSpvMoeDownIq2Xs, kSpvMoeDownIq1S, kSpvMoeDownIq3Xxs,
       kSpvMoeDownIq3S,   kSpvMoeDownNvfp4, kSpvMoeDownQ2_0, kSpvMoeDownBf16,
-      kSpvMoeDownIq2S,   kSpvMoeDownIq4Xs, kSpvMoeDownF32,  kSpvMoeDownMxfp4};
+      kSpvMoeDownIq2S,   kSpvMoeDownIq4Xs, kSpvMoeDownF32,  kSpvMoeDownMxfp4,
+      kSpvMoeDownIq4Nl};
   for (size_t i = 0; i < kIqTypes; ++i) {
     auto gate = CreateComputePipeline("moe_gate_up", moe_gate_spv[i], 7,
                                       sizeof(MoePC), 0, 1, mv);
@@ -330,12 +333,14 @@ bool VkBackend::CreatePipelines() {
       kSpvMoeMmGateUpIq2Xxs, kSpvMoeMmGateUpIq2Xs, kSpvMoeMmGateUpIq1S,
       kSpvMoeMmGateUpIq3Xxs, kSpvMoeMmGateUpIq3S,  kSpvMoeMmGateUpNvfp4,
       kSpvMoeMmGateUpQ2_0,   kSpvMoeMmGateUpBf16,  kSpvMoeMmGateUpIq2S,
-      kSpvMoeMmGateUpIq4Xs,  kSpvMoeMmGateUpF32,   kSpvMoeMmGateUpMxfp4};
+      kSpvMoeMmGateUpIq4Xs,  kSpvMoeMmGateUpF32,   kSpvMoeMmGateUpMxfp4,
+      kSpvMoeMmGateUpIq4Nl};
   const std::array<std::span<const uint32_t>, kIqTypes> moe_mm_down_spv = {
       kSpvMoeMmDownIq2Xxs, kSpvMoeMmDownIq2Xs, kSpvMoeMmDownIq1S,
       kSpvMoeMmDownIq3Xxs, kSpvMoeMmDownIq3S,  kSpvMoeMmDownNvfp4,
       kSpvMoeMmDownQ2_0,   kSpvMoeMmDownBf16,  kSpvMoeMmDownIq2S,
-      kSpvMoeMmDownIq4Xs,  kSpvMoeMmDownF32,   kSpvMoeMmDownMxfp4};
+      kSpvMoeMmDownIq4Xs,  kSpvMoeMmDownF32,   kSpvMoeMmDownMxfp4,
+      kSpvMoeMmDownIq4Nl};
   for (size_t i = 0; i < kIqTypes; ++i) {
     auto gate = CreateComputePipeline("moe_mm_gate_up", moe_mm_gate_spv[i], 7,
                                       sizeof(MoeMmPC), wave);
@@ -524,12 +529,14 @@ bool VkBackend::CreatePipelines() {
          kSpvMoeMmGateUpIq3SF16,   kSpvMoeMmGateUpNvfp4F16,
          kSpvMoeMmGateUpQ2_0F16,   kSpvMoeMmGateUpBf16F16,
          kSpvMoeMmGateUpIq2SF16,   kSpvMoeMmGateUpIq4XsF16,
-         kSpvMoeMmGateUpF32F16,    kSpvMoeMmGateUpMxfp4F16};
+         kSpvMoeMmGateUpF32F16,    kSpvMoeMmGateUpMxfp4F16,
+         kSpvMoeMmGateUpIq4NlF16};
     const std::array<std::span<const uint32_t>, kIqTypes> moe_mm_down_f16_spv =
         {kSpvMoeMmDownIq2XxsF16, kSpvMoeMmDownIq2XsF16, kSpvMoeMmDownIq1SF16,
          kSpvMoeMmDownIq3XxsF16, kSpvMoeMmDownIq3SF16,  kSpvMoeMmDownNvfp4F16,
          kSpvMoeMmDownQ2_0F16,   kSpvMoeMmDownBf16F16,  kSpvMoeMmDownIq2SF16,
-         kSpvMoeMmDownIq4XsF16,  kSpvMoeMmDownF32F16,   kSpvMoeMmDownMxfp4F16};
+         kSpvMoeMmDownIq4XsF16,  kSpvMoeMmDownF32F16,   kSpvMoeMmDownMxfp4F16,
+         kSpvMoeMmDownIq4NlF16};
     for (size_t i = 0; i < kIqTypes; ++i) {
       auto gate = CreateComputePipeline("moe_mm_gate_up_f16", moe_mm_gate_f16_spv[i],
                                         7, sizeof(MoeMmPC), wave);
@@ -554,12 +561,13 @@ bool VkBackend::CreateMoeDecPipelines() {
     int slot;
     std::span<const uint32_t> gate_up, down;
   };
-  const std::array<DecSpv, 7> specs = {{
+  const std::array<DecSpv, 8> specs = {{
       {IqSlot(kGgmlIq2Xxs), kSpvMoeDecGateUpIq2Xxs, kSpvMoeDecDownIq2Xxs},
       {IqSlot(kGgmlIq2Xs), kSpvMoeDecGateUpIq2Xs, kSpvMoeDecDownIq2Xs},
       {IqSlot(kGgmlIq1S), kSpvMoeDecGateUpIq1S, kSpvMoeDecDownIq1S},
       {IqSlot(kGgmlNvfp4), kSpvMoeDecGateUpNvfp4, kSpvMoeDecDownNvfp4},
       {IqSlot(kGgmlMxfp4), kSpvMoeDecGateUpMxfp4, kSpvMoeDecDownMxfp4},
+      {IqSlot(kGgmlIq4Nl), kSpvMoeDecGateUpIq4Nl, kSpvMoeDecDownIq4Nl},
       {IqSlot(kGgmlQ2_0), kSpvMoeDecGateUpQ2_0, kSpvMoeDecDownQ2_0},
       {IqSlot(kGgmlIq2S), kSpvMoeDecGateUpIq2S, kSpvMoeDecDownIq2S},
   }};

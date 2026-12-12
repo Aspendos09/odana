@@ -2,7 +2,7 @@
 
 What it checks: for each ggml type the Inkling file uses beyond the Qwen set
 (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ3_XXS, IQ4_XS, NVFP4, Q2_0, BF16; IQ3_S
-too, which Bonsai-style mixes use; MXFP4, in unsloth's UD-Q2_K_XL; Q8_0), a GGUF holding one
+too, which Bonsai-style mixes use; MXFP4, in unsloth's UD-Q2_K_XL; IQ4_NL, in its UD-IQ3_XXS; Q8_0), a GGUF holding one
 random but valid weight `w` (ROWS x COLS) and a random input X (TOKENS rows)
 go through `odana_kernel_check`, which runs the backend's Linear. The result
 must equal float64 W . X, where W is dequantized by gguf-py (Q2_0, which
@@ -41,6 +41,7 @@ SEED = 7
 
 # ggml type ids (ggml.h; gguf-py 0.19 lacks Q2_0).
 IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS = 16, 17, 18, 19, 21, 22, 23
+IQ4_NL = 20
 F32, Q8_0, MXFP4, BF16, NVFP4, Q2_0 = 0, 8, 39, 30, 40, 42
 TYPE_NAMES = {
     IQ2_XXS: "iq2_xxs",
@@ -56,6 +57,7 @@ TYPE_NAMES = {
     F32: "f32",
     Q8_0: "q8_0",
     MXFP4: "mxfp4",
+    IQ4_NL: "iq4_nl",
 }
 # Super-block scale d: small positive fp16 so values stay O(1).
 SCALE_LOW, SCALE_HIGH = 0.002, 0.02
@@ -115,6 +117,7 @@ BLOCKS = {
     Q2_0: (64, 18, _blocks_with_d(18)),
     Q8_0: (32, 34, _blocks_with_d(34)),  # fp16 d + 32 int8
     MXFP4: (32, 17, _mxfp4),  # E8M0 scale + 16 bytes of FP4 pairs
+    IQ4_NL: (32, 18, _blocks_with_d(18)),  # fp16 d + 16 bytes of level pairs
 }
 
 

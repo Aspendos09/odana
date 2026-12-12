@@ -240,6 +240,32 @@ uvec2 Fp4Bytes(uint w) {
 }
 #endif
 
+#if defined(QTYPE_IQ4_NL)
+// byte -> (int8 level of the low nibble) | (int8 level of the high nibble)
+// << 8 (kvalues_iq4nl).
+shared uint s_nl[256];
+const int kNl[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+void FillNlTable() {
+  uint index = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+  for (uint i = index; i < 256u; i += 32u * kWaves) {
+    s_nl[i] = (uint(kNl[i & 15u]) & 0xffu) | ((uint(kNl[i >> 4u]) & 0xffu) << 8u);
+  }
+  barrier();
+}
+
+/// Low and high nibble levels of the 4 bytes of w as two packed int8 words.
+uvec2 NlBytes(uint w) {
+  uint lo = 0u, hi = 0u;
+  for (uint i = 0u; i < 4u; ++i) {
+    uint e = s_nl[(w >> (8u * i)) & 0xffu];
+    lo |= (e & 0xffu) << (8u * i);
+    hi |= ((e >> 8u) & 0xffu) << (8u * i);
+  }
+  return uvec2(lo, hi);
+}
+#endif
+
 #if defined(QTYPE_Q2_0)
 /// The four 2-bit fields of byte b as four bytes (field k -> byte k).
 uint Spread2(uint b) { return (b | (b << 6u) | (b << 12u) | (b << 18u)) & 0x03030303u; }
@@ -329,6 +355,15 @@ float SubDot(uint base, uint sub, Act x) {
     dot += Dot4(b.x, x.q[i]) + Dot4(b.y, x.q[4u + i]);
   }
   return x.d * ldexp(1.0, int(ByteAt(base)) - 128) * float(dot);
+#elif defined(QTYPE_IQ4_NL)
+  // 32-value blocks (sub is 0): fp16 d, then 16 bytes, low nibbles values
+  // 0-15, high 16-31 (kvalues_iq4nl levels).
+  int dot = 0;
+  for (uint i = 0u; i < 4u; ++i) {
+    uvec2 b = NlBytes(U32At(base + 2u + 4u * i));
+    dot += Dot4(b.x, x.q[i]) + Dot4(b.y, x.q[4u + i]);
+  }
+  return x.d * HalfAt(base) * float(dot);
 #elif defined(QTYPE_Q2_0)
   // 64-value blocks: fp16 d, then 2 bits per value from the low bits up;
   // value (q - 1) d, so sum = d (dx dot(q, xq) - s).
@@ -372,6 +407,9 @@ shared float s_part[kWaves][kRowsPerWave];
 void main() {
 #if defined(QTYPE_NVFP4) || defined(QTYPE_MXFP4)
   FillFp4Table();
+#endif
+#if defined(QTYPE_IQ4_NL)
+  FillNlTable();
 #endif
 #if defined(HAS_GRID)
   FillGrid();

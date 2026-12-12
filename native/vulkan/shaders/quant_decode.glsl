@@ -44,6 +44,9 @@ const uint kBlockBytes = 36u;
 #elif defined(QTYPE_MXFP4)
 const uint kBlockValues = 32u;
 const uint kBlockBytes = 17u;
+#elif defined(QTYPE_IQ4_NL)
+const uint kBlockValues = 32u;
+const uint kBlockBytes = 18u;
 #elif defined(QTYPE_Q2_0)
 const uint kBlockValues = 64u;
 const uint kBlockBytes = 18u;
@@ -200,6 +203,15 @@ void Decode8(uint base, uint j, out float v[8]) {
   uint at = base + 1u + 8u * (j & 1u);
   uint shift = 4u * (j >> 1u);
   for (uint k = 0u; k < 8u; ++k) v[k] = kValues[(ByteAt(at + k) >> shift) & 15u] * d;
+#elif defined(QTYPE_IQ4_NL)
+  // fp16 d, then 16 bytes: low nibbles are values 0-15, high nibbles
+  // 16-31; level = kvalues_iq4nl (dequantize_row_iq4_nl).
+  const float kLevels[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+                                      1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+  float d = HalfAt(base);
+  uint at = base + 2u + 8u * (j & 1u);
+  uint shift = 4u * (j >> 1u);
+  for (uint k = 0u; k < 8u; ++k) v[k] = d * kLevels[(ByteAt(at + k) >> shift) & 15u];
 #elif defined(QTYPE_Q2_0)
   // fp16 d, then 2 bits per value from the low bits up: value (q - 1) * d.
   float d = HalfAt(base);

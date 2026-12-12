@@ -33,6 +33,7 @@ constexpr uint32_t kGgmlQ6K = 14;
 constexpr uint32_t kGgmlIq2Xxs = 16;
 constexpr uint32_t kGgmlIq2Xs = 17;
 constexpr uint32_t kGgmlIq1S = 19;
+constexpr uint32_t kGgmlIq4Nl = 20;
 constexpr uint32_t kGgmlIq2S = 22;
 constexpr uint32_t kGgmlIq4Xs = 23;
 constexpr uint32_t kGgmlMxfp4 = 39;
@@ -41,7 +42,7 @@ constexpr uint32_t kGgmlQ2_0 = 42;
 
 // Inkling 2 Mini weight types with a linear_iq.comp pipeline (ARCHITECTURE
 // 5.3.8), in p_linear_iq_ slot order (ggml.h ids).
-constexpr std::array<uint32_t, 12> kIqGgmlTypes = {
+constexpr std::array<uint32_t, 13> kIqGgmlTypes = {
     16,  // IQ2_XXS
     17,  // IQ2_XS
     19,  // IQ1_S
@@ -54,11 +55,13 @@ constexpr std::array<uint32_t, 12> kIqGgmlTypes = {
     23,  // IQ4_XS
     0,   // F32 (router, loop controllers; cols a multiple of 8)
     39,  // MXFP4 (unsloth UD-Q2_K_XL: one ffn_down_exps)
+    20,  // IQ4_NL (unsloth UD-IQ3_XXS: four ffn_down_exps)
 };
-constexpr std::array<const char*, 12> kIqNames = {
+constexpr std::array<const char*, 13> kIqNames = {
     "linear_iq2_xxs", "linear_iq2_xs", "linear_iq1_s", "linear_iq3_xxs",
     "linear_iq3_s",   "linear_nvfp4",  "linear_q2_0",  "linear_bf16",
-    "linear_iq2_s",   "linear_iq4_xs", "linear_f32",   "linear_mxfp4"};
+    "linear_iq2_s",   "linear_iq4_xs", "linear_f32",   "linear_mxfp4",
+    "linear_iq4_nl"};
 
 /// Slot of a type in kIqGgmlTypes, or -1 when it has no linear_iq pipeline.
 constexpr int IqSlot(uint32_t type) {
