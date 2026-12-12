@@ -7,6 +7,7 @@
 //                                            --override-kv "K=T:V,..." lines
 //   odana_dequantize(type, src, n, dst)      rows to float32 (tests)
 //   odana_tokenize(text, len, out_ids, cap)  -> number of ids
+//   odana_pretokenize(pre, text, len, out_ends, cap) -> piece end offsets
 //   odana_token_text(id, out, cap)           -> bytes of the token
 //   odana_model_step(token, position)        -> greedy next token
 //   odana_model_forward(ids, n, first_pos)   -> greedy next token after n
@@ -126,6 +127,21 @@ double odana_tokenize(const char* text, double length, int32_t* out,
   for (size_t i = 0; i < ids.size() && double(i) < capacity; ++i)
     out[i] = ids[i];
   return double(ids.size());
+}
+
+/// Splits text[0..length) with the named pre-tokenizer ("inkling2" / "gpt-4o"
+/// / "o200k" -> GPT-4o, anything else -> Qwen2) and writes byte end offsets.
+ODANA_EXPORT(odana_pretokenize)
+double odana_pretokenize(const char* pre_name, const char* text, double length,
+                         int32_t* out_ends, double capacity) {
+  const std::string_view name = pre_name ? std::string_view(pre_name) : "";
+  const auto pre = (name == "inkling2" || name == "gpt-4o" || name == "o200k")
+                       ? odana::engine::PreTokenizer::kGpt4o
+                       : odana::engine::PreTokenizer::kQwen2;
+  const auto ends = odana::engine::Pretokenize(pre, {text, size_t(length)});
+  for (size_t i = 0; i < ends.size() && double(i) < capacity; ++i)
+    out_ends[i] = int32_t(ends[i]);
+  return double(ends.size());
 }
 
 ODANA_EXPORT(odana_token_text)

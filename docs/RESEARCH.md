@@ -2008,3 +2008,23 @@ ardından Inkling 2 Mini'nin önerilen örnekleme parametreleri kontrol edildi:
 - **Öneri:** `ocak` deposundaki `llama-swap-pc-odana.yaml` içindeki `inkling-2-mini` profili
   `--temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0` (ve istenirse `--presence-penalty` / `--repeat-penalty`) olarak
   güncellenmeli.
+
+## 35. Inkling 2 Mini tokenizer kök nedeni: `tokenizer.ggml.pre = "inkling2"` ve `ignore_merges` (2026-12-11) [D]
+
+Cline oturumunda (`ocak` deposu, `embed_failover.py`) Inkling 2 Mini'nin çok basamaklı sayıları ve aralıkları
+bozmasının (`range(80, 100)` → `range(80, 10)`, `200-400` → `20-4`, `100-240` → `1.0-2.4`, `20` → `2.0`) kök nedeni
+`native/engine/tokenizer.cpp` içindeki ön bölme ve birleştirme mantığıydı:
+
+- **llama.cpp karşılığı (`src/llama-vocab.cpp`, PR #32694 ve #32799):** `tokenizer.ggml.pre == "inkling2"` değeri
+  **`LLAMA_VOCAB_PRE_TYPE_GPT4O`** (`o200k_base` ön bölme ifadesi) ve **`ignore_merges = true`** olarak eşlenir.
+- **Sayı bölme farkı:** Qwen2 ön bölmesi her rakamı tek tek böler (`\p{N}`). `o200k_base` ise `\p{N}{1,3}` kuralıyla
+  1–3 basamaklı sayıları (`10`, `20`, `80`, `100`, `200`, `400`, `477`) tek parçada tutar. Qwen2 kuralı zorlandığında
+  Cline istemindeki tüm satır numaraları ve sayısal aralıklar modele dağılım dışı tek basamaklı parçalar
+  (`['2', '0']`, `['2', '0', '0']`) olarak verildi; ayrıca modelin ürettiği çok basamaklı tokenler sonraki turda
+  tek basamaklara bölündüğü için önek önbelleği de bozuluyordu.
+- **`ignore_merges = true`:** `o200k_base` / `inkling2` sözlüğünde ön bölmeden çıkan parça doğrudan sözlükte varsa
+  (`ids_` içinde ve `UNUSED` değilse), BPE birleştirme basamaklarına girmeden tek token olarak verilir (PR #32799).
+- **Unicode sınıfları:** `c >= 0x80` baytlarının hepsini harf sayan yaklaşım yerine `native/engine/unicode_cat.h` içinde
+  Unicode 15.1 kategori aralık tablosu kullanıldı; böylece Türkçe harfler, CamelCase (`o200k_base` Büyük/Küçük/İşaret
+  ayrımı), birleştirici imler ve `—`, `❯`, `∙`, `🐍` gibi noktalama/semboller doğru sınıflanır.
+

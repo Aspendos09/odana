@@ -491,9 +491,11 @@ Amaç: gerçek bir modelle uçtan uca metin üretmek, hız ikinci planda. Kapsam
   (dequantize) float32 nokta çarpımıyla yapılır. KV önbelleği float32. Libc ve libm kullanılır; bu yüzden kod
   `core/`'da değil `native/engine/`'de durur (`core/` WASM'da da derlenir).
 - **Parçalar:** `quants` (Q4_K, Q6_K, Q8_0, F16, F32 satır açma; tanımlar `ggml-quants.c` ile aynı), `tokenizer`
-  (GPT-2 bayt düzeyi BPE; Qwen2 ön bölme ifadesinin ASCII + "UTF-8 = harf" yaklaşımı; özel tokenler bütün olarak
-  eşlenir), `qwen3` (RMSNorm, q/k başına RMSNorm, NEOX RoPE, GQA dikkat, SwiGLU, ortak çıkış katmanı), açgözlü seçim.
-  Hiperparametreler GGUF anahtarlarından okunur (bölüm 4.1'in ilk, küçük hali).
+  (GPT-2 bayt düzeyi BPE; `tokenizer.ggml.pre` üzerinden `qwen2` veya `inkling2`/`gpt-4o`/`o200k` ön bölme kuralları,
+  `native/engine/unicode_cat.h` Unicode kategori aralık tablosu, `ignore_merges` desteği — `inkling2` için varsayılan
+  açık ve `tokenizer.ggml.ignore_merges` ile geçersiz kılınabilir — ve `kTokenTypeUnused` atlaması; özel tokenler
+  bütün olarak eşlenir), `qwen3` (RMSNorm, q/k başına RMSNorm, NEOX RoPE, GQA dikkat, SwiGLU, ortak çıkış katmanı),
+  açgözlü seçim. Hiperparametreler GGUF anahtarlarından okunur (bölüm 4.1'in ilk, küçük hali).
 - **C arayüzü:** `odana_model_load`, `odana_tokenize`, `odana_token_text`, `odana_model_step` (bir token işler,
   açgözlü sonraki tokeni verir); `native/cli.cpp` bunlarla `odana MODEL "prompt" N` komutunu sunar.
 - **Doğrulama:** satır açma gguf-py `gguf.quants.dequantize` ile gerçek tensörlerde karşılaştırılır; tokenizer gidiş
