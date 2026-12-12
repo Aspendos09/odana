@@ -1017,6 +1017,54 @@ def _write_looping_model(path: Path) -> Path:
     return path
 
 
+def _send_and_hang_up(url: str, body: dict) -> None:
+    """Sends a whole request and closes the connection without reading the reply."""
+    host, port = url.split("/")[2].split(":")
+    data = json.dumps(body).encode()
+    with socket.create_connection((host, int(port)), timeout=10) as s:
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                  + f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_generation_stops_when_the_client_has_gone(native, model, stream):
+    """A stopped chat must not keep the GPU busy (2026-12-12: 3.5 minutes for nobody)."""
+    proc, url = _start_server(native, model)
+    try:
+        _send_and_hang_up(url, _request(stream=stream, max_tokens=MAX_TOKENS))
+        status, raw = _post(url, _request())  # the next client is served as usual
+        assert status == 200, raw
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    requests = [_fields(line) for line in out.splitlines() if _LOG_LINE.match(line)]
+    assert [r["finish"] == "abort" for r in requests] == [True, False], out
+    assert int(requests[0]["gen"]) <= 1, out
+
+
+def test_long_prompt_stops_when_the_client_has_gone_and_goes_on_later(native, model):
+    """The part already read is kept: the same prompt continues from there and its
+    reply equals a server's that never saw the aborted request."""
+    chat = _request(messages=[{"role": "user", "content": "long prompt " * 250}])
+    replies = []
+    for hang_up in (False, True):
+        proc, url = _start_server(native, model)
+        try:
+            if hang_up:
+                _send_and_hang_up(url, chat)
+            status, raw = _post(url, chat)
+            assert status == 200, raw
+            replies.append(json.loads(raw))
+        finally:
+            proc.terminate()
+            out, _ = proc.communicate(timeout=10)
+    assert _message_fields(replies[0]["choices"][0]["message"]) == _message_fields(replies[1]["choices"][0]["message"])
+    aborted = [_fields(line) for line in out.splitlines() if line.startswith("abort ")]
+    assert len(aborted) == 1, out
+    assert 0 < int(aborted[0]["fed"]) < int(aborted[0]["prompt"])
+    assert _cached(replies[1]) >= int(aborted[0]["fed"]) and _cached(replies[0]) == 0
+
+
 def test_loop_guard_stops_repeating_generation(native, tmp_path):
     """When greedy generation loops for >= 128 tokens, the loop guard stops
     early with finish_reason='length' and logs a loop line."""

@@ -57,9 +57,10 @@ long SockRecv(intptr_t s, char* data, size_t n) {
 #endif
 }
 
-/// Whether a connection is waiting on the listening socket s, waiting up to
-/// timeout_ms for one.
-bool ConnectionWaiting(intptr_t s, int timeout_ms) {
+/// Whether socket s has something to read (a connection on the listening
+/// socket; data or the end of the stream on a client's), waiting up to
+/// timeout_ms for it.
+bool Readable(intptr_t s, int timeout_ms) {
 #ifdef _WIN32
   WSAPOLLFD entry{SockHandle(s), POLLIN, 0};
   return WSAPoll(&entry, 1, timeout_ms) > 0;
@@ -111,6 +112,19 @@ bool SameName(std::string_view a, std::string_view b) {
 }
 
 }  // namespace
+
+bool Responder::alive() const {
+  if (alive_ && Readable(socket_, 0)) {
+    // Readable with nothing to read: the client closed (0) or reset (< 0).
+    char byte;
+#ifdef _WIN32
+    alive_ = recv(SockHandle(socket_), &byte, 1, MSG_PEEK) > 0;
+#else
+    alive_ = recv(int(socket_), &byte, 1, MSG_PEEK | MSG_DONTWAIT) > 0;
+#endif
+  }
+  return alive_;
+}
 
 bool Responder::Write(std::string_view bytes) {
   while (alive_ && !bytes.empty()) {
@@ -245,8 +259,8 @@ bool Server::ReadRequest(intptr_t client, Request* request) {
 void Server::Serve(const Handler& handler, const IdleWork& idle) {
   bool idle_pending = false;  // set by each request
   for (;;) {
-    if (idle && idle_pending && !ConnectionWaiting(listener_, kIdleDelayMs)) {
-      while ((idle_pending = idle()) && !ConnectionWaiting(listener_, 0)) {
+    if (idle && idle_pending && !Readable(listener_, kIdleDelayMs)) {
+      while ((idle_pending = idle()) && !Readable(listener_, 0)) {
       }
     }
     const auto client = accept(SockHandle(listener_), nullptr, nullptr);

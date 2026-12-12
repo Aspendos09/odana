@@ -829,6 +829,12 @@ flowchart LR
   eşleşmesi), `tests/test_server_tool_parser.py` ve `tests/test_server_http.py` (44/44; düşünme soyulmuş çoklu tur
   checkpoint geri yükleme dahil).
 
+- **Giden istemci (2026-12-12):** bağlantı kapanınca (sohbette "durdur", kapatılan sekme, ölen ajan) iş bırakılır.
+  Önce cevap sonuna kadar üretiliyordu: 12.000 token'lık bir düşünme kartı 3,5 dakika tuttu, sıradaki istek bekledi.
+  Bağlantı her token'dan önce ve prompt okunurken her `kAbortCheckTokens` (2048) token'da yoklanır (veri beklemeden
+  okuma: kapalı bağlantı 0 bayt verir). Okunan kısım `consumed_`'da kalır; aynı istem yeniden gelirse oradan sürer.
+  Yazma yönünü kapatıp cevabı bekleyen (half-close) istemci gitmiş sayılır; bilinen istemciler bunu yapmıyor.
+
 #### 4.7.1 Anthropic Messages: `POST /v1/messages` (2026-12-10)
 
 Amaç: Claude Code (ve Anthropic SDK'sı kullanan araçlar) `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` ile doğrudan

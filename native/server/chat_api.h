@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -105,9 +106,12 @@ class ChatApi {
   /// Feeds prompt tokens, reusing the consumed prefix or a usable state
   /// checkpoint; saves a sticky checkpoint at sticky_prefix_tokens (when > 0)
   /// and a rolling checkpoint at history_tokens (where the last message
-  /// ends; 0 = prompt.size()). Token counts, not bytes.
+  /// ends; 0 = prompt.size()). Token counts, not bytes. wanted is asked
+  /// every kAbortCheckTokens; when it says no, Prefill returns false and
+  /// consumed_ holds the part that was fed.
   bool Prefill(const std::vector<int32_t>& prompt, size_t sticky_prefix_tokens,
-               size_t history_tokens);
+               size_t history_tokens,
+               const std::function<bool()>& wanted);
   /// A sequence set aside while other requests run (ARCHITECTURE 4.7.2): its
   /// tokens, the KV rows other requests would overwrite (device rows
   /// [0, lo) still hold its tokens), and its longest history checkpoint.

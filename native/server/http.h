@@ -43,14 +43,16 @@ class Responder {
   /// streams name every event).
   bool Event(std::string_view name, std::string_view data);
   void EndStream() {}
-  /// False after a write failed (client disconnected).
-  [[nodiscard]] bool alive() const { return alive_; }
+  /// False once the client has closed the connection (asked of the socket
+  /// without waiting, a few microseconds) or a write failed. A client that
+  /// closes only its sending side counts as gone.
+  [[nodiscard]] bool alive() const;
 
  private:
   bool Write(std::string_view bytes);
 
   intptr_t socket_;
-  bool alive_ = true;
+  mutable bool alive_ = true;  // alive() finds out
 };
 
 using Handler = std::function<void(const Request&, Responder&)>;

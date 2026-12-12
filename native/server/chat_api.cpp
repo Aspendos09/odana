@@ -46,6 +46,10 @@ constexpr size_t kMaxRollingCheckpoints = 3;
 // ~600 tok/s).
 constexpr size_t kContinuationShare = 2;
 constexpr size_t kMinParkTokens = 256;
+// Prompt tokens fed between two looks at the client's connection (a few
+// seconds on the owner's GPU); a multiple of the engine's batch, so the
+// batches stay the same as in one go.
+constexpr size_t kAbortCheckTokens = 2048;
 // Sequences parked at once: an agent's main session, a few subagents and a
 // title or summary request. Their memory is bounded by SetParkLimit.
 constexpr size_t kMaxParked = 4;
@@ -954,7 +958,8 @@ std::string ChatApi::NextReplyIdBase() {
 }
 
 bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
-                      size_t sticky_prefix_tokens, size_t history_tokens) {
+                      size_t sticky_prefix_tokens, size_t history_tokens,
+                      const std::function<bool()>& wanted) {
   // A prompt that leaves the cached sequence before its end: log where and
   // the text around it (a client rewriting its prompt shows up here).
   if (const size_t shared = SharedPrefix(consumed_, prompt);
@@ -998,19 +1003,27 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
   ProtectRows(prompt, start);
   consumed_at_ = ChatStore::Time::clock::now();
 
-  // Feeds prompt[start, end) and records it; false (consumed_ cleared: the
-  // KV rows are then unknown) on failure.
+  // Feeds prompt[start, end) and records it; false on failure (consumed_
+  // cleared: the KV rows are then unknown) or when the reply is no longer
+  // wanted (consumed_ holds what was fed: the same prompt can go on there).
   const auto feed_to = [&](size_t end) {
-    {
-      const ScopedMs timed(&phase_.forward_ms);
-      next_greedy_ = FeedRange(prompt, start, end);
+    while (start < end) {
+      size_t stop = std::min(end, start + kAbortCheckTokens);
+      // Never split an image (a run of one negative pseudo id).
+      while (stop < end && prompt[stop] < 0 && prompt[stop] == prompt[stop - 1])
+        ++stop;
+      {
+        const ScopedMs timed(&phase_.forward_ms);
+        next_greedy_ = FeedRange(prompt, start, stop);
+      }
+      if (next_greedy_ < 0) {
+        consumed_.clear();
+        return false;
+      }
+      consumed_.assign(prompt.begin(), prompt.begin() + ptrdiff_t(stop));
+      start = stop;
+      if (start < end && !wanted()) return false;
     }
-    if (next_greedy_ < 0) {
-      consumed_.clear();
-      return false;
-    }
-    consumed_.assign(prompt.begin(), prompt.begin() + ptrdiff_t(end));
-    start = end;
     return true;
   };
   if (sticky_prefix_tokens > start && sticky_prefix_tokens < prompt.size() &&
@@ -1479,7 +1492,14 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
 
   const auto prefill_start = Clock::now();
   stats.prep_ms = MsBetween(prep_start, prefill_start);
-  if (!Prefill(prompt, prepared.sticky_tokens, prepared.history_tokens)) {
+  if (!Prefill(prompt, prepared.sticky_tokens, prepared.history_tokens,
+               [&writer] { return writer.alive(); })) {
+    if (!writer.alive()) {
+      LogLine("abort id=%s prompt=%zu fed=%zu ms=%.0f", writer.id().c_str(),
+              prompt.size(), consumed_.size(),
+              MsBetween(prefill_start, Clock::now()));
+      return;
+    }
     writer.Fail(500, "forward failed", "server_error");
     return;
   }
@@ -1523,6 +1543,10 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
   Clock::time_point last_sampled{};
   bool sampled_any = false;
   while (generated < budget) {
+    if (!writer.alive()) {  // stopped by the user, or the program died
+      finish = "abort";
+      break;
+    }
     const int32_t token =
         greedy ? next_greedy_
                : sampler.Sample(logits(), opt.sampling, consumed_);
@@ -1592,7 +1616,7 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
 
   Value message = parse_reply(text::ReplaceInvalidUtf8(raw));
   if (const Value* calls = message.Find("tool_calls");
-      calls && calls->IsArray()) {
+      calls && calls->IsArray() && finish != "abort") {
     finish = "tool_calls";
   }
   usage.completion = generated;
