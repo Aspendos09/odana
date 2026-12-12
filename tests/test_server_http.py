@@ -479,6 +479,126 @@ def test_side_request_after_resume_still_matches_fresh_runs(server, reference):
     assert _message_fields(again["choices"][0]["message"]) == _message_fields(ref)
 
 
+def _cached(reply: dict) -> int:
+    return reply["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+
+def _long_chat(name: str, repeats: int) -> list[dict]:
+    """First turn of a chat whose prompt differs from the others' from its first
+    words on (as an agent's and its subagent's do)."""
+    return [
+        {"role": "system", "content": f"{name} agent. Work on your own task only."},
+        {"role": "user", "content": f"{name}: list what this file does. " * repeats},
+    ]
+
+
+def _next_turn(messages: list[dict], text: str) -> list[dict]:
+    return messages + [
+        {"role": "assistant", "content": "Done.", "reasoning_content": "Reading it."},
+        {"role": "user", "content": text},
+    ]
+
+
+def test_agent_and_subagent_alternate_without_losing_their_cache(server, reference):
+    """An agent and its subagent send requests in turn. An older, longer chat that
+    never comes back (the agent's history before a compaction) must not keep them
+    out of the parking lot: each next turn resumes from its own history, and the
+    replies equal fresh runs. Seen on 2026-12-12: cached=0 on every request."""
+    _chat(server, _long_chat("Dead", 40))
+    agent, sub = _long_chat("Main", 25), _long_chat("Helper", 20)
+    size = {}
+    for key, messages in (("agent", agent), ("sub", sub)):
+        size[key] = _chat(server, messages)["usage"]["prompt_tokens"]
+    for turn in range(2):
+        agent = _next_turn(agent, f"Go on, part {turn}")
+        sub = _next_turn(sub, f"Check part {turn}")
+        for key, messages in (("agent", agent), ("sub", sub)):
+            reply = _chat(server, messages)
+            assert _cached(reply) >= size[key] - _GEN_HEADER_MAX_TOKENS, (turn, key)
+            size[key] = reply["usage"]["prompt_tokens"]
+            ref, *_ = reference(_request(messages=messages, **_KW))
+            assert _message_fields(reply["choices"][0]["message"]) == _message_fields(ref)
+
+
+def test_parked_chat_resumes_after_its_reply(native, model):
+    """A tool loop sends the reply back unchanged, so without a side request the
+    next turn continues after it. A side request in between must not cost that:
+    the same number of tokens is cached (seen on 2026-12-12: a subagent's 9235
+    generated tokens were processed again after every switch)."""
+    call = {"type": "function", "function": {"name": "read", "arguments": "{}"}, "id": "c1"}
+    after_tool = _MAIN1 + [
+        {"role": "assistant", "content": "", "reasoning_content": "x", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "file text"},
+    ]
+
+    def run(*before: dict) -> dict:
+        """after_tool's reply on a new server that answered `before` first."""
+        proc, url = _start_server(native, model)
+        try:
+            for body in (*before, _request(messages=after_tool, **_KW)):
+                status, raw = _post(url, body)
+                assert status == 200, raw
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=10)
+        return json.loads(raw)
+
+    # One token: the sequence ends inside the assistant turn the next prompt
+    # repeats, past the history checkpoint (the tiny model's own text would not
+    # survive the round trip through UTF-8).
+    main = _request(messages=_MAIN1, max_tokens=1, **_KW)
+    direct, switched = run(main), run(main, _request(messages=_SIDE, **_KW))
+    assert _cached(switched) == _cached(direct)
+    # Not the C API reference: it cuts text at a NUL byte, and this reply has one.
+    fresh = run()
+    assert _cached(fresh) == 0
+    for reply in (direct, switched):
+        assert reply["choices"][0]["message"] == fresh["choices"][0]["message"]
+
+
+def test_summary_of_a_chat_does_not_cost_its_cache(server, reference):
+    """Open WebUI summarizes a long chat by sending it with one more question. That
+    request's checkpoint is the longest, but the chat's own next turn differs from
+    it, so the turn before must stay resumable while other chats run."""
+    chat = _long_chat("Family", 20)
+    size = _chat(server, chat)["usage"]["prompt_tokens"]
+    _chat(server, _next_turn(chat, "Summarize this chat in one sentence"))
+    for i in range(3):  # enough checkpoints to push the chat's own one out
+        _chat(server, _long_chat(f"Other{i}", 10))
+    messages = _next_turn(chat, "Go on")
+    reply = _chat(server, messages)
+    assert _cached(reply) >= size - _GEN_HEADER_MAX_TOKENS
+    ref, *_ = reference(_request(messages=messages, **_KW))
+    assert _message_fields(reply["choices"][0]["message"]) == _message_fields(ref)
+
+
+def test_parked_chats_are_dropped_oldest_first(server, reference):
+    """At most kMaxParked (4) chats wait: after six chats the first one is gone
+    (processed again, correctly) and the last ones still resume."""
+    chats = [_long_chat(f"Agent{i}", 12) for i in range(6)]
+    sizes = [_chat(server, c)["usage"]["prompt_tokens"] for c in chats]
+    # Chat 5 is current, 1-4 are parked, 0 was dropped.
+    for i, resumes in ((1, True), (0, False)):
+        messages = _next_turn(chats[i], "Go on")
+        reply = _chat(server, messages)
+        assert (_cached(reply) >= sizes[i] - _GEN_HEADER_MAX_TOKENS) == resumes, i
+        ref, *_ = reference(_request(messages=messages, **_KW))
+        assert _message_fields(reply["choices"][0]["message"]) == _message_fields(ref)
+
+
+def test_cache_ram_limits_parking(native, model):
+    """--cache-ram MB bounds the host memory of parked chats; 0 parks nothing."""
+    proc, url = _start_server(native, model, "--cache-ram", "0")
+    try:
+        for messages in (_MAIN1, _SIDE, _MAIN2):
+            status, raw = _post(url, _request(messages=messages, **_KW))
+            assert status == 200, raw
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    assert not [line for line in out.splitlines() if line.startswith("park ")], out
+
+
 _LOG_LINE = re.compile(
     r"^request id=(?P<id>\S+) route=(?P<route>\S+) prompt=(?P<prompt>\d+) "
     r"cached=(?P<cached>\d+) gen=(?P<gen>\d+) finish=(?P<finish>\S+) "
@@ -512,12 +632,12 @@ def _metrics(text: str) -> dict:
     return out
 
 
-def _start_server(native, model):
+def _start_server(native, model, *flags):
     """A fresh server with stdout piped; returns (process, chat completions URL)
     once it listens."""
     port = _free_port()
     proc = subprocess.Popen(
-        [str(native["server"]), str(model), "--port", str(port)],
+        [str(native["server"]), str(model), "--port", str(port), *flags],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -839,8 +959,13 @@ def test_unpark_skips_unrelated_side_request(native, model):
     lines = out.splitlines()
     parks = [line for line in lines if line.startswith("park ")]
     resumes = [line for line in lines if line.startswith("resume ")]
-    assert len(parks) == 1, out
-    assert len(resumes) == 1, out
+    # The main chat (parked first) is parked and resumed once. The first side
+    # request may be parked too, as a conversation of its own.
+    main_tokens = re.match(r"park tokens=(\d+) ", parks[0])[1]
+    assert sum(f"tokens={main_tokens} " in line for line in parks) == 1, out
+    assert len(resumes) == 1 and f"tokens={main_tokens} " in resumes[0], out
+    # ... and only for its own next turn, the fourth request.
+    assert sum(line.startswith("request ") for line in lines[: lines.index(resumes[0])]) == 3, out
 
 
 def _write_looping_model(path: Path) -> Path:

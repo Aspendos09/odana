@@ -134,8 +134,16 @@ std::string ServerMetrics::Prometheus(const ServerGauges& g) const {
          double(resumes_));
   Metric(&out, "odana_context_tokens", "gauge", "Tokens the engine holds now.",
          double(g.context_tokens));
+  Metric(&out, "odana_parked_sequences", "gauge",
+         "Conversations parked in host memory.", double(g.parked_sequences));
   Metric(&out, "odana_parked_tokens", "gauge",
-         "Tokens of the parked sequence (0 = none).", double(g.parked_tokens));
+         "Tokens of the parked conversations.", double(g.parked_tokens));
+  Metric(&out, "odana_disk_loads_total", "counter",
+         "Conversations continued from disk.", double(disk_loads_));
+  Metric(&out, "odana_disk_chats", "gauge", "Conversations stored on disk.",
+         double(g.disk_chats));
+  Metric(&out, "odana_disk_bytes", "gauge",
+         "Size of the conversations stored on disk.", double(g.disk_bytes));
   Metric(&out, "odana_context_max", "gauge",
          "Positions the loaded model can hold.", double(g.context_max));
   Metric(&out, "odana_cache_host_bytes", "gauge",

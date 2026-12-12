@@ -76,6 +76,16 @@ class Model {
     (void)first;
     return count == 0 && dst.empty();
   }
+  /// Copies rows [first, first + count) of `src`, which holds src_count rows
+  /// in SaveKvRows' layout, into `dst` in the same layout (host only).
+  [[nodiscard]] virtual bool SliceKvRows(Span<const uint8_t> src,
+                                         int64_t src_count, int64_t first,
+                                         int64_t count,
+                                         Span<uint8_t> dst) const {
+    (void)src_count;
+    (void)first;
+    return count == 0 && src.empty() && dst.empty();
+  }
   /// Writes positions [first, first + count) back from `src` (SaveKvRows'
   /// layout). Does not move the next position (RestoreState does).
   [[nodiscard]] virtual bool RestoreKvRows(int64_t first, int64_t count,

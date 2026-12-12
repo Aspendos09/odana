@@ -173,6 +173,17 @@ class Engine {
                                 std::span<uint8_t> dst) {
     return model_->SaveKvRows(first, count, {dst.data(), dst.size()});
   }
+  /// Model::SliceKvRows: a row range out of SaveKvRows bytes.
+  [[nodiscard]] bool SliceKvRows(std::span<const uint8_t> src,
+                                 int64_t src_count, int64_t first,
+                                 int64_t count, std::span<uint8_t> dst) const {
+    return model_->SliceKvRows({src.data(), src.size()}, src_count, first,
+                               count, {dst.data(), dst.size()});
+  }
+  /// The mapped model file (to tell models apart, ARCHITECTURE 4.7.4).
+  [[nodiscard]] std::span<const uint8_t> file_bytes() const {
+    return {map_.bytes().data, map_.bytes().size};
+  }
   [[nodiscard]] bool RestoreKvRows(int64_t first, int64_t count,
                                    std::span<const uint8_t> src) {
     return model_->RestoreKvRows(first, count, {src.data(), src.size()});

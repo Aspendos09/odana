@@ -882,7 +882,39 @@ Sorun: kodlama ajanları ana sohbetin arasına kısa yan istekler sokar (başlı
   PCIe'de ms'ler. Baştan işlemeye göre 3–4 büyüklük mertebesi ucuz.
 - Motor arayüzü: `Model::KvRowBytes()`, `SaveKvRows(first, count, dst)`, `RestoreKvRows(first, count, src)`.
   Backend tarafı: tensörün bayt aralığını okuma/yazma (`ReadBytesAt` / `UploadBytesAt`). Hem CPU hem Vulkan.
-- Tek park yeri (en son ana sohbet). Birden çok sohbeti aynı anda tutmak gerekmiyor: ajanlar tek ana sohbet sürer.
+- **Birden çok park (2026-12-12; önceki "tek park yeri" kararının yerine).** Kodlama ajanları alt ajan açar: ana
+  oturum ile alt ajan sırayla istek gönderir. Tek yerde kural "uzun olan kalır" idi; OpenCode + Inkling ölçümünde
+  özetlemeden önceki ölü 38K token'lık ana sohbet yeri tuttu, sonraki her istek `cached=0` ile baştan işlendi
+  (adım 5 s → 60–160 s). Şimdi `parked_` bir liste:
+  - En çok `kMaxParked = 4` sohbet, toplamı `--cache-ram` MB (varsayılan 4096; llama-server ile aynı ad; 0 = park
+    yok). Aşılınca en uzun süredir kullanılmayan atılır. Uzunluk artık ölçüt değil.
+  - Aşağıdaki değişmez her park için ayrı ayrı geçerli: cihazdaki `[0, lo)` satırları onun token'larıdır. `start`'tan
+    itibaren yazmadan önce `lo > start` olan her park `[start, lo)` ile uzatılır.
+  - Geri dönüşte yeni isteğin en uzun devam ettiği park seçilir; mevcut sohbet ve öteki parklar önce korunur.
+  - Bir park, yeni parkın öneki ise (aynı sohbetin eski turu) atılır.
+  - Park (ve disk) sohbetin **son iki** checkpoint'ini tutar (`kKeptCheckpoints = 2`). Open WebUI uzun sohbeti
+    "sohbet + özetle" istemiyle özetler: en uzun checkpoint o isteğindir ve sohbetin sonraki sorusunun öneki
+    değildir. Yalnız en uzunu tutulduğunda sohbet özetten sonra baştan işleniyordu (ev senaryosu ölçümü,
+    `scratch/home_scenario.py`).
+  - Park, sohbetin **son durumunu** da (üretilen metin dahil, `live_state`) taşır. Araç döngüsü cevabı aynen geri
+    yollar; yalnız geçmiş checkpoint'iyle üretilen metin her geçişte yeniden işleniyordu (Inkling alt ajanında
+    9235 token'lık cevaptan sonra 21 s). Maliyeti park başına bir durum kopyası (Inkling 139 MB, ~0,1 s).
+- **Diske taşırma (2026-12-12; tasarım bölüm 4.7.4).** Ölçüm (`scratch/disk_swap_probe.ps1`, E: = Samsung
+  870 EVO SATA, 1,5 GB ≈ 75K token'lık Inkling sohbeti, Q8 KV ~20 KB/token tahmini):
+
+  | Yol | Süre |
+  |---|---|
+  | Baştan işleme (~550 tok/s) | ~136 s |
+  | RAM'den geri yükleme (park kopyası 89,9 MB / 28 ms'den) | ~0,5 s |
+  | Diskten okuma (498 MB/s, önbelleksiz) | 3,0 s |
+  | Diske yazma (341 MB/s, write-through) | 4,4 s |
+
+  Disk, baştan işlemeden ~45 kat, RAM disk'ten ~6 kat hızlı. Karar: RAM birinci kat, disk yalnız **RAM sınırından
+  atılan** sohbetler için ikinci kat (her parkta yazmak hem turu 4 s uzatır hem SSD'yi boşuna yıpratır). Sonradan
+  boşta kalınca kaydetme de eklendi (4.7.4): hiçbir isteği bekletmez, yalnız yeni satırları yazar.
+  4096 MB RAM iki tam 75K sohbet tutar; ana oturum + tek alt ajan sığar, birkaç uzun alt ajanda disk gerekir.
+  İşletim sisteminin takas dosyasına bırakmak (sınırsız RAM ayırmak) seçilmedi: hangi sayfanın ne zaman yazıldığı
+  denetlenemez ve PC'deki öteki programları da takasa iter.
 - Uygulamada (2026-12-10) iki inceltme:
   - Kaydedilen satırlar her zaman parkın sonuna kadar: `[lo, n)`. `e` sınırı yok; bunun yerine yan isteklerin her biri
     `lo`'nun altına yazacaksa, o an hâlâ parkın token'larını tutan `[start, lo)` satırları ayrı bir parça olarak
@@ -927,7 +959,7 @@ flowchart LR
   - `ttft_ms`: istek gövdesi okunduktan ilk token örneklenene kadar (parse + hazırlık + prefill + ilk örnekleme).
   - `total_ms`: istek gövdesi okunduktan son bayt yazılana kadar.
   - `prep_ms`: `ReadOptions` + şablon + tokenize + görüntüler; `image_ms` bunun görüntü çözme/kodlama payı.
-  - `cache=prefix|ckpt|none` ve `resumed=0|1`: prefill nereden başladı (doğrudan önek, durum checkpoint'i, baştan) ve
+  - `cache=prefix|ckpt|disk|none` ve `resumed=0|1`: prefill nereden başladı (doğrudan önek, durum checkpoint'i, baştan) ve
     park edilmiş dizi geri yüklendi mi. `restore_ms` (checkpoint + park geri yükleme), `park_ms` (park kopyası),
     `ckpt_ms` (checkpoint kaydı), `forward_ms` (token/görüntü ileri geçişi). `prefill_ms` bunların toplamına yakındır.
   - Decode: `decode_ms`; döngüdeki paylar `sample_ms` (logit okuma + örnekleyici; açgözlüde ~0), `stream_ms` (akışta
@@ -941,7 +973,8 @@ flowchart LR
   `odana_requests_total`, `odana_requests_failed_total`, `odana_prompt_tokens_total`, `odana_cached_tokens_total`,
   `odana_prefill_tokens_total`, `odana_prefill_seconds_total`, `odana_generated_tokens_total`,
   `odana_decode_seconds_total`, `odana_loops_total`, `odana_parks_total`, `odana_resumes_total`; anlık değerler
-  `odana_context_tokens` (motorun tuttuğu dizi), `odana_parked_tokens`, `odana_context_max`, `odana_cache_host_bytes`
+  `odana_context_tokens` (motorun tuttuğu dizi), `odana_parked_sequences`, `odana_parked_tokens`,
+  `odana_disk_chats`, `odana_disk_bytes`, `odana_disk_loads_total`, `odana_context_max`, `odana_cache_host_bytes`
   (checkpoint + park kopyalarının host belleği), `odana_uptime_seconds`. Ortalama prefill hızı =
   `prefill_tokens_total / prefill_seconds_total`.
 - **Yapılmayanlar (bilerek):** GPU zaman damgaları (`EnableProfiling` ayrı bir mod, sıcak yolu yavaşlatır; `odana_cli
@@ -952,6 +985,57 @@ flowchart LR
   başlangıç satırı) ve `tests/test_server_sampler.py` (`odana_latency_summary`'nin NumPy `percentile` ile karşılaştırması).
 
 ### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
+
+#### 4.7.4 Sohbetleri diskte tutmak (2026-12-12)
+
+Amaç: (1) RAM sınırından taşan sohbet kaybolmasın; (2) model bellekten atılınca (llama-swap `ttl`, Oyun Modu, çökme,
+PC'nin kapanması) ajan oturumu kaldığı yerden sürsün. Yalnız `--cache-disk DIR` verilirse açıktır.
+
+**Kapanışa bağımlı değil.** llama-swap Windows'ta süreci `taskkill` ile durduruyor; kapanırken yazmaya zaman kalacağı
+garanti değil. Bunun yerine sunucu **boşta kalınca** yazar: son istekten `kIdleDelayMs` (2 s) sonra, parça parça.
+Her parçadan sonra yeni bağlantı var mı diye bakılır; varsa yazma bırakılır, sonraki boşlukta sürer.
+
+```mermaid
+flowchart LR
+  R[istek biter] --> I{2 s boşta?}
+  I -- evet --> S[1024 satırlık parçayı diske yaz]
+  S --> C{yeni bağlantı?}
+  C -- yok, parça var --> S
+  C -- yok, bitti --> M[meta dosyası: token'lar + durum<br/>tmp yaz, yeniden adlandır]
+  C -- var --> P[isteği işle]
+  N[yeni istem] --> U{RAM'deki parklar}
+  U -- daha kısa --> D{diskte tam önek?}
+  D -- evet --> L[satırları + durumu yükle, cache=disk]
+```
+
+- **Ne saklanır:** sohbetin son iki checkpoint'inin her biri için token'ları `T` (n tane), özyinelemeli durum ve KV
+  satırları `[0, n)` (satır parçaları ortaktır; ikincisi yalnız bir durum kadar yer tutar). Checkpoint'ten sonraki satırlar saklanmaz: durum olmadan kullanılamazlar.
+- **Artımlı:** yeni `T`, diskteki `T₀`'ın devamıysa yalnız `[n₀, n)` satırları yeni parça olarak eklenir. Bir ajan turu
+  ~2K token = ~40 MB yazar, sohbetin tümünü değil.
+- **Dosyalar** (`native/server/chat_store`): `<model özeti>-<sohbet>.meta` (başlık, parça listesi, token'lar, durum) ve
+  `<model özeti>-<parça>.rows` (en çok 1024 satır, motorun `SaveKvRows` düzeni). Parça yazıldıktan sonra değişmez;
+  aynı başlayan sohbetler parçaları paylaşır. Inkling'de durum 139 MB, satır 18 KB (2026-12-12, sunucu günlüğü):
+  2K token'lık turun kaydı ~175 MB. Önce parçalar, en son meta `tmp` +
+  yeniden adlandırma ile: yarım kalan kayıt hiç görünmez. Açılışta sahipsiz parçalar silinir.
+- **Model özeti:** biçim sürümü, dosya boyu, GGUF başlığı ve dosyaya yayılmış örnek bloklar, arka uç bilgisi, satır ve
+  durum baytı (64 bit özet, `HashBytes`). Başka model, başka KV biçimi ya da başka GPU'nun dosyası hiç yüklenmez. Durumun ya da
+  satırın anlamı değişirse `kMagic` sürümü artırılır.
+- **RAM ile ilişki:** RAM sınırından atılan park diske yazılır (istek içinde, ~4 s; baştan işleme ~136 s). `--cache-ram 0`
+  ile her park doğrudan diske gider.
+- **Yükleme:** diskteki `T` yeni istemin tam öneki olmalı ve RAM'deki en iyi başlangıçtan en az `kMinParkTokens` uzun
+  olmalı. Üzerine yazılacak satırlar önce `ProtectRows` ile korunur. Okuma hatasında kayıt silinir, istem baştan işlenir:
+  cevap hiçbir zaman bozuk satırlarla üretilmez.
+- **Sınır ve gizlilik:** dosyalar konuşma içeriğinden türer. Toplam `--cache-disk-mb` (varsayılan 8192) aşılınca en eski
+  kullanılan sohbet silinir; 7 günden eskiler açılışta silinir. Görüntü içeren sohbetler saklanmaz (token yerine
+  sürece özgü sahte kimlik taşırlar).
+- **Ölçüm (2026-12-12, RX 6700 XT, Inkling UD-Q2_K_XL, 96K Q8 KV, `scratch/disk_resume_probe.py`):** 35,7K
+  token'lık sohbetten sonra süreç öldürüldü, yeni süreçte ikinci tur soruldu. Diskle 3,0 s (yükleme 766 MB /
+  0,89 s; dosyalar işletim sistemi önbelleğindeydi), disksiz 64,4 s. İki kolda da cevap doğru. İlk kayıt 3,1 s
+  sürdü (2 s bekleme dahil), ikinci turun kaydı yalnız yeni satırları ekledi.
+- **Bilinen sınır:** sohbet başına iki checkpoint saklanır. İstemci geçmişin daha eski bir yerini yeniden yazarsa (ör.
+  uzun bir araç döngüsünden sonra şablon eski düşünmeleri atarsa) ikisi de önek olmaktan çıkar, istem baştan işlenir.
+- **Test:** `tests/test_server_cache_disk.py` (küçük model, CPU): öldürülen sunucudan sonra sürdürme, artımlı ekleme,
+  başka model, bozuk dosya, boyut sınırı, RAM'den taşma. Her cevap baştan işlenmiş çalıştırmayla aynı olmalı.
 
 Karar (sahip, 2026-12-07): yeni model ailelerinden önce elimizdeki modellerin görüntü ve ses yetenekleri, donanım
 tavanında. Önce görüntü (Qwen3.5 4B / 9B ve ince ayarları), sonra Gemma 4 görüntü ve ses, Inkling ve Bonsai görüntü.

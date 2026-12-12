@@ -54,6 +54,8 @@ class Responder {
 };
 
 using Handler = std::function<void(const Request&, Responder&)>;
+/// One short step of background work; false when none is left.
+using IdleWork = std::function<bool()>;
 
 class Server {
  public:
@@ -65,8 +67,10 @@ class Server {
   /// Binds and listens on host:port (IPv4 dotted host). "" on success, else
   /// the reason.
   [[nodiscard]] std::string Listen(const std::string& host, uint16_t port);
-  /// Accepts connections forever, one at a time.
-  void Serve(const Handler& handler);
+  /// Accepts connections forever, one at a time. After a request, once no
+  /// connection came for kIdleDelayMs, runs idle step by step until it has
+  /// no more work or a connection waits.
+  void Serve(const Handler& handler, const IdleWork& idle = {});
 
  private:
   /// Reads one request from client; false on a malformed or closed stream.

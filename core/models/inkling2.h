@@ -88,6 +88,9 @@ class Inkling2 final : public Model {
   [[nodiscard]] int64_t KvRowBytes() const override;
   [[nodiscard]] bool SaveKvRows(int64_t first, int64_t count,
                                 Span<uint8_t> dst) override;
+  [[nodiscard]] bool SliceKvRows(Span<const uint8_t> src, int64_t src_count,
+                                 int64_t first, int64_t count,
+                                 Span<uint8_t> dst) const override;
   [[nodiscard]] bool RestoreKvRows(int64_t first, int64_t count,
                                    Span<const uint8_t> src) override;
   [[nodiscard]] bool CanChain() const override;

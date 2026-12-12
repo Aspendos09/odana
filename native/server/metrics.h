@@ -74,7 +74,7 @@ struct RequestStats {
   double stream_ms = 0.0;      // part of decode: parse + SSE write per token
   double step_ms = 0.0;        // part of decode: engine Step
   LatencySummary tpot;         // time between consecutive sampled tokens
-  const char* cache = "none";  // where prefill started: prefix, ckpt, none
+  const char* cache = "none";  // prefill start: prefix, ckpt, disk, none
   bool resumed = false;        // the parked sequence was restored
   bool stream = false;
   bool greedy = false;  // argmax from the engine, no host sampling
@@ -89,7 +89,10 @@ struct RequestStats {
 /// Instant values for /metrics that ChatApi owns.
 struct ServerGauges {
   int64_t context_tokens = 0;    // tokens the engine holds (consumed_)
-  int64_t parked_tokens = 0;     // tokens of the parked sequence
+  int64_t parked_sequences = 0;  // conversations parked in host memory
+  int64_t parked_tokens = 0;     // their tokens, summed
+  int64_t disk_chats = 0;        // conversations stored on disk
+  int64_t disk_bytes = 0;        // their files
   int64_t context_max = 0;       // positions the model can hold
   int64_t cache_host_bytes = 0;  // checkpoints + parked rows + images
   double uptime_s = 0.0;
@@ -109,6 +112,7 @@ class ServerMetrics {
   void RecordLoop() { ++loops_; }
   void RecordPark() { ++parks_; }
   void RecordResume() { ++resumes_; }
+  void RecordDiskLoad() { ++disk_loads_; }
 
   /// Prometheus text exposition (version 0.0.4) of the totals and gauges.
   [[nodiscard]] std::string Prometheus(const ServerGauges& g) const;
@@ -117,7 +121,7 @@ class ServerMetrics {
   int64_t requests_ = 0, failed_ = 0;
   int64_t prompt_tokens_ = 0, cached_tokens_ = 0, generated_tokens_ = 0;
   double prefill_s_ = 0.0, decode_s_ = 0.0;
-  int64_t loops_ = 0, parks_ = 0, resumes_ = 0;
+  int64_t loops_ = 0, parks_ = 0, resumes_ = 0, disk_loads_ = 0;
 };
 
 /// Milliseconds between two steady-clock readings, as double (sub-ms

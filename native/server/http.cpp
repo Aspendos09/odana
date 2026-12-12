@@ -12,6 +12,7 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -23,6 +24,9 @@ namespace {
 constexpr size_t kMaxRequestBytes = size_t(64) << 20;
 constexpr size_t kReadChunk = 64 * 1024;
 constexpr int kListenBacklog = 16;
+// Quiet time before idle work: an agent's next request usually follows its
+// tool call within this, and then nothing needs to be interrupted.
+constexpr int kIdleDelayMs = 2000;
 
 #ifdef _WIN32
 using SockHandle = SOCKET;
@@ -50,6 +54,18 @@ long SockRecv(intptr_t s, char* data, size_t n) {
   return recv(SockHandle(s), data, int(n), 0);
 #else
   return recv(int(s), data, n, 0);
+#endif
+}
+
+/// Whether a connection is waiting on the listening socket s, waiting up to
+/// timeout_ms for one.
+bool ConnectionWaiting(intptr_t s, int timeout_ms) {
+#ifdef _WIN32
+  WSAPOLLFD entry{SockHandle(s), POLLIN, 0};
+  return WSAPoll(&entry, 1, timeout_ms) > 0;
+#else
+  pollfd entry{SockHandle(s), POLLIN, 0};
+  return poll(&entry, 1, timeout_ms) > 0;
 #endif
 }
 
@@ -226,8 +242,13 @@ bool Server::ReadRequest(intptr_t client, Request* request) {
   return true;
 }
 
-void Server::Serve(const Handler& handler) {
+void Server::Serve(const Handler& handler, const IdleWork& idle) {
+  bool idle_pending = false;  // set by each request
   for (;;) {
+    if (idle && idle_pending && !ConnectionWaiting(listener_, kIdleDelayMs)) {
+      while ((idle_pending = idle()) && !ConnectionWaiting(listener_, 0)) {
+      }
+    }
     const auto client = accept(SockHandle(listener_), nullptr, nullptr);
 #ifdef _WIN32
     if (client == INVALID_SOCKET) continue;
@@ -244,6 +265,7 @@ void Server::Serve(const Handler& handler) {
       handler(request, responder);
     }
     SockClose(intptr_t(client));
+    idle_pending = true;
   }
 }
 

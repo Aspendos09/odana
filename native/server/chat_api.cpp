@@ -46,6 +46,16 @@ constexpr size_t kMaxRollingCheckpoints = 3;
 // ~600 tok/s).
 constexpr size_t kContinuationShare = 2;
 constexpr size_t kMinParkTokens = 256;
+// Sequences parked at once: an agent's main session, a few subagents and a
+// title or summary request. Their memory is bounded by SetParkLimit.
+constexpr size_t kMaxParked = 4;
+// Resume points kept per set-aside chat: its last request and the one before,
+// since the last one may be a background summary (the chat plus a question that
+// its next turn does not contain).
+constexpr size_t kKeptCheckpoints = 2;
+// Rows written to disk per step (ARCHITECTURE 4.7.4): ~18 MB, some tens of
+// ms, the longest a new request waits for an idle save.
+constexpr int64_t kDiskChunkRows = 1024;
 // Tokens of text logged on each side of a divergence point (enough to see
 // what changed, short enough for one log line).
 constexpr size_t kLogContextTokens = 24;
@@ -281,11 +291,16 @@ ChatApi::ChatApi(engine::Engine& engine, std::string model_id,
 ServerGauges ChatApi::Gauges() const {
   ServerGauges g;
   g.context_tokens = int64_t(consumed_.size());
-  g.parked_tokens = int64_t(parked_.tokens.size());
+  g.parked_sequences = int64_t(parked_.size());
+  for (const Parked& p : parked_) g.parked_tokens += int64_t(p.tokens.size());
   g.context_max = max_context_;
-  size_t bytes = sticky_cp_.state.size() + parked_.checkpoint.state.size();
+  if (store_) {
+    g.disk_chats = int64_t(store_->chats());
+    g.disk_bytes = int64_t(store_->TotalBytes());
+  }
+  size_t bytes = sticky_cp_.state.size();
   for (const Checkpoint& cp : rolling_cps_) bytes += cp.state.size();
-  for (const Parked::Rows& part : parked_.rows) bytes += part.bytes.size();
+  for (const Parked& p : parked_) bytes += p.Bytes();
   for (const auto& [id, image] : images_) {
     bytes += image.rows.size() * sizeof(float) + image.file.size();
   }
@@ -418,7 +433,7 @@ void ChatApi::ForgetImage(int32_t id) {
     return std::find(tokens.begin(), tokens.end(), id) != tokens.end();
   };
   if (holds(consumed_)) consumed_.clear();
-  if (holds(parked_.tokens)) parked_ = Parked{};
+  std::erase_if(parked_, [&](const Parked& p) { return holds(p.tokens); });
   if (holds(sticky_cp_.tokens)) sticky_cp_ = Checkpoint{};
   std::erase_if(rolling_cps_,
                 [&](const Checkpoint& cp) { return holds(cp.tokens); });
@@ -543,17 +558,13 @@ size_t SharedPrefix(const std::vector<int32_t>& a,
 
 }  // namespace
 
-bool ChatApi::ShouldPark(size_t current_tokens, size_t shared_tokens,
-                         size_t parked_tokens) {
+bool ChatApi::ShouldPark(size_t current_tokens, size_t shared_tokens) {
   // The next prompt continues this sequence (a later turn of the same chat):
   // its own rows are rewritten by its own continuation, nothing to keep.
   if (shared_tokens * kContinuationShare >= current_tokens) return false;
   // Too short to be worth a copy: prefilling it again costs well under a
   // second.
-  if (current_tokens < kMinParkTokens) return false;
-  // One slot: the longer sequence (an agent's main chat) is the one whose
-  // loss costs the most prefill.
-  return current_tokens > parked_tokens;
+  return current_tokens >= kMinParkTokens;
 }
 
 namespace {
@@ -582,7 +593,14 @@ double Mb(size_t bytes) { return double(bytes) / (1024.0 * 1024.0); }
 
 }  // namespace
 
-bool ChatApi::SaveParkedRows(size_t first, size_t end) {
+size_t ChatApi::Parked::Bytes() const {
+  size_t bytes = live_state.size();
+  for (const Checkpoint& cp : checkpoints) bytes += cp.state.size();
+  for (const Rows& part : rows) bytes += part.bytes.size();
+  return bytes;
+}
+
+bool ChatApi::SaveParkedRows(Parked& parked, size_t first, size_t end) {
   if (end <= first) return true;
   const ScopedMs timed(&phase_.park_ms);
   const int64_t row_bytes = engine_.KvRowBytes();
@@ -591,75 +609,109 @@ bool ChatApi::SaveParkedRows(size_t first, size_t end) {
   part.count = int64_t(end - first);
   part.bytes.resize(size_t(part.count * row_bytes));
   if (!engine_.SaveKvRows(part.first, part.count, part.bytes)) return false;
-  parked_.rows.push_back(std::move(part));
+  parked.rows.push_back(std::move(part));
   return true;
 }
 
 void ChatApi::ParkCurrent(size_t start) {
-  parked_ = Parked{};
-  parked_.tokens = consumed_;
-  parked_.lo = start;
-  // Its history checkpoint goes along: side requests may push it out of
+  if (park_limit_bytes_ == 0 && !store_) return;
+  Parked parked;
+  parked.tokens = consumed_;
+  parked.lo = start;
+  parked.last_used = consumed_at_;
+  // Its history checkpoints go along: side requests may push them out of
   // rolling_cps_ (kMaxRollingCheckpoints).
-  for (const Checkpoint& cp : rolling_cps_) {
-    if (cp.tokens.size() > parked_.checkpoint.tokens.size() &&
-        cp.tokens.size() <= consumed_.size() &&
-        std::equal(cp.tokens.begin(), cp.tokens.end(), consumed_.begin())) {
-      parked_.checkpoint = cp;
-    }
+  for (const Checkpoint* cp : CurrentCheckpoints()) {
+    parked.checkpoints.push_back(*cp);
   }
+  parked.live_state = std::move(live_state_);
+  live_state_.clear();
   const auto t0 = std::chrono::steady_clock::now();
-  if (!SaveParkedRows(start, consumed_.size())) {
-    parked_ = Parked{};
+  if (!SaveParkedRows(parked, start, consumed_.size())) {
     LogLine("park failed tokens=%zu", consumed_.size());
     return;
   }
   metrics_.RecordPark();
   LogLine("park tokens=%zu rows=%zu..%zu mb=%.1f ms=%lld", consumed_.size(),
           start, consumed_.size(),
-          Mb(parked_.rows.empty() ? 0 : parked_.rows.back().bytes.size()),
+          Mb(parked.rows.empty() ? 0 : parked.rows.back().bytes.size()),
           (long long)MsSince(t0));
+  // An older turn of the same chat is contained in this one.
+  std::erase_if(parked_, [&](const Parked& old) {
+    return old.tokens.size() <= consumed_.size() &&
+           std::equal(old.tokens.begin(), old.tokens.end(), consumed_.begin());
+  });
+  parked_.push_back(std::move(parked));
+  const auto total = [&] {
+    size_t bytes = 0;
+    for (const Parked& p : parked_) bytes += p.Bytes();
+    return bytes;
+  };
+  while (!parked_.empty() &&
+         (parked_.size() > kMaxParked || total() > park_limit_bytes_)) {
+    LogLine("park drop tokens=%zu mb=%.1f", parked_.front().tokens.size(),
+            Mb(parked_.front().Bytes()));
+    SaveParked(parked_.front());
+    parked_.erase(parked_.begin());
+  }
+}
+
+void ChatApi::SaveLiveState(const std::vector<int32_t>& prompt) {
+  live_state_.clear();
+  if (park_limit_bytes_ == 0 ||
+      !ShouldPark(consumed_.size(), SharedPrefix(consumed_, prompt))) {
+    return;
+  }
+  const ScopedMs timed(&phase_.park_ms);
+  live_state_.resize(size_t(engine_.StateBytes()));
+  if (!engine_.SaveState(live_state_)) live_state_.clear();
+}
+
+void ChatApi::ExtendParked(size_t start) {
+  // Device rows [0, lo) hold a parked sequence's tokens; those about to be
+  // written are saved first. One that cannot be saved is lost.
+  std::erase_if(parked_, [&](Parked& p) {
+    if (start >= p.lo) return false;
+    if (!SaveParkedRows(p, start, p.lo)) return true;
+    LogLine("park extend tokens=%zu rows=%zu..%zu", p.tokens.size(), start,
+            p.lo);
+    p.lo = start;
+    return false;
+  });
 }
 
 void ChatApi::ProtectRows(const std::vector<int32_t>& prompt, size_t start) {
+  ExtendParked(start);
   if (start < consumed_.size() &&
-      ShouldPark(consumed_.size(), SharedPrefix(consumed_, prompt),
-                 parked_.tokens.size())) {
+      ShouldPark(consumed_.size(), SharedPrefix(consumed_, prompt))) {
     ParkCurrent(start);
-    return;
-  }
-  // Device rows [0, lo) hold the parked tokens; those about to be written
-  // are saved first.
-  if (!parked_.tokens.empty() && start < parked_.lo) {
-    if (SaveParkedRows(start, parked_.lo)) {
-      LogLine("park extend tokens=%zu rows=%zu..%zu", parked_.tokens.size(),
-              start, parked_.lo);
-      parked_.lo = start;
-    } else {
-      parked_ = Parked{};
-    }
   }
 }
 
 bool ChatApi::Unpark(const std::vector<int32_t>& prompt) {
-  if (parked_.tokens.empty()) return false;
-  const size_t parked_shared = SharedPrefix(parked_.tokens, prompt);
-  const size_t current_shared = SharedPrefix(consumed_, prompt);
-  // Only unpark when prompt is a meaningful continuation of the parked
-  // sequence (same threshold as ShouldPark), not an unrelated side request
-  // that happens to share a few leading tokens.
-  if (parked_shared <= current_shared ||
-      parked_shared * kContinuationShare < parked_.tokens.size()) {
-    return false;
+  size_t best = 0, best_shared = 0;
+  for (size_t i = 0; i < parked_.size(); ++i) {
+    const size_t shared = SharedPrefix(parked_[i].tokens, prompt);
+    // Only unpark when prompt is a meaningful continuation of the parked
+    // sequence (same threshold as ShouldPark), not an unrelated side request
+    // that happens to share a few leading tokens.
+    if (shared > best_shared &&
+        shared * kContinuationShare >= parked_[i].tokens.size()) {
+      best = i;
+      best_shared = shared;
+    }
   }
-  Parked resumed = std::move(parked_);
-  parked_ = Parked{};
-  // Restoring rewrites rows from resumed.lo: the current sequence may be
-  // parked in its place.
+  if (best_shared <= SharedPrefix(consumed_, prompt)) return false;
+  Parked resumed = std::move(parked_[best]);
+  parked_.erase(parked_.begin() + ptrdiff_t(best));
+  // Restoring rewrites rows from resumed.lo: the others' rows there are saved
+  // first, and the current sequence may be parked.
+  ExtendParked(resumed.lo);
   if (resumed.lo < consumed_.size() &&
-      ShouldPark(consumed_.size(), SharedPrefix(consumed_, prompt), 0)) {
+      ShouldPark(consumed_.size(), SharedPrefix(consumed_, prompt))) {
     ParkCurrent(resumed.lo);
   }
+  live_state_.clear();  // not the resumed sequence's
   const auto t0 = std::chrono::steady_clock::now();
   size_t restored = 0;
   for (const Parked::Rows& part : resumed.rows) {
@@ -677,16 +729,176 @@ bool ChatApi::Unpark(const std::vector<int32_t>& prompt) {
   LogLine("resume tokens=%zu rows=%zu.. mb=%.1f ms=%lld", resumed.tokens.size(),
           resumed.lo, Mb(restored), (long long)MsSince(t0));
   consumed_ = std::move(resumed.tokens);
-  if (!resumed.checkpoint.tokens.empty() &&
-      std::ranges::find_if(rolling_cps_, [&](const Checkpoint& cp) {
-        return cp.tokens == resumed.checkpoint.tokens;
-      }) == rolling_cps_.end()) {
-    if (rolling_cps_.size() >= kMaxRollingCheckpoints) {
-      rolling_cps_.erase(rolling_cps_.begin());
-    }
-    rolling_cps_.push_back(std::move(resumed.checkpoint));
+  consumed_at_ = resumed.last_used;
+  for (Checkpoint& cp : resumed.checkpoints) KeepCheckpoint(std::move(cp));
+  if (!resumed.live_state.empty() && consumed_.size() < prompt.size() &&
+      std::equal(consumed_.begin(), consumed_.end(), prompt.begin())) {
+    KeepCheckpoint({consumed_, std::move(resumed.live_state)});
   }
   return true;
+}
+
+void ChatApi::KeepCheckpoint(Checkpoint cp) {
+  if (std::ranges::find(rolling_cps_, cp.tokens, &Checkpoint::tokens) !=
+      rolling_cps_.end()) {
+    return;
+  }
+  if (rolling_cps_.size() >= kMaxRollingCheckpoints) {
+    rolling_cps_.erase(rolling_cps_.begin());
+  }
+  rolling_cps_.push_back(std::move(cp));
+}
+
+std::vector<const ChatApi::Checkpoint*> ChatApi::CurrentCheckpoints() const {
+  std::vector<const Checkpoint*> out;
+  for (const Checkpoint& cp : rolling_cps_) {
+    if (cp.tokens.size() <= consumed_.size() &&
+        std::equal(cp.tokens.begin(), cp.tokens.end(), consumed_.begin())) {
+      out.push_back(&cp);
+    }
+  }
+  std::ranges::sort(out, {},
+                    [](const Checkpoint* cp) { return cp->tokens.size(); });
+  if (out.size() > kKeptCheckpoints) {
+    out.erase(out.begin(), out.end() - ptrdiff_t(kKeptCheckpoints));
+  }
+  return out;
+}
+
+std::string ChatApi::SetDiskCache(const std::string& dir,
+                                  uint64_t limit_bytes) {
+  const int64_t row_bytes = engine_.KvRowBytes();
+  if (row_bytes <= 0) return "this model's state cannot be saved";
+  store_.emplace();
+  std::string error =
+      store_->Open(dir, limit_bytes,
+                   ModelKey(engine_.file_bytes(), engine_.backend_info(),
+                            row_bytes, engine_.StateBytes()),
+                   row_bytes);
+  if (!error.empty()) store_.reset();
+  return error;
+}
+
+ChatApi::SaveResult ChatApi::SaveStep(const Checkpoint& checkpoint,
+                                      const Parked* parked,
+                                      ChatStore::Time last_used) {
+  const std::vector<int32_t>& tokens = checkpoint.tokens;
+  // Image runs are pseudo ids of this process: meaningless in another one.
+  if (!store_ || !store_writable_ || tokens.size() < kMinParkTokens ||
+      std::ranges::any_of(tokens, [](int32_t t) { return t < 0; }) ||
+      store_->Contains(tokens)) {
+    return SaveResult::kNothing;
+  }
+  const int64_t first =
+      store_->Begin(tokens, checkpoint.state.size(), last_used);
+  if (first < 0) return SaveResult::kNothing;
+  const int64_t end = int64_t(tokens.size());
+  bool ok = false;
+  if (first == end) {
+    ok = store_->Commit(checkpoint.state, last_used);
+    if (ok) {
+      LogLine("save tokens=%zu chats=%zu disk_mb=%.1f", tokens.size(),
+              store_->chats(), Mb(store_->TotalBytes()));
+    }
+  } else {
+    // One chunk from one place: the device, or one part of the parked rows.
+    int64_t stop = std::min(end, first + kDiskChunkRows);
+    const Parked::Rows* part = nullptr;
+    if (parked != nullptr && first >= int64_t(parked->lo)) {
+      for (const Parked::Rows& r : parked->rows) {
+        if (first >= r.first && first < r.first + r.count) part = &r;
+      }
+      if (part == nullptr) return SaveResult::kNothing;
+      stop = std::min(stop, part->first + part->count);
+    } else if (parked != nullptr) {
+      stop = std::min(stop, int64_t(parked->lo));
+    }
+    const int64_t count = stop - first;
+    std::vector<uint8_t> rows(size_t(count * engine_.KvRowBytes()));
+    ok = (part ? engine_.SliceKvRows(part->bytes, part->count,
+                                     first - part->first, count, rows)
+               : engine_.SaveKvRows(first, count, rows)) &&
+         store_->Append(count, rows);
+  }
+  if (!ok) {
+    store_writable_ = false;
+    LogLine("disk cache: saving stopped, write failed (disk full?)");
+    return SaveResult::kNothing;
+  }
+  return SaveResult::kMore;
+}
+
+void ChatApi::SaveParked(const Parked& parked) {
+  const ScopedMs timed(&phase_.park_ms);
+  for (const Checkpoint& cp : parked.checkpoints) {
+    while (SaveStep(cp, &parked, parked.last_used) == SaveResult::kMore) {
+    }
+  }
+}
+
+bool ChatApi::IdleStep() {
+  // The current chat first: it is the one most likely to come back.
+  for (const Checkpoint* cp : CurrentCheckpoints()) {
+    if (SaveStep(*cp, nullptr, consumed_at_) == SaveResult::kMore) return true;
+  }
+  for (size_t i = parked_.size(); i-- > 0;) {
+    const Parked& p = parked_[i];
+    for (const Checkpoint& cp : p.checkpoints) {
+      if (SaveStep(cp, &p, p.last_used) == SaveResult::kMore) return true;
+    }
+  }
+  return false;
+}
+
+size_t ChatApi::LoadFromDisk(const std::vector<int32_t>& prompt, size_t start) {
+  if (!store_) return start;
+  const StoredChat* found = store_->FindPrefix(prompt);
+  if (found == nullptr || found->tokens.size() < start + kMinParkTokens) {
+    return start;
+  }
+  // A copy: protecting the current rows may save and evict stored chats.
+  const StoredChat chat = *found;
+  store_->Touch(chat.id);
+  const auto t0 = std::chrono::steady_clock::now();
+  const double parked_before = phase_.park_ms;
+  Checkpoint cp;
+  cp.tokens = chat.tokens;
+  if (!store_->ReadState(chat, &cp.state)) {
+    LogLine("disk load failed tokens=%zu (state)", chat.tokens.size());
+    store_->Remove(chat.id);
+    return start;  // nothing was overwritten yet
+  }
+  // Rows the current sequence shares with the chat are there already.
+  const size_t have = SharedPrefix(consumed_, chat.tokens);
+  ProtectRows(prompt, have);
+  bool ok = true;
+  uint64_t bytes = cp.state.size();
+  std::vector<uint8_t> rows;
+  for (const StoredPart& part : chat.parts) {
+    if (part.first + part.count <= int64_t(have)) continue;
+    ok = store_->ReadRows(chat, part, &rows) &&
+         engine_.RestoreKvRows(part.first, part.count, rows);
+    if (!ok) break;
+    bytes += rows.size();
+  }
+  ok = ok && engine_.RestoreState(cp.state, int32_t(cp.tokens.size()));
+  // Parking the current sequence has its own timer (park_ms).
+  phase_.restore_ms += MsBetween(t0, std::chrono::steady_clock::now()) -
+                       (phase_.park_ms - parked_before);
+  if (!ok) {
+    LogLine("disk load failed tokens=%zu (rows)", chat.tokens.size());
+    store_->Remove(chat.id);
+    consumed_.clear();  // rows unknown
+    phase_.cache = "none";
+    return 0;
+  }
+  LogLine("disk load tokens=%zu mb=%.1f ms=%lld", chat.tokens.size(), Mb(bytes),
+          (long long)MsSince(t0));
+  metrics_.RecordDiskLoad();
+  phase_.cache = "disk";
+  consumed_ = chat.tokens;
+  KeepCheckpoint(std::move(cp));
+  return consumed_.size();
 }
 
 std::string ChatApi::LogText(const std::vector<int32_t>& tokens, size_t first,
@@ -756,6 +968,7 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
             LogText(consumed_, shared, shared + kLogContextTokens).c_str(),
             LogText(prompt, shared, shared + kLogContextTokens).c_str());
   }
+  SaveLiveState(prompt);
   // After an unpark the KV rows hold consumed_ but the live recurrent state
   // is the previous request's: only a checkpoint can start this prompt.
   const bool state_follows_consumed = !Unpark(prompt);
@@ -780,8 +993,10 @@ bool ChatApi::Prefill(const std::vector<int32_t>& prompt,
       phase_.cache = "ckpt";
     }
   }
+  start = LoadFromDisk(prompt, start);
   cached_tokens_ = int64_t(start);
   ProtectRows(prompt, start);
+  consumed_at_ = ChatStore::Time::clock::now();
 
   // Feeds prompt[start, end) and records it; false (consumed_ cleared: the
   // KV rows are then unknown) on failure.

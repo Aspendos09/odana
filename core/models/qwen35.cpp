@@ -376,6 +376,13 @@ bool Qwen35::SaveKvRows(int64_t first, int64_t count, Span<uint8_t> dst) {
   return SaveKvRowsOf(*backend_, kv_caches_, first, count, dst);
 }
 
+bool Qwen35::SliceKvRows(Span<const uint8_t> src, int64_t src_count,
+                         int64_t first, int64_t count,
+                         Span<uint8_t> dst) const {
+  return SliceKvRowsOf(*backend_, kv_caches_, src, src_count, first, count,
+                       dst);
+}
+
 bool Qwen35::RestoreKvRows(int64_t first, int64_t count,
                            Span<const uint8_t> src) {
   return RestoreKvRowsOf(*backend_, kv_caches_, first, count, src);

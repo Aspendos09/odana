@@ -21,11 +21,13 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "engine/engine.h"
 #include "engine/vision.h"
+#include "server/chat_store.h"
 #include "server/http.h"
 #include "server/json.h"
 #include "server/metrics.h"
@@ -56,6 +58,14 @@ class ChatApi {
   /// Whether requests without chat_template_kwargs.enable_thinking (or an
   /// Anthropic thinking field) think (--no-thinking sets false).
   void SetDefaultThinking(bool thinking) { default_thinking_ = thinking; }
+  /// Host memory for parked sequences, bytes (--cache-ram); 0 parks nothing.
+  void SetParkLimit(size_t bytes) { park_limit_bytes_ = bytes; }
+  /// Keeps conversations in folder dir, up to limit_bytes (--cache-disk,
+  /// ARCHITECTURE 4.7.4); "" or the reason it stays off.
+  std::string SetDiskCache(const std::string& dir, uint64_t limit_bytes);
+  /// One step (tens of ms) of saving conversations to disk, for the time
+  /// between requests; false when everything is saved.
+  bool IdleStep();
   /// The sampling defaults in effect (for main.cpp to change one field).
   [[nodiscard]] const SamplingParams& default_sampling() const {
     return default_sampling_;
@@ -109,18 +119,30 @@ class ChatApi {
     std::vector<int32_t> tokens;
     size_t lo = 0;
     std::vector<Rows> rows;
-    Checkpoint checkpoint;
+    std::vector<Checkpoint> checkpoints;  // CurrentCheckpoints when parked
+    // The state after the last of tokens: continues the sequence right after
+    // its reply when the next prompt repeats it. Empty = not saved.
+    std::vector<uint8_t> live_state;
+    ChatStore::Time last_used;  // when its last request was processed
+    /// Host bytes held: rows and states.
+    [[nodiscard]] size_t Bytes() const;
   };
-  /// Before Prefill writes KV rows from `start` on for prompt: parks the
-  /// current sequence (ShouldPark), or else extends the parked rows down to
-  /// start.
+  /// Before Prefill writes KV rows from `start` on for prompt: extends every
+  /// parked sequence down to start, and parks the current one (ShouldPark).
   void ProtectRows(const std::vector<int32_t>& prompt, size_t start);
   /// Parks consumed_ with its rows [start, size) and its longest history
-  /// checkpoint, replacing whatever was parked.
+  /// checkpoint; drops parked older turns of the same chat, then the least
+  /// recently used ones beyond kMaxParked or the memory limit.
   void ParkCurrent(size_t start);
-  /// Swaps the parked sequence back in when prompt continues it further than
-  /// it continues consumed_ (the current sequence may be parked in turn);
-  /// true when it did (the live recurrent state is then not consumed_'s).
+  /// Fills live_state_ when prompt will push the current sequence aside.
+  void SaveLiveState(const std::vector<int32_t>& prompt);
+  /// Saves device rows [start, lo) of every parked sequence that still
+  /// relies on them (they are about to be overwritten).
+  void ExtendParked(size_t start);
+  /// Swaps the parked sequence that prompt continues furthest back in, when
+  /// that is further than it continues consumed_ (the current sequence may
+  /// be parked in turn); true when it did (the live recurrent state is then
+  /// not consumed_'s).
   bool Unpark(const std::vector<int32_t>& prompt);
   /// The unique part of the next reply id (id_prefix_-<n>).
   std::string NextReplyIdBase();
@@ -130,14 +152,31 @@ class ChatApi {
   /// newlines, tabs, quotes and backslashes escaped).
   [[nodiscard]] std::string LogText(const std::vector<int32_t>& tokens,
                                     size_t first, size_t end) const;
-  /// Copies device rows [first, end) into a new part of parked_.rows.
-  bool SaveParkedRows(size_t first, size_t end);
-  /// Policy: whether to park the current sequence (current_tokens long, of
-  /// which the next prompt keeps the first shared_tokens), dropping the
-  /// parked one (parked_tokens long; 0 = nothing parked).
+  /// The kKeptCheckpoints longest checkpoints of the current sequence,
+  /// shortest first. Valid until rolling_cps_ changes.
+  [[nodiscard]] std::vector<const Checkpoint*> CurrentCheckpoints() const;
+  enum class SaveResult { kNothing, kMore };
+  /// One step of storing a checkpoint's sequence on disk: up to
+  /// kDiskChunkRows rows, or the final commit. parked: where its rows are,
+  /// null = the device. kNothing: stored already, not storable, or the disk
+  /// cache is off.
+  SaveResult SaveStep(const Checkpoint& checkpoint, const Parked* parked,
+                      ChatStore::Time last_used);
+  /// Stores a parked sequence that is about to be dropped.
+  void SaveParked(const Parked& parked);
+  /// Continues prompt from disk when a stored chat reaches at least
+  /// kMinParkTokens past start (what memory offers). Returns the new start;
+  /// 0 with consumed_ cleared when a file turned out damaged.
+  size_t LoadFromDisk(const std::vector<int32_t>& prompt, size_t start);
+  /// Adds cp to rolling_cps_ unless one with its tokens exists; drops the
+  /// oldest beyond kMaxRollingCheckpoints.
+  void KeepCheckpoint(Checkpoint cp);
+  /// Copies device rows [first, end) into a new part of parked.rows.
+  bool SaveParkedRows(Parked& parked, size_t first, size_t end);
+  /// Policy: whether the current sequence (current_tokens long, of which the
+  /// next prompt keeps the first shared_tokens) is worth parking.
   [[nodiscard]] static bool ShouldPark(size_t current_tokens,
-                                       size_t shared_tokens,
-                                       size_t parked_tokens);
+                                       size_t shared_tokens);
   /// Whether cp can be restored for prompt: its tokens start the prompt and
   /// the KV rows still hold them (they are a prefix of consumed_).
   [[nodiscard]] bool CheckpointUsable(const Checkpoint& cp,
@@ -182,8 +221,15 @@ class ChatApi {
   std::vector<int32_t> consumed_;
   Checkpoint sticky_cp_;                 // system+tools prefix checkpoint
   std::vector<Checkpoint> rolling_cps_;  // recent history-boundary checkpoints
-  Parked parked_;                        // tokens empty = nothing parked
-  std::vector<int32_t> stop_ids_;        // EOS and end-of-turn specials
+  std::vector<Parked> parked_;           // least recently used first
+  size_t park_limit_bytes_ = size_t{4096} << 20;  // SetParkLimit
+  std::optional<ChatStore> store_;                // SetDiskCache; empty = off
+  // The state after consumed_, saved by Prefill before it restores another
+  // one, for ParkCurrent. Empty when consumed_ will not be parked.
+  std::vector<uint8_t> live_state_;
+  bool store_writable_ = true;     // false after a write error
+  ChatStore::Time consumed_at_;    // when consumed_ was last extended
+  std::vector<int32_t> stop_ids_;  // EOS and end-of-turn specials
   uint64_t request_count_ = 0;
   // Start of this server run (unix ms, base 36): reply and tool call ids are
   // <id_prefix_>-<request number>, unique across runs (llama-swap restarts
@@ -201,7 +247,7 @@ class ChatApi {
   struct PhaseTimes {
     double image_ms = 0.0, restore_ms = 0.0, park_ms = 0.0, ckpt_ms = 0.0,
            forward_ms = 0.0;
-    const char* cache = "none";  // prefix, ckpt, none
+    const char* cache = "none";  // prefix, ckpt, disk, none
     bool resumed = false;
   };
   PhaseTimes phase_;

@@ -114,6 +114,7 @@ const core_sources: []const []const u8 = &.{
 const server_sources: []const []const u8 = &.{
     "native/server/http.cpp",
     "native/server/chat_api.cpp",
+    "native/server/chat_store.cpp",
     "native/server/main.cpp",
 };
 

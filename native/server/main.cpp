@@ -2,6 +2,7 @@
 //
 // Usage: odana_server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--vulkan]
 //        [--fast] [--ctx N] [--alias NAME] [--mmproj FILE] [--max-tokens N]
+//        [--cache-ram MB] [--cache-disk DIR] [--cache-disk-mb MB]
 // Loads the model, prints a "start ..." line with the load facts
 // (ARCHITECTURE 4.7.3), then "listening on http://HOST:PORT" when ready (tests
 // and scripts wait for that line) and serves until killed.
@@ -59,7 +60,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: %s MODEL.gguf [--host H] [--port P] [--vulkan] "
                  "[--fast] [--kv-q8] [--ctx N] [--alias NAME] [--mmproj F] "
-                 "[--max-tokens N] [--temp T] [--top-p P] [--top-k K] "
+                 "[--max-tokens N] [--cache-ram MB] [--cache-disk DIR] "
+                 "[--cache-disk-mb MB] [--temp T] [--top-p P] [--top-k K] "
                  "[--min-p P] [--repeat-penalty R] [--repeat-last-n N] "
                  "[--presence-penalty P] [--frequency-penalty F] "
                  "[--no-thinking]\n",
@@ -73,6 +75,13 @@ int main(int argc, char** argv) {
   std::string alias = ModelName(model_path);
   std::string mmproj;      // --mmproj: vision encoder for image_url parts
   int64_t max_tokens = 0;  // --max-tokens: default cap per request, 0 = none
+  // --cache-ram: host MB for parked conversations (llama-server's flag name);
+  // a 75K-token Inkling chat takes ~1.5 GB (Q8 KV).
+  int64_t cache_ram_mb = 4096;
+  // --cache-disk: folder for conversations that outlive the process
+  // (ARCHITECTURE 4.7.4), "" = off; --cache-disk-mb: its size limit.
+  std::string cache_disk;
+  int64_t cache_disk_mb = 8192;
   // --temp / --top-p / --top-k / --min-p / penalty flags ("" = keep default).
   std::string temperature, top_p, top_k, min_p;
   std::string repeat_penalty, repeat_last_n, presence_penalty,
@@ -100,6 +109,12 @@ int main(int argc, char** argv) {
       mmproj = value();
     else if (std::strcmp(argv[i], "--max-tokens") == 0)
       max_tokens = std::atoll(value().c_str());
+    else if (std::strcmp(argv[i], "--cache-ram") == 0)
+      cache_ram_mb = std::atoll(value().c_str());
+    else if (std::strcmp(argv[i], "--cache-disk") == 0)
+      cache_disk = value();
+    else if (std::strcmp(argv[i], "--cache-disk-mb") == 0)
+      cache_disk_mb = std::atoll(value().c_str());
     // llama-server style defaults for requests that send none (ocak's
     // llama-swap profiles pass them).
     else if (std::strcmp(argv[i], "--temp") == 0)
@@ -138,6 +153,15 @@ int main(int argc, char** argv) {
       odana::server::MsBetween(load_start, std::chrono::steady_clock::now());
   odana::server::ChatApi api(engine, alias, engine.max_context());
   if (max_tokens > 0) api.SetDefaultMaxTokens(max_tokens);
+  api.SetParkLimit(size_t(cache_ram_mb < 0 ? 0 : cache_ram_mb) << 20);
+  if (!cache_disk.empty()) {
+    // Only a cache: without it the server still answers.
+    const uint64_t limit = uint64_t(cache_disk_mb < 0 ? 0 : cache_disk_mb);
+    if (const std::string error = api.SetDiskCache(cache_disk, limit << 20);
+        !error.empty()) {
+      std::fprintf(stderr, "disk cache off: %s\n", error.c_str());
+    }
+  }
   odana::server::SamplingParams sampling = api.default_sampling();
   if (!temperature.empty())
     sampling.temperature = float(std::atof(temperature.c_str()));
@@ -188,5 +212,6 @@ int main(int argc, char** argv) {
   std::fflush(stdout);
   server.Serve(
       [&](const odana::server::http::Request& request,
-          odana::server::http::Responder& out) { api.Handle(request, out); });
+          odana::server::http::Responder& out) { api.Handle(request, out); },
+      [&] { return api.IdleStep(); });
 }

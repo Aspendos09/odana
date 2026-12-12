@@ -70,6 +70,28 @@ inline bool SaveKvRowsOf(backend::Backend& b,
       });
 }
 
+/// Model::SliceKvRows over the given caches: no device access, both sides
+/// are host bytes in the SaveKvRows layout.
+inline bool SliceKvRowsOf(const backend::Backend& b,
+                          Span<const backend::Tensor> caches,
+                          Span<const uint8_t> src, int64_t src_count,
+                          int64_t first, int64_t count, Span<uint8_t> dst) {
+  if (first + count > src_count ||
+      src.size != uint64_t(src_count * KvRowBytesOf(b, caches))) {
+    return false;
+  }
+  uint64_t tensor_at = 0;  // where this cache's rows start in src
+  return ForEachKvRange(
+      b, caches, first, count, dst.size,
+      [&](backend::Tensor t, uint64_t at, uint64_t off, uint64_t bytes) {
+        for (uint64_t i = 0; i < bytes; ++i) {
+          dst[off + i] = src[tensor_at + at + i];
+        }
+        tensor_at += uint64_t(src_count * KvTensorRowBytes(b, t));
+        return true;
+      });
+}
+
 /// Model::RestoreKvRows over the given caches.
 inline bool RestoreKvRowsOf(backend::Backend& b,
                             Span<const backend::Tensor> caches, int64_t first,
