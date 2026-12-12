@@ -1076,7 +1076,18 @@ flowchart LR
   düşmemesi (`S = 1` bugünkü yoldan geçer).
 - **Sınır:** Inkling'de tam boy ikinci sohbet ~1,4 GB KV ister (80K × 17,5 KB) ve 12 GB'a sığmaz; hedef küçük modeller.
 - **Test:** S sohbet birlikte yürürken her birinin `exact` logit'leri tek başına koşudakiyle 1e-3 içinde aynı.
-- **Karar ölçütü:** önce tavan ölçülür (`scratch/parallel_ceiling.py`: llama-server, Qwen3.5-4B, 1/2/4/6 yuva).
+- **Ölçülen tavan (2026-12-12, `scratch/parallel_ceiling.py`: llama-server b12628, Qwen3.5-4B Q4_K_M, RX 6700 XT,
+  yuva başına ~2,5K istem + 300 token; tek koşu):**
+
+  | Yuva | Decode, hepsi birlikte | Yuva başına |
+  |---|---|---|
+  | 1 | 87,9 t/s (1,00x) | 87,9 t/s |
+  | 2 | 147,8 t/s (1,68x) | 73,9 t/s |
+  | 4 | 199,9 t/s (2,27x) | 50,0 t/s |
+  | 6 | 202,7 t/s (2,31x) | 33,8 t/s |
+
+- **Orkestra için sonuç:** kazanç var ama küçük Qwen'ler hata bulma görevine yetmiyor (dosya başına
+  inceleme tablosu). Paralel çalışma önce aynı anda soran ev halkı ve yan istekler (başlık, özet) için değerli.
 
 ### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
 
