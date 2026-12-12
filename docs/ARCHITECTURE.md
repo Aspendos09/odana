@@ -984,8 +984,6 @@ flowchart LR
   aynı, paylar toplamı aşmıyor, `tpot_p50 <= p90 <= max`; `/metrics` toplamları istek usage'larının toplamı;
   başlangıç satırı) ve `tests/test_server_sampler.py` (`odana_latency_summary`'nin NumPy `percentile` ile karşılaştırması).
 
-### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
-
 #### 4.7.4 Sohbetleri diskte tutmak (2026-12-12)
 
 Amaç: (1) RAM sınırından taşan sohbet kaybolmasın; (2) model bellekten atılınca (llama-swap `ttl`, Oyun Modu, çökme,
@@ -1036,6 +1034,8 @@ flowchart LR
   uzun bir araç döngüsünden sonra şablon eski düşünmeleri atarsa) ikisi de önek olmaktan çıkar, istem baştan işlenir.
 - **Test:** `tests/test_server_cache_disk.py` (küçük model, CPU): öldürülen sunucudan sonra sürdürme, artımlı ekleme,
   başka model, bozuk dosya, boyut sınırı, RAM'den taşma. Her cevap baştan işlenmiş çalıştırmayla aynı olmalı.
+
+### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
 
 Karar (sahip, 2026-12-07): yeni model ailelerinden önce elimizdeki modellerin görüntü ve ses yetenekleri, donanım
 tavanında. Önce görüntü (Qwen3.5 4B / 9B ve ince ayarları), sonra Gemma 4 görüntü ve ses, Inkling ve Bonsai görüntü.
@@ -1770,6 +1770,11 @@ alır (IQ türlerinin ızgara satırı 8 değer). Dağıtım ve itme sabitleri `
   `2^(e − 128)` (`ggml_e8m0_to_fp32_half`). Slot 11: `linear_iq`, `moe_iq`, `moe_mm` (FP32/FP16), `moe_dec` (NVFP4'ün
   bayt tablosu `s_fp4` ortak). 17 baytlık bloklar hizasız: kelimeler `U32At` ile. Test: `test_vk_quant_types`
   (`mxfp4`), `test_vk_moe` (`16-39-*`), referans gguf-py.
+- **IQ4_NL (20, 2026-12-12):** unsloth UD-IQ3_XXS'te 4 katmanın `ffn_down_exps`'i (ISTA-DASLab dosyalarında 9-18).
+  Blok 32 değer, 18 bayt: fp16 `d` + 16 bayt; alt nibble'lar değer 0-15, üst nibble'lar 16-31 (MXFP4 ile
+  aynı düzen). Değer tablosu IQ4_XS'inki (`kvalues_iq4nl`, int8 −127..113). Slot 12, MXFP4 ile aynı çekirdekler;
+  `moe_dec` bayt başına iki int8'lik LDS tablosu (`s_nl`) kullanır. Test: `test_vk_quant_types` (`iq4_nl`),
+  `test_vk_moe` (`16-20-*`), referans gguf-py.
 - **Izgara tabloları** (iq2xxs 256×8, iq2xs 512×8, iq1s 2048×8, iq3xxs 256×4, iq3s 512×4 değer, ksigns 128 bayt)
   bir depolama tamponunda (bağ 3), `Init`'te bir kez yüklenir. Kaynak `core/quants/iq_grids.h`;
   `tools/gen_iq_grids.py` bunu gguf-py'nin tablolarından üretir (MIT; llama.cpp `ggml-common.h` ile aynı).
@@ -1856,11 +1861,6 @@ KV önbelleğine), `RelAttention` (`q·k/√128 + B[h, idx] − t_h`, sıfır lo
     - Arka uç modelin adlarını bilmez: çeviriyi işlem ister.
     - F32 asıl kalır (exact yol ve diğer okuyucular için). Inkling'de bu ~57 MB ek VRAM demek.
     - Çekirdek: `loop_ctrl.comp -DCTRL_BF16`. Değişen tek şey ağırlık yüklemeleri: kelime başına iki BF16, düşük yarı çift indeks.
-- **IQ4_NL (20, 2026-12-12):** unsloth UD-IQ3_XXS'te 4 katmanın `ffn_down_exps`'i (ISTA-DASLab dosyalarında 9-18).
-  Blok 32 değer, 18 bayt: fp16 `d` + 16 bayt; alt nibble'lar değer 0-15, üst nibble'lar 16-31 (MXFP4 ile
-  aynı düzen). Değer tablosu IQ4_XS'inki (`kvalues_iq4nl`, int8 −127..113). Slot 12, MXFP4 ile aynı çekirdekler;
-  `moe_dec` bayt başına iki int8'lik LDS tablosu (`s_nl`) kullanır. Test: `test_vk_quant_types` (`iq4_nl`),
-  `test_vk_moe` (`16-20-*`), referans gguf-py.
     - Token başına okunan denetleyici verisi ~265 MB'den ~133 MB'ye iner.
     - Eleman sayısı tek olan ağırlık F32 yolda kalır.
     - Test: `--fast` durumu. Referans, ağırlıkları numpy'da aynı yuvarlamayla BF16'ya indirir, böylece tolerans dar kalır (`1e-5`).
