@@ -1041,6 +1041,37 @@ flowchart LR
 - **Test:** `tests/test_server_cache_disk.py` (küçük model, CPU): öldürülen sunucudan sonra sürdürme, artımlı ekleme,
   başka model, bozuk dosya, boyut sınırı, RAM'den taşma. Her cevap baştan işlenmiş çalıştırmayla aynı olmalı.
 
+#### 4.7.5 Aynı anda birden çok sohbet (taslak, 2026-12-12; kod yok)
+
+Amaç (sahibinin isteği): bellek yettiğinde birden çok istek sırayla değil **birlikte** yürüsün; ör. Inkling planlar,
+yerini 6 küçük Qwen alt ajanına bırakır, onlar bitince geri gelir. Bugün sunucu tek istek işler; alt ajanlar sırada
+bekler, yani hızlandırmaz.
+
+**Kazanç nereden gelir?** Decode'da sürenin çoğu ağırlıkları bellekten okumaktır. `S` sohbetin birer token'ı tek
+adımda işlenirse ağırlıklar bir kez okunur. Sohbete özel kalanlar (dikkat, DeltaNet durumu) paylaşılmaz.
+
+```mermaid
+flowchart LR
+  Q[istek kuyruğu] --> Z{boş yuva ve KV yeri var mı?}
+  Z -- yok --> Q
+  Z -- var --> P[prompt parçası: tek yuva, n satır]
+  P --> D[ortak decode adımı: S yuva, yuva başına 1 satır]
+  D --> O[yuva başına örnekleme ve akış]
+  O --> D
+```
+
+- **Yuva (slot):** kendi KV aralığı, özyinelemeli durumu, konumu, örnekleyicisi ve akışı olan sohbet. Bugünkü motor
+  tek yuvalı durumdur.
+- **Arka uç:** satır bazlı işlemler (`Linear`, `GateUp`, `Embed`, normlar) satırların hangi sohbetten geldiğini
+  bilmez; S satırla olduğu gibi çalışır. Yuva bilmesi gerekenler: RoPE konumu, KV yazma, `Attention`, `CausalConvSilu`,
+  `GatedDeltaNet`. İlk sürümde bunlar yuva başına birer çağrıdır; birleştirme ölçüme göre sonra.
+- **Çözülecekler:** S küçükken (2–8) `Linear`'ın decode ve prompt çekirdeklerinden hangisi hızlı; uzun bir prompt
+  parçasının diğer yuvaları ne kadar beklettiği; park / disk önbelleğinin yuvalarla paylaşımı; tek sohbetteki hızın
+  düşmemesi (`S = 1` bugünkü yoldan geçer).
+- **Sınır:** Inkling'de tam boy ikinci sohbet ~1,4 GB KV ister (80K × 17,5 KB) ve 12 GB'a sığmaz; hedef küçük modeller.
+- **Test:** S sohbet birlikte yürürken her birinin `exact` logit'leri tek başına koşudakiyle 1e-3 içinde aynı.
+- **Karar ölçütü:** önce tavan ölçülür (`scratch/parallel_ceiling.py`: llama-server, Qwen3.5-4B, 1/2/4/6 yuva).
+
 ### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
 
 Karar (sahip, 2026-12-07): yeni model ailelerinden önce elimizdeki modellerin görüntü ve ses yetenekleri, donanım
