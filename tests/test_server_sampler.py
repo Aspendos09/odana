@@ -449,6 +449,46 @@ def test_loop_detector_catches_noisy_loops_without_false_positives(lib):
     assert hits(structured[:512]) == 0
 
 
+def test_loop_detector_can_disable_ngram_for_compaction(lib):
+    detect_ex = lib.odana_detect_loop_ex
+    detect_ex.argtypes = [
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    detect_ex.restype = ctypes.c_int32
+
+    def check_ex(tokens, allow_ngram):
+        arr = np.asarray(tokens, dtype=np.int32)
+        period = ctypes.c_int32(0)
+        repeats = ctypes.c_int32(0)
+        hit = detect_ex(
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            len(arr),
+            int(allow_ngram),
+            ctypes.byref(period),
+            ctypes.byref(repeats),
+        )
+        return int(hit), int(period.value), int(repeats.value)
+
+    # Low-diversity structured list (catches noisy n-gram check, not an exact cycle).
+    rng = np.random.default_rng(7)
+    phrase = list(range(100, 112))
+    fillers = [[200, 201], [202, 203, 204], [205, 206]]
+    noisy = []
+    while len(noisy) < 512:
+        noisy.extend(phrase)
+        noisy.extend(fillers[int(rng.integers(0, len(fillers)))])
+    noisy = noisy[:512]
+    assert check_ex(noisy, allow_ngram=1)[0] == 1
+    assert check_ex(noisy, allow_ngram=0) == (0, 0, 0)
+
+    # Exact cycles must still be caught even when allow_ngram=0.
+    assert check_ex(list(range(64)) * 4, allow_ngram=0) == (1, 64, 4)
+
+
 def test_latency_summary_matches_numpy_percentile(lib):
     """odana_latency_summary (server/metrics, ARCHITECTURE 4.7.3): p50, p90, p99,
     max and mean of per-token times, with NumPy's default (linear) percentile."""

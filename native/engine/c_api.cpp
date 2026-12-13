@@ -376,6 +376,73 @@ int32_t odana_detect_loop(const int32_t* tokens, int32_t n, int32_t* period_out,
   return match.period > 0 ? 1 : 0;
 }
 
+/// Same as odana_detect_loop, with allow_ngram controlling the noisy 4-gram check.
+ODANA_EXPORT(odana_detect_loop_ex)
+int32_t odana_detect_loop_ex(const int32_t* tokens, int32_t n,
+                             int32_t allow_ngram, int32_t* period_out,
+                             int32_t* repeats_out) {
+  const std::span<const int32_t> span(tokens && n > 0 ? tokens : nullptr,
+                                      tokens && n > 0 ? size_t(n) : 0);
+  const auto match =
+      odana::server::DetectRepetitionLoop(span, allow_ngram != 0);
+  if (period_out) *period_out = int32_t(match.period);
+  if (repeats_out) *repeats_out = int32_t(match.repeats);
+  return match.period > 0 ? 1 : 0;
+}
+
+/// Returns 1 if new_calls repeats an earlier non-mutating tool call in
+/// messages, 0 if not, or -1 on invalid JSON.
+ODANA_EXPORT(odana_detect_tool_loop)
+int32_t odana_detect_tool_loop(const char* messages_json, const char* calls_json,
+                               int32_t* repeats_out, int32_t* consecutive_out) {
+  std::string err;
+  auto messages = odana::server::json::Parse(
+      messages_json ? messages_json : "[]", &err);
+  auto calls = odana::server::json::Parse(calls_json ? calls_json : "[]", &err);
+  if (!messages || !calls) return -1;
+  const auto match = odana::server::DetectToolCallLoop(*messages, *calls);
+  if (repeats_out) *repeats_out = int32_t(match.repeats);
+  if (consecutive_out) *consecutive_out = match.consecutive ? 1 : 0;
+  return match.repeats > 0 ? 1 : 0;
+}
+
+/// Masks old large tool outputs at message index < mask_up_to, writing the
+/// resulting JSON into out; returns bytes written or -1 on error.
+ODANA_EXPORT(odana_mask_tool_outputs)
+double odana_mask_tool_outputs(const char* messages_json, int32_t mask_up_to,
+                               int32_t min_chars, uint8_t* out,
+                               double capacity) {
+  std::string err;
+  auto messages = odana::server::json::Parse(
+      messages_json ? messages_json : "[]", &err);
+  if (!messages) {
+    g_chat_error = err;
+    return -1.0;
+  }
+  const size_t wm = mask_up_to > 0 ? size_t(mask_up_to) : 0;
+  const size_t min_len = min_chars > 0 ? size_t(min_chars) : 0;
+  const auto masked =
+      odana::server::MaskToolObservations(*messages, wm, min_len);
+  return Copy(odana::server::json::Dump(masked.messages), out, capacity);
+}
+
+/// Stage-1 soft nudge: returns 1 (and writes updated JSON to out) when the
+/// trailing tool result repeats an earlier non-mutating call, 0 if not, -1 on
+/// invalid JSON or insufficient capacity.
+ODANA_EXPORT(odana_nudge_repeated_tool)
+int32_t odana_nudge_repeated_tool(const char* messages_json, uint8_t* out,
+                                  double capacity) {
+  std::string err;
+  auto messages = odana::server::json::Parse(
+      messages_json ? messages_json : "[]", &err);
+  if (!messages) return -1;
+  if (!odana::server::AnnotateRepeatedTailToolResult(*messages)) return 0;
+  const std::string dumped = odana::server::json::Dump(*messages);
+  if (Copy(dumped, out, capacity) < 0) return -1;
+  if (out && size_t(capacity) > dumped.size()) out[dumped.size()] = 0;
+  return 1;
+}
+
 /// The reason of the last failed odana_chat_render.
 ODANA_EXPORT(odana_chat_error)
 double odana_chat_error(uint8_t* out, double capacity) {

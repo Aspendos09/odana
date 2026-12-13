@@ -46,9 +46,11 @@ struct LoopMatch {
 
 /// Detects a degenerate repetition loop at the tail of generated tokens:
 /// (1) an exact repeating suffix (period in [1, 256], >= 4 repeats covering
-/// >= 128 tokens), or (2) a 512-token trailing window where unique 4-grams are
-/// at most 1/3 of total 4-grams (catches noisy wording-variation loops).
-[[nodiscard]] LoopMatch DetectRepetitionLoop(std::span<const int32_t> tokens);
+/// >= 128 tokens), or (2) when allow_ngram is true, a 512-token trailing window
+/// where unique 4-grams are at most 1/3 of total 4-grams (disabled during
+/// compaction so structured file/address summaries are not cut short).
+[[nodiscard]] LoopMatch DetectRepetitionLoop(std::span<const int32_t> tokens,
+                                             bool allow_ngram = true);
 
 class Sampler {
  public:

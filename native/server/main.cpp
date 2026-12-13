@@ -64,7 +64,9 @@ int main(int argc, char** argv) {
                  "[--cache-disk-mb MB] [--temp T] [--top-p P] [--top-k K] "
                  "[--min-p P] [--repeat-penalty R] [--repeat-last-n N] "
                  "[--presence-penalty P] [--frequency-penalty F] "
-                 "[--no-thinking]\n",
+                 "[--reasoning-budget N] [--reasoning-effort E] "
+                 "[--mask-tool-outputs] [--mask-keep-recent N] "
+                 "[--mask-trigger-pct P] [--no-thinking]\n",
                  argv[0]);
     return 2;
   }
@@ -86,6 +88,11 @@ int main(int argc, char** argv) {
   std::string temperature, top_p, top_k, min_p;
   std::string repeat_penalty, repeat_last_n, presence_penalty,
       frequency_penalty;
+  std::string reasoning_effort;
+  int64_t reasoning_budget = 0;
+  bool mask_tool_outputs = false;
+  size_t mask_keep_recent = 4;
+  int64_t mask_trigger_pct = 70;
   bool thinking = true;  // --no-thinking
   for (int i = 2; i < argc; ++i) {
     const auto value = [&]() -> std::string {
@@ -133,7 +140,19 @@ int main(int argc, char** argv) {
       presence_penalty = value();
     else if (std::strcmp(argv[i], "--frequency-penalty") == 0)
       frequency_penalty = value();
-    else if (std::strcmp(argv[i], "--no-thinking") == 0)
+    else if (std::strcmp(argv[i], "--reasoning-budget") == 0)
+      reasoning_budget = std::atoll(value().c_str());
+    else if (std::strcmp(argv[i], "--reasoning-effort") == 0)
+      reasoning_effort = value();
+    else if (std::strcmp(argv[i], "--mask-tool-outputs") == 0)
+      mask_tool_outputs = true;
+    else if (std::strcmp(argv[i], "--mask-keep-recent") == 0) {
+      const long long v = std::atoll(value().c_str());
+      mask_keep_recent = v > 0 ? size_t(v) : 0;
+    } else if (std::strcmp(argv[i], "--mask-trigger-pct") == 0) {
+      const long long v = std::atoll(value().c_str());
+      if (v > 0 && v <= 100) mask_trigger_pct = int64_t(v);
+    } else if (std::strcmp(argv[i], "--no-thinking") == 0)
       thinking = false;
     else {
       std::fprintf(stderr, "unknown option %s\n", argv[i]);
@@ -178,6 +197,13 @@ int main(int argc, char** argv) {
     sampling.frequency_penalty = float(std::atof(frequency_penalty.c_str()));
   api.SetDefaultSampling(sampling);
   api.SetDefaultThinking(thinking);
+  if (reasoning_budget > 0) api.SetReasoningBudget(reasoning_budget);
+  if (!reasoning_effort.empty()) {
+    api.SetDefaultReasoningEffort(reasoning_effort);
+  }
+  if (mask_tool_outputs) {
+    api.SetMaskToolOutputs(true, mask_keep_recent, mask_trigger_pct);
+  }
   static odana::engine::VisionEngine vision;  // --mmproj (ARCHITECTURE 4.9 A)
   if (!mmproj.empty()) {
     if (const std::string error = vision.Load(mmproj.c_str(), use_vulkan, fast);

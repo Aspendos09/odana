@@ -135,7 +135,8 @@ bool HasPenalties(const SamplingParams& params) {
           params.presence_penalty != 0.0f);
 }
 
-LoopMatch DetectRepetitionLoop(std::span<const int32_t> tokens) {
+LoopMatch DetectRepetitionLoop(std::span<const int32_t> tokens,
+                               bool allow_ngram) {
   const size_t n = tokens.size();
   if (n >= kLoopMinTotalTokens) {
     const size_t max_period = std::min(kLoopMaxPeriod, n / kLoopMinRepeats);
@@ -152,7 +153,7 @@ LoopMatch DetectRepetitionLoop(std::span<const int32_t> tokens) {
       }
     }
   }
-  if (n < kLoopWindowTokens) return {};
+  if (!allow_ngram || n < kLoopWindowTokens) return {};
   constexpr size_t kTotalNgrams = kLoopWindowTokens - kLoopNgramLen + 1;
   const auto window = tokens.subspan(n - kLoopWindowTokens);
   std::array<uint64_t, kTotalNgrams> hashes{};

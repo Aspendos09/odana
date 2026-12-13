@@ -1089,6 +1089,61 @@ flowchart LR
 - **Orkestra için sonuç:** kazanç var ama küçük Qwen'ler hata bulma görevine yetmiyor (dosya başına
   inceleme tablosu). Paralel çalışma önce aynı anda soran ev halkı ve yan istekler (başlık, özet) için değerli.
 
+#### 4.7.6 Ajan döngü koruması, düşünme bütçesi ve gözlem maskeleme (2026-12-13)
+
+Amaç: OpenCode gibi kodlama ajanlarında (özellikle 64K pencereli ve uzun `<think>` üreten yerel modellerde)
+bağlam şişmesi, compaction sonrası amnezi ve tekrarlı araç/düşünme döngülerini **modelden ve API biçiminden
+(`/v1/chat/completions`, `/v1/messages`) bağımsız** olarak sunucu katmanında durdurmak.
+
+```mermaid
+flowchart LR
+  R["İstek (messages, tools)"] --> P["PreparePrompt"]
+  P --> N["Aşama 1: Soft Nudge<br/>(sondaki tekrarlı tool sonucuna uyarı)"]
+  N --> M["Sabit Filigranlı Gözlem Maskeleme<br/>(--mask-tool-outputs, >= %70 bağlam)"]
+  M --> G["Generate (Prefill + Step)<br/>(--reasoning-budget N düşünme kapatma)"]
+  G --> D["DetectRepetitionLoop<br/>(compaction'da allow_ngram=false)"]
+  G --> H["Aşama 2: DetectToolCallLoop<br/>(birebir, IoU>=0.70, ping-pong, LRU)"]
+```
+
+- **İki aşamalı araç-çağrı döngü koruması (`tool_parser.*`, `chat_api.*`):**
+  1. **Aşama 1 — Soft Nudge (`AnnotateRepeatedTailToolResult` + `AppendLoopNoticeToToolMessage`):**
+     `PreparePrompt` sırasında (compaction dışı isteklerde) son `assistant` turunun çağrısı aynı kullanıcı
+     turundaki önceki salt-okunur bir çağrıyla (birebir ya da `IoU ≥ 0,70` aralık örtüşmesiyle)
+     çakışıyorsa, yalnızca **en sondaki `role: tool`** mesajının sonuna `[odana loop notice: ...]` notu
+     eklenir ve `tool_nudge` loglanır. Önceki uyarı indeksleri (`nudged_msg_indices`) oturum içinde
+     saklanıp istemci tarafından uyarısız geri gönderilen turlarda da yeniden uygulanarak KV önbellek
+     sürekliliği korunur; maskeleme (`new_wm`) bu indeksleri geçince temizlenir.
+  2. **Aşama 2 — Hard Stop (`DetectToolCallLoop` + oturum LRU'su):** Model yine de aynı veya örtüşen
+     (`sed -n` / `read` `IoU ≥ 0,70`) ya da `A→B→A→B` salınımlı araç çağrısı üretirse (ardışık 2. ya da tur içi 3.),
+     `tool_calls` temizlenir, `finish = "stop"` yapılır, `[odana loop guard]` mesajı dönülür ve `tool_loop`
+     loglanır. `edit`/`write`/`patch` gibi mutating araçlar okuma geçmişini sıfırlar (düzenleme sonrası okuma
+     serbesttir), ancak **birebir aynı mutating çağrı** arka arkaya tekrarlanırsa 2. denemede Aşama 1 (`tool_nudge`),
+     3. denemede Aşama 2 (`tool_loop`) devreye girer (`CountTrailingIdenticalMutatingTurns`).
+     `ChatApi::session_tool_history_` (en fazla 8 oturum, 64 tur) `pre_compaction_turns` ve `current_turns` olarak
+     compaction öncesi/sonrası turları ayrı tutar (compaction kontrolü yalnız `role == "user"` mesajlarında
+     `IsCheckpointMsg` ile yapılır; kaynak kod okuma çıktıları yanlışlıkla checkpoint sayılmaz).
+- **Araç ayrıştırma dayanıklılığı (`tool_parser.cpp`):** `ParseInkling2Reply` ve Qwen3.5 `ParseCall` katmanlarında
+  büyük/küçük harf ve `_`/`-` duyarsız **araç adı normalizasyonu** (`NormalizeToolName`), şemaya göre **tip
+  zorlama** (`CoerceArgsToSchema`: ör. `"100"` → `100`, `"true"` → `true`) ve **hafif JSON onarımı**
+  (`RepairAndParseJsonObject`: kod çiti/sondaki virgül temizliği ve eksik kapanış ayracı tamamlama) uygulanır;
+  katı GBNF dilbilgisi kısıtlaması bilinçli olarak uygulanmaz.
+- **Compaction-güvenli token tekrar koruması (`DetectRepetitionLoop(tokens, allow_ngram)`):** `IsCompactionRequest`
+  compaction özet isteklerinde gürültülü 4-gram kontrolünü kapatır (`allow_ngram = false`), böylece dosya/adres
+  listeleri `finish_reason: length` ile kesilmez; kesin döngü (`exact`) koruması açık kalır.
+- **Düşünme bütçesi ve çaba varsayılanı (`--reasoning-budget N`, `--reasoning-effort E`):** Düşünme token'ı
+  `N`'ye ulaşınca sunucu `</think>\n\n` (Qwen3.5) veya `<|end_message|>` (Inkling) enjekte edip `reasoning_budget`
+  loglar ve modelin yanıt/araç üretimine geçmesini sağlar. `--reasoning-effort`, Inkling istekleri kendi alanını
+  göndermediğinde varsayılan çabayı (`low` vb.) uygular.
+- **Sabit filigranlı gözlem maskeleme (`--mask-tool-outputs`, `--mask-keep-recent 4`, `--mask-trigger-pct 70`):**
+  İstem uzunluğu `max_context_ × trigger_pct / 100` eşiğine ulaştığında, sondan `keep_recent` adet `role: tool`
+  mesajı hariç eski büyük (`> 1024` karakter) araç çıktıları `[observation masked: N chars omitted; head: ...]`
+  biçimine indirgenir. `mask_up_to_msg` filigranı oturumda sabit tutulur; sonraki turlar aynı maskelenmiş öneki
+  paylaştığı için KV önbellek isabeti korunur ve yalnız yeni eşik aşıldığında filigran ileri sıçrar (`obs_mask` logu).
+- **Testler:** `tests/test_server_tool_parser.py` (`odana_detect_tool_loop`, `odana_mask_tool_outputs`,
+  `odana_nudge_repeated_tool`), `tests/test_server_sampler.py` (`odana_detect_loop_ex`), `tests/test_server_http.py`
+  (`--reasoning-budget`, `--reasoning-effort`, `--mask-tool-outputs` önbellek sürekliliği, kaynak dosya `tool`
+  çıktısında yanlış `tool_nudge` önleme ve `nudged_msg_indices` KV önbellek korunumu).
+
 ### 4.8 Görüntü ve ses girdisi (taslak, 2026-12-07)
 
 Karar (sahip, 2026-12-07): yeni model ailelerinden önce elimizdeki modellerin görüntü ve ses yetenekleri, donanım

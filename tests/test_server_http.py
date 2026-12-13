@@ -1088,3 +1088,229 @@ def test_loop_guard_stops_repeating_generation(native, tmp_path):
     assert any(line.startswith("loop ") for line in lines), (out, reply)
     assert reply["choices"][0]["finish_reason"] == "length"
     assert reply["usage"]["completion_tokens"] == 128
+
+
+def test_server_reasoning_budget_closes_thinking_early(native, model):
+    """--reasoning-budget N injects </think> after N thinking tokens so the
+    model stops rambling and emits content within the same reply."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            str(native["server"]),
+            str(model),
+            "--port",
+            str(port),
+            "--temp",
+            "0",
+            "--reasoning-budget",
+            "4",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        for line in proc.stdout:
+            if READY_LINE in line:
+                break
+        assert proc.poll() is None, "server refused --reasoning-budget"
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        status, raw = _post(url, _request(max_tokens=20))
+        assert status == 200, raw
+        reply = json.loads(raw)
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    msg = reply["choices"][0]["message"]
+    assert msg.get("reasoning_content"), msg
+    assert msg.get("content"), msg
+    assert any(
+        line.startswith("reasoning_budget ") and "tokens=4" in line
+        for line in out.splitlines()
+    ), out
+
+
+def test_server_reasoning_effort_cli_flag(native, model):
+    """--reasoning-effort is accepted as a server default and serves cleanly."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            str(native["server"]),
+            str(model),
+            "--port",
+            str(port),
+            "--temp",
+            "0",
+            "--reasoning-effort",
+            "low",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        for line in proc.stdout:
+            if READY_LINE in line:
+                break
+        assert proc.poll() is None, "server refused --reasoning-effort"
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        status, raw = _post(url, _request())
+        assert status == 200, raw
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_server_mask_tool_outputs_reduces_prompt_and_keeps_cache(native, model):
+    """--mask-tool-outputs masks old large tool results once prompt reaches
+    --mask-trigger-pct while pinning the watermark so turn 2 reuses KV cache."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            str(native["server"]),
+            str(model),
+            "--port",
+            str(port),
+            "--ctx",
+            "4096",
+            "--temp",
+            "0",
+            "--mask-tool-outputs",
+            "--mask-keep-recent",
+            "1",
+            "--mask-trigger-pct",
+            "25",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        for line in proc.stdout:
+            if READY_LINE in line:
+                break
+        assert proc.poll() is None, "server refused --mask-tool-outputs"
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        big_1 = "X" * 1150
+        big_2 = "Y" * 1150
+        turn1_messages = [
+            {"role": "user", "content": "inspect"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c1", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": big_1},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c2", "function": {"name": "read", "arguments": "{\"path\":\"b\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c2", "content": big_2},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c3", "function": {"name": "read", "arguments": "{\"path\":\"c\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c3", "content": "recent ok"},
+        ]
+        st1, raw1 = _post(url, _request(messages=turn1_messages, max_tokens=8))
+        assert st1 == 200, raw1
+        rep1 = json.loads(raw1)
+        prompt1 = rep1["usage"]["prompt_tokens"]
+        assert prompt1 < 1200, rep1
+
+        turn2_messages = turn1_messages + [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c4", "function": {"name": "read", "arguments": "{\"path\":\"d\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c4", "content": "next ok"},
+        ]
+        st2, raw2 = _post(url, _request(messages=turn2_messages, max_tokens=8))
+        assert st2 == 200, raw2
+        rep2 = json.loads(raw2)
+        assert _cached(rep2) > 400, rep2
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    assert any(line.startswith("obs_mask ") for line in out.splitlines()), out
+
+
+def test_server_tool_output_with_checkpoint_headings_does_not_nudge(native, model):
+    """Reading source files containing '## Work State' and '## Next Move' in
+    tool outputs must not be misclassified as a compaction user checkpoint or
+    trigger spurious tool_nudge invalidations."""
+    proc, url = _start_server(native, model, "--ctx", "4096", "--temp", "0")
+    try:
+        turn1 = [
+            {"role": "user", "content": "read source code " + ("word " * 25)},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c1", "function": {"name": "read", "arguments": "{\"path\":\"chat_api.cpp\"}"}}
+            ]},
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": (
+                    "bool IsCheckpointMsg() { return MsgContains(m, \"## Work State\") "
+                    "&& MsgContains(m, \"## Next Move\"); }\n" + ("code line\n" * 20)
+                ),
+            },
+        ]
+        st1, raw1 = _post(url, _request(messages=turn1, max_tokens=8))
+        assert st1 == 200, raw1
+
+        turn2 = turn1 + [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c2", "function": {"name": "read", "arguments": "{\"path\":\"http.cpp\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c2", "content": "http ok"},
+        ]
+        st2, raw2 = _post(url, _request(messages=turn2, max_tokens=8))
+        assert st2 == 200, raw2
+        rep2 = json.loads(raw2)
+        assert _cached(rep2) > 50, rep2
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    assert not any(line.startswith("tool_nudge ") for line in out.splitlines()), out
+
+
+def test_server_tool_nudge_preserves_kv_cache_and_post_compaction_no_self_match(native, model):
+    """A stage-1 tool_nudge must be re-applied deterministically on subsequent
+    turns so KV cache stays warm, and a real user compaction checkpoint must
+    not self-match the tail tool call."""
+    proc, url = _start_server(native, model, "--ctx", "4096", "--temp", "0")
+    try:
+        turn1 = [
+            {"role": "user", "content": "inspect project " + ("item " * 25)},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c1", "function": {"name": "read", "arguments": "{\"path\":\"a.cpp\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "content of a " * 20},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c2", "function": {"name": "read", "arguments": "{\"path\":\"a.cpp\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c2", "content": "content of a again"},
+        ]
+        st1, raw1 = _post(url, _request(messages=turn1, max_tokens=8))
+        assert st1 == 200, raw1
+
+        turn2 = turn1 + [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c3", "function": {"name": "read", "arguments": "{\"path\":\"b.cpp\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c3", "content": "content of b"},
+        ]
+        st2, raw2 = _post(url, _request(messages=turn2, max_tokens=8))
+        assert st2 == 200, raw2
+        rep2 = json.loads(raw2)
+        assert _cached(rep2) > 50, rep2
+
+        turn3 = [
+            {"role": "user", "content": "## Work State\nDone a.cpp\n\n## Next Move\nInspect new1.cpp"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"type": "function", "id": "c4", "function": {"name": "read", "arguments": "{\"path\":\"new1.cpp\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c4", "content": "new1 body"},
+        ]
+        st3, raw3 = _post(url, _request(messages=turn3, max_tokens=8))
+        assert st3 == 200, raw3
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    nudge_lines = [line for line in out.splitlines() if line.startswith("tool_nudge ")]
+    assert len(nudge_lines) == 1, (nudge_lines, out)

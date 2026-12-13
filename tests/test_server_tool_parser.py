@@ -173,3 +173,366 @@ def test_inkling2_round_trip_through_the_template(lib):
         "content": "ok",
         "tool_calls": calls(("edit_file", arguments)),
     }
+
+
+def _detect_tool_loop(lib, messages: list[dict], new_calls: list[dict]) -> tuple[int, int, int]:
+    """Calls odana_detect_tool_loop and returns (hit, repeats, consecutive)."""
+    fn = lib.odana_detect_tool_loop
+    fn.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    fn.restype = ctypes.c_int32
+    repeats = ctypes.c_int32(0)
+    consecutive = ctypes.c_int32(0)
+    hit = fn(
+        json.dumps(messages).encode(),
+        json.dumps(new_calls).encode(),
+        ctypes.byref(repeats),
+        ctypes.byref(consecutive),
+    )
+    return int(hit), int(repeats.value), int(consecutive.value)
+
+
+def _assistant_calls(*pairs) -> dict:
+    return {"role": "assistant", "content": "", "tool_calls": calls(*pairs)}
+
+
+def test_tool_loop_detects_consecutive_identical_call(lib):
+    shell_call = ("shell", {"command": "sed -n '10,50p' a.txt"})
+    messages = [
+        {"role": "user", "content": "check a.txt"},
+        _assistant_calls(shell_call),
+        {"role": "tool", "content": "line 10..50"},
+    ]
+    hit, repeats, consecutive = _detect_tool_loop(lib, messages, calls(shell_call))
+    assert (hit, repeats, consecutive) == (1, 2, 1)
+
+
+def test_tool_loop_detects_third_identical_call_with_intervening_reads(lib):
+    read_a = ("shell", {"command": "cat a.txt"})
+    read_b = ("shell", {"command": "cat b.txt"})
+    messages = [
+        {"role": "user", "content": "inspect"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "a"},
+        _assistant_calls(read_b),
+        {"role": "tool", "content": "b"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "a"},
+        _assistant_calls(read_b),
+        {"role": "tool", "content": "b"},
+    ]
+    hit, repeats, consecutive = _detect_tool_loop(lib, messages, calls(read_a))
+    assert (hit, repeats, consecutive) == (1, 3, 0)
+
+
+def test_tool_loop_allows_second_non_consecutive_call(lib):
+    read_a = ("shell", {"command": "cat a.txt"})
+    read_b = ("shell", {"command": "cat b.txt"})
+    messages = [
+        {"role": "user", "content": "inspect"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "a"},
+        _assistant_calls(read_b),
+        {"role": "tool", "content": "b"},
+    ]
+    hit, repeats, consecutive = _detect_tool_loop(lib, messages, calls(read_a))
+    assert (hit, repeats, consecutive) == (0, 0, 0)
+
+
+def test_tool_loop_resets_after_mutating_tool(lib):
+    read_a = ("shell", {"command": "cat a.txt"})
+    edit_a = ("edit_file", {"path": "a.txt", "old": "1", "new": "2"})
+    messages = [
+        {"role": "user", "content": "fix a.txt"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "1"},
+        _assistant_calls(edit_a),
+        {"role": "tool", "content": "edited"},
+    ]
+    hit, _, _ = _detect_tool_loop(lib, messages, calls(read_a))
+    assert hit == 0
+    # Repeating a mutating tool itself is also not blocked by the read-loop guard.
+    hit_edit, _, _ = _detect_tool_loop(
+        lib,
+        [
+            {"role": "user", "content": "fix a.txt"},
+            _assistant_calls(edit_a),
+            {"role": "tool", "content": "edited"},
+        ],
+        calls(edit_a),
+    )
+    assert hit_edit == 0
+
+
+def test_tool_loop_resets_after_new_user_message(lib):
+    read_a = ("shell", {"command": "cat a.txt"})
+    messages = [
+        {"role": "user", "content": "turn 1"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "a"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "a"},
+        {"role": "user", "content": "turn 2: check again"},
+    ]
+    hit, _, _ = _detect_tool_loop(lib, messages, calls(read_a))
+    assert hit == 0
+
+
+def test_tool_loop_detects_near_duplicate_sed_range_overlap(lib):
+    first = ("shell", {"command": "sed -n '100,200p' a.txt"})
+    shifted = ("shell", {"command": "sed -n '105,205p' a.txt"})
+    messages = [
+        {"role": "user", "content": "inspect a.txt"},
+        _assistant_calls(first),
+        {"role": "tool", "content": "lines"},
+    ]
+    hit, repeats, consecutive = _detect_tool_loop(lib, messages, calls(shifted))
+    assert (hit, repeats, consecutive) == (1, 2, 1)
+
+
+def test_tool_loop_allows_disjoint_sed_ranges(lib):
+    first = ("shell", {"command": "sed -n '100,200p' a.txt"})
+    second = ("shell", {"command": "sed -n '201,300p' a.txt"})
+    messages = [
+        {"role": "user", "content": "inspect a.txt"},
+        _assistant_calls(first),
+        {"role": "tool", "content": "lines"},
+    ]
+    hit, _, _ = _detect_tool_loop(lib, messages, calls(second))
+    assert hit == 0
+
+
+def test_tool_loop_detects_near_duplicate_read_offset_overlap(lib):
+    first = ("read", {"filePath": "a.py", "offset": 100, "limit": 100})
+    shifted = ("read", {"filePath": "a.py", "offset": 110, "limit": 100})
+    disjoint = ("read", {"filePath": "a.py", "offset": 200, "limit": 100})
+    messages = [
+        {"role": "user", "content": "inspect a.py"},
+        _assistant_calls(first),
+        {"role": "tool", "content": "lines"},
+    ]
+    hit, repeats, consecutive = _detect_tool_loop(lib, messages, calls(shifted))
+    assert (hit, repeats, consecutive) == (1, 2, 1)
+    hit_disjoint, _, _ = _detect_tool_loop(lib, messages, calls(disjoint))
+    assert hit_disjoint == 0
+
+
+def test_tool_loop_detects_ping_pong_with_near_duplicates(lib):
+    a1 = ("shell", {"command": "sed -n '100,200p' a.txt"})
+    b1 = ("shell", {"command": "sed -n '1,100p' b.txt"})
+    a2 = ("shell", {"command": "sed -n '104,204p' a.txt"})
+    b2 = ("shell", {"command": "sed -n '3,102p' b.txt"})
+    a3 = ("shell", {"command": "sed -n '102,202p' a.txt"})
+    messages = [
+        {"role": "user", "content": "inspect"},
+        _assistant_calls(a1),
+        {"role": "tool", "content": "a"},
+        _assistant_calls(b1),
+        {"role": "tool", "content": "b"},
+        _assistant_calls(a2),
+        {"role": "tool", "content": "a"},
+        _assistant_calls(b2),
+        {"role": "tool", "content": "b"},
+    ]
+    hit, repeats, consecutive = _detect_tool_loop(lib, messages, calls(a3))
+    assert (hit, repeats, consecutive) == (1, 3, 0)
+
+
+def test_mask_tool_observations_preserves_recent_and_short(lib):
+    fn = lib.odana_mask_tool_outputs
+    fn.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_char_p,
+        ctypes.c_double,
+    ]
+    fn.restype = ctypes.c_double
+
+    big_a = "A" * 1500
+    big_b = "B" * 1500
+    short_c = "short ok"
+    big_recent = "R" * 1500
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "check"},
+        _assistant_calls(("read", {"path": "a"})),
+        {"role": "tool", "tool_call_id": "c1", "content": big_a},
+        _assistant_calls(("read", {"path": "b"})),
+        {"role": "tool", "tool_call_id": "c2", "content": short_c},
+        _assistant_calls(("read", {"path": "c"})),
+        {"role": "tool", "tool_call_id": "c3", "content": big_b},
+        _assistant_calls(("read", {"path": "d"})),
+        {"role": "tool", "tool_call_id": "c4", "content": big_recent},
+    ]
+    out = ctypes.create_string_buffer(PARSE_CAPACITY)
+    # mask_up_to=8 keeps index 9 (big_recent) untouched; min_chars=1024 keeps short_c untouched.
+    n = fn(json.dumps(messages).encode(), 8, 1024, out, PARSE_CAPACITY)
+    assert n > 0
+    masked = json.loads(out.raw[: int(n)].decode())
+    assert masked[3]["content"].startswith("[observation masked: 1500 chars omitted; head: AAAA")
+    assert len(masked[3]["content"]) < 300
+    assert masked[5]["content"] == short_c
+    assert masked[7]["content"].startswith("[observation masked: 1500 chars omitted; head: BBBB")
+    assert masked[9]["content"] == big_recent
+    assert masked[0]["content"] == "sys" and masked[1]["content"] == "check"
+
+
+def test_soft_nudge_annotates_tail_repeated_tool_result(lib):
+    fn = lib.odana_nudge_repeated_tool
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_double]
+    fn.restype = ctypes.c_int32
+
+    def run_nudge(messages):
+        out = ctypes.create_string_buffer(PARSE_CAPACITY)
+        hit = fn(json.dumps(messages).encode(), out, PARSE_CAPACITY)
+        if hit <= 0:
+            return int(hit), messages
+        raw = out.value.decode()
+        return int(hit), json.loads(raw)
+
+    read_a = ("shell", {"command": "sed -n '100,200p' a.txt"})
+    read_b = ("shell", {"command": "sed -n '1,50p' b.txt"})
+    read_a_overlap = ("shell", {"command": "sed -n '105,205p' a.txt"})
+
+    # First-time call must not nudge.
+    hit0, _ = run_nudge([
+        {"role": "user", "content": "check"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "lines A"},
+    ])
+    assert hit0 == 0
+
+    # 2nd overlapping call (A -> B -> A') nudges ONLY the newest tool result.
+    msgs_repeat = [
+        {"role": "user", "content": "check"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "lines A"},
+        _assistant_calls(read_b),
+        {"role": "tool", "content": "lines B"},
+        _assistant_calls(read_a_overlap),
+        {"role": "tool", "content": "lines A again"},
+    ]
+    hit1, nudged = run_nudge(msgs_repeat)
+    assert hit1 == 1
+    assert nudged[2]["content"] == "lines A"
+    assert nudged[4]["content"] == "lines B"
+    assert "[odana loop notice:" in nudged[6]["content"]
+
+    # Mutating tool in between resets history so no nudge fires.
+    hit_edit, _ = run_nudge([
+        {"role": "user", "content": "fix"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "lines A"},
+        _assistant_calls(("edit_file", {"path": "a.txt", "old": "x", "new": "y"})),
+        {"role": "tool", "content": "edited"},
+        _assistant_calls(read_a),
+        {"role": "tool", "content": "lines A after edit"},
+    ])
+    assert hit_edit == 0
+
+
+def test_inkling2_normalizes_tool_name_coerces_schema_and_repairs_json(lib):
+    read_tool = {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "flag": {"type": "boolean"},
+                },
+            },
+        },
+    }
+    text = (
+        '<|message_model|>ReadFile<|content_invoke_tool_json|>'
+        '{"name":"Read_File","args":{"path":"a.py","offset":"100","flag":"true",}<|end_message|>'
+    )
+    got = parse(lib, text, tools=[read_tool], thinking=False, fn=lib.odana_chat_parse_inkling2)
+    assert got["tool_calls"] == calls(("read_file", {"path": "a.py", "offset": 100, "flag": True}))
+
+
+def test_qwen35_normalizes_tool_name(lib):
+    read_tool = {
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer"},
+                },
+            },
+        },
+    }
+    reply = "<tool_call>\n<function=Read>\n<parameter=path>\na.py\n</parameter>\n<parameter=offset>\n42\n</parameter>\n</function>\n</tool_call>"
+    got = parse(lib, reply, tools=[read_tool])
+    assert got["tool_calls"] == calls(("read", {"path": "a.py", "offset": 42}))
+
+
+def test_mutating_tool_loop_nudges_on_second_and_stops_on_third_identical_call(lib):
+    detect = lib.odana_detect_tool_loop
+    detect.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    detect.restype = ctypes.c_int32
+
+    def run_detect(messages, new_calls):
+        repeats = ctypes.c_int32(0)
+        consec = ctypes.c_int32(0)
+        hit = detect(
+            json.dumps(messages).encode(),
+            json.dumps(new_calls).encode(),
+            ctypes.byref(repeats),
+            ctypes.byref(consec),
+        )
+        return int(hit), repeats.value, consec.value
+
+    nudge = lib.odana_nudge_repeated_tool
+    nudge.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_double]
+    nudge.restype = ctypes.c_int32
+
+    edit_same = ("edit_file", {"path": "a.py", "old": "x", "new": "y"})
+    edit_diff = ("edit_file", {"path": "a.py", "old": "y", "new": "z"})
+    read_a = ("read", {"path": "a.py"})
+
+    # 2nd identical edit: Stage-2 detect returns 0 (allows retry), Stage-1 nudge returns 1.
+    hist_one = [
+        {"role": "user", "content": "fix"},
+        _assistant_calls(edit_same),
+        {"role": "tool", "content": "Error: old not found"},
+    ]
+    assert run_detect(hist_one, calls(edit_same)) == (0, 0, 0)
+
+    msgs_two = hist_one + [
+        _assistant_calls(edit_same),
+        {"role": "tool", "content": "Error: old not found again"},
+    ]
+    out_buf = ctypes.create_string_buffer(PARSE_CAPACITY)
+    assert nudge(json.dumps(msgs_two).encode(), out_buf, PARSE_CAPACITY) == 1
+    assert "[odana loop notice:" in json.loads(out_buf.value.decode())[-1]["content"]
+
+    # 3rd consecutive identical edit: Stage-2 detect triggers hard stop (repeats == 3).
+    assert run_detect(msgs_two, calls(edit_same)) == (1, 3, 1)
+
+    # Distinct consecutive edit does not nudge or stop.
+    msgs_distinct = hist_one + [
+        _assistant_calls(edit_diff),
+        {"role": "tool", "content": "edited"},
+    ]
+    assert nudge(json.dumps(msgs_distinct).encode(), out_buf, PARSE_CAPACITY) == 0
+    assert run_detect(msgs_distinct, calls(edit_diff)) == (0, 0, 0)
+
+    # Reading right after an edit stays allowed.
+    assert run_detect(hist_one, calls(read_a)) == (0, 0, 0)

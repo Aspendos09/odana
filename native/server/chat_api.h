@@ -59,6 +59,20 @@ class ChatApi {
   /// Whether requests without chat_template_kwargs.enable_thinking (or an
   /// Anthropic thinking field) think (--no-thinking sets false).
   void SetDefaultThinking(bool thinking) { default_thinking_ = thinking; }
+  /// Default Inkling reasoning_effort when requests send none (e.g. "low").
+  void SetDefaultReasoningEffort(std::string effort) {
+    default_reasoning_effort_ = std::move(effort);
+  }
+  /// Maximum thinking tokens before closing the thinking block (0 = unlimited).
+  void SetReasoningBudget(int64_t tokens) { reasoning_budget_ = tokens; }
+  /// Enables pinned-watermark masking of old large tool outputs once prompts
+  /// reach trigger_pct% of max_context_ (keeping keep_recent tail outputs).
+  void SetMaskToolOutputs(bool enable, size_t keep_recent = 4,
+                          int64_t trigger_pct = 70) {
+    mask_tool_outputs_ = enable;
+    mask_keep_recent_ = keep_recent;
+    mask_trigger_pct_ = trigger_pct;
+  }
   /// Host memory for parked sequences, bytes (--cache-ram); 0 parks nothing.
   void SetParkLimit(size_t bytes) { park_limit_bytes_ = bytes; }
   /// Keeps conversations in folder dir, up to limit_bytes (--cache-disk,
@@ -99,10 +113,17 @@ class ChatApi {
   /// Generates the reply to an OpenAI-form request and writes it through
   /// writer (both routes end here).
   void Generate(const json::Value& request, ReplyWriter& writer);
+  /// Checks calls against both the request history and cross-compaction
+  /// session memory, and updates the session's tool-call LRU when allowed.
+  [[nodiscard]] struct ToolLoopMatch CheckAndRecordToolLoop(
+      const json::Value& req, const json::Value& calls);
   /// Renders and tokenizes request (encoding its images); "" or the reason
   /// it is refused.
   std::string PreparePrompt(const json::Value& request, const Options& opt,
-                            Prepared* out);
+                            Prepared* out, bool update_session = true);
+  /// Template-renders and tokenizes `render` into `out` (shared helper for
+  /// initial pass and post-masking pass).
+  std::string RenderAndTokenize(const json::Value& render, Prepared* out);
   /// Feeds prompt tokens, reusing the consumed prefix or a usable state
   /// checkpoint; saves a sticky checkpoint at sticky_prefix_tokens (when > 0)
   /// and a rolling checkpoint at history_tokens (where the last message
@@ -245,6 +266,11 @@ class ChatApi {
   int64_t default_max_tokens_ = INT64_MAX;  // SetDefaultMaxTokens
   SamplingParams default_sampling_;         // SetDefaultSampling
   bool default_thinking_ = true;            // SetDefaultThinking
+  std::string default_reasoning_effort_;    // SetDefaultReasoningEffort
+  int64_t reasoning_budget_ = 0;            // SetReasoningBudget (0 = off)
+  bool mask_tool_outputs_ = false;          // SetMaskToolOutputs
+  size_t mask_keep_recent_ = 4;             // SetMaskToolOutputs
+  int64_t mask_trigger_pct_ = 70;           // SetMaskToolOutputs (% of ctx)
   int64_t cached_tokens_ = 0;  // prompt tokens the last Prefill reused
   // Phase times of the current request (ARCHITECTURE 4.7.3), reset by
   // Generate; Prefill, AddImage and SaveParkedRows add to them.
@@ -260,6 +286,21 @@ class ChatApi {
       std::chrono::steady_clock::now();
   /// Instant values for /metrics (cache memory summed on demand).
   [[nodiscard]] ServerGauges Gauges() const;
+  // Per-session non-mutating tool-call history (MRU last), so repeated calls
+  // are still caught after OpenCode compacts and trims older messages.
+  struct SessionToolHistory {
+    uint64_t key = 0;
+    uint64_t root_user_hash = 0;
+    uint64_t user_hash = 0;
+    uint64_t checkpoint_hash = 0;
+    size_t mask_up_to_msg = 0;
+    std::vector<size_t> nudged_msg_indices;
+    std::vector<json::Value> pre_compaction_turns;
+    std::vector<json::Value> current_turns;
+  };
+  [[nodiscard]] const SessionToolHistory* FindSession(uint64_t key) const;
+  SessionToolHistory& TouchSession(const json::Value& req);
+  std::vector<SessionToolHistory> session_tool_history_;
   // The greedy token after the last fed one (what Forward / Step returned),
   // used instead of host sampling when the request is greedy; -1 = none.
   int32_t next_greedy_ = -1;

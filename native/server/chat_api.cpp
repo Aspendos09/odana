@@ -67,6 +67,182 @@ constexpr size_t kLogContextTokens = 24;
 // to kMaxImageTokens x hidden floats (~10 MB for a 4B model), so 16 bound the
 // cache near 160 MB; a request with more images keeps all of its own.
 constexpr size_t kMaxCachedImages = 16;
+// Cross-compaction tool-loop tracking: remember the last 64 non-mutating
+// assistant tool-call turns for up to 8 active agent sessions.
+constexpr size_t kMaxTrackedSessions = 8;
+constexpr size_t kMaxSessionToolTurns = 64;
+constexpr uint64_t kFnvOffset = 14695981039346656037ull;
+constexpr uint64_t kFnvPrime = 1099511628211ull;
+
+void HashText(uint64_t& h, std::string_view s) {
+  for (unsigned char c : s) h = (h ^ c) * kFnvPrime;
+  h = (h ^ 0xffu) * kFnvPrime;
+}
+
+bool MsgContains(const Value& msg, std::string_view needle) {
+  const Value* content = msg.Find("content");
+  if (!content) return false;
+  if (content->IsString()) {
+    return content->text.find(needle) != std::string::npos;
+  }
+  if (content->IsArray()) {
+    for (const Value& part : content->items) {
+      if (part.IsString() && part.text.find(needle) != std::string::npos) {
+        return true;
+      }
+      if (part.IsObject()) {
+        if (const Value* t = part.Find("text");
+            t && t->IsString() && t->text.find(needle) != std::string::npos) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool IsCheckpointMsg(const Value& msg) {
+  const Value* role = msg.Find("role");
+  if (!role || !role->IsString() || role->text != "user") return false;
+  return MsgContains(msg, "## Work State") && MsgContains(msg, "## Next Move");
+}
+
+bool IsCompactionRequest(const Value& req) {
+  const Value* msgs = req.Find("messages");
+  if (!msgs || !msgs->IsArray()) return false;
+  for (const Value& msg : msgs->items) {
+    if (!msg.IsObject()) continue;
+    const Value* role = msg.Find("role");
+    if (!role || !role->IsString()) continue;
+    if (role->text == "system" &&
+        (MsgContains(msg, "compacting a session") ||
+         MsgContains(msg, "## Work State"))) {
+      return true;
+    }
+    if (role->text == "user" &&
+        (MsgContains(msg, "MUST summarize the conversation") ||
+         MsgContains(msg, "Update the existing checkpoint"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasCompactionCheckpoint(const Value* msgs) {
+  if (!msgs || !msgs->IsArray()) return false;
+  for (const Value& msg : msgs->items) {
+    if (msg.IsObject() && IsCheckpointMsg(msg)) return true;
+  }
+  return false;
+}
+
+uint64_t CompactionCheckpointHash(const Value* msgs) {
+  if (!msgs || !msgs->IsArray()) return 0;
+  uint64_t last_hash = 0;
+  for (const Value& msg : msgs->items) {
+    if (!msg.IsObject() || !IsCheckpointMsg(msg)) continue;
+    uint64_t h = kFnvOffset;
+    if (const Value* c = msg.Find("content")) {
+      if (c->IsString()) HashText(h, c->text);
+      else HashText(h, json::DumpCompact(*c));
+    }
+    last_hash = h;
+  }
+  return last_hash;
+}
+
+bool HasAssistantToolCalls(const Value& msgs) {
+  if (!msgs.IsArray()) return false;
+  for (const Value& msg : msgs.items) {
+    if (!msg.IsObject()) continue;
+    const Value* role = msg.Find("role");
+    const Value* tcs = msg.Find("tool_calls");
+    if (role && role->IsString() && role->text == "assistant" && tcs &&
+        tcs->IsArray() && !tcs->items.empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasMutatingCall(const Value& calls) {
+  if (!calls.IsArray()) return false;
+  for (const Value& call : calls.items) {
+    if (!call.IsObject()) continue;
+    const Value* fn = call.Find("function");
+    if (!fn || !fn->IsObject()) fn = &call;
+    const Value* name = fn->Find("name");
+    if (name && name->IsString() && IsMutatingToolName(name->text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint64_t SessionKey(const Value& req) {
+  uint64_t h = kFnvOffset;
+  if (const Value* msgs = req.Find("messages"); msgs && msgs->IsArray()) {
+    for (const Value& msg : msgs->items) {
+      if (!msg.IsObject()) continue;
+      const Value* role = msg.Find("role");
+      if (!role || !role->IsString() || role->text != "system") continue;
+      if (const Value* c = msg.Find("content")) {
+        if (c->IsString()) HashText(h, c->text);
+        else HashText(h, json::DumpCompact(*c));
+      }
+    }
+  }
+  if (const Value* tools = req.Find("tools"); tools && tools->IsArray()) {
+    for (const Value& tool : tools->items) {
+      if (!tool.IsObject()) continue;
+      const Value* fn = tool.Find("function");
+      if (!fn || !fn->IsObject()) fn = &tool;
+      if (const Value* name = fn->Find("name"); name && name->IsString()) {
+        HashText(h, name->text);
+      }
+    }
+  }
+  return h;
+}
+
+std::pair<uint64_t, uint64_t> NonCheckpointUserHashes(const Value* msgs) {
+  if (!msgs || !msgs->IsArray()) return {0, 0};
+  uint64_t first = 0;
+  uint64_t last = 0;
+  for (const Value& msg : msgs->items) {
+    if (!msg.IsObject()) continue;
+    const Value* role = msg.Find("role");
+    if (!role || !role->IsString() || role->text != "user") continue;
+    if (IsCheckpointMsg(msg) ||
+        MsgContains(msg, "hit the output token limit")) {
+      continue;
+    }
+    if (const Value* c = msg.Find("content")) {
+      uint64_t h = kFnvOffset;
+      if (c->IsString()) HashText(h, c->text);
+      else HashText(h, json::DumpCompact(*c));
+      if (first == 0) first = h;
+      last = h;
+    }
+  }
+  return {first, last};
+}
+
+size_t ComputeMaskWatermark(const Value& msgs, size_t keep_recent) {
+  if (!msgs.IsArray()) return 0;
+  if (keep_recent == 0) return msgs.items.size();
+  size_t seen = 0;
+  for (size_t i = msgs.items.size(); i > 0; --i) {
+    const Value& msg = msgs.items[i - 1];
+    if (!msg.IsObject()) continue;
+    const Value* role = msg.Find("role");
+    if (role && role->IsString() && role->text == "tool") {
+      ++seen;
+      if (seen >= keep_recent) return i - 1;
+    }
+  }
+  return 0;
+}
 
 // Replies are UTF-8; without the charset some clients (PowerShell, older
 // HTTP libraries) read them as Latin-1.
@@ -1388,7 +1564,9 @@ void ChatApi::CountTokens(const std::string& body, http::Responder& out) {
   opt.thinking = default_thinking_;  // decides the rendered prompt
   if (std::string why = ReadOptions(*chat, &opt); !why.empty()) return bad(why);
   Prepared prepared;
-  if (std::string why = PreparePrompt(*chat, opt, &prepared); !why.empty()) {
+  if (std::string why =
+          PreparePrompt(*chat, opt, &prepared, /*update_session=*/false);
+      !why.empty()) {
     return bad(why);
   }
   out.Send(200, kJson,
@@ -1396,22 +1574,8 @@ void ChatApi::CountTokens(const std::string& body, http::Responder& out) {
                Obj({{"input_tokens", Int(int64_t(prepared.prompt.size()))}})));
 }
 
-std::string ChatApi::PreparePrompt(const Value& req, const Options& opt,
-                                   Prepared* out) {
+std::string ChatApi::RenderAndTokenize(const Value& render, Prepared* out) {
   std::string error;
-  Value render = req;
-  if (is_inkling_) {
-    if (!render.Find("reasoning_effort") && !opt.thinking) {
-      render.members.emplace_back("reasoning_effort", Str("none"));
-    }
-  } else {
-    render.members.emplace_back("enable_thinking", [&] {
-      Value b;
-      b.kind = Kind::kBool;
-      b.boolean = opt.thinking;
-      return b;
-    }());
-  }
   size_t prefix_bytes = 0, history_bytes = 0;
   std::vector<std::string> image_urls;
   std::optional<std::string> prompt_text =
@@ -1436,6 +1600,7 @@ std::string ChatApi::PreparePrompt(const Value& req, const Options& opt,
   // Text pieces between image markers are tokenized one by one; each image
   // becomes a run of its pseudo id (one per image token).
   std::vector<int32_t>& prompt = out->prompt;
+  prompt.clear();
   std::vector<int32_t> request_images;
   {
     size_t from = 0, image = 0;
@@ -1458,13 +1623,134 @@ std::string ChatApi::PreparePrompt(const Value& req, const Options& opt,
   }
   EvictImages(request_images);
   if (prompt.empty()) return "empty prompt";
-  if (int64_t(prompt.size()) >= max_context_) {
-    return "prompt of " + std::to_string(prompt.size()) +
+  out->sticky_tokens = PrefixTokens(*prompt_text, prefix_bytes, prompt);
+  out->history_tokens = PrefixTokens(*prompt_text, history_bytes, prompt);
+  return "";
+}
+
+std::string ChatApi::PreparePrompt(const Value& req, const Options& opt,
+                                   Prepared* out, bool update_session) {
+  Value render = req;
+  if (is_inkling_) {
+    if (!render.Find("reasoning_effort")) {
+      if (!opt.thinking) {
+        render.members.emplace_back("reasoning_effort", Str("none"));
+      } else if (!default_reasoning_effort_.empty()) {
+        render.members.emplace_back("reasoning_effort",
+                                    Str(default_reasoning_effort_));
+      }
+    }
+  } else {
+    render.members.emplace_back("enable_thinking", [&] {
+      Value b;
+      b.kind = Kind::kBool;
+      b.boolean = opt.thinking;
+      return b;
+    }());
+  }
+
+  const bool is_compaction = IsCompactionRequest(render);
+  size_t entry_mask_wm = 0;
+  SessionToolHistory* entry = nullptr;
+  Value unmasked_render;
+  if (!is_compaction) {
+    entry = update_session ? &TouchSession(render) : nullptr;
+    const SessionToolHistory* view =
+        entry ? entry : FindSession(SessionKey(render));
+    if (Value* msgs = MutableField(render, "messages");
+        msgs && msgs->IsArray() && entry) {
+      if (msgs->items.size() < entry->mask_up_to_msg) {
+        entry->mask_up_to_msg = 0;
+        entry->nudged_msg_indices.clear();
+      }
+      entry->nudged_msg_indices.erase(
+          std::remove_if(entry->nudged_msg_indices.begin(),
+                         entry->nudged_msg_indices.end(),
+                         [&](size_t idx) { return idx >= msgs->items.size(); }),
+          entry->nudged_msg_indices.end());
+    }
+    if (view) entry_mask_wm = view->mask_up_to_msg;
+
+    if (Value* render_msgs = MutableField(render, "messages");
+        render_msgs && render_msgs->IsArray()) {
+      // Re-apply prior stage-1 nudges on unmasked messages so KV prefixes stay
+      // identical when clients echo un-annotated tool results back on Turn N+1.
+      if (view) {
+        for (size_t idx : view->nudged_msg_indices) {
+          if (idx >= entry_mask_wm && idx < render_msgs->items.size()) {
+            AppendLoopNoticeToToolMessage(render_msgs->items[idx]);
+          }
+        }
+      }
+      const bool has_cp = HasCompactionCheckpoint(render_msgs);
+      const std::vector<Value>* prior =
+          (has_cp && view && !view->pre_compaction_turns.empty())
+              ? &view->pre_compaction_turns
+              : nullptr;
+      if (AnnotateRepeatedTailToolResult(*render_msgs, prior)) {
+        LogLine("tool_nudge model=%s", model_id_.c_str());
+        if (entry && !render_msgs->items.empty()) {
+          const size_t tail_idx = render_msgs->items.size() - 1;
+          if (std::find(entry->nudged_msg_indices.begin(),
+                        entry->nudged_msg_indices.end(),
+                        tail_idx) == entry->nudged_msg_indices.end()) {
+            entry->nudged_msg_indices.push_back(tail_idx);
+          }
+        }
+      }
+      if (mask_tool_outputs_) {
+        unmasked_render = render;
+        if (entry_mask_wm > 0) {
+          MaskResult mr = MaskToolObservations(*render_msgs, entry_mask_wm);
+          *render_msgs = std::move(mr.messages);
+        }
+      }
+    }
+  }
+
+  if (std::string err = RenderAndTokenize(render, out); !err.empty()) {
+    return err;
+  }
+
+  if (mask_tool_outputs_ && !is_compaction &&
+      int64_t(out->prompt.size()) * 100 >= max_context_ * mask_trigger_pct_) {
+    if (const Value* unmasked_msgs = unmasked_render.Find("messages");
+        unmasked_msgs && unmasked_msgs->IsArray()) {
+      const size_t new_wm =
+          ComputeMaskWatermark(*unmasked_msgs, mask_keep_recent_);
+      if (new_wm > entry_mask_wm) {
+        Value masked_render = std::move(unmasked_render);
+        Value* masked_msgs = MutableField(masked_render, "messages");
+        MaskResult mr = MaskToolObservations(*masked_msgs, new_wm);
+        if (mr.masked_count > 0) {
+          *masked_msgs = std::move(mr.messages);
+          Prepared masked_out;
+          if (std::string err = RenderAndTokenize(masked_render, &masked_out);
+              err.empty()) {
+            LogLine("obs_mask masked=%zu saved_chars=%zu prompt_before=%zu "
+                    "prompt_after=%zu",
+                    mr.masked_count, mr.chars_saved, out->prompt.size(),
+                    masked_out.prompt.size());
+            *out = std::move(masked_out);
+            if (entry) {
+              entry->mask_up_to_msg = new_wm;
+              entry->nudged_msg_indices.erase(
+                  std::remove_if(entry->nudged_msg_indices.begin(),
+                                 entry->nudged_msg_indices.end(),
+                                 [&](size_t idx) { return idx < new_wm; }),
+                  entry->nudged_msg_indices.end());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (int64_t(out->prompt.size()) >= max_context_) {
+    return "prompt of " + std::to_string(out->prompt.size()) +
            " tokens does not fit the context of " +
            std::to_string(max_context_);
   }
-  out->sticky_tokens = PrefixTokens(*prompt_text, prefix_bytes, prompt);
-  out->history_tokens = PrefixTokens(*prompt_text, history_bytes, prompt);
   return "";
 }
 
@@ -1539,6 +1825,10 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
   // Per-token timing (ARCHITECTURE 4.7.3): a few clock reads per token, no
   // allocation beyond token_ms's amortized growth.
   std::vector<float> token_ms;  // time between consecutive sampled tokens
+  const bool allow_ngram_loop = !IsCompactionRequest(req);
+  bool in_thinking = (!is_inkling_ && opt.thinking);
+  int64_t thinking_tokens = 0;
+  bool forced_thinking_close = false;
   Clock::time_point mark = Clock::now();  // end of the last Step (or Begin)
   Clock::time_point last_sampled{};
   bool sampled_any = false;
@@ -1566,6 +1856,18 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
     ++generated;
     generated_tokens.push_back(token);
     raw += engine_.tokenizer().Decode(token);
+    if (!forced_thinking_close) {
+      if (!is_inkling_) {
+        in_thinking =
+            opt.thinking && (raw.find(kThinkEnd) == std::string::npos);
+      } else {
+        const size_t t_pos = raw.rfind("<|content_thinking|>");
+        const size_t e_pos = raw.rfind("<|end_message|>");
+        in_thinking = opt.thinking && t_pos != std::string::npos &&
+                      (e_pos == std::string::npos || t_pos > e_pos);
+      }
+      if (in_thinking) ++thinking_tokens;
+    }
     for (const std::string& s : opt.stop) {
       if (const size_t at = raw.find(s); at != std::string::npos) {
         raw.resize(at);
@@ -1589,7 +1891,8 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
       const Value partial = parse_reply(text::ReplaceInvalidUtf8(visible));
       writer.Delta(tracker.Next(partial));
     }
-    if (const LoopMatch loop = DetectRepetitionLoop(generated_tokens);
+    if (const LoopMatch loop =
+            DetectRepetitionLoop(generated_tokens, allow_ngram_loop);
         loop.period > 0) {
       finish = "length";
       metrics_.RecordLoop();
@@ -1608,6 +1911,40 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
       break;
     }
     consumed_.push_back(token);
+    if (reasoning_budget_ > 0 && in_thinking && !forced_thinking_close &&
+        thinking_tokens >= reasoning_budget_ && next_greedy_ >= 0 &&
+        generated < budget) {
+      forced_thinking_close = true;
+      in_thinking = false;
+      LogLine("reasoning_budget id=%s tokens=%lld", writer.id().c_str(),
+              (long long)thinking_tokens);
+      const std::vector<int32_t> close_tokens = engine_.tokenizer().Encode(
+          is_inkling_ ? "<|end_message|>" : "\n</think>\n\n");
+      for (const int32_t ctok : close_tokens) {
+        if (generated >= budget) break;
+        ++generated;
+        generated_tokens.push_back(ctok);
+        raw += engine_.tokenizer().Decode(ctok);
+        if (generated == budget) break;
+        const Clock::time_point close_step = Clock::now();
+        next_greedy_ = engine_.Step(ctok, int32_t(consumed_.size()));
+        mark = Clock::now();
+        stats.step_ms += MsBetween(close_step, mark);
+        if (next_greedy_ < 0) {
+          finish = "error";
+          break;
+        }
+        consumed_.push_back(ctok);
+      }
+      if (finish == "error") break;
+      if (opt.stream && writer.alive()) {
+        const ScopedMs timed(&stats.stream_ms);
+        std::string_view visible(raw.data(), text::CompleteUtf8Prefix(raw));
+        visible.remove_suffix(PartialMarkerTail(visible, markers));
+        const Value partial = parse_reply(text::ReplaceInvalidUtf8(visible));
+        writer.Delta(tracker.Next(partial));
+      }
+    }
   }
 
   const Clock::time_point decode_end = Clock::now();
@@ -1616,8 +1953,35 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
 
   Value message = parse_reply(text::ReplaceInvalidUtf8(raw));
   if (const Value* calls = message.Find("tool_calls");
-      calls && calls->IsArray() && finish != "abort") {
-    finish = "tool_calls";
+      calls && calls->IsArray() && !calls->items.empty() && finish != "abort") {
+    const ToolLoopMatch tool_loop = CheckAndRecordToolLoop(req, *calls);
+    if (tool_loop.repeats > 0) {
+      metrics_.RecordLoop();
+      LogLine("tool_loop id=%s name=%s repeats=%zu consecutive=%d",
+              writer.id().c_str(), tool_loop.name.c_str(), tool_loop.repeats,
+              int(tool_loop.consecutive));
+      auto& members = message.members;
+      members.erase(
+          std::remove_if(members.begin(), members.end(),
+                         [](const auto& kv) { return kv.first == "tool_calls"; }),
+          members.end());
+      const std::string guard_note =
+          "[odana loop guard] Stopped repeated identical tool call (" +
+          tool_loop.name +
+          "). This exact call was already executed earlier with the same "
+          "arguments; check previous results or notes, move to a different "
+          "target, or summarize what was found so far.";
+      if (Value* existing = MutableField(message, "content");
+          existing && existing->IsString()) {
+        if (!existing->text.empty()) existing->text += "\n\n";
+        existing->text += guard_note;
+      } else {
+        message.members.emplace_back("content", Str(guard_note));
+      }
+      finish = "stop";
+    } else {
+      finish = "tool_calls";
+    }
   }
   usage.completion = generated;
   // What the final parse adds beyond the streamed text.
@@ -1644,6 +2008,124 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
   stats.total_ms = MsBetween(writer.started(), Clock::now());
   metrics_.RecordRequest(stats);
   LogLine("%s", FormatRequestLine(stats).c_str());
+}
+
+const ChatApi::SessionToolHistory* ChatApi::FindSession(uint64_t key) const {
+  for (const auto& entry : session_tool_history_) {
+    if (entry.key == key) return &entry;
+  }
+  return nullptr;
+}
+
+ChatApi::SessionToolHistory& ChatApi::TouchSession(const Value& req) {
+  const Value* req_messages = req.Find("messages");
+  const uint64_t key = SessionKey(req);
+  const bool has_checkpoint = HasCompactionCheckpoint(req_messages);
+  const auto [root_hash, user_hash] = NonCheckpointUserHashes(req_messages);
+
+  const uint64_t cp_hash = CompactionCheckpointHash(req_messages);
+
+  auto it = std::find_if(session_tool_history_.begin(),
+                         session_tool_history_.end(),
+                         [key](const SessionToolHistory& s) {
+                           return s.key == key;
+                         });
+  if (it == session_tool_history_.end()) {
+    if (session_tool_history_.size() >= kMaxTrackedSessions) {
+      session_tool_history_.erase(session_tool_history_.begin());
+    }
+    session_tool_history_.push_back(SessionToolHistory{key, 0, 0, 0, 0, {}, {}, {}});
+  } else if (std::next(it) != session_tool_history_.end()) {
+    std::rotate(it, std::next(it), session_tool_history_.end());
+  }
+  SessionToolHistory& entry = session_tool_history_.back();
+
+  const bool fresh_conversation =
+      (root_hash != 0 && entry.root_user_hash != 0 &&
+       root_hash != entry.root_user_hash) ||
+      (!has_checkpoint &&
+       (!req_messages || !HasAssistantToolCalls(*req_messages)));
+  if (fresh_conversation) {
+    entry.pre_compaction_turns.clear();
+    entry.current_turns.clear();
+    entry.nudged_msg_indices.clear();
+    entry.mask_up_to_msg = 0;
+    entry.checkpoint_hash = 0;
+  } else if (user_hash != 0 && entry.user_hash != 0 &&
+             user_hash != entry.user_hash) {
+    entry.pre_compaction_turns.clear();
+    entry.current_turns.clear();
+  }
+  if (!fresh_conversation && cp_hash != 0 && cp_hash != entry.checkpoint_hash) {
+    for (Value& turn : entry.current_turns) {
+      entry.pre_compaction_turns.push_back(std::move(turn));
+    }
+    if (entry.pre_compaction_turns.size() > kMaxSessionToolTurns) {
+      const size_t extra =
+          entry.pre_compaction_turns.size() - kMaxSessionToolTurns;
+      entry.pre_compaction_turns.erase(
+          entry.pre_compaction_turns.begin(),
+          entry.pre_compaction_turns.begin() + ptrdiff_t(extra));
+    }
+    entry.current_turns.clear();
+    entry.nudged_msg_indices.clear();
+    entry.mask_up_to_msg = 0;
+    entry.checkpoint_hash = cp_hash;
+  }
+  if (root_hash != 0) entry.root_user_hash = root_hash;
+  if (user_hash != 0) entry.user_hash = user_hash;
+  return entry;
+}
+
+ToolLoopMatch ChatApi::CheckAndRecordToolLoop(const Value& req,
+                                              const Value& calls) {
+  const Value* req_messages = req.Find("messages");
+  if (!req_messages || !req_messages->IsArray()) return {};
+
+  SessionToolHistory& entry = TouchSession(req);
+  const bool has_checkpoint = HasCompactionCheckpoint(req_messages);
+
+  const Value* check_messages = req_messages;
+  Value merged;
+  if (has_checkpoint && !entry.pre_compaction_turns.empty()) {
+    size_t after_last_user = 0;
+    for (size_t i = 0; i < req_messages->items.size(); ++i) {
+      const Value& msg = req_messages->items[i];
+      if (!msg.IsObject()) continue;
+      const Value* role = msg.Find("role");
+      if (role && role->IsString() && role->text == "user") {
+        after_last_user = i + 1;
+      }
+    }
+    merged.kind = Kind::kArray;
+    merged.items.reserve(req_messages->items.size() +
+                         entry.pre_compaction_turns.size());
+    for (size_t i = 0; i < after_last_user; ++i) {
+      merged.items.push_back(req_messages->items[i]);
+    }
+    for (const Value& turn : entry.pre_compaction_turns) {
+      merged.items.push_back(turn);
+    }
+    for (size_t i = after_last_user; i < req_messages->items.size(); ++i) {
+      merged.items.push_back(req_messages->items[i]);
+    }
+    check_messages = &merged;
+  }
+
+  const ToolLoopMatch match = DetectToolCallLoop(*check_messages, calls);
+  if (match.repeats > 0) return match;
+
+  if (HasMutatingCall(calls)) {
+    entry.pre_compaction_turns.clear();
+    entry.current_turns.clear();
+  } else {
+    entry.current_turns.push_back(
+        Obj({{"role", Str("assistant")}, {"tool_calls", calls}}));
+    if (entry.current_turns.size() > kMaxSessionToolTurns) {
+      entry.current_turns.erase(entry.current_turns.begin());
+    }
+  }
+  return match;
 }
 
 }  // namespace odana::server
