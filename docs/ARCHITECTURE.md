@@ -1302,6 +1302,9 @@ sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
 
 ### 4.10 Qwen4-35B-A3B (`qwen4exp`): tasarım (taslak, 2026-12-13)
 
+**Durum: beklemede.** Sahip aynı gün vazgeçti; port yapılmayacak, model indirilmedi (yarım indirme silindi).
+Bölüm, ileride bu mimari ya da HC / PLE / QSA kullanan bir model gelirse diye duruyor.
+
 Sahibin isteği (2026-12-13): Qwen4-35B-A3B evdeki PC'de (RX 6700 XT 12 GB, 32 GB RAM) **odana ile** çalışsın,
 OpenCode'un goal modunda (`/goal <hedef>`) uzun görevlerde döngüye girmesin; ikisi de ölçülsün. Dosya: unsloth
 `UD-Q4_K_M` (iki parça, 35,2 GB; `E:\local-llm\models\qwen4-35b-a3b`). Başlık `scratch/gguf_head.py` ile okundu;
