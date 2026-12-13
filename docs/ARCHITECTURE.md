@@ -1300,6 +1300,124 @@ sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
   özeti gerekli.
 - Yeni çekirdekler şimdiden parametreli yazılıyor (sahibin isteği).
 
+### 4.10 Qwen4-35B-A3B (`qwen4exp`): tasarım (taslak, 2026-12-13)
+
+Sahibin isteği (2026-12-13): Qwen4-35B-A3B evdeki PC'de (RX 6700 XT 12 GB, 32 GB RAM) **odana ile** çalışsın,
+OpenCode'un goal modunda (`/goal <hedef>`) uzun görevlerde döngüye girmesin; ikisi de ölçülsün. Dosya: unsloth
+`UD-Q4_K_M` (iki parça, 35,2 GB; `E:\local-llm\models\qwen4-35b-a3b`). Başlık `scratch/gguf_head.py` ile okundu;
+grafik llama.cpp b12628 `src/models/qwen4exp.cpp`'den (RESEARCH 29'daki model kartıyla birlikte) çıkarıldı.
+
+**Başlıktan gelen yapı.** 40 gövde katmanı + 1 MTP katmanı (`block_count = 41`, `nextn_predict_layers = 1`),
+gizli boyut 2048. Katman düzeni `3 × DeltaNet → 1 × QSA` (`full_attention_interval = 4`). Her katmanda FFN 256 uzmanlı
+MoE (8 yönlendirilen + 1 paylaşılan, ikisi de ara boyut 512, paylaşılanın sigmoid kapısı `ffn_gate_inp_shexp`).
+DeltaNet katmanları Qwen3.5 ile aynı: `attn_qkv_gate` [2048 → 12288] (qkv 8192 + z 4096), `ssm_beta_alpha`
+[2048 → 64], conv 4, durum 128, 16 grup, 32 değer başı. Dikkat katmanları Qwen3.5'in kapılı dikkati: 16 Q / 2 KV başı,
+baş boyutu 256, q/k normu, IMRoPE (bölümler 11/11/10, 64 boyut, θ 1e7).
+
+**Yeni olan dört parça:**
+
+1. **Hyper-connections (HC, `hyper_connection.count = 4`, `low_rank = 256`).** Artık akış tek vektör değil,
+   4 × 2048'lik bir tablo (`res_hc`, başta gömmenin 4 kopyası). Her blok (dikkat ve FFN ayrı) önce **karıştırır**:
+   akış başına RMSNorm (`hc_*_norm` [2048 × 4], ağırlık `1 + w` olarak katlanmış) → `hc_*_down_inject` [8192 → 260]
+   matmul, sonuç `1/4` ile ölçeklenir; ilk 256 satır `lo`, son 4 satır `inject` → `silu(lo)` → `hc_*_up`
+   [256 → 8192] = `gate` → `mixed = mean_s(xn_s · sigmoid(gate_s))` [2048]. Blok `mixed` üzerinde çalışır. Sonra
+   **birleştirir**: `res_hc[s] += 2·sigmoid(inject_s) · blok_çıkışı` (4 akışın her biri kendi ağırlığıyla).
+   Çıkışta ayrı bir norm yok: son karıştırıcı (`output_hc_norm/down/up`, inject'siz) norm görevini görür, sonra
+   `output`. Yeni işlemler: `HcMix` (grouped RMSNorm + iki matmul + kapılı ortalama) ve `HcCombine`.
+2. **PLE n-gram gömmesi (`ple.*`, yalnız 1. katman).** Her token için `(ngram_size − 1) × heads_per_ngram = 16`
+   satır tablodan okunur. `ctx[0]` token, `ctx[1]`, `ctx[2]` önceki tokenler; önceki tokenlerden biri yoksa ya da
+   EOS ise o ve daha eskiler EOS sayılır. `n = 2, 3` için `mixed = XOR_{j<n} (u64) ctx[j] · mult[j]` (u64 taşmalı
+   çarpım), bu n-gramın 8 başı için `satır = mixed mod vocab[h] + offset[h]` (`h = (n−2)·8 + g`). Toplam ~80 M
+   satır × 128; tablo ikinci parçada (~10 GB). Kaynak: llama.cpp `llm_graph_input_qwen4exp_ple::set_input`. 16 × 128 = 2048'lik vektör `ple_key` / `ple_value` [2048 → 8192 / 2048] ile
+   izdüşülür. Akış başına `key · query` (grouped RMSNorm'lu), `1/√2048`, işaretli karekök, sigmoid = kapı;
+   `gated = value · kapı` (4 akış), `ple_norm_conv` normu, **genişlemeli nedensel derinlemesine conv** (çekirdek 4,
+   genişleme 3 = n-gram boyu; geçmiş `(4−1)·3 = 9` token, sohbet başına durum) ve `silu`.
+   `res_hc += gated + conv`. Karma kuralı birebir referanstan alınır (llama.cpp `llm_graph_input_qwen4exp_ple`);
+   oracle testi bu kuralın kendisini sınar.
+   **Yer:** tablo GPU'ya hiç yüklenmez. Host belleğe eşlenir (mmap); token başına 16 satır CPU'da okunur, FP32'ye
+   açılır ve 8 KB olarak yüklenir. Prefill'de satırlar parça başına toplu okunur.
+3. **Qwen Sparse Attention (QSA, 11 katman: 10 gövde + MTP).** Önbellekte her hücre için indexer anahtarı da
+   tutulur (`indexer.k_proj` [2048 → 128], normsuz, döndürmesiz "ham" anahtar). `compress_ratio = 4` hücrelik her
+   tam blok için **havuzlanmış anahtar** = ham anahtarların ortalaması → `indexer.k_norm` → bloğun ilk hücresinin
+   konumuyla RoPE. Sorgu: `indexer.q_proj` [2048 → 4 × 128] → norm → RoPE. Blok puanı
+   `Σ_baş relu(q_h · k_blok) / √128` (ağırlıksız lightning indexer). Seçim: en yüksek puanlı
+   `min(n_blok, 2048 / 4 = 512)` blok + henüz dolmamış kuyruk (en çok 3 hücre). Dikkat yalnız seçilen hücrelere
+   bakar (maske). Sonuç: bağlam ≤ 2048 + kuyruk iken seçim her şeyi kapsar, yani dikkat yoğun dikkatle aynıdır; uzun
+   ajan bağlamında (20-60K) dikkat hücre sayısı 2051'de sabit kalır.
+   Yeni işlemler: `IndexerKeys` (ham anahtar yazımı + yeni tamamlanan blokların havuzlanması), `IndexerTopK`
+   (puan + seçim, GPU'da; decode'da 1 satır, prefill'de satır başına), `SparseAttention` (FA çekirdeğine seçim
+   listesi; maske yerine dizin listesi daha ucuz).
+4. **MTP başı (41. katman).** `[enorm(e) ; hnorm(h)_s] → eh_proj` akış başına, bir QSA katmanı, `hc_head` karıştırıcı.
+   İlk sürümde yüklenmez (MTP ayrı iş, 4.9 D "ortak eksikler"); doğruluk ve hız MTP'siz ölçülür.
+
+**12 GB'a sığdırma: uzman bölmesi (4.9 D "ortak eksik").** Tahmini bütçe (UD-Q4_K_M):
+
+| Parça | Boyut | Yer |
+|---|---|---|
+| Yönlendirilen uzmanlar (40 katman) | ~19 GB | ilk `N` katman VRAM, kalanı RAM (mmap) |
+| PLE tablosu | ~10 GB | RAM (mmap), token başına 16 satır |
+| Yoğun kısım (DeltaNet, dikkat, HC, paylaşılan uzman, gömme, çıkış) | ~2,5 GB | VRAM |
+| KV + indexer önbelleği (10 QSA katmanı, 64K, Q8) + DeltaNet durumları | ~0,7 GB | VRAM |
+
+Masaüstü programları ~2 GB VRAM tuttuğu için (5.3.8 notu) uzmanlara ~6 GB kalır: yaklaşık 12-13 katmanın uzmanları
+VRAM'de, 27-28 katmanınki RAM'de. Sayı bayrakla verilir (`--moe-gpu-layers N`, llama.cpp `--n-cpu-moe`'nun tersi)
+ve varsayılanı açılışta boş VRAM'den hesaplanır.
+
+```mermaid
+flowchart LR
+  subgraph GPU["GPU (Vulkan, her token)"]
+    E[gömme + PLE kapısı] --> M1[HcMix] --> L[DeltaNet / QSA] --> C1[HcCombine]
+    C1 --> M2[HcMix] --> R[yönlendirici top-8 + paylaşılan uzman]
+    R -->|katman < N| XG[uzmanlar VRAM'de]
+    XG --> C2[HcCombine]
+  end
+  subgraph CPU["CPU (katman ≥ N)"]
+    XC[8 uzman matvec<br/>AVX2, çok iş parçacığı]
+  end
+  R -->|"katman ≥ N: 2048 float + 8 id/ağırlık"| XC
+  XC -->|2048 float| C2
+  T[(PLE tablosu<br/>mmap)] -->|16 satır| E
+```
+
+- **Decode:** RAM'deki katmanlarda GPU, karıştırılmış girdiyi ve top-8 seçimini host'a okur; CPU 8 uzmanı
+  hesaplar (iş parçacığı başına uzman ya da satır dilimi), sonuç yüklenir, paylaşılan uzmanla toplanır. Katman
+  başına bir GPU ↔ CPU turu (~27 tur/token). Bu yüzden ölçüm önce tur maliyetini verir (`--profile`); ilk sürüm
+  eşzamanlı, sonra sonraki katmanın yoğun işiyle örtüşme denenir.
+- **Prefill:** çok token varken uzmanları CPU'da hesaplamak yavaştır. RAM'deki katmanın uzman ağırlıkları parça
+  başına GPU'ya akıtılır (çift tampon, PCIe 4.0 x16) ve mevcut MoE GEMM çekirdekleriyle hesaplanır; eşik
+  (`kMoeStreamMinTokens`) ölçümle seçilir.
+- **CPU uzman çekirdekleri:** Q4_K, Q5_K, Q6_K, IQ4_XS ile Q8_1 nicemli girdi arasında nokta çarpımı (dosyada bu dört
+  tür var). Native derlemede AVX2. WASM yolu değişmez.
+
+**Grafik kodu nerede.** `core/models/qwen4/` (Qwen3.5'in DeltaNet ve dikkat parçalarını çağırır, model arka ucu
+bilmez). Yeni arka uç işlemleri (`backend.h`): `HcMix`, `HcCombine`, `PleGate` + `PleConv`, `IndexerKeys`,
+`IndexerTopK`, `SparseAttention`, `MoeExpertsHost` (CPU uzmanları). Her birinin CPU referansı ve Vulkan çekirdeği
+var. Sunucu: `Engine::architecture()` → `qwen4exp`. Sohbet şablonu Qwen3.5'inkine yakın, farkı
+`Reasoning effort is set to <xhigh|high|low|off>.` sistem satırı: `reasoning_effort` isteğe alan olarak eklenir,
+varsayılan `high`.
+
+**Test sırası (8.1 TDD, 8.0.1):**
+1. Başlık → `Qwen4Config` testi (gerçek başlık + küçük sahte başlık).
+2. Her yeni işlem için numpy oracle, CPU ve Lavapipe testi (`tests/test_qwen4_ops.py`). PLE karması için
+   referanstan elle hesaplanmış birkaç satır numarası.
+3. Küçük rastgele `qwen4exp` GGUF yazıcısı (`tests/tiny_qwen4.py`); uçtan uca CPU = oracle, Vulkan `exact` = CPU
+   (`1e-3`). İçinde bağlamı bütçeyi aşan bir dizi de olur (küçük `top_k` ile), böylece seçim yolu sınanır.
+4. Gerçek model: ilk tokenlerin logit'leri llama.cpp ile (`llama-server` `n_probs`) karşılaştırılır, `fast` için
+   KL < 0,01.
+5. Hız: `llama-bench` aynı dosya ve aynı `--n-cpu-moe` ile; odana ondan hızlı olmalı (sahibin kapısı).
+
+**Goal modu döngü ölçümü.** OpenCode v2.5.1'in `/goal` komutu (`opencode/goal` eklentisi): model her turdan sonra
+bir "goal reviewer" isteğiyle hedefin karşılanıp karşılanmadığını sorar, karşılanmadıysa hatırlatıp devam eder.
+Döngü iki düzeyde olur:
+- *Token düzeyi:* aynı metnin tekrarı. odana'da `DetectRepetitionLoop` keser (4.7). Ama kesilen yanıt goal modunda
+  yeniden denenir; bu yüzden sayılır (`odana_loops_total`).
+- *Ajan düzeyi:* aynı araç çağrısının (aynı ad + argüman) tekrarı, ya da reviewer'ın hiç "tamam" dememesi.
+  Ölçüm `oc_stress.sh` düzeneğinin goal sürümüyle yapılır. Kayıt: tur sayısı, aynı çağrının en uzun tekrar zinciri,
+  reviewer kararları, bitiş nedeni, süre, `odana_loops_total`.
+Karşı önlemler, ölçüm sırasıyla: modelin önerdiği örnekleme (düşünme: temp 1,0, top-p 0,95, top-k 20; düşünmesiz:
+temp 0,7, top-p 0,8, `presence_penalty` 1,5), `reasoning_effort`, ajan kurallarında (`opencode_AGENTS.md`) ilerleme
+notu. Her önlem tek tek ve önce/sonra olarak ölçülür.
+
 ## 5. Arka uçlar
 
 ### 5.1 CPU (tarayıcıda çok çalışanlı)
