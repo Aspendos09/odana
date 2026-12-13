@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
   if (argc < 2 || argv[1][0] == '-') {
     std::fprintf(stderr,
                  "usage: %s MODEL.gguf [--host H] [--port P] [--vulkan] "
-                 "[--fast] [--kv-q8] [--ctx N] [--alias NAME] [--mmproj F] "
+                 "[--fast] [--kv-q8] [--kv-turbo] [--ctx N] [--alias NAME] [--mmproj F] "
                  "[--max-tokens N] [--cache-ram MB] [--cache-disk DIR] "
                  "[--cache-disk-mb MB] [--temp T] [--top-p P] [--top-k K] "
                  "[--min-p P] [--repeat-penalty R] [--repeat-last-n N] "
@@ -108,6 +108,8 @@ int main(int argc, char** argv) {
       fast = true;
     else if (std::strcmp(argv[i], "--kv-q8") == 0)
       SetEnv("ODANA_KV_Q8", "1");
+    else if (std::strcmp(argv[i], "--kv-turbo") == 0)
+      SetEnv("ODANA_KV_TURBO", "1");
     else if (std::strcmp(argv[i], "--ctx") == 0)
       SetEnv("ODANA_MAX_CONTEXT", value());
     else if (std::strcmp(argv[i], "--alias") == 0)

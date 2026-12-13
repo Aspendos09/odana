@@ -1,5 +1,9 @@
 #version 450
-#ifdef KV8
+#ifdef KV_TURBO
+#extension GL_GOOGLE_include_directive : require
+#define KV_TURBO_UNPACK_ONLY
+#include "kv_turbo.glsl"
+#elif defined(KV8)
 #extension GL_EXT_integer_dot_product : require
 #else
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -28,8 +32,13 @@
 layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
+#ifdef KV_TURBO
+layout(set = 0, binding = 1) readonly buffer BufK { uint K32[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V32[]; };
+#else
 layout(set = 0, binding = 1) readonly buffer BufK { uvec4 K128[]; };
 layout(set = 0, binding = 2) readonly buffer BufV { uvec4 V128[]; };
+#endif
 layout(set = 0, binding = 3) writeonly buffer BufPart { vec4 Part4[]; };
 
 layout(push_constant) uniform PC {
@@ -66,7 +75,7 @@ shared float shS[kMaxGroup * kMaxSlice];  // scores, then p
 const uint kMaxSubgroups = kThreads / 4u;
 shared float shRed[kMaxGroup * kMaxSubgroups];
 
-#ifndef KV8
+#if !defined(KV8) && !defined(KV_TURBO)
 // acc + a.x * b.x + a.y * b.y, FP16 products, FP32 sum (v_dot2_f32_f16).
 float Dot2Acc(uint a, uint b, float acc) {
   f16vec2 x = unpackFloat2x16(a);
@@ -107,7 +116,47 @@ void main() {
   uint lane = tid % kLanesPerKey;
   uint key_in_round = tid / kLanesPerKey;
   float qscale = pc.scale * kLog2E;
-#ifdef KV8
+#ifdef KV_TURBO
+  vec4 qv[kMaxGroup][8];
+  [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+    uint h = kvh * group + min(g, group - 1u);
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+      qv[g][w] = Q4[h * kHead4 + lane * 8u + w] * qscale;
+    }
+  }
+  uint kv_blocks = pc.kv_cols / 128u;
+  uint chunk_blk = lane >> 2u;
+  uint sub_lane = lane & 3u;
+  uint blk_head = kvh * (kD / 128u) + chunk_blk;
+  for (uint j0 = 0u; j0 < count; j0 += 2u * kKeysPerRound) {
+    uvec4 kw[2];
+    float sc[2];
+    [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+      uint pos = j_start + min(j0 + r * kKeysPerRound + key_in_round, count - 1u);
+      uint b_base = (pos * kv_blocks + blk_head) * 17u;
+      sc[r] = uintBitsToFloat(K32[b_base]);
+      uint kb = b_base + 1u + sub_lane * 4u;
+      kw[r] = uvec4(K32[kb], K32[kb + 1u], K32[kb + 2u], K32[kb + 3u]);
+    }
+    [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+      uint j = j0 + r * kKeysPerRound + key_in_round;
+      vec4 kv[8];
+      [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+        kv[2u * e] = TurboUnpackVec4(kw[r][e], 0u, 1.0);
+        kv[2u * e + 1u] = TurboUnpackVec4(kw[r][e], 1u, 1.0);
+      }
+      [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+        if (g >= group) continue;
+        float s_part = 0.0;
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+          s_part += dot(qv[g][u], kv[u]);
+        }
+        float acc = subgroupClusteredAdd(s_part * sc[r], kLanesPerKey);
+        if (lane == 0u && j < count) shS[g * kMaxSlice + j] = acc;
+      }
+    }
+  }
+#elif defined(KV8)
   uint q8[kMaxGroup][8];
   float q_sc[kMaxGroup];
   [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
@@ -224,7 +273,32 @@ void main() {
     acc_lo[g] = vec4(0.0);
     acc_hi[g] = vec4(0.0);
   }
-#ifdef KV8
+#ifdef KV_TURBO
+  uint vchunk_blk = chunk_id >> 4u;
+  uint vword = chunk_id & 15u;
+  uint vblk_head = kvh * (kD / 128u) + vchunk_blk;
+  for (uint j0 = slot; j0 < count; j0 += 2u * kRowSlots) {
+    uint ja = j0;
+    uint jb = j0 + kRowSlots;
+    uint ba = ((j_start + ja) * kv_blocks + vblk_head) * 17u;
+    uint bb = ((j_start + min(jb, count - 1u)) * kv_blocks + vblk_head) * 17u;
+    float sca = uintBitsToFloat(V32[ba]);
+    float scb = uintBitsToFloat(V32[bb]);
+    uint wa = V32[ba + 1u + vword];
+    uint wb = V32[bb + 1u + vword];
+    vec4 a_lo = TurboUnpackVec4(wa, 0u, 1.0);
+    vec4 a_hi = TurboUnpackVec4(wa, 1u, 1.0);
+    vec4 b_lo = TurboUnpackVec4(wb, 0u, 1.0);
+    vec4 b_hi = TurboUnpackVec4(wb, 1u, 1.0);
+    [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
+      if (g >= group) continue;
+      float pa = shS[g * kMaxSlice + ja] * sca;
+      float pb = (jb < count ? shS[g * kMaxSlice + jb] : 0.0) * scb;
+      acc_lo[g] += pa * a_lo + pb * b_lo;
+      acc_hi[g] += pa * a_hi + pb * b_hi;
+    }
+  }
+#elif defined(KV8)
   uint vchunk_blk = chunk_id >> 4u;
   uint g_slot = (chunk_id & 15u) >> 1u;
   uint half_u = chunk_id & 1u;

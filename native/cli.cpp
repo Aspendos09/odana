@@ -545,6 +545,13 @@ int main(int argc, char** argv) {
       setenv("ODANA_KV_Q8", "1", 1);
 #endif
     }
+    if (std::strcmp(argv[i], "--kv-turbo") == 0) {
+#ifdef _WIN32
+      _putenv_s("ODANA_KV_TURBO", "1");
+#else
+      setenv("ODANA_KV_TURBO", "1", 1);
+#endif
+    }
     if (std::strcmp(argv[i], "--depth") == 0 && i + 1 < argc) {
       depth = std::max(1, std::atoi(argv[i + 1]));
     }

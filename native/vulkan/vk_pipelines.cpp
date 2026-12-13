@@ -235,7 +235,7 @@ bool VkBackend::CreatePipelines() {
     return s.shared_bytes == 0 || facts_.max_shared_bytes == 0 ||
            s.shared_bytes <= facts_.max_shared_bytes;
   };
-  const std::array<Spec, 33> specs = {{
+  const std::array<Spec, 36> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -258,12 +258,16 @@ bool VkBackend::CreatePipelines() {
        sizeof(AttentionPC)},
       {"attention_kv8", &p_attention_kv8_, kSpvAttentionKv8, 4,
        sizeof(AttentionPC)},
+      {"attention_turbo", &p_attention_turbo_, kSpvAttentionTurbo, 4,
+       sizeof(AttentionPC)},
       {"attention_split_f16", &p_attention_split_f16_, kSpvAttentionSplitF16, 4,
        sizeof(AttentionSplitPC)},
       {"attention_reduce", &p_attention_reduce_, kSpvAttentionReduce, 2,
        sizeof(AttentionReducePC)},
       {"attention_reduce_sink", &p_attention_reduce_sink_,
        kSpvAttentionReduceSink, 2, sizeof(AttentionReducePC)},
+      {"turbo_unrotate", &p_turbo_unrotate_, kSpvTurboUnrotate, 1,
+       sizeof(TurboUnrotatePC), wave},
       {"argmax", &p_argmax_, kSpvArgmax, 2, sizeof(ArgmaxPC)},
       {"argmax_final", &p_argmax_final_, kSpvArgmaxFinal, 2,
        sizeof(ArgmaxFinalPC)},
@@ -280,6 +284,8 @@ bool VkBackend::CreatePipelines() {
        sizeof(HeadNormRopeKvPC)},
       {"head_norm_rope_kv8", &p_head_norm_rope_kv8_, kSpvHeadNormRopeKv8, 9,
        sizeof(HeadNormRopeKvPC), wave, kClusterSubgroup},
+      {"head_norm_rope_turbo", &p_head_norm_rope_turbo_, kSpvHeadNormRopeTurbo, 9,
+       sizeof(HeadNormRopeKvPC), wave},
       {"sigmoid_gate", &p_sigmoid_gate_, kSpvSigmoidGate, 3,
        sizeof(SigmoidGatePC)},
       {"causal_conv_silu", &p_causal_conv_silu_, kSpvCausalConvSilu, 4,
@@ -357,13 +363,15 @@ bool VkBackend::CreatePipelines() {
   if (!sort || !combine) return false;
   p_moe_sort_ = std::move(*sort);
   p_moe_combine_ = std::move(*combine);
-  const std::array<Spec, 15> inkling_specs = {{
+  const std::array<Spec, 17> inkling_specs = {{
       {"rel_attention", &p_rel_attention_, kSpvRelAttention, 7, sizeof(RelAttentionPC), wave},
       {"rel_attention_kv16", &p_rel_attention_kv16_, kSpvRelAttentionKv16, 7, sizeof(RelAttentionPC), wave},
       {"rel_attention_kv8", &p_rel_attention_kv8_, kSpvRelAttentionKv8, 7, sizeof(RelAttentionPC), wave},
+      {"rel_attention_turbo", &p_rel_attention_turbo_, kSpvRelAttentionTurbo, 7, sizeof(RelAttentionPC), wave},
       {"clip_qkv", &p_clip_qkv_, kSpvClipQkv, 8, sizeof(ClipQkvPC), wave, kClusterSubgroup},
       {"clip_qkv_kv16", &p_clip_qkv_kv16_, kSpvClipQkvKv16, 8, sizeof(ClipQkvPC), wave, kClusterSubgroup},
       {"clip_qkv_kv8", &p_clip_qkv_kv8_, kSpvClipQkvKv8, 8, sizeof(ClipQkvPC), wave, kClusterSubgroup},
+      {"clip_qkv_turbo", &p_clip_qkv_turbo_, kSpvClipQkvTurbo, 8, sizeof(ClipQkvPC), wave},
       {"depth_mix_partial", &p_depth_mix_partial_, kSpvDepthMixPartial, 5,
        sizeof(DepthMixPC), 0},
       {"depth_mix_apply", &p_depth_mix_apply_, kSpvDepthMixApply, 5,
@@ -473,7 +481,7 @@ bool VkBackend::CreatePipelines() {
     const GemmSpec gemm = GemmSpecFor(tuning_.gemm_tile);
     const std::array<uint32_t, 3> gemm_spec = {gemm.threads, gemm.tile,
                                                gemm.tx_bits};
-    const std::array<Spec, 15> f16_specs = {{
+    const std::array<Spec, 21> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC), 0, 1, mm},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
@@ -496,19 +504,36 @@ bool VkBackend::CreatePipelines() {
         {"attention_fa_kv8_d256", &p_attention_fa_kv8_d256_,
          kSpvAttentionFaKv8D256, 4, sizeof(AttentionFaPC), wave, kClusterSubgroup,
          fa, fa_d256},
+        {"attention_fa_turbo", &p_attention_fa_turbo_, kSpvAttentionFaTurbo, 4,
+         sizeof(AttentionFaPC), wave, kClusterSubgroup, fa, fa_d128},
+        {"attention_fa_turbo_d256", &p_attention_fa_turbo_d256_,
+         kSpvAttentionFaTurboD256, 4, sizeof(AttentionFaPC), wave,
+         kClusterSubgroup, fa, fa_d256},
         {"attention_dec_f16", &p_attention_dec_f16_, kSpvAttentionDecF16, 4,
          sizeof(AttentionDecPC), wave, kClusterSubgroup, {}, kDecSharedBytes},
         {"attention_dec_f16_d256", &p_attention_dec_f16_d256_,
          kSpvAttentionDecF16D256, 4, sizeof(AttentionDecPC), wave, kClusterSubgroup,
          {}, kDecSharedBytes},
+        {"attention_dec_turbo", &p_attention_dec_turbo_,
+         kSpvAttentionDecTurbo, 4, sizeof(AttentionDecPC), wave, kClusterSubgroup,
+         {}, kDecSharedBytes},
+        {"attention_dec_turbo_d256", &p_attention_dec_turbo_d256_,
+         kSpvAttentionDecTurboD256, 4, sizeof(AttentionDecPC), wave,
+         kClusterSubgroup, {}, kDecSharedBytes},
         {"rel_attention_fa_f16", &p_rel_attention_fa_f16_,
          kSpvRelAttentionFaF16, 7, sizeof(RelAttentionFaPC), wave, kClusterSubgroup,
          fa, fa_rel},
         {"rel_attention_fa_kv8", &p_rel_attention_fa_kv8_,
          kSpvRelAttentionFaKv8, 7, sizeof(RelAttentionFaPC), wave, kClusterSubgroup,
          fa, fa_rel},
+        {"rel_attention_fa_turbo", &p_rel_attention_fa_turbo_,
+         kSpvRelAttentionFaTurbo, 7, sizeof(RelAttentionFaPC), wave,
+         kClusterSubgroup, fa, fa_rel},
         {"rel_attention_dec", &p_rel_attention_dec_, kSpvRelAttentionDec, 7,
          sizeof(RelAttentionDecPC), wave, kClusterSubgroup, {}, kDecSharedBytes},
+        {"rel_attention_dec_turbo", &p_rel_attention_dec_turbo_,
+         kSpvRelAttentionDecTurbo, 7, sizeof(RelAttentionDecPC), wave,
+         kClusterSubgroup, {}, kDecSharedBytes},
     }};
     for (const Spec& s : f16_specs) {
       if (!fits(s)) continue;  // too large for the device: its fallback runs

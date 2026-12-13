@@ -2,6 +2,11 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef KV_TURBO
+#extension GL_GOOGLE_include_directive : require
+#define KV_TURBO_UNPACK_ONLY
+#include "kv_turbo.glsl"
+#endif
 // FlashAttention-2 for the --fast prompt path (ARCHITECTURE 5.3.4).
 // Inputs: Q, FP32 [n][heads * head_dim] (chunk-local tokens; token t sits at
 // position first_pos + t); K and V, the FP16 KV cache [position][kv_cols]
@@ -27,8 +32,13 @@
 layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
+#ifdef KV_TURBO
+layout(set = 0, binding = 1) readonly buffer BufK { uint K32[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V32[]; };
+#else
 layout(set = 0, binding = 1) readonly buffer BufK { uvec4 K128[]; };
 layout(set = 0, binding = 2) readonly buffer BufV { uvec4 V128[]; };
+#endif
 layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
 
 layout(push_constant) uniform PC {
@@ -127,7 +137,64 @@ void LoadQ(uint kvh, uint t0) {
 // SH_K. Positions past `last` read row `last` instead (no branch, never
 // uninitialized cache memory): those keys are masked in the softmax, so their
 // p is 0. All global reads are uvec4.
-#ifdef KV8
+#ifdef KV_TURBO
+void LoadK(uint kvh, uint k0, uint last, uint chunk) {
+  uint tid = gl_LocalInvocationID.x;
+  uint kv_blocks = pc.kv_cols / 128u;
+  uint blk_head = kvh * kChunks + chunk;
+  uint g_slot = tid & 7u;      // 8 threads per key (16 dims = 2 uints each)
+  uint j_base = tid >> 3u;     // 16 keys per iteration
+  [[unroll]] for (uint it = 0u; it < 2u; ++it) {
+    uint j = it * 16u + j_base;
+    uint pos = min(k0 + j, last);
+    uint b_base = (pos * kv_blocks + blk_head) * 17u;
+    float sc = uintBitsToFloat(K32[b_base]);
+    uint w0 = K32[b_base + 1u + 2u * g_slot];
+    uint w1 = K32[b_base + 2u + 2u * g_slot];
+    uint dst = j * kKStride + g_slot * 8u;
+    vec4 f0 = TurboUnpackVec4(w0, 0u, sc);
+    vec4 f1 = TurboUnpackVec4(w0, 1u, sc);
+    vec4 f2 = TurboUnpackVec4(w1, 0u, sc);
+    vec4 f3 = TurboUnpackVec4(w1, 1u, sc);
+    SH_K[dst + 0u] = packHalf2x16(f0.xy);
+    SH_K[dst + 1u] = packHalf2x16(f0.zw);
+    SH_K[dst + 2u] = packHalf2x16(f1.xy);
+    SH_K[dst + 3u] = packHalf2x16(f1.zw);
+    SH_K[dst + 4u] = packHalf2x16(f2.xy);
+    SH_K[dst + 5u] = packHalf2x16(f2.zw);
+    SH_K[dst + 6u] = packHalf2x16(f3.xy);
+    SH_K[dst + 7u] = packHalf2x16(f3.zw);
+  }
+}
+
+void LoadV(uint kvh, uint k0, uint last, uint chunk) {
+  uint tid = gl_LocalInvocationID.x;
+  uint kv_blocks = pc.kv_cols / 128u;
+  uint blk_head = kvh * kChunks + chunk;
+  uint jp = tid >> 3u;         // 0..15 key pairs
+  uint g_slot = tid & 7u;      // 0..7 (16 dims each)
+  uint pos_a = min(k0 + PairFirst(jp), last);
+  uint pos_b = min(k0 + PairSecond(jp), last);
+  uint ba = (pos_a * kv_blocks + blk_head) * 17u;
+  uint bb = (pos_b * kv_blocks + blk_head) * 17u;
+  float sca = uintBitsToFloat(V32[ba]);
+  float scb = uintBitsToFloat(V32[bb]);
+  uint d0 = 16u * g_slot;
+  [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+    uint wa = V32[ba + 1u + 2u * g_slot + e];
+    uint wb = V32[bb + 1u + 2u * g_slot + e];
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+      vec4 fa = TurboUnpackVec4(wa, h, sca);
+      vec4 fb = TurboUnpackVec4(wb, h, scb);
+      uint db = d0 + 8u * e + 4u * h;
+      SH_VT[(db + 0u) * kVtStride + jp] = packHalf2x16(vec2(fa.x, fb.x));
+      SH_VT[(db + 1u) * kVtStride + jp] = packHalf2x16(vec2(fa.y, fb.y));
+      SH_VT[(db + 2u) * kVtStride + jp] = packHalf2x16(vec2(fa.z, fb.z));
+      SH_VT[(db + 3u) * kVtStride + jp] = packHalf2x16(vec2(fa.w, fb.w));
+    }
+  }
+}
+#elif defined(KV8)
 void LoadK(uint kvh, uint k0, uint last, uint chunk) {
   uint tid = gl_LocalInvocationID.x;
   uint kv_blocks = pc.kv_cols / 128u;

@@ -3,6 +3,9 @@
 #ifdef KV8
 #extension GL_KHR_shader_subgroup_clustered : require
 #endif
+#ifdef KV_TURBO
+#extension GL_GOOGLE_include_directive : require
+#endif
 // Inkling 2 Mini attention inputs (ARCHITECTURE 5.3.8 step 3; RESEARCH 13.1),
 // for token t at position p = first_pos + t:
 //   Q head (128 dims): x = q * q_clip[h]; x = qk_clip * x / max(|x|, qk_clip);
@@ -33,6 +36,10 @@ layout(set = 0, binding = 7) writeonly buffer BufVals { uvec2 Vals16[]; };
 #elif defined(KV8)
 layout(set = 0, binding = 6) writeonly buffer BufKeys { uint Keys32[]; };
 layout(set = 0, binding = 7) writeonly buffer BufVals { uint Vals32[]; };
+#elif defined(KV_TURBO)
+layout(set = 0, binding = 6) writeonly buffer BufKeys { uint Keys32[]; };
+layout(set = 0, binding = 7) writeonly buffer BufVals { uint Vals32[]; };
+#include "kv_turbo.glsl"
 #else
 layout(set = 0, binding = 6) writeonly buffer BufKeys { vec4 Keys4[]; };
 layout(set = 0, binding = 7) writeonly buffer BufVals { vec4 Vals4[]; };
@@ -73,6 +80,21 @@ void StoreCache(bool keys, uint at, vec4 v) {
   uint packed = packSnorm4x8(v * inv);
   if (keys) Keys32[u_base + 4u + in_blk] = packed;
   else Vals32[u_base + 4u + in_blk] = packed;
+#elif defined(KV_TURBO)
+  uint lane_id = gl_LocalInvocationID.x;
+  vec4 vr = TurboForward128(lane_id, v);
+  float sigma = TurboRms128(lane_id, vr);
+  uint u_base = (at >> 5u) * 17u;
+  if (lane_id == 0u) {
+    if (keys) Keys32[u_base] = floatBitsToUint(sigma);
+    else Vals32[u_base] = floatBitsToUint(sigma);
+  }
+  if (lane_id < 16u) {
+    float inv = sigma > 0.0 ? (1.0 / sigma) : 0.0;
+    uint packed = TurboPack8(lane_id * 8u, inv);
+    if (keys) Keys32[u_base + 1u + lane_id] = packed;
+    else Vals32[u_base + 1u + lane_id] = packed;
+  }
 #else
   if (keys) Keys4[at] = v; else Vals4[at] = v;
 #endif
@@ -99,7 +121,11 @@ void main() {
     uint at = (t * pc.heads + slot) * kHead4 + lane;
     vec4 x = Q4[at] * QClip4[slot * kHead4 + lane];
     float f = ClipFactor(subgroupAdd(dot(x, x)), pc.qk_clip);
+#ifdef KV_TURBO
+    Q4[at] = TurboForward128(lane, x * f * tau);
+#else
     Q4[at] = x * f * tau;
+#endif
   } else if (slot < 2u * pc.heads) {  // R head
     uint h = slot - pc.heads;
     bool in_head = lane < pc.n_rel;

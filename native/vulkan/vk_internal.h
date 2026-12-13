@@ -461,6 +461,10 @@ struct AttentionReducePC {
   uint32_t num_splits;
 };
 
+struct TurboUnrotatePC {
+  uint32_t cols4;
+};
+
 struct ArgmaxPC {
   uint32_t base;
   uint32_t size;

@@ -1,5 +1,8 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef KV_TURBO
+#extension GL_GOOGLE_include_directive : require
+#endif
 // Barrier-free Wave32 Flash-Attention over packed FP16 KV cache (fast mode).
 layout(local_size_x = 32) in;
 
@@ -7,6 +10,10 @@ layout(set = 0, binding = 0) readonly buffer BufQ { vec4 Q4[]; };
 #ifdef KV8
 layout(set = 0, binding = 1) readonly buffer BufK { uint K32[]; };
 layout(set = 0, binding = 2) readonly buffer BufV { uint V32[]; };
+#elif defined(KV_TURBO)
+layout(set = 0, binding = 1) readonly buffer BufK { uint K32[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V32[]; };
+#include "kv_turbo.glsl"
 #else
 layout(set = 0, binding = 1) readonly buffer BufK { uvec2 K16[]; };
 layout(set = 0, binding = 2) readonly buffer BufV { uvec2 V16[]; };
@@ -38,6 +45,11 @@ vec4 UnpackK(uint at) {
   uint in_blk = at & 31u;
   return unpackSnorm4x8(K32[u_base + 4u + in_blk]) *
          uintBitsToFloat(K32[u_base + (in_blk >> 3u)]);
+#elif defined(KV_TURBO)
+  uint u_base = (at >> 5u) * 17u;
+  uint in_blk = at & 31u;
+  return TurboUnpackVec4(K32[u_base + 1u + (in_blk >> 1u)], in_blk & 1u,
+                         uintBitsToFloat(K32[u_base]));
 #else
   uvec2 p = K16[at];
   return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
@@ -50,6 +62,11 @@ vec4 UnpackV(uint at) {
   uint in_blk = at & 31u;
   return unpackSnorm4x8(V32[u_base + 4u + in_blk]) *
          uintBitsToFloat(V32[u_base + (in_blk >> 3u)]);
+#elif defined(KV_TURBO)
+  uint u_base = (at >> 5u) * 17u;
+  uint in_blk = at & 31u;
+  return TurboUnpackVec4(V32[u_base + 1u + (in_blk >> 1u)], in_blk & 1u,
+                         uintBitsToFloat(V32[u_base]));
 #else
   uvec2 p = V16[at];
   return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
@@ -124,7 +141,15 @@ void main() {
     }
   }
 
+#ifdef KV_TURBO
+  for (uint c = 0u; c < kSlots; ++c) {
+    if (c * kWave < head4) {
+      Out4[qbase + tid + kWave * c] = TurboInverse128(tid, acc[c] / denom);
+    }
+  }
+#else
   for (uint c = 0u; c < kSlots; ++c) {
     if (in_head[c]) Out4[qbase + tid + kWave * c] = acc[c] / denom;
   }
+#endif
 }

@@ -571,6 +571,13 @@ int main(int argc, char** argv) {
       setenv("ODANA_KV_Q8", "1", 1);
 #endif
     }
+    if (std::strcmp(argv[i], "--kv-turbo") == 0) {
+#ifdef _WIN32
+      _putenv_s("ODANA_KV_TURBO", "1");
+#else
+      setenv("ODANA_KV_TURBO", "1", 1);
+#endif
+    }
     use_vulkan = use_vulkan || std::strcmp(argv[i], "--vulkan") == 0;
     fast = fast || std::strcmp(argv[i], "--fast") == 0;
     two = two || std::strcmp(argv[i], "--two-backends") == 0;

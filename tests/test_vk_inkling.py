@@ -130,3 +130,30 @@ def test_vulkan_inkling_chained_decode_matches_oracle(evaluator, model, tmp_path
     assert tokens == list(expected.argmax(axis=1))
     assert waits == CHAIN_STEPS, log
     assert overlapped >= CHAIN_STEPS - 1, log
+
+
+def test_vulkan_inkling_kv_turbo_runs_and_executes_turbo_kernels(evaluator, model, tmp_path):
+    """ODANA_KV_TURBO=all under --fast runs end-to-end across sliding and full
+    Inkling layers on GPU/Vulkan with finite non-zero logits."""
+    prompt = [int(t) for t in np.random.default_rng(TOKEN_SEED).integers(0, m.VOCAB_UNPADDED, PROMPT_LENGTH)]
+    command, convert, base_env = evaluator
+    env = {
+        **os.environ,
+        **base_env,
+        "ODANA_VK_FAST": "1",
+        "ODANA_KV_TURBO": "all",
+        "WSLENV": os.environ.get("WSLENV", "") + ":ODANA_VK_FAST:ODANA_KV_TURBO",
+    }
+    out = tmp_path / "logits_turbo.bin"
+    result = subprocess.run(
+        [*command, convert(model.path), ",".join(map(str, prompt)), str(STEPS), convert(out),
+         "--vulkan", "--fast"],
+        capture_output=True, text=True, timeout=RUN_TIMEOUT_S, env=env,
+    )
+    log = result.stdout + result.stderr
+    assert result.returncode == 0, log
+    tokens = [int(t) for t in log.split("tokens:")[1].split()[0].split(",")]
+    assert len(tokens) == STEPS + 1, log
+    got = np.fromfile(out, dtype="<f4").reshape(STEPS + 1, m.VOCAB_UNPADDED)
+    assert np.all(np.isfinite(got))
+    assert float(np.max(np.abs(got))) > 0.0

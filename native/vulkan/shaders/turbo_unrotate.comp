@@ -1,0 +1,14 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// In-place inverse Hadamard rotation on attention output (128-dim blocks).
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer BufOut { vec4 Out4[]; };
+layout(push_constant) uniform PC { uint cols4; } pc;
+#include "kv_turbo.glsl"
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint block = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint idx = t * pc.cols4 + block * 32u + lane;
+  Out4[idx] = TurboInverse128(lane, Out4[idx]);
+}

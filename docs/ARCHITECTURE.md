@@ -1755,6 +1755,18 @@ tavanının (25,6 TFLOPS, RESEARCH 11.9) %6'sı. Hedef: tavanın en az %80'i (~2
   1,125 B/öğe)**: `uvec4[0]` 4 alt-blok FP32 ölçeği, `uvec4[1..8]` 32 adet `packSnorm4x8` 8-bit kelime içerir; `cli`,
   `odana_server` ve `kernel_check` üzerinde `--kv-q8` ile etkinleşir (`StateBytes`/`SaveState`/`RestoreState` aynı tampon
   boyutunu doğrudan taşır).
+- **TurboQuant 4-bit KV önbelleği (`KvFormat::kTurbo4`, `--kv-turbo` / `ODANA_KV_TURBO=1`):** `cols % 128 == 0` için 128
+  boyutluk her blok **17 `uint` (68 B = 0,53125 B/öğe = 4,25 bit/öğe; Q8_0'ın 2,12× küçüğü)**: `uint[0]` FP32 RMS
+  ölçeği ($\sigma$), `uint[1..16]` ise rastgele işaretli 128'lik Walsh-Hadamard dönüşümü (`kv_turbo.glsl`) sonrası her
+  kelimede 8 × 4-bit $\mathcal{N}(0,1)$ Lloyd-Max kuantize indeks tutar. Katman-duyarlı karma hassasiyet: `ODANA_KV_TURBO=1`
+  (ve `--kv-turbo`) ile kısa kayan pencereli katmanlar (`rows <= 2048`) hız ve küçük ayak izi için `kQ8`'de kalır, küresel
+  tam-dikkat katmanları (`rows > 2048`) `kTurbo4` alır (`ODANA_KV_TURBO=all` tümünü zorlar). Önceki `Q` da aynı dikey
+  dönüşümle döndürüldüğünden iç çarpım korunur; hızlı yol `attention_fa_turbo` / `rel_attention_fa_turbo` (FlashAttention-2)
+  ve `attention_dec_turbo` / `rel_attention_dec_turbo` (Split-KV decode) çekirdekleri çıktı `O`'yu yazdıktan sonra tek bir
+  yerinde `turbo_unrotate.comp` ters-WHT geçişiyle uzayı geri çevirir. RX 6700 XT (12 GB) doğrulaması: `Inkling-2-Mini-UD-Q2_K_XL`
+  `131072` bağlamda taşmasız `device_mb = 1402,8 MB` (`kv_row_bytes = 8704`), kısa decode **68,0 t/s**, 73,5K
+  Needle-in-a-Haystack **480,7 t/s prefill / 50,7 t/s decode**; `Qwen3.5-9B-Q4_K_M` `262144` bağlamda `device_mb = 2407,4 MB`,
+  kısa **61,1 t/s**, 32K prefill **763,0 t/s / 52,7 t/s decode**.
 
 **FlashAttention-2 (yalnız `--fast`, FP16 KV, `head_dim = 128`; diğer durumlar eski çekirdeğe gider):**
 

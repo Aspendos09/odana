@@ -153,14 +153,18 @@ VkBackend::~VkBackend() {
     p_rel_attention_.Reset();
     p_rel_attention_kv16_.Reset();
     p_rel_attention_kv8_.Reset();
+    p_rel_attention_turbo_.Reset();
     p_rel_attention_fa_f16_.Reset();
     p_rel_attention_fa_kv8_.Reset();
+    p_rel_attention_fa_turbo_.Reset();
     p_rel_attention_dec_.Reset();
     p_rel_attention_dec_kv8_.Reset();
+    p_rel_attention_dec_turbo_.Reset();
     p_attention_reduce_sink_.Reset();
     p_clip_qkv_.Reset();
     p_clip_qkv_kv16_.Reset();
     p_clip_qkv_kv8_.Reset();
+    p_clip_qkv_turbo_.Reset();
     p_depth_mix_partial_.Reset();
     p_depth_mix_apply_.Reset();
     p_short_conv_.Reset();
@@ -209,16 +213,22 @@ VkBackend::~VkBackend() {
     p_attention_split_.Reset();
     p_attention_f16_.Reset();
     p_attention_kv8_.Reset();
+    p_attention_turbo_.Reset();
     p_attention_fa_f16_.Reset();
     p_attention_fa_f16_d256_.Reset();
     p_attention_fa_kv8_.Reset();
     p_attention_fa_kv8_d256_.Reset();
+    p_attention_fa_turbo_.Reset();
+    p_attention_fa_turbo_d256_.Reset();
     p_attention_dec_f16_.Reset();
     p_attention_dec_f16_d256_.Reset();
     p_attention_dec_kv8_.Reset();
     p_attention_dec_kv8_d256_.Reset();
+    p_attention_dec_turbo_.Reset();
+    p_attention_dec_turbo_d256_.Reset();
     p_attention_split_f16_.Reset();
     p_attention_reduce_.Reset();
+    p_turbo_unrotate_.Reset();
     p_argmax_.Reset();
     p_argmax_final_.Reset();
     p_embed_iq4_xs_.Reset();
@@ -231,6 +241,7 @@ VkBackend::~VkBackend() {
     p_head_norm_rope_kv_.Reset();
     p_head_norm_rope_kv16_.Reset();
     p_head_norm_rope_kv8_.Reset();
+    p_head_norm_rope_turbo_.Reset();
     p_sigmoid_gate_.Reset();
     p_causal_conv_silu_.Reset();
     p_gated_delta_net_.Reset();
@@ -411,6 +422,12 @@ bool VkBackend::CreateDevice() {
   if (fast_env && std::strcmp(fast_env, "1") == 0) fast_math_ = true;
   const char* kv_q8_env = std::getenv("ODANA_KV_Q8");
   kv_q8_ = fast_math_ && kv_q8_env && std::strcmp(kv_q8_env, "1") == 0;
+  const char* kv_turbo_env = std::getenv("ODANA_KV_TURBO");
+  kv_turbo_mode_ = 0;
+  if (fast_math_ && kv_turbo_env) {
+    if (std::strcmp(kv_turbo_env, "all") == 0) kv_turbo_mode_ = 2;
+    else if (std::strcmp(kv_turbo_env, "1") == 0) kv_turbo_mode_ = 1;
+  }
   if (fast_math_ && (ext_int_dot || ext_fp16)) {
     VkPhysicalDeviceFeatures2 feats2{};
     feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -1306,6 +1323,22 @@ backend::Tensor VkBackend::Allocate(int64_t rows, int64_t cols) {
 
 backend::Tensor VkBackend::AllocateKv(int64_t rows, int64_t cols) {
   if (!fast_math_) return Allocate(rows, cols);
+  if (kv_turbo_mode_ > 0 && cols % 128 == 0) {
+    // Mixed precision: sliding-window rings (rows <= 2048) stay Q8 for exact
+    // local attention; long global caches use Hadamard-rotated 4-bit TurboQuant.
+    constexpr int64_t kMixedWindowThresholdRows = 2048;
+    if (kv_turbo_mode_ == 2 || rows > kMixedWindowThresholdRows) {
+      constexpr VkDeviceSize kBytesPerTurbo4Block = 68;  // 17 uint32s / 128 dims
+      return AllocateBytes(
+          rows, cols,
+          VkDeviceSize(rows * (cols / 128)) * kBytesPerTurbo4Block,
+          TensorRecord::KvFormat::kTurbo4);
+    }
+    constexpr VkDeviceSize kBytesPerQ8Block = 144;  // 9 uvec4s per 128 dims
+    return AllocateBytes(rows, cols,
+                         VkDeviceSize(rows * (cols / 128)) * kBytesPerQ8Block,
+                         TensorRecord::KvFormat::kQ8);
+  }
   if (kv_q8_ && cols % 128 == 0) {
     constexpr VkDeviceSize kBytesPerQ8Block = 144;  // 9 uvec4s per 128 dims
     return AllocateBytes(rows, cols,
