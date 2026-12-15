@@ -27,3 +27,6 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Mimari, modüller, arka uçlar, doğruluk, karar kapısı |
 | [docs/RESEARCH.md](docs/RESEARCH.md) | Araştırma bulguları ve kaynaklar |
 | [docs/SERVER_TUNING.md](docs/SERVER_TUNING.md) | llama-server ölçüm planı |
+
+Lisans: MIT ([LICENSE](LICENSE)). Üçüncü taraf parçalar (llama.cpp/ggml, stb_image) kendi lisanslarıyla:
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
