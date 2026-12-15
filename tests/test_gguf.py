@@ -45,7 +45,8 @@ from tests.gguf_core import NativeCore, WasmCore
 ARCH = "llama"  # gguf-py writes general.architecture first
 MODEL_DIR = Path.home() / "models"
 MODEL_FILES = sorted(MODEL_DIR.glob("*/*.gguf"))
-INITIAL_READ_BYTES = 1 << 20  # first header read; grown to what `need` says
+INITIAL_READ_BYTES = 1 << 20  # first header read; grown by read_header
+READ_GROWTH = 2  # each header read at least doubles (read_header says why)
 F32_BYTES = 4
 TINY_TENSOR_ELEMENTS = 32
 TINY_TENSOR_BYTES = TINY_TENSOR_ELEMENTS * F32_BYTES  # one F32 row of 32
@@ -473,7 +474,13 @@ def test_type_table_matches_ggml(core):
 
 
 def read_header(core, path: Path) -> tuple[str, bytes]:
-    """Parses a file's header, reading more while the reader asks for it."""
+    """Parses a file's header, reading more while the reader asks for it.
+
+    Returns (status name, the bytes given to the last parse). Each round reads
+    at least READ_GROWTH times more: the reader's `need` only covers its next
+    field, so following it exactly re-parses a megabyte vocabulary once per
+    field (hours on a 151k-token model); growing geometrically keeps the
+    rounds at log2(header / first read)."""
     file_size = path.stat().st_size
     wanted = INITIAL_READ_BYTES
     with path.open("rb") as file:
@@ -481,9 +488,49 @@ def read_header(core, path: Path) -> tuple[str, bytes]:
             file.seek(0)
             data = file.read(wanted)
             status = core.parse(data, file_size)
-            if status != "kNeedMore":
+            if status != "kNeedMore" or len(data) >= file_size:
                 return status, data
-            wanted = core.number("odana_gguf_need")
+            wanted = max(core.number("odana_gguf_need"), READ_GROWTH * len(data))
+
+
+class _CreepingNeedCore:
+    """Stands in for the reader on a large header: until `header_bytes` are
+    given it answers kNeedMore and asks for only NEED_STEP bytes more, the way
+    the real reader asks for the next field. Fails after MAX_PARSES calls."""
+
+    NEED_STEP = 8  # bytes: about one small GGUF field
+    MAX_PARSES = 64  # far above log2(header / first read) + a few
+
+    def __init__(self, header_bytes: int):
+        self.header_bytes = header_bytes
+        self.parses = 0
+        self.given = 0
+
+    def parse(self, data: bytes, file_size: int) -> str:
+        self.parses += 1
+        assert self.parses <= self.MAX_PARSES, "read_header re-parses too often"
+        self.given = len(data)
+        return "kOk" if self.given >= self.header_bytes else "kNeedMore"
+
+    def number(self, name: str) -> int:
+        assert name == "odana_gguf_need"
+        return self.given + self.NEED_STEP
+
+
+def test_read_header_grows_reads_geometrically(tmp_path):
+    """A reader that asks for a few bytes at a time (a 151k-token vocabulary
+    is megabytes of small fields) must not make read_header re-parse the file
+    once per field: real-model tests would run for hours."""
+    header_bytes = 4 * INITIAL_READ_BYTES
+    path = tmp_path / "big_header.gguf"
+    with path.open("wb") as file:
+        file.truncate(2 * header_bytes)
+    core = _CreepingNeedCore(header_bytes)
+
+    status, data = read_header(core, path)
+
+    assert status == "kOk"
+    assert len(data) >= header_bytes
 
 
 MODEL_PARAMS = [pytest.param(p, id=p.name) for p in MODEL_FILES] or [
