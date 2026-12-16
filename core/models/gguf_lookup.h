@@ -139,6 +139,31 @@ inline bool ArrayNumber(const gguf::File& file, Str key, uint64_t index,
   return true;
 }
 
+/// Element `index` of an unsigned or non-negative integer array key, exact
+/// (u64 values past 2^53 lose digits as double, e.g. hash multipliers); false
+/// when the key is missing, not an integer array, negative or index is out
+/// of range.
+inline bool ArrayUint(const gguf::File& file, Str key, uint64_t index,
+                      uint64_t* out) {
+  const gguf::Kv* kv = gguf::FindKey(file, key);
+  if (kv == nullptr || kv->type != gguf::ValueType::kArray) return false;
+  const uint64_t size = gguf::ScalarBytes(kv->element_type);
+  if (size == 0 || index >= kv->count) return false;
+  const uint64_t at = kv->value_offset + index * size;
+  int64_t i = 0;
+  if (gguf::ReadUint(file.bytes, kv->element_type, at, out)) return true;
+  if (!gguf::ReadInt(file.bytes, kv->element_type, at, &i) || i < 0)
+    return false;
+  *out = uint64_t(i);
+  return true;
+}
+
+/// Number of elements of an array key (0 when missing or not an array).
+inline uint64_t ArrayLength(const gguf::File& file, Str key) {
+  const gguf::Kv* kv = gguf::FindKey(file, key);
+  return kv != nullptr && kv->type == gguf::ValueType::kArray ? kv->count : 0;
+}
+
 // ---------------------------------------------------------------------------
 // override-kv (ARCHITECTURE 4.1): "KEY=TYPE:VALUE[,KEY=TYPE:VALUE...]", the
 // llama.cpp --override-kv format. TYPE is int, float, bool or str. Parsing

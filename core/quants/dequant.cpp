@@ -17,6 +17,7 @@ constexpr int kQ4KBytes = 144;  // half d, half dmin, 12 scale bytes, 128 qs
 constexpr int kQ5KBytes = 176;  // half d, half dmin, 12 scales, 32 qh, 128 qs
 constexpr int kQ6KBytes = 210;  // 128 ql, 64 qh, 16 scales, half d
 constexpr int kQ8Bytes = 34;    // half d, 32 int8
+constexpr int kIq3SBytes = 110;   // half d, 64 qs, 8 qh, 32 signs, 4 scales
 constexpr int kIq4XsBytes = 136;  // half d, u16 scales_h, 4 scales_l, 128 qs
 
 uint16_t LoadU16(const uint8_t* p) { return uint16_t(p[0] | (p[1] << 8)); }
@@ -99,6 +100,191 @@ void DequantizeQ80(const uint8_t* block, float* y) {
   for (int i = 0; i < 32; ++i) y[i] = d * int8_t(block[2 + i]);
 }
 
+/// IQ3_S (dequantize_row_iq3_s): 256 values in 110 bytes. Per 32 values:
+/// 4-bit scale (db = d * (1 + 2 * sc)), 1 byte qh (9th bit of 8 grid indices),
+/// 8 bytes qs (low 8 bits), 4 bytes signs (1 bit per value, set = negative).
+void DequantizeIq3S(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  const uint8_t* qs = block + 2;
+  const uint8_t* qh = block + 66;
+  const uint8_t* signs = block + 74;
+  const uint8_t* scales = block + 106;
+  for (int j = 0; j < 32; ++j, y += 8) {
+    const int ib32 = j >> 2;
+    const int l = j & 3;
+    const uint32_t sc = (scales[ib32 >> 1] >> (4 * (ib32 & 1))) & 15u;
+    const float db = d * float(1u + 2u * sc);
+    const uint32_t h = qh[ib32];
+    const uint32_t r1 = kIq3sGrid[qs[2 * j] | ((h << (8 - 2 * l)) & 256u)];
+    const uint32_t r2 = kIq3sGrid[qs[2 * j + 1] | ((h << (7 - 2 * l)) & 256u)];
+    const uint32_t s = signs[j];
+    for (int k = 0; k < 4; ++k) {
+      const float g1 = float((r1 >> (8 * k)) & 0xFFu);
+      const float g2 = float((r2 >> (8 * k)) & 0xFFu);
+      y[k] = db * g1 * ((s & (1u << k)) ? -1.0f : 1.0f);
+      y[k + 4] = db * g2 * ((s & (1u << (k + 4))) ? -1.0f : 1.0f);
+    }
+  }
+}
+
+// --- i-quants with lookup grids (iq_grids.h), dequantize_row_iq* of
+// ggml-quants.c; the Vulkan decoders (quant_decode.glsl) use the same steps.
+
+constexpr int kIq2XxsBytes = 66;  // half d, 8 x (4 index bytes, u32 signs+scale)
+constexpr int kIq2XsBytes = 74;   // half d, 32 u16 (9-bit index | 7 signs), 8 scales
+constexpr int kIq2SBytes = 82;    // half d, 32 index, 32 signs, 8 qh, 8 scales
+constexpr int kIq1SBytes = 50;    // half d, 32 index bytes, 8 u16 qh
+constexpr int kIq1MBytes = 56;    // 32 index bytes, 16 qh, 8 scale bytes
+constexpr int kIq3XxsBytes = 98;  // half d, 64 index, 8 u32 signs+scale
+constexpr int kIq4NlBytes = 18;   // half d, 16 bytes of nibbles (32 values)
+constexpr int kIq4NlValues = 32;
+constexpr float kIq1Delta = 0.125f;  // IQ1S_DELTA (ggml-common.h)
+constexpr int kGridGroups = kQK / 8;  // 8-value groups per super-block
+
+/// Byte k (0..7) of row `row` of an 8-byte-per-row grid packed in words.
+constexpr uint32_t GridByte8(const uint32_t* grid, uint32_t row, int k) {
+  return (grid[2 * row + uint32_t(k >> 2)] >> (8 * (k & 3))) & 0xFFu;
+}
+
+/// Byte k (0..3) of a 4-byte-per-row grid.
+constexpr uint32_t GridByte4(const uint32_t* grid, uint32_t row, int k) {
+  return (grid[row] >> (8 * k)) & 0xFFu;
+}
+
+/// ksigns_iq2xs[i]: the 8 sign bits of 7 stored ones (bit k set: negative).
+constexpr uint32_t Ksigns(uint32_t i) {
+  return (kKsignsIq2xs[i >> 2] >> (8 * (i & 3))) & 0xFFu;
+}
+
+constexpr float SignOf(uint32_t bits, int k) {
+  return ((bits >> k) & 1u) != 0 ? -1.0f : 1.0f;
+}
+
+uint32_t LoadU32(const uint8_t* p) {
+  return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 |
+         uint32_t(p[3]) << 24;
+}
+
+/// 8 values of an 8-byte grid row times db, with sign bits.
+void GridRow8(const uint32_t* grid, uint32_t row, float db, uint32_t signs,
+              float* y) {
+  for (int k = 0; k < 8; ++k) {
+    y[k] = db * float(GridByte8(grid, row, k)) * SignOf(signs, k);
+  }
+}
+
+void DequantizeIq2Xxs(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  for (int ib32 = 0; ib32 < kQK / 32; ++ib32) {
+    const uint8_t* q = block + 2 + 8 * ib32;
+    const uint32_t aux = LoadU32(q + 4);
+    const float db = d * (0.5f + float(aux >> 28)) * 0.25f;
+    for (int l = 0; l < 4; ++l, y += 8) {
+      GridRow8(kIq2xxsGrid, q[l], db, Ksigns((aux >> (7 * l)) & 127u), y);
+    }
+  }
+}
+
+void DequantizeIq2Xs(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  for (int j = 0; j < kGridGroups; ++j, y += 8) {
+    const uint32_t q = LoadU16(block + 2 + 2 * j);
+    const uint32_t sc = (block[66 + j / 4] >> (4 * ((j & 3) >> 1))) & 15u;
+    const float db = d * (0.5f + float(sc)) * 0.25f;
+    GridRow8(kIq2xsGrid, q & 511u, db, Ksigns(q >> 9), y);
+  }
+}
+
+void DequantizeIq2S(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  for (int j = 0; j < kGridGroups; ++j, y += 8) {
+    const int ib32 = j / 4, l = j & 3;
+    const uint32_t qh = block[66 + ib32];
+    const uint32_t sc = (block[74 + ib32] >> (4 * (l >> 1))) & 15u;
+    const float db = d * (0.5f + float(sc)) * 0.25f;
+    const uint32_t index = block[2 + j] | ((qh << (8 - 2 * l)) & 0x300u);
+    GridRow8(kIq2sGrid, index, db, block[34 + j], y);
+  }
+}
+
+/// 8 values of an IQ1 grid row (int8 -1/0/+1): dl * (grid + delta).
+void Iq1Row8(uint32_t row, float dl, float delta, float* y) {
+  for (int k = 0; k < 8; ++k) {
+    const auto g = int8_t(uint8_t(GridByte8(kIq1sGrid, row, k)));
+    y[k] = dl * (float(g) + delta);
+  }
+}
+
+void DequantizeIq1S(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  for (int ib = 0; ib < kQK / 32; ++ib) {
+    const uint32_t qh = LoadU16(block + 34 + 2 * ib);
+    const float dl = d * float(2u * ((qh >> 12) & 7u) + 1u);
+    const float delta = (qh & 0x8000u) != 0 ? -kIq1Delta : kIq1Delta;
+    for (int l = 0; l < 4; ++l, y += 8) {
+      const uint32_t index = block[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8);
+      Iq1Row8(index, dl, delta, y);
+    }
+  }
+}
+
+/// IQ1_M: no d field; the fp16 super-block scale is the top nibbles of the
+/// four scale words; each 32 values have two 3-bit scales (one per 16).
+void DequantizeIq1M(const uint8_t* block, float* y) {
+  const uint8_t* qs = block;
+  const uint8_t* qh = block + 32;
+  uint16_t sc[4];
+  for (int k = 0; k < 4; ++k) sc[k] = LoadU16(block + 48 + 2 * k);
+  const auto scale = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) |
+                              ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000));
+  const float d = HalfToFloat(scale);
+  for (int ib = 0; ib < kQK / 32; ++ib, qs += 4, qh += 2) {
+    const uint32_t s = sc[ib / 2] >> (6 * (ib % 2));
+    const float dl[2] = {d * float(2u * (s & 7u) + 1u),
+                         d * float(2u * ((s >> 3) & 7u) + 1u)};
+    const uint32_t index[4] = {qs[0] | ((uint32_t(qh[0]) << 8) & 0x700u),
+                               qs[1] | ((uint32_t(qh[0]) << 4) & 0x700u),
+                               qs[2] | ((uint32_t(qh[1]) << 8) & 0x700u),
+                               qs[3] | ((uint32_t(qh[1]) << 4) & 0x700u)};
+    const uint8_t delta_bits[4] = {uint8_t(qh[0] & 0x08), uint8_t(qh[0] & 0x80),
+                                   uint8_t(qh[1] & 0x08), uint8_t(qh[1] & 0x80)};
+    for (int l = 0; l < 4; ++l, y += 8) {
+      Iq1Row8(index[l], dl[l / 2], delta_bits[l] != 0 ? -kIq1Delta : kIq1Delta,
+              y);
+    }
+  }
+}
+
+void DequantizeIq3Xxs(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  for (int j = 0; j < kGridGroups; ++j, y += 8) {
+    const int ib32 = j / 4, l = j & 3;
+    const uint32_t aux = LoadU32(block + 66 + 4 * ib32);
+    const float db = d * (0.5f + float(aux >> 28)) * 0.5f;
+    const uint32_t signs = Ksigns((aux >> (7 * l)) & 127u);
+    const uint32_t r1 = block[2 + 2 * j], r2 = block[3 + 2 * j];
+    for (int k = 0; k < 4; ++k) {
+      y[k] = db * float(GridByte4(kIq3xxsGrid, r1, k)) * SignOf(signs, k);
+      y[k + 4] = db * float(GridByte4(kIq3xxsGrid, r2, k)) * SignOf(signs, k + 4);
+    }
+  }
+}
+
+void DequantizeIq4Nl(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  for (int j = 0; j < 16; ++j) {
+    y[j] = d * kValuesIq4nl[block[2 + j] & 0xF];
+    y[j + 16] = d * kValuesIq4nl[block[2 + j] >> 4];
+  }
+}
+
+/// Runs `one` on each of the n / values blocks of `bytes` bytes.
+template <typename Fn>
+void Blocks(const uint8_t* src, int64_t n, float* dst, int values, int bytes,
+            Fn one) {
+  for (int64_t i = 0; i < n / values; ++i) one(src + i * bytes, dst + i * values);
+}
+
 /// IQ4_XS (dequantize_row_iq4_xs): per 32 values a 6-bit scale (4 low bits
 /// in scales_l, 2 high bits in scales_h) minus 32; 16 bytes whose low nibbles
 /// are values 0-15 and high nibbles 16-31, levels kvalues_iq4nl.
@@ -156,9 +342,34 @@ bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
       for (int64_t i = 0; i < n; ++i)
         dst[i] = BitCast<float>(uint32_t(LoadU16(src + 2 * i)) << 16);
       return true;
+    case GgmlType::kIQ3_S:
+      for (int64_t i = 0; i < n / kQK; ++i)
+        DequantizeIq3S(src + i * kIq3SBytes, dst + i * kQK);
+      return true;
     case GgmlType::kIQ4_XS:
       for (int64_t i = 0; i < n / kQK; ++i)
         DequantizeIq4Xs(src + i * kIq4XsBytes, dst + i * kQK);
+      return true;
+    case GgmlType::kIQ2_XXS:
+      Blocks(src, n, dst, kQK, kIq2XxsBytes, DequantizeIq2Xxs);
+      return true;
+    case GgmlType::kIQ2_XS:
+      Blocks(src, n, dst, kQK, kIq2XsBytes, DequantizeIq2Xs);
+      return true;
+    case GgmlType::kIQ2_S:
+      Blocks(src, n, dst, kQK, kIq2SBytes, DequantizeIq2S);
+      return true;
+    case GgmlType::kIQ1_S:
+      Blocks(src, n, dst, kQK, kIq1SBytes, DequantizeIq1S);
+      return true;
+    case GgmlType::kIQ1_M:
+      Blocks(src, n, dst, kQK, kIq1MBytes, DequantizeIq1M);
+      return true;
+    case GgmlType::kIQ3_XXS:
+      Blocks(src, n, dst, kQK, kIq3XxsBytes, DequantizeIq3Xxs);
+      return true;
+    case GgmlType::kIQ4_NL:
+      Blocks(src, n, dst, kIq4NlValues, kIq4NlBytes, DequantizeIq4Nl);
       return true;
     case GgmlType::kQ8_0:
       for (int64_t i = 0; i < n / 32; ++i)

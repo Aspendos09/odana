@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "models/gguf_lookup.h"
+#include "quants/dequant.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -108,6 +109,56 @@ bool MappedFile::Open(const char* path) {
 #endif
 }
 
+std::string Engine::OpenSplitParts(const std::string& path) {
+  double count = 0;
+  if (!models::Number(file_, "split.count"_str, &count) || count <= 1) return "";
+  // llama.cpp split naming: "<prefix>-%05d-of-%05d.gguf".
+  constexpr const char* kFirst = "-00001-of-";
+  constexpr size_t kNumberDigits = 5;
+  const size_t at = path.rfind(kFirst);
+  if (at == std::string::npos) {
+    return "split model: open its first part (\"...-00001-of-...gguf\")";
+  }
+  for (int part = 2; part <= int(count); ++part) {
+    std::string name = path;
+    std::string number = std::to_string(part);
+    number.insert(0, kNumberDigits - number.size(), '0');
+    name.replace(at + 1, kNumberDigits, number);
+    auto map = std::make_unique<MappedFile>();
+    if (!map->Open(name.c_str())) return "cannot open split part " + name;
+    gguf::File file{};
+    const Bytes bytes = map->bytes();
+    if (gguf::Parse(bytes, bytes.size, Heap(), &file) != gguf::Status::kOk) {
+      return "GGUF: cannot parse split part " + name;
+    }
+    part_maps_.push_back(std::move(map));
+    part_files_.push_back(file);
+  }
+  return "";
+}
+
+models::HostTable Engine::HostTensor(Str name) const {
+  const auto find = [&](const gguf::File& file,
+                        Bytes bytes) -> models::HostTable {
+    bool found = true;
+    const backend::Weight w = models::FindWeight(file, name, found);
+    if (!found) return {};
+    const uint64_t offset = file.data_offset + file.tensors[w.index].offset;
+    const int64_t size = quants::RowBytes(w.type, w.cols) * w.rows;
+    if (size <= 0 || offset + uint64_t(size) > bytes.size) return {};
+    return {w.type, w.cols, w.rows, {bytes.data + offset, uint64_t(size)}};
+  };
+  if (models::HostTable t = find(file_, map_.bytes()); !t.bytes.empty()) {
+    return t;
+  }
+  for (size_t i = 0; i < part_files_.size(); ++i) {
+    if (models::HostTable t = find(part_files_[i], part_maps_[i]->bytes());
+        !t.bytes.empty())
+      return t;
+  }
+  return {};
+}
+
 std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
                          std::string overrides) {
   overrides_text_ = std::move(overrides);
@@ -118,6 +169,7 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
   if (status != gguf::Status::kOk) {
     return std::string("GGUF: ") + gguf::StatusName(status);
   }
+  if (std::string err = OpenSplitParts(path); !err.empty()) return err;
   const Bytes tensor_data{bytes.data + file_.data_offset,
                           bytes.size - file_.data_offset};
   backend::Backend* chosen = &cpu_backend_;
@@ -172,6 +224,13 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     }
     model_ = &inkling2_;
     init = inkling2_.Init(file_, *chosen, Heap(), max_context, max_batch);
+  } else if (models::SameText(arch, "qwen4exp"_str)) {
+    if (overrides_.size > 0) {
+      return "override-kv: not supported for qwen4exp yet";
+    }
+    model_ = &qwen4_;
+    init = qwen4_.Init(file_, *chosen, Heap(), max_context, max_batch,
+                       HostTensor("per_layer_token_embd.weight"_str));
   } else if (models::SameText(arch, "qwen3"_str)) {
     if (overrides_.size > 0) {
       return "override-kv: not supported for qwen3 yet (ARCHITECTURE 4.1)";

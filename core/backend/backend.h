@@ -140,6 +140,17 @@ struct RelAttentionShape {
   float scale;
 };
 
+/// Qwen4 sparse-attention (QSA) sizes (ARCHITECTURE 4.10.1): the indexer has
+/// index_heads query heads of index_dim values; blocks are `ratio` positions;
+/// a query attends to its top_blocks best visible blocks plus its own
+/// incomplete block.
+struct QsaShape {
+  int64_t index_heads;
+  int64_t index_dim;
+  int64_t ratio;
+  int64_t top_blocks;
+};
+
 /// Operation groups beyond the Qwen3 set. A model asks Supports() in Init and
 /// refuses a backend that lacks one, instead of computing nonsense.
 enum class Feature : uint8_t {
@@ -150,6 +161,9 @@ enum class Feature : uint8_t {
                   // (chained greedy decode, ARCHITECTURE 5.3.10)
   kVision,        // LayerNorm, AddBias, Gelu, EmbedBlend, Rope, FullAttention
                   // (vision encoders, ARCHITECTURE 4.8)
+  kQwen4,  // CopyColumns, Hc*, PleGate, DilatedConvSiluAdd,
+           // SigmoidGatedRmsNorm, MoeSoftmaxFfn, ScaleRowsBySigmoid,
+           // IndexerPool, QsaAttention (ARCHITECTURE 4.10.1)
 };
 
 /// GELU form: tanh approximation (gelu_pytorch_tanh) or exact erf (nn.GELU).
@@ -495,6 +509,104 @@ class Backend {
   virtual void GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
                             Tensor z) {
     (void)x, (void)n, (void)norm, (void)head_dim, (void)z;
+  }
+
+  // --- Feature::kQwen4 (ARCHITECTURE 4.10.1). Hyper-connection tensors hold
+  // hc streams of dim values per row, stream-major (stream s at s * dim).
+
+  /// dst row r = src row r, columns first_col .. first_col + dst.cols - 1,
+  /// for r < n (splits a merged projection, e.g. qkv | z).
+  virtual void CopyColumns(Tensor src, int64_t n, int64_t first_col,
+                           Tensor dst) {
+    (void)src, (void)n, (void)first_col, (void)dst;
+  }
+  /// For r < n and stream s < hc: out row r, stream s = RMSNorm(x row r,
+  /// stream s) * norm.weight[s * dim ..] (weight: hc * dim floats; dim =
+  /// x.cols / hc). out may be x.
+  virtual void HcNorm(Tensor x, int64_t n, int64_t hc, Norm norm, Tensor out) {
+    (void)x, (void)n, (void)hc, (void)norm, (void)out;
+  }
+  /// The low-rank step of a mixer. v row r: lo.cols values, then (when
+  /// weights is valid) hc inject values. lo row r = silu(v / hc); weights row
+  /// r = 2 sigmoid(inject / hc), the combine weights.
+  virtual void HcLowRank(Tensor v, int64_t n, int64_t hc, Tensor lo,
+                         Tensor weights) {
+    (void)v, (void)n, (void)hc, (void)lo, (void)weights;
+  }
+  /// out row r = (1 / hc) sum over streams s of xn_s * sigmoid(gate_s)
+  /// (xn, gate: hc * out.cols per row).
+  virtual void HcMixMean(Tensor xn, Tensor gate, int64_t n, int64_t hc,
+                         Tensor out) {
+    (void)xn, (void)gate, (void)n, (void)hc, (void)out;
+  }
+  /// res row r, stream s += weights[r][s] * block row r (block: dim values).
+  virtual void HcCombine(Tensor res, Tensor block, Tensor weights, int64_t n,
+                         int64_t hc) {
+    (void)res, (void)block, (void)weights, (void)n, (void)hc;
+  }
+  /// PLE gate: per row r and stream s, g = key_s . query_s / sqrt(dim);
+  /// out row r, stream s = value row r * sigmoid(sign(g) sqrt(max(|g|,
+  /// 1e-6))). key, query, out: hc * dim per row; value: dim.
+  virtual void PleGate(Tensor key, Tensor query, Tensor value, int64_t n,
+                       int64_t hc, Tensor out) {
+    (void)key, (void)query, (void)value, (void)n, (void)hc, (void)out;
+  }
+  /// Dilated causal depthwise convolution + SiLU + residual: out row r +=
+  /// add row r + silu(sum_k kernel[c][k] * in(r - (K - 1 - k) dilation)[c])
+  /// per channel c (x.cols channels; kernel: K taps per channel, any float
+  /// type; in(t < 0) = state row history + t, state: history = (K - 1)
+  /// dilation rows, oldest first, afterwards the last `history` inputs).
+  virtual void DilatedConvSiluAdd(Tensor x, int64_t n, const Weight& kernel,
+                                  int64_t dilation, Tensor state, Tensor add,
+                                  Tensor out) {
+    (void)x, (void)n, (void)kernel, (void)dilation, (void)state, (void)add;
+    (void)out;
+  }
+  /// GatedRmsNorm with a sigmoid gate: x_h = RMSNorm(x_h) * norm.weight *
+  /// sigmoid(z_h).
+  virtual void SigmoidGatedRmsNorm(Tensor x, int64_t n, Norm norm,
+                                   int64_t head_dim, Tensor z) {
+    (void)x, (void)n, (void)norm, (void)head_dim, (void)z;
+  }
+  /// For r < n: out row out.first + r = (or +=, mode) the MoE FFN of x row
+  /// r: p = softmax(router x) over router.rows experts, the `used` largest,
+  /// w = p / max(sum of the selected p, 6.1e-5); out = sum of w_e down_e
+  /// (silu(gate_e x) * up_e x). gate, up: experts x ff rows of x.cols; down:
+  /// experts x x.cols rows of ff (llama.cpp build_moe_ffn, softmax gating).
+  virtual void MoeSoftmaxFfn(Tensor x, int64_t n, const Weight& router,
+                             const Weight& gate, const Weight& up,
+                             const Weight& down, int64_t used, Output mode,
+                             Rows out) {
+    (void)x, (void)n, (void)router, (void)gate, (void)up, (void)down;
+    (void)used, (void)mode, (void)out;
+  }
+  /// y row r *= sigmoid(s row r, column 0), r < n.
+  virtual void ScaleRowsBySigmoid(Tensor y, int64_t n, Tensor s) {
+    (void)y, (void)n, (void)s;
+  }
+  /// QSA block keys for blocks first_block .. first_block + blocks - 1:
+  /// pooled row b = RoPE(RMSNorm(mean of raw rows b * ratio .. b * ratio +
+  /// ratio - 1) * norm.weight) with the angles of table row b * ratio (NEOX,
+  /// first rope_dims dims). raw, pooled: index_dim columns.
+  virtual void IndexerPool(Tensor raw, int64_t first_block, int64_t blocks,
+                           int64_t ratio, Norm norm, int64_t rope_dims,
+                           Tensor table, Tensor pooled) {
+    (void)raw, (void)first_block, (void)blocks, (void)ratio, (void)norm;
+    (void)rope_dims, (void)table, (void)pooled;
+  }
+  /// Attention over a selection of the cache (Attention's arguments and
+  /// layout) for n query rows at positions p = first_position + r: block b
+  /// (positions b * ratio ..) is visible when (b + 1) ratio - 1 <= p; its
+  /// score is sum over index heads h of max(index_q row r head h . pooled row
+  /// b, 0) / sqrt(index_dim); the row attends to the min(visible,
+  /// top_blocks) best visible blocks and to positions visible * ratio .. p.
+  /// index_q: n rows of index_heads * index_dim (normed and rotated).
+  virtual void QsaAttention(Tensor q, int64_t n, Tensor keys, Tensor values,
+                            const AttentionShape& shape,
+                            int32_t first_position, Tensor index_q,
+                            Tensor pooled, const QsaShape& qsa, Tensor out) {
+    (void)q, (void)n, (void)keys, (void)values, (void)shape;
+    (void)first_position, (void)index_q, (void)pooled, (void)qsa, (void)out;
   }
 
   // --- Feature::kVision (ARCHITECTURE 4.8): vision encoder operations.

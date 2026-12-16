@@ -51,12 +51,14 @@ class CpuBackend final : public Backend {
                  Tensor out) override;
 
   [[nodiscard]] bool Supports(Feature feature) const override {
-    return feature == Feature::kRecurrent || feature == Feature::kVision;
+    return feature == Feature::kRecurrent || feature == Feature::kVision ||
+           feature == Feature::kQwen4;
   }
   void HeadNormRope(Heads x, int64_t n, Norm norm, int64_t head_dim,
                     int64_t rope_dims, Tensor table, int32_t first_position,
                     Rows out) override;
   void CopyRows(Tensor src, int64_t n, Rows dst) override;
+  void CopyRowRange(Rows src, int64_t n, Rows dst) override;
   void SigmoidGate(Tensor y, int64_t n, Heads gate, int64_t head_dim) override;
   void CausalConvSilu(Tensor x, int64_t n, const Weight& kernel, Tensor state,
                       Tensor out) override;
@@ -66,6 +68,35 @@ class CpuBackend final : public Backend {
                      Tensor out) override;
   void GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
                     Tensor z) override;
+
+  // Feature::kQwen4.
+  void CopyColumns(Tensor src, int64_t n, int64_t first_col,
+                   Tensor dst) override;
+  void HcNorm(Tensor x, int64_t n, int64_t hc, Norm norm, Tensor out) override;
+  void HcLowRank(Tensor v, int64_t n, int64_t hc, Tensor lo,
+                 Tensor weights) override;
+  void HcMixMean(Tensor xn, Tensor gate, int64_t n, int64_t hc,
+                 Tensor out) override;
+  void HcCombine(Tensor res, Tensor block, Tensor weights, int64_t n,
+                 int64_t hc) override;
+  void PleGate(Tensor key, Tensor query, Tensor value, int64_t n, int64_t hc,
+               Tensor out) override;
+  void DilatedConvSiluAdd(Tensor x, int64_t n, const Weight& kernel,
+                          int64_t dilation, Tensor state, Tensor add,
+                          Tensor out) override;
+  void SigmoidGatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
+                           Tensor z) override;
+  void MoeSoftmaxFfn(Tensor x, int64_t n, const Weight& router,
+                     const Weight& gate, const Weight& up, const Weight& down,
+                     int64_t used, Output mode, Rows out) override;
+  void ScaleRowsBySigmoid(Tensor y, int64_t n, Tensor s) override;
+  void IndexerPool(Tensor raw, int64_t first_block, int64_t blocks,
+                   int64_t ratio, Norm norm, int64_t rope_dims, Tensor table,
+                   Tensor pooled) override;
+  void QsaAttention(Tensor q, int64_t n, Tensor keys, Tensor values,
+                    const AttentionShape& shape, int32_t first_position,
+                    Tensor index_q, Tensor pooled, const QsaShape& qsa,
+                    Tensor out) override;
 
   // Feature::kVision.
   void LayerNorm(Tensor x, int64_t n, const Weight& w, const Weight& b,
@@ -111,6 +142,14 @@ class CpuBackend final : public Backend {
   /// y row t (stride y_stride) = or += W x row t, for t < n.
   void Matmul(const Weight& w, Span<const float> x, int64_t n, Span<float> y,
               int64_t y_stride, Output mode);
+  /// out[i] = (rows first_row .. first_row + out.size - 1 of w) . x: a
+  /// slice of a (possibly 3D) weight times one input vector.
+  void MatvecRows(const Weight& w, int64_t first_row, Span<const float> x,
+                  Span<float> out);
+  /// Attention of one query row over the listed cache rows (row r of q).
+  void AttendRows(Tensor q, int64_t r, Tensor keys, Tensor values,
+                  const AttentionShape& shape, Span<const int32_t> rows,
+                  Tensor out);
 
   const gguf::File* file_ = nullptr;  // non-owning; set once by Attach
   Bytes data_;
@@ -118,6 +157,8 @@ class CpuBackend final : public Backend {
   Span<float> tensors_[kMaxTensors] = {};
   uint32_t count_ = 1;  // id 0 is reserved for "no tensor"
   Scratch norm_, gate_up_, weight_row_, scores_, conv_window_, delta_net_;
+  Scratch moe_, qsa_;
+  Span<int32_t> qsa_rows_;  // QsaAttention's row list, grows like Scratch
 };
 
 }  // namespace odana::backend

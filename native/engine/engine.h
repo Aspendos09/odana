@@ -14,9 +14,11 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "backend/cpu_backend.h"
 #include "engine/tokenizer.h"
@@ -24,6 +26,7 @@
 #include "models/inkling2.h"
 #include "models/qwen3.h"
 #include "models/qwen35.h"
+#include "models/qwen4exp.h"
 #ifdef ODANA_WITH_VULKAN
 #include "vulkan/vk_backend.h"
 #endif
@@ -193,8 +196,18 @@ class Engine {
  private:
   /// Parses overrides_text_ into overrides_; "" or the load error.
   [[nodiscard]] std::string ParseOverrides();
+  /// Maps and parses parts 2..N of a split model whose first part is `path`
+  /// ("<name>-00001-of-0000N.gguf", split.count = N in file_); "" or the
+  /// load error. A file without split.count has no other parts.
+  [[nodiscard]] std::string OpenSplitParts(const std::string& path);
+  /// The tensor called name in any part, as host bytes (ARCHITECTURE
+  /// 4.10.1: the PLE table is read on the CPU); empty bytes when absent.
+  [[nodiscard]] models::HostTable HostTensor(Str name) const;
 
   MappedFile map_;
+  // Parts 2..N of a split model (index 0 is part 2).
+  std::vector<std::unique_ptr<MappedFile>> part_maps_;
+  std::vector<gguf::File> part_files_;
   std::string overrides_text_;     // owns the text overrides_ points into
   models::KvOverrides overrides_;  // parsed override-kv lines
   gguf::File file_;
@@ -205,6 +218,7 @@ class Engine {
   models::Qwen3 qwen3_;
   models::Qwen35 qwen35_;
   models::Inkling2 inkling2_;
+  models::Qwen4 qwen4_;
   models::Model* model_ = &qwen3_;  // the one Load chose (non-owning)
   int64_t hidden_ = 0;              // <arch>.embedding_length
   Tokenizer tokenizer_;

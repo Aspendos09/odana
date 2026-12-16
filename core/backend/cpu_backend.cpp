@@ -308,6 +308,14 @@ void CpuBackend::CopyRows(Tensor src, int64_t n, Rows dst) {
   }
 }
 
+void CpuBackend::CopyRowRange(Rows src, int64_t n, Rows dst) {
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> from = Row(src.tensor, src.first + r);
+    const Span<float> to = Row(dst.tensor, dst.first + r);
+    for (uint64_t i = 0; i < from.size; ++i) to[i] = from[i];
+  }
+}
+
 void CpuBackend::SigmoidGate(Tensor y, int64_t n, Heads gate,
                              int64_t head_dim) {
   const int64_t heads = y.cols / head_dim;
@@ -432,6 +440,354 @@ void CpuBackend::GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
       RmsNormRow(head, weight, norm.eps, head);
       for (uint64_t i = 0; i < d; ++i) head[i] *= Silu(gate[h * d + i]);
     }
+  }
+}
+
+// --- Feature::kQwen4 (ARCHITECTURE 4.10.1).
+
+namespace {
+
+/// build_ple: |g| is clamped to this before its square root.
+constexpr float kPleGateMin = 1e-6f;
+/// build_moe_ffn: the selected weights' sum is clamped to the smallest
+/// normal fp16 before the division.
+constexpr float kMoeSumMin = 6.103515625e-5f;
+
+}  // namespace
+
+void CpuBackend::CopyColumns(Tensor src, int64_t n, int64_t first_col,
+                             Tensor dst) {
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> from = Row(src, r).Sub(uint64_t(first_col),
+                                             uint64_t(dst.cols));
+    const Span<float> to = Row(dst, r);
+    for (uint64_t i = 0; i < to.size; ++i) to[i] = from[i];
+  }
+}
+
+void CpuBackend::HcNorm(Tensor x, int64_t n, int64_t hc, Norm norm,
+                        Tensor out) {
+  const uint64_t dim = uint64_t(x.cols / hc);
+  const Span<const float> weight = F32(norm.weight);
+  for (int64_t r = 0; r < n; ++r) {
+    for (uint64_t s = 0; s < uint64_t(hc); ++s) {
+      RmsNormRow(Row(x, r).Sub(s * dim, dim), weight.Sub(s * dim, dim),
+                 norm.eps, Row(out, r).Sub(s * dim, dim));
+    }
+  }
+}
+
+void CpuBackend::HcLowRank(Tensor v, int64_t n, int64_t hc, Tensor lo,
+                           Tensor weights) {
+  const float inv = 1.0f / float(hc);
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> src = Row(v, r);
+    const Span<float> low = Row(lo, r);
+    for (uint64_t i = 0; i < low.size; ++i) low[i] = Silu(src[i] * inv);
+    if (!weights.valid()) continue;
+    const Span<float> w = Row(weights, r);
+    for (uint64_t s = 0; s < uint64_t(hc); ++s) {
+      w[s] = 2.0f * Sigmoid(src[low.size + s] * inv);
+    }
+  }
+}
+
+void CpuBackend::HcMixMean(Tensor xn, Tensor gate, int64_t n, int64_t hc,
+                           Tensor out) {
+  const uint64_t dim = uint64_t(out.cols);
+  const float inv = 1.0f / float(hc);
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> x = Row(xn, r), g = Row(gate, r), o = Row(out, r);
+    for (uint64_t i = 0; i < dim; ++i) {
+      float sum = 0;
+      for (uint64_t s = 0; s < uint64_t(hc); ++s) {
+        sum += x[s * dim + i] * Sigmoid(g[s * dim + i]);
+      }
+      o[i] = sum * inv;
+    }
+  }
+}
+
+void CpuBackend::HcCombine(Tensor res, Tensor block, Tensor weights, int64_t n,
+                           int64_t hc) {
+  const uint64_t dim = uint64_t(block.cols);
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> x = Row(res, r), b = Row(block, r), w = Row(weights, r);
+    for (uint64_t s = 0; s < uint64_t(hc); ++s) {
+      for (uint64_t i = 0; i < dim; ++i) x[s * dim + i] += w[s] * b[i];
+    }
+  }
+}
+
+void CpuBackend::PleGate(Tensor key, Tensor query, Tensor value, int64_t n,
+                         int64_t hc, Tensor out) {
+  const uint64_t dim = uint64_t(value.cols);
+  const float inv_sqrt = float(1.0 / Sqrt(double(dim)));
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> v = Row(value, r), o = Row(out, r);
+    for (uint64_t s = 0; s < uint64_t(hc); ++s) {
+      const float g =
+          Dot(Row(key, r).Sub(s * dim, dim), Row(query, r).Sub(s * dim, dim)) *
+          inv_sqrt;
+      const float abs_g = g < 0 ? -g : g;
+      const float mag =
+          float(Sqrt(double(abs_g > kPleGateMin ? abs_g : kPleGateMin)));
+      const float sign = g > 0 ? 1.0f : (g < 0 ? -1.0f : 0.0f);
+      const float gate = Sigmoid(sign * mag);
+      for (uint64_t i = 0; i < dim; ++i) o[s * dim + i] = v[i] * gate;
+    }
+  }
+}
+
+void CpuBackend::DilatedConvSiluAdd(Tensor x, int64_t n, const Weight& kernel,
+                                    int64_t dilation, Tensor state, Tensor add,
+                                    Tensor out) {
+  const int64_t taps = kernel.cols, channels = x.cols;
+  const int64_t history = (taps - 1) * dilation;
+  // window rows: the history (old state), then the n inputs, oldest first;
+  // then the kernel as floats.
+  const Span<float> scratch = conv_window_.Get(
+      *allocator_, (history + n) * channels + taps * channels);
+  if (scratch.empty()) return;
+  const Span<float> window = scratch.Sub(0, uint64_t((history + n) * channels));
+  const Span<float> w = scratch.Sub(window.size, uint64_t(taps * channels));
+  const int64_t row_bytes = quants::RowBytes(kernel.type, taps);
+  const Bytes bytes = WeightBytes(kernel);
+  for (int64_t c = 0; c < channels; ++c) {
+    quants::Dequantize(kernel.type,
+                       {bytes.data + c * row_bytes, uint64_t(row_bytes)},
+                       w.Sub(uint64_t(c * taps), uint64_t(taps)));
+  }
+  for (int64_t t = 0; t < history; ++t) {
+    const Span<float> src = Row(state, t);
+    for (int64_t c = 0; c < channels; ++c)
+      window[uint64_t(t * channels + c)] = src[uint64_t(c)];
+  }
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> src = Row(x, r);
+    for (int64_t c = 0; c < channels; ++c)
+      window[uint64_t((history + r) * channels + c)] = src[uint64_t(c)];
+  }
+  for (int64_t r = 0; r < n; ++r) {  // input r is window row history + r
+    const Span<float> dst = Row(out, r), extra = Row(add, r);
+    for (int64_t c = 0; c < channels; ++c) {
+      float sum = 0;
+      for (int64_t k = 0; k < taps; ++k) {
+        const int64_t at = history + r - (taps - 1 - k) * dilation;
+        sum += w[uint64_t(c * taps + k)] * window[uint64_t(at * channels + c)];
+      }
+      dst[uint64_t(c)] += extra[uint64_t(c)] + Silu(sum);
+    }
+  }
+  for (int64_t t = 0; t < history; ++t) {  // keep the last `history` inputs
+    const Span<float> dst = Row(state, t);
+    for (int64_t c = 0; c < channels; ++c)
+      dst[uint64_t(c)] = window[uint64_t((n + t) * channels + c)];
+  }
+}
+
+void CpuBackend::SigmoidGatedRmsNorm(Tensor x, int64_t n, Norm norm,
+                                     int64_t head_dim, Tensor z) {
+  const uint64_t d = uint64_t(head_dim);
+  const Span<const float> weight = F32(norm.weight);
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<float> row = Row(x, r);
+    const Span<float> gate = Row(z, r);
+    for (uint64_t h = 0; h < row.size / d; ++h) {
+      const Span<float> head = row.Sub(h * d, d);
+      RmsNormRow(head, weight, norm.eps, head);
+      for (uint64_t i = 0; i < d; ++i) head[i] *= Sigmoid(gate[h * d + i]);
+    }
+  }
+}
+
+void CpuBackend::MatvecRows(const Weight& w, int64_t first_row,
+                            Span<const float> x, Span<float> out) {
+  const Span<float> row = weight_row_.Get(*allocator_, w.cols);
+  if (row.empty()) return;
+  const int64_t row_bytes = quants::RowBytes(w.type, w.cols);
+  const Bytes bytes = WeightBytes(w);
+  for (uint64_t i = 0; i < out.size; ++i) {
+    const int64_t r = first_row + int64_t(i);
+    quants::Dequantize(w.type, {bytes.data + r * row_bytes, uint64_t(row_bytes)},
+                       row);
+    out[i] = Dot(row, x);
+  }
+}
+
+void CpuBackend::MoeSoftmaxFfn(Tensor x, int64_t n, const Weight& router,
+                               const Weight& gate, const Weight& up,
+                               const Weight& down, int64_t used, Output mode,
+                               Rows out) {
+  const int64_t experts = router.rows, ff = gate.rows / experts;
+  const uint64_t dim = uint64_t(x.cols);
+  // probs (experts), chosen flags (experts), gate (ff), up (ff), y (dim).
+  const Span<float> scratch =
+      moe_.Get(*allocator_, 2 * experts + 2 * ff + int64_t(dim));
+  if (scratch.empty()) return;
+  const Span<float> probs = scratch.Sub(0, uint64_t(experts));
+  const Span<float> chosen = scratch.Sub(uint64_t(experts), uint64_t(experts));
+  const Span<float> g = scratch.Sub(uint64_t(2 * experts), uint64_t(ff));
+  const Span<float> u = scratch.Sub(uint64_t(2 * experts + ff), uint64_t(ff));
+  const Span<float> y = scratch.Sub(uint64_t(2 * experts + 2 * ff), dim);
+  for (int64_t r = 0; r < n; ++r) {
+    const Span<const float> h = Row(x, r);
+    Matmul(router, h, 1, probs, experts, Output::kOverwrite);
+    float max_logit = probs[0];
+    for (const float p : probs) max_logit = p > max_logit ? p : max_logit;
+    float total = 0;
+    for (float& p : probs) {
+      p = float(Exp(double(p - max_logit)));
+      total += p;
+    }
+    for (float& p : probs) p /= total;
+    // The `used` largest, ties to the lower index (top-k order is free).
+    for (float& c : chosen) c = 0;
+    float picked = 0;
+    for (int64_t k = 0; k < used; ++k) {
+      int64_t best = -1;
+      for (int64_t e = 0; e < experts; ++e) {
+        if (chosen[uint64_t(e)] == 0 &&
+            (best < 0 || probs[uint64_t(e)] > probs[uint64_t(best)]))
+          best = e;
+      }
+      chosen[uint64_t(best)] = 1;
+      picked += probs[uint64_t(best)];
+    }
+    const float norm = picked > kMoeSumMin ? picked : kMoeSumMin;
+    for (float& v : y) v = 0;
+    for (int64_t e = 0; e < experts; ++e) {
+      if (chosen[uint64_t(e)] == 0) continue;
+      MatvecRows(gate, e * ff, h, g);
+      MatvecRows(up, e * ff, h, u);
+      for (uint64_t i = 0; i < uint64_t(ff); ++i) g[i] = Silu(g[i]) * u[i];
+      const float weight = probs[uint64_t(e)] / norm;
+      const Span<float> row = weight_row_.Get(*allocator_, down.cols);
+      const int64_t row_bytes = quants::RowBytes(down.type, down.cols);
+      const Bytes bytes = WeightBytes(down);
+      for (uint64_t i = 0; i < dim; ++i) {  // y += weight * down_e g
+        const int64_t dr = e * int64_t(dim) + int64_t(i);
+        quants::Dequantize(down.type,
+                           {bytes.data + dr * row_bytes, uint64_t(row_bytes)},
+                           row);
+        y[i] += weight * Dot(row, g);
+      }
+    }
+    const Span<float> dst = Row(out.tensor, out.first + r);
+    for (uint64_t i = 0; i < dim; ++i) {
+      dst[i] = mode == Output::kAdd ? dst[i] + y[i] : y[i];
+    }
+  }
+}
+
+void CpuBackend::ScaleRowsBySigmoid(Tensor y, int64_t n, Tensor s) {
+  for (int64_t r = 0; r < n; ++r) {
+    const float scale = Sigmoid(Row(s, r)[0]);
+    for (float& v : Row(y, r)) v *= scale;
+  }
+}
+
+void CpuBackend::IndexerPool(Tensor raw, int64_t first_block, int64_t blocks,
+                             int64_t ratio, Norm norm, int64_t rope_dims,
+                             Tensor table, Tensor pooled) {
+  const uint64_t d = uint64_t(raw.cols), half = uint64_t(rope_dims) / 2;
+  const Span<const float> weight = F32(norm.weight);
+  for (int64_t b = first_block; b < first_block + blocks; ++b) {
+    const Span<float> dst = Row(pooled, b);
+    for (uint64_t i = 0; i < d; ++i) {
+      float sum = 0;
+      for (int64_t m = 0; m < ratio; ++m) sum += Row(raw, b * ratio + m)[i];
+      dst[i] = sum / float(ratio);
+    }
+    RmsNormRow(dst, weight, norm.eps, dst);
+    const Span<float> angles = Row(table, b * ratio);  // cos, sin
+    for (uint64_t i = 0; i < half; ++i) {
+      const float c = angles[i], s = angles[half + i];
+      const float a = dst[i], v = dst[i + half];
+      dst[i] = a * c - v * s;
+      dst[i + half] = a * s + v * c;
+    }
+  }
+}
+
+void CpuBackend::AttendRows(Tensor q, int64_t r, Tensor keys, Tensor values,
+                            const AttentionShape& shape,
+                            Span<const int32_t> rows, Tensor out) {
+  const Span<float> scores = scores_.Get(*allocator_, int64_t(rows.size));
+  if (scores.empty()) return;
+  const uint64_t d = uint64_t(shape.head_dim);
+  const int64_t group = shape.heads / shape.kv_heads;
+  for (int64_t h = 0; h < shape.heads; ++h) {
+    const uint64_t kv = uint64_t(h / group) * d;
+    const Span<const float> qh = Row(q, r).Sub(uint64_t(h) * d, d);
+    float max_score = -__builtin_inff();
+    for (uint64_t i = 0; i < rows.size; ++i) {
+      scores[i] = Dot(qh, Row(keys, rows[i]).Sub(kv, d)) * shape.scale;
+      if (scores[i] > max_score) max_score = scores[i];
+    }
+    float total = 0;
+    for (uint64_t i = 0; i < rows.size; ++i) {
+      scores[i] = float(Exp(double(scores[i] - max_score)));
+      total += scores[i];
+    }
+    const Span<float> o = Row(out, r).Sub(uint64_t(h) * d, d);
+    for (float& v : o) v = 0;
+    for (uint64_t i = 0; i < rows.size; ++i) {
+      const Span<float> value = Row(values, rows[i]).Sub(kv, d);
+      const float p = scores[i] / total;
+      for (uint64_t j = 0; j < d; ++j) o[j] += p * value[j];
+    }
+  }
+}
+
+void CpuBackend::QsaAttention(Tensor q, int64_t n, Tensor keys, Tensor values,
+                              const AttentionShape& shape,
+                              int32_t first_position, Tensor index_q,
+                              Tensor pooled, const QsaShape& qsa, Tensor out) {
+  const int64_t last = first_position + n - 1;
+  const int64_t max_blocks = (last + 1) / qsa.ratio;
+  // block scores (max_blocks), then chosen flags (max_blocks).
+  const Span<float> scratch = qsa_.Get(*allocator_, 2 * max_blocks + 1);
+  if (uint64_t(last + 1) > qsa_rows_.size) {
+    qsa_rows_ = AllocateSpan<int32_t>(*allocator_, uint64_t(last + 1));
+  }
+  if (scratch.empty() || qsa_rows_.empty()) return;
+  const uint64_t d = uint64_t(qsa.index_dim);
+  const float scale = float(1.0 / Sqrt(double(qsa.index_dim)));
+  for (int64_t r = 0; r < n; ++r) {
+    const int64_t p = first_position + r;
+    const int64_t visible = (p + 1) / qsa.ratio;
+    const Span<float> score = scratch.Sub(0, uint64_t(visible));
+    const Span<float> chosen = scratch.Sub(uint64_t(max_blocks), uint64_t(visible));
+    for (int64_t b = 0; b < visible; ++b) {
+      float sum = 0;
+      for (int64_t h = 0; h < qsa.index_heads; ++h) {
+        const float dot = Dot(Row(index_q, r).Sub(uint64_t(h) * d, d),
+                              Row(pooled, b));
+        sum += dot > 0 ? dot : 0;
+      }
+      score[uint64_t(b)] = sum * scale;
+      chosen[uint64_t(b)] = 0;
+    }
+    const int64_t top = visible < qsa.top_blocks ? visible : qsa.top_blocks;
+    for (int64_t k = 0; k < top; ++k) {  // ties to the lower block
+      int64_t best = -1;
+      for (int64_t b = 0; b < visible; ++b) {
+        if (chosen[uint64_t(b)] == 0 &&
+            (best < 0 || score[uint64_t(b)] > score[uint64_t(best)]))
+          best = b;
+      }
+      chosen[uint64_t(best)] = 1;
+    }
+    uint64_t count = 0;
+    for (int64_t b = 0; b < visible; ++b) {
+      if (chosen[uint64_t(b)] == 0) continue;
+      for (int64_t m = 0; m < qsa.ratio; ++m)
+        qsa_rows_[count++] = int32_t(b * qsa.ratio + m);
+    }
+    for (int64_t t = visible * qsa.ratio; t <= p; ++t)
+      qsa_rows_[count++] = int32_t(t);
+    AttendRows(q, r, keys, values, shape, qsa_rows_.Sub(0, count), out);
   }
 }
 
