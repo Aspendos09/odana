@@ -284,8 +284,7 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
     return;
   }
   const auto kv_fmt = tensors_[keys.id].kv_fmt;
-  if ((kv_fmt != TensorRecord::KvFormat::kF32 &&
-       kv_fmt != TensorRecord::KvFormat::kF16) ||
+  if (kv_fmt == TensorRecord::KvFormat::kTurbo4 ||
       shape.head_dim > int64_t(kQsaMaxHeadDim)) {
     std::fprintf(stderr, "qsa_attention: KV format or head_dim unsupported\n");
     return;
@@ -321,10 +320,13 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
                             uint32_t(shape.head_dim), uint32_t(max_positions),
                             shape.scale};
     const bool kv16 = kv_fmt == TensorRecord::KvFormat::kF16;
-    DispatchSimple(kv16 ? p_qsa_attention_kv16_ : p_qsa_attention_, bufs,
+    const bool kv8 = kv_fmt == TensorRecord::KvFormat::kQ8;
+    DispatchSimple(kv8 ? p_qsa_attention_kv8_
+                       : (kv16 ? p_qsa_attention_kv16_ : p_qsa_attention_),
+                   bufs,
                    std::as_bytes(std::span{&pc, 1}),
                    AttentionStamp("qsa_attention", shape, n, first_position,
-                                  keys.cols, kv16 ? 2.0 : 4.0),
+                                  keys.cols, kv8 ? 1.125 : (kv16 ? 2.0 : 4.0)),
                    uint32_t(shape.heads), uint32_t(n), 1);
   }
   ++tensors_[out.id].version;

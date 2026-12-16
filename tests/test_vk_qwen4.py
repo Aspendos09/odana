@@ -68,15 +68,16 @@ def tiny_split(tmp_path_factory):
     return tiny_qwen4.write(tmp_path_factory.mktemp("tiny4split") / "tiny-qwen4.gguf", split=True)
 
 
-def run_eval(evaluator, model_path, out, env_extra: dict[str, str]) -> tuple[list[int], str]:
-    """Runs odana_eval on PROMPT for STEPS greedy steps; (tokens, log)."""
+def run_eval(evaluator, model_path, out, env_extra: dict[str, str], flags=()) -> tuple[list[int], str]:
+    """Runs odana_eval on PROMPT for STEPS greedy steps (extra CLI flags,
+    e.g. --fast); (tokens, log)."""
     command, convert, env = evaluator
     env = {**env, **env_extra}
     if env_extra:
         # Windows processes see WSL variables only when listed in WSLENV.
         env["WSLENV"] = os.environ.get("WSLENV", "") + "".join(":" + k for k in env_extra)
     result = subprocess.run(
-        [*command, convert(model_path), ",".join(map(str, PROMPT)), str(STEPS), convert(out), "--vulkan"],
+        [*command, convert(model_path), ",".join(map(str, PROMPT)), str(STEPS), convert(out), "--vulkan", *flags],
         capture_output=True, text=True, timeout=RUN_TIMEOUT_S, env={**os.environ, **env},
     )
     log = result.stdout + result.stderr
@@ -113,6 +114,27 @@ def test_vulkan_qwen4_split_model_matches_oracle(evaluator, tiny_split, tmp_path
     out = tmp_path / "logits.bin"
     tokens, _ = run_eval(evaluator, tiny_split.path, out, {})
     check_against_oracle(tiny_split, out, tokens)
+
+
+# --fast with the Q8 KV cache (--kv-q8) against --fast with the FP16 cache:
+# the random tiny model amplifies FP16 / Q8_1 rounding (--fast vs the oracle:
+# 0.09 .. 0.79 relative), so the Q8 cache's QSA reads are checked against the
+# FP16 path on the same rounding. Measured 0.01 .. 0.02 on the RX 6700 XT
+# (2026-12-17, scratch/qwen4_vk_error.py); a wrong Q8 layout gives garbage.
+KV_Q8_VS_F16_TOLERANCE = 0.06
+
+
+def test_vulkan_qwen4_kv_q8_matches_fp16_cache(evaluator, tiny, tmp_path):
+    """Selection-path attention over a Q8 KV cache (the prompt passes the QSA
+    budget) gives the FP16 cache's logits and tokens."""
+    f16_out, q8_out = tmp_path / "f16.bin", tmp_path / "q8.bin"
+    f16_tokens, _ = run_eval(evaluator, tiny.path, f16_out, {}, ["--fast"])
+    q8_tokens, _ = run_eval(evaluator, tiny.path, q8_out, {"ODANA_KV_Q8": "1"}, ["--fast"])
+    f16 = np.fromfile(f16_out, dtype="<f4").reshape(STEPS + 1, tiny_qwen4.VOCAB)
+    q8 = np.fromfile(q8_out, dtype="<f4").reshape(STEPS + 1, tiny_qwen4.VOCAB)
+    error = np.abs(q8 - f16).max(axis=1) / np.abs(f16).max()
+    assert error.max() < KV_Q8_VS_F16_TOLERANCE, np.array2string(error, precision=3)
+    assert q8_tokens == f16_tokens
 
 
 def test_vulkan_qwen4_host_memory_experts_match_oracle(evaluator, tiny, tmp_path):

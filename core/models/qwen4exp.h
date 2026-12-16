@@ -79,6 +79,15 @@ struct HostTable {
 [[nodiscard]] InitStatus ReadQwen4Config(const gguf::File& file,
                                          Qwen4Config* config);
 
+/// Device bytes Qwen4::Init allocates that grow with the context, for
+/// `context` positions: per QSA layer the K and V caches (kv_value_bytes per
+/// value: 4 exact, 2 FP16, 1.125 Q8), the raw indexer keys and the block keys
+/// (float). 0 when the config cannot be read. Lets the caller place experts
+/// before the model exists (ARCHITECTURE 4.10.1 decision 1).
+[[nodiscard]] int64_t Qwen4ContextBytes(const gguf::File& file,
+                                        int64_t context,
+                                        double kv_value_bytes);
+
 /// The PLE table rows of the last token of `history` (oldest first, at least
 /// one token): llama.cpp llm_graph_input_qwen4exp_ple::set_input. ctx[0] is
 /// the token, ctx[s] the token s back; a missing predecessor, or an EOS at or

@@ -23,12 +23,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 #include <vector>
 
 #define VK_NO_PROTOTYPES
@@ -46,6 +48,8 @@ namespace odana::vulkan {
 /// reads over PCIe (MoE experts that do not fit in VRAM; same kernels); or
 /// nowhere (tensors the model never runs, e.g. an MTP block).
 enum class WeightPlace : uint8_t { kDevice, kHost, kSkip };
+/// Chooses the places given the free VRAM bytes (VkBackend::Init).
+using PlaceWeights = std::function<std::vector<WeightPlace>(int64_t)>;
 
 /// Move-only RAII owner for a dynamically loaded shared library (dlopen /
 /// LoadLibraryA) so Vulkan needs no link-time vendor SDK.
@@ -184,13 +188,17 @@ class VkBackend final : public backend::Backend {
 
   /// Initializes Vulkan, selects the device (ODANA_VK_DEVICE=cpu forces
   /// Lavapipe/CPU; otherwise prefers discrete GPU), compiles pipelines, and
-  /// uploads the model weights from `file`/`tensor_data`. places: one entry
-  /// per tensor of file (empty: all kDevice), chosen by the caller, which
-  /// knows the model (ARCHITECTURE 4.10.1 decision 1). F16 weights are
+  /// uploads the model weights from `file`/`tensor_data`. place_weights:
+  /// called once the device exists with its free VRAM bytes; returns one
+  /// place per tensor of file (empty: all kDevice), chosen by the caller,
+  /// which knows the model (ARCHITECTURE 4.10.1 decision 1). F16 weights are
   /// widened to F32 on upload. Returns "" on success, else an error message.
   [[nodiscard]] std::string Init(const gguf::File& file, Bytes tensor_data,
                                  bool fast_math = false,
-                                 std::span<const WeightPlace> places = {});
+                                 const PlaceWeights& place_weights = {});
+  /// Bytes of VRAM free for this process now (VK_EXT_memory_budget when the
+  /// device has it).
+  [[nodiscard]] int64_t FreeDeviceBytes() const;
 
   [[nodiscard]] const std::string& device_name() const { return device_name_; }
   /// One line: GPU family, subgroup sizes, features and the tuning in use
@@ -722,6 +730,7 @@ class VkBackend final : public backend::Backend {
   VkFns fns_{};
   VkInstance instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice phys_ = VK_NULL_HANDLE;
+  bool has_memory_budget_ = false;  // VK_EXT_memory_budget enabled
   VkDevice device_ = VK_NULL_HANDLE;
   VkQueue queue_ = VK_NULL_HANDLE;
   uint32_t queue_family_ = 0;
@@ -907,6 +916,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_qsa_select_{};
   VkPipelineObj p_qsa_attention_{};
   VkPipelineObj p_qsa_attention_kv16_{};
+  VkPipelineObj p_qsa_attention_kv8_{};
   static constexpr size_t kMoeSplitTypes = 10;  // kMoeSplitGgmlTypes.size()
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_proj_{};
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_split_down_{};

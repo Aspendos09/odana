@@ -376,6 +376,7 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/qsa_select.comp", .header = "spv_qsa_select.h", .symbol = "kSpvQsaSelect" },
     .{ .file = "native/vulkan/shaders/qsa_attention.comp", .header = "spv_qsa_attention.h", .symbol = "kSpvQsaAttention" },
     .{ .file = "native/vulkan/shaders/qsa_attention.comp", .header = "spv_qsa_attention_kv16.h", .symbol = "kSpvQsaAttentionKv16", .define = "-DKV16" },
+    .{ .file = "native/vulkan/shaders/qsa_attention.comp", .header = "spv_qsa_attention_kv8.h", .symbol = "kSpvQsaAttentionKv8", .define = "-DKV8" },
     .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_proj_iq2_xxs.h", .symbol = "kSpvMoeProjIq2Xxs", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_PROJ" },
     .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_proj_iq2_xs.h", .symbol = "kSpvMoeProjIq2Xs", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_PROJ" },
     .{ .file = "native/vulkan/shaders/moe_iq.comp", .header = "spv_moe_proj_iq2_s.h", .symbol = "kSpvMoeProjIq2S", .define = "-DQTYPE_IQ2_S", .define2 = "-DMOE_PROJ" },

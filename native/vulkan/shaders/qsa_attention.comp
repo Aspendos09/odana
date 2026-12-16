@@ -7,7 +7,9 @@
 // tiles of kThreads (one thread per position for the score, then one thread
 // per value for the output), with an online softmax across tiles.
 //
-// KV16: the cache holds FP16 values (two per uint, --fast); else float.
+// KV16: the cache holds FP16 values (two per uint, --fast); KV8: Q8 blocks of
+// 128 values (--kv-q8: 4 float scales per 32 values, then 32 words of
+// snorm4x8, head_norm_rope_kv.comp); else float.
 // Inputs: Q [n x heads * head_dim], K, V [positions x kv_heads * head_dim],
 // Positions, Counts. Output: Out [n x heads * head_dim].
 //
@@ -19,7 +21,7 @@ const uint kThreads = 256u;
 const uint kMaxHeadDim = 256u;
 
 layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
-#if defined(KV16)
+#if defined(KV16) || defined(KV8)
 layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
 layout(set = 0, binding = 2) readonly buffer BufV { uint V[]; };
 #else
@@ -44,15 +46,24 @@ shared int s_pos[kThreads];
 shared float s_red[kThreads];
 
 /// Cache value e (row-major index) as float.
+#if defined(KV8)
+const uint kQ8BlockWords = 36u;  // 4 scales + 32 snorm4x8 words per 128 values
+#endif
 float LoadK(uint e) {
-#if defined(KV16)
+#if defined(KV8)
+  uint at = (e >> 7u) * kQ8BlockWords, j = e & 127u;
+  return unpackSnorm4x8(K[at + 4u + (j >> 2u)])[j & 3u] * uintBitsToFloat(K[at + (j >> 5u)]);
+#elif defined(KV16)
   return unpackHalf2x16(K[e >> 1u])[e & 1u];
 #else
   return K[e];
 #endif
 }
 float LoadV(uint e) {
-#if defined(KV16)
+#if defined(KV8)
+  uint at = (e >> 7u) * kQ8BlockWords, j = e & 127u;
+  return unpackSnorm4x8(V[at + 4u + (j >> 2u)])[j & 3u] * uintBitsToFloat(V[at + (j >> 5u)]);
+#elif defined(KV16)
   return unpackHalf2x16(V[e >> 1u])[e & 1u];
 #else
   return V[e];

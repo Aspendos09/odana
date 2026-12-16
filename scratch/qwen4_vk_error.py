@@ -28,9 +28,12 @@ with tempfile.TemporaryDirectory() as d:
     split = tiny_qwen4.write(root / "s" / "tiny.gguf", split=True)
     cases = [("one-chunk", tiny, {}), ("chunks-of-5", tiny, {"ODANA_MAX_BATCH": "5"}),
              ("split", split, {}), ("host-experts", tiny, {"ODANA_MOE_GPU_LAYERS": "2", "ODANA_MAX_BATCH": "5"})]
-    for name, model, env in cases:
+    cases += [("fast-f16", tiny, {}, ["--fast"]), ("fast-kv-q8", tiny, {"ODANA_KV_Q8": "1"}, ["--fast"])]
+    for case in cases:
+        name, model, env = case[:3]
+        flags = case[3] if len(case) > 3 else []
         out = root / f"{name}.bin"
-        tokens, _ = t.run_eval(evaluator, model.path, out, env)
+        tokens, _ = t.run_eval(evaluator, model.path, out, env, flags)
         got = np.fromfile(out, dtype="<f4").reshape(t.STEPS + 1, tiny_qwen4.VOCAB)
         oracle = Qwen4Reference(model.path, model.extra)
         rows = list(oracle.run(PROMPT))[-1:]
@@ -39,3 +42,9 @@ with tempfile.TemporaryDirectory() as d:
         expected = np.stack(rows)
         error = np.abs(got - expected).max(axis=1) / np.abs(expected).max()
         print(name, "relative errors:", np.array2string(error, precision=2))
+        if name == "fast-f16":
+            fast_f16 = got
+        if name == "fast-kv-q8":
+            diff = np.abs(got - fast_f16).max(axis=1) / np.abs(fast_f16).max()
+            print("kv-q8 vs f16 KV (same tokens:", tokens == list(fast_f16.argmax(axis=1)), "):",
+                  np.array2string(diff, precision=2))

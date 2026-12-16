@@ -235,7 +235,7 @@ bool VkBackend::CreatePipelines() {
     return s.shared_bytes == 0 || facts_.max_shared_bytes == 0 ||
            s.shared_bytes <= facts_.max_shared_bytes;
   };
-  const std::array<Spec, 49> specs = {{
+  const std::array<Spec, 50> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -314,6 +314,8 @@ bool VkBackend::CreatePipelines() {
       {"qsa_attention", &p_qsa_attention_, kSpvQsaAttention, 6,
        sizeof(QsaAttentionPC)},
       {"qsa_attention_kv16", &p_qsa_attention_kv16_, kSpvQsaAttentionKv16, 6,
+       sizeof(QsaAttentionPC)},
+      {"qsa_attention_kv8", &p_qsa_attention_kv8_, kSpvQsaAttentionKv8, 6,
        sizeof(QsaAttentionPC)},
   }};
   for (const Spec& s : specs) {

@@ -251,7 +251,8 @@ VkBackend::~VkBackend() {
          {&p_sigmoid_gated_rms_norm_, &p_copy_columns_, &p_hc_low_rank_,
           &p_hc_mix_mean_, &p_hc_combine_, &p_scale_rows_sigmoid_, &p_hc_norm_,
           &p_ple_gate_, &p_dilated_conv_silu_add_, &p_indexer_pool_,
-          &p_qsa_select_, &p_qsa_attention_, &p_qsa_attention_kv16_}) {
+          &p_qsa_select_, &p_qsa_attention_, &p_qsa_attention_kv16_,
+          &p_qsa_attention_kv8_}) {
       p->Reset();
     }
     for (VkPipelineObj& p : p_moe_proj_) p.Reset();
@@ -405,6 +406,10 @@ bool VkBackend::CreateDevice() {
   bool ext_exec_props = false;
   bool ext_sg_size = false;
   for (const auto& e : exts) {
+    if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) ==
+        0) {
+      has_memory_budget_ = true;
+    }
     if (std::strcmp(e.extensionName,
                     VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) == 0) {
       ext_sg_size = true;
@@ -473,7 +478,7 @@ bool VkBackend::CreateDevice() {
   qci.queueCount = 1;
   qci.pQueuePriorities = &prio;
 
-  std::array<const char*, 4> dev_exts{};
+  std::array<const char*, 5> dev_exts{};
   uint32_t dev_ext_count = 0;
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -534,6 +539,9 @@ bool VkBackend::CreateDevice() {
       *dci_tail = &sg_feat;
       dci_tail = &sg_feat.pNext;
     }
+  }
+  if (has_memory_budget_) {
+    dev_exts[dev_ext_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
   }
   if (!ReadDeviceProfile(is_cpu_dev)) return false;
   dci.enabledExtensionCount = dev_ext_count;
@@ -880,11 +888,7 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
 }
 
 std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
-                            bool fast_math,
-                            std::span<const WeightPlace> places) {
-  if (!places.empty() && places.size() != file.tensors.size) {
-    return "weight placement does not cover every tensor";
-  }
+                            bool fast_math, const PlaceWeights& place_weights) {
   tensor_infos_ = file.tensors;
   tensor_data_ = tensor_data;
   fast_math_ = fast_math;
@@ -922,6 +926,13 @@ std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
   if (!grid_buf) return "failed to upload i-quant grids";
   iq_grid_ = std::move(*grid_buf);
 
+  // Placement once the device (and its free memory) is known.
+  const std::vector<WeightPlace> places =
+      place_weights ? place_weights(FreeDeviceBytes())
+                    : std::vector<WeightPlace>{};
+  if (!places.empty() && places.size() != file.tensors.size) {
+    return "weight placement does not cover every tensor";
+  }
   tensors_.clear();
   tensors_.reserve(128);
   tensors_.push_back({});  // id 0 is invalid sentinel
@@ -965,6 +976,31 @@ std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
     weights_[i].buf = std::move(*uploaded);
   }
   return "";
+}
+
+int64_t VkBackend::FreeDeviceBytes() const {
+  // The largest device-local heap is VRAM. With VK_EXT_memory_budget: its
+  // budget minus what this process already uses there (other processes and
+  // the desktop are inside the budget); else its size minus a desktop
+  // reserve.
+  constexpr int64_t kDesktopReserveBytes = int64_t(1) << 30;
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+  budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+  VkPhysicalDeviceMemoryProperties2 props{};
+  props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+  props.pNext = has_memory_budget_ ? &budget : nullptr;
+  fns_.vkGetPhysicalDeviceMemoryProperties2(phys_, &props);
+  int64_t best = 0;
+  for (uint32_t h = 0; h < props.memoryProperties.memoryHeapCount; ++h) {
+    const VkMemoryHeap& heap = props.memoryProperties.memoryHeaps[h];
+    if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
+    const int64_t free_bytes =
+        has_memory_budget_
+            ? int64_t(budget.heapBudget[h]) - int64_t(budget.heapUsage[h])
+            : int64_t(heap.size) - kDesktopReserveBytes;
+    best = std::max(best, free_bytes);
+  }
+  return best;
 }
 
 std::optional<VkBufferAlloc> VkBackend::UploadBytesHost(

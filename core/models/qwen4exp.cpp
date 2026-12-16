@@ -161,6 +161,29 @@ InitStatus ReadQwen4Config(const gguf::File& file, Qwen4Config* config) {
   return Consistent(c) ? InitStatus::kOk : InitStatus::kMissingKey;
 }
 
+int64_t Qwen4ContextBytes(const gguf::File& file, int64_t context,
+                          double kv_value_bytes) {
+  Qwen4Config c;
+  if (ReadQwen4Config(file, &c) != InitStatus::kOk) return 0;
+  constexpr double kFloatBytes = 4;
+  int64_t total = 0;
+  for (int64_t i = 0; i < c.layers; ++i) {
+    double recurrent = 1, ratio = 0;
+    if (!ArrayNumber(file, Key("attention.recurrent_layers"_str).view(),
+                     uint64_t(i), &recurrent) ||
+        recurrent != 0)
+      continue;
+    (void)ArrayNumber(file, Key("attention.compress_ratios"_str).view(),
+                      uint64_t(i), &ratio);
+    double per_position = 2.0 * double(c.kv_heads * c.head_dim) * kv_value_bytes;
+    if (ratio > 0) {  // raw indexer keys, block keys
+      per_position += double(c.index_dim) * kFloatBytes * (1.0 + 1.0 / ratio);
+    }
+    total += int64_t(per_position * double(context));
+  }
+  return total;
+}
+
 void PleRows(const Qwen4Config& c, Span<const int32_t> history,
              Span<int64_t> rows) {
   int64_t ctx[kMaxPleNgram] = {};

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -56,10 +57,13 @@ int64_t BlockOf(std::string_view name, std::string_view* rest) {
 /// Where each weight goes on Vulkan (ARCHITECTURE 4.10.1 decision 1):
 /// blocks past the trunk (nextn_predict_layers MTP blocks, never run) are
 /// skipped; MoE expert tensors ("ffn_*_exps") of blocks >= moe_gpu_layers
-/// go to host memory (moe_gpu_layers < 0: all on the device). *host_layers:
-/// how many blocks have experts in host memory.
+/// go to host memory (moe_gpu_layers < 0: all on the device);
+/// skip_embedding: token_embd is only read on the host (Qwen4: Embed reads
+/// the mapped file). *host_layers: how many blocks have experts in host
+/// memory.
 std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file,
                                               Str arch, int64_t moe_gpu_layers,
+                                              bool skip_embedding,
                                               int64_t* host_layers) {
   const auto key = [&](const char* suffix) {
     return std::string(arch.data, arch.size) + "." + suffix;
@@ -79,6 +83,10 @@ std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file,
     const std::string_view name(
         reinterpret_cast<const char*>(file.bytes.data + t.name_offset),
         size_t(t.name_size));
+    if (skip_embedding && name == "token_embd.weight") {
+      places[i] = vulkan::WeightPlace::kSkip;
+      continue;
+    }
     std::string_view rest;
     const int64_t block = BlockOf(name, &rest);
     if (block < 0) continue;
@@ -93,6 +101,43 @@ std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file,
   }
   *host_layers = std::count(host_block.begin(), host_block.end(), true);
   return places;
+}
+
+/// VRAM kept free for activations, scratch and driver overhead when experts
+/// are placed automatically (measured on Qwen4 at max_batch 512: see
+/// docs/ARCHITECTURE.md 4.10.1).
+constexpr int64_t kActivationReserveBytes = int64_t(512) << 20;
+
+/// The most blocks whose experts fit in free_bytes of VRAM next to every
+/// other device weight (all_device places), context_bytes and the reserve;
+/// -1 when all fit (ARCHITECTURE 4.10.1 decision 1).
+int64_t AutoMoeGpuLayers(const gguf::File& file,
+                         const std::vector<vulkan::WeightPlace>& all_device,
+                         int64_t free_bytes, int64_t context_bytes) {
+  std::vector<int64_t> expert_bytes;  // per block
+  int64_t other = 0;
+  for (uint64_t i = 0; i < file.tensors.size; ++i) {
+    if (all_device[i] != vulkan::WeightPlace::kDevice) continue;
+    const gguf::TensorInfo& t = file.tensors[i];
+    const std::string_view name(
+        reinterpret_cast<const char*>(file.bytes.data + t.name_offset),
+        size_t(t.name_size));
+    std::string_view rest;
+    const int64_t block = BlockOf(name, &rest);
+    if (block >= 0 && rest.starts_with("ffn_") &&
+        rest.ends_with("_exps.weight")) {
+      if (expert_bytes.size() <= size_t(block)) expert_bytes.resize(size_t(block) + 1);
+      expert_bytes[size_t(block)] += int64_t(t.nbytes);
+    } else {
+      other += int64_t(t.nbytes);
+    }
+  }
+  int64_t left = free_bytes - other - context_bytes - kActivationReserveBytes;
+  for (size_t b = 0; b < expert_bytes.size(); ++b) {
+    left -= expert_bytes[b];
+    if (left < 0) return int64_t(b);
+  }
+  return -1;
 }
 #endif
 
@@ -240,19 +285,48 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
 #ifdef ODANA_WITH_VULKAN
     vk_backend_.emplace();
     // ODANA_MOE_GPU_LAYERS=N: experts of the first N blocks in VRAM, the
-    // rest in host memory (--moe-gpu-layers; unset: all in VRAM).
-    int64_t moe_gpu_layers = -1, host_layers = 0;
-    if (const char* env = std::getenv("ODANA_MOE_GPU_LAYERS")) {
-      moe_gpu_layers = std::max(0, std::atoi(env));
-    }
-    const std::vector<vulkan::WeightPlace> places =
-        WeightPlaces(file_, Architecture(file_), moe_gpu_layers, &host_layers);
-    if (host_layers > 0) {
-      std::fprintf(stderr, "experts in host memory: %lld layers\n",
-                   static_cast<long long>(host_layers));
-    }
+    // rest in host memory (--moe-gpu-layers). Unset, for Qwen4: as many as
+    // fit next to the context's caches in the free VRAM; else all in VRAM.
+    const Str arch = Architecture(file_);
+    const bool qwen4 = models::SameText(arch, "qwen4exp"_str);
+    const char* moe_env = std::getenv("ODANA_MOE_GPU_LAYERS");
+    const auto place = [&](int64_t free_bytes) {
+      int64_t moe_gpu_layers = -1, host_layers = 0;
+      if (moe_env != nullptr) {
+        moe_gpu_layers = std::max(0, std::atoi(moe_env));
+      } else if (qwen4) {
+        int64_t context = fast_math ? kMaxContextVulkanFast : kMaxContextVulkanExact;
+        if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
+          context = std::max(1, std::atoi(env));
+        }
+        const char* kv_q8 = std::getenv("ODANA_KV_Q8");
+        const double kv_value_bytes =
+            !fast_math ? 4.0
+                       : (kv_q8 != nullptr && std::strcmp(kv_q8, "1") == 0 ? 1.125
+                                                                          : 2.0);
+        const int64_t context_bytes =
+            models::Qwen4ContextBytes(file_, context, kv_value_bytes);
+        moe_gpu_layers = AutoMoeGpuLayers(
+            file_, WeightPlaces(file_, arch, -1, true, &host_layers),
+            free_bytes, context_bytes);
+        std::fprintf(stderr,
+                     "vram free %.2f GB, context %lld needs %.2f GB: experts "
+                     "of %s blocks in VRAM\n",
+                     double(free_bytes) / 1e9, static_cast<long long>(context),
+                     double(context_bytes) / 1e9,
+                     moe_gpu_layers < 0 ? "all"
+                                        : std::to_string(moe_gpu_layers).c_str());
+      }
+      std::vector<vulkan::WeightPlace> places =
+          WeightPlaces(file_, arch, moe_gpu_layers, qwen4, &host_layers);
+      if (host_layers > 0) {
+        std::fprintf(stderr, "experts in host memory: %lld layers\n",
+                     static_cast<long long>(host_layers));
+      }
+      return places;
+    };
     const std::string err =
-        vk_backend_->Init(file_, tensor_data, fast_math, places);
+        vk_backend_->Init(file_, tensor_data, fast_math, place);
     if (!err.empty()) {
       vk_backend_.reset();
       return "Vulkan: " + err;
