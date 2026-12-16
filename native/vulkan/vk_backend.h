@@ -41,6 +41,12 @@
 
 namespace odana::vulkan {
 
+/// Where VkBackend::Init puts a weight tensor (ARCHITECTURE 4.10.1
+/// decision 1): device-local memory; host-visible system memory the GPU
+/// reads over PCIe (MoE experts that do not fit in VRAM; same kernels); or
+/// nowhere (tensors the model never runs, e.g. an MTP block).
+enum class WeightPlace : uint8_t { kDevice, kHost, kSkip };
+
 /// Move-only RAII owner for a dynamically loaded shared library (dlopen /
 /// LoadLibraryA) so Vulkan needs no link-time vendor SDK.
 class ScopedDynLib {
@@ -178,10 +184,13 @@ class VkBackend final : public backend::Backend {
 
   /// Initializes Vulkan, selects the device (ODANA_VK_DEVICE=cpu forces
   /// Lavapipe/CPU; otherwise prefers discrete GPU), compiles pipelines, and
-  /// uploads all model weights from `file`/`tensor_data`. Returns "" on
-  /// success, else an error message.
+  /// uploads the model weights from `file`/`tensor_data`. places: one entry
+  /// per tensor of file (empty: all kDevice), chosen by the caller, which
+  /// knows the model (ARCHITECTURE 4.10.1 decision 1). F16 weights are
+  /// widened to F32 on upload. Returns "" on success, else an error message.
   [[nodiscard]] std::string Init(const gguf::File& file, Bytes tensor_data,
-                                 bool fast_math = false);
+                                 bool fast_math = false,
+                                 std::span<const WeightPlace> places = {});
 
   [[nodiscard]] const std::string& device_name() const { return device_name_; }
   /// One line: GPU family, subgroup sizes, features and the tuning in use
@@ -260,7 +269,8 @@ class VkBackend final : public backend::Backend {
     return feature == backend::Feature::kRecurrent ||
            feature == backend::Feature::kInkling ||
            feature == backend::Feature::kDeviceTokens ||
-           feature == backend::Feature::kVision;
+           feature == backend::Feature::kVision ||
+           feature == backend::Feature::kQwen4;
   }
 
   // Feature::kDeviceTokens: chained greedy decode (ARCHITECTURE 5.3.10).
@@ -360,7 +370,54 @@ class VkBackend final : public backend::Backend {
   void GatedRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
                     int64_t head_dim, backend::Tensor z) override;
 
+  // Feature::kQwen4 (ARCHITECTURE 4.10.1; vk_qwen4.cpp).
+  void CopyColumns(backend::Tensor src, int64_t n, int64_t first_col,
+                   backend::Tensor dst) override;
+  void HcNorm(backend::Tensor x, int64_t n, int64_t hc, backend::Norm norm,
+              backend::Tensor out) override;
+  void HcLowRank(backend::Tensor v, int64_t n, int64_t hc, backend::Tensor lo,
+                 backend::Tensor weights) override;
+  void HcMixMean(backend::Tensor xn, backend::Tensor gate, int64_t n,
+                 int64_t hc, backend::Tensor out) override;
+  void HcCombine(backend::Tensor res, backend::Tensor block,
+                 backend::Tensor weights, int64_t n, int64_t hc) override;
+  void PleGate(backend::Tensor key, backend::Tensor query,
+               backend::Tensor value, int64_t n, int64_t hc,
+               backend::Tensor out) override;
+  void DilatedConvSiluAdd(backend::Tensor x, int64_t n,
+                          const backend::Weight& kernel, int64_t dilation,
+                          backend::Tensor state, backend::Tensor add,
+                          backend::Tensor out) override;
+  void SigmoidGatedRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
+                           int64_t head_dim, backend::Tensor z) override;
+  void MoeSoftmaxFfn(backend::Tensor x, int64_t n,
+                     const backend::Weight& router, const backend::Weight& gate,
+                     const backend::Weight& up, const backend::Weight& down,
+                     int64_t used, backend::Output mode,
+                     backend::Rows out) override;
+  void ScaleRowsBySigmoid(backend::Tensor y, int64_t n,
+                          backend::Tensor s) override;
+  void IndexerPool(backend::Tensor raw, int64_t first_block, int64_t blocks,
+                   int64_t ratio, backend::Norm norm, int64_t rope_dims,
+                   backend::Tensor table, backend::Tensor pooled) override;
+  void QsaAttention(backend::Tensor q, int64_t n, backend::Tensor keys,
+                    backend::Tensor values, const backend::AttentionShape& shape,
+                    int32_t first_position, backend::Tensor index_q,
+                    backend::Tensor pooled, const backend::QsaShape& qsa,
+                    backend::Tensor out) override;
+
  private:
+  /// One qwen4_rows.comp dispatch over `elements` outputs; pc: the shader's
+  /// push constants {n, a, b, c, d}; written: the tensor whose version
+  /// moves.
+  void DispatchQwen4Rows(const VkPipelineObj& p, const char* name,
+                         backend::Tensor a, backend::Tensor b,
+                         backend::Tensor c, std::array<uint32_t, 5> pc,
+                         int64_t elements, backend::Tensor written);
+  /// Selected experts' gate or up projection (MOE_PROJ) into moe_h_.
+  void DispatchMoeProj(const backend::Weight& w, int64_t experts,
+                       VkBuffer x_buf, uint32_t x_first, int64_t n,
+                       int64_t used, bool up);
   struct TensorRecord {
     enum class KvFormat : uint8_t { kF32, kF16, kQ8, kTurbo4 };
     int64_t rows = 0;
@@ -408,12 +465,20 @@ class VkBackend final : public backend::Backend {
                  const backend::Weight& down, const backend::Weight& down_scale,
                  const backend::MoeShape& shape, backend::Output mode,
                  backend::Rows out, int gate_slot, int down_slot);
+  /// First memory type in type_bits with all `want` flags and none of
+  /// `avoid`; UINT32_MAX when none.
   [[nodiscard]] uint32_t FindMemoryType(uint32_t type_bits,
-                                        VkMemoryPropertyFlags want) const;
+                                        VkMemoryPropertyFlags want,
+                                        VkMemoryPropertyFlags avoid = 0) const;
+  /// avoid_device_local: host memory only, never the ReBAR window (whose
+  /// types are also HOST_VISIBLE): WeightPlace::kHost must not take VRAM.
   [[nodiscard]] std::optional<VkBufferAlloc> CreateBuffer(
       VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
-      bool map_memory);
+      bool map_memory, bool avoid_device_local = false);
   [[nodiscard]] std::optional<VkBufferAlloc> UploadBytes(
+      std::span<const std::byte> src);
+  /// src in a new host-visible, non-device-local buffer (WeightPlace::kHost).
+  [[nodiscard]] std::optional<VkBufferAlloc> UploadBytesHost(
       std::span<const std::byte> src);
   void EnsureStaging(VkDeviceSize size);
   /// Grows readback_ (device -> host copies: Read, ReadRows, ReadBytes) to at
@@ -828,6 +893,25 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_causal_conv_silu_{};
   VkPipelineObj p_gated_delta_net_{};
   VkPipelineObj p_gated_rms_norm_{};
+  // Qwen4 (ARCHITECTURE 4.10.1).
+  VkPipelineObj p_sigmoid_gated_rms_norm_{};
+  VkPipelineObj p_copy_columns_{};
+  VkPipelineObj p_hc_low_rank_{};
+  VkPipelineObj p_hc_mix_mean_{};
+  VkPipelineObj p_hc_combine_{};
+  VkPipelineObj p_scale_rows_sigmoid_{};
+  VkPipelineObj p_hc_norm_{};
+  VkPipelineObj p_ple_gate_{};
+  VkPipelineObj p_dilated_conv_silu_add_{};
+  VkPipelineObj p_indexer_pool_{};
+  VkPipelineObj p_qsa_select_{};
+  VkPipelineObj p_qsa_attention_{};
+  VkPipelineObj p_qsa_attention_kv16_{};
+  static constexpr size_t kMoeSplitTypes = 10;  // kMoeSplitGgmlTypes.size()
+  std::array<VkPipelineObj, kMoeSplitTypes> p_moe_proj_{};
+  std::array<VkPipelineObj, kMoeSplitTypes> p_moe_split_down_{};
+  // QSA scratch: block keys, chosen positions, counts (per query row).
+  backend::Tensor qsa_keys_{}, qsa_positions_{}, qsa_counts_{};
   // Inkling 2 Mini weight types (linear_iq.comp, ARCHITECTURE 5.3.8): one
   // matvec pipeline per type, slot from IqSlot(); the i-quant grids they read
   // (core/quants/iq_grids.h, binding 3).

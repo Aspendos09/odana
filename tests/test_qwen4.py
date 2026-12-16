@@ -117,23 +117,10 @@ def run_and_compare(lib, oracle: np.ndarray) -> None:
         assert_close(logits(lib), oracle[len(PROMPT) + step])
 
 
-IQ1_M = 29
+IQ1_M = tiny_qwen4.IQ1_M
 IQ3_S = 21
 DEQUANT_BLOCKS = 6  # super-blocks per type checked against gguf-py
-IQ1M_BYTES = 56
-
-
-def iq1m_blocks(rng, n: int) -> np.ndarray:
-    """Random IQ1_M blocks whose fp16 super-block scale (spread over the top
-    nibbles of the 4 scale words) is a finite value in 0.001 .. 0.004."""
-    blocks = rng.integers(0, 256, size=(n, IQ1M_BYTES), dtype=np.uint8)
-    d = rng.uniform(0.001, 0.004, size=n).astype(np.float16).view(np.uint16)
-    scales = blocks[:, 48:56].copy().view("<u2")  # 4 uint16 words
-    for k in range(4):
-        nibble = (d >> (4 * k)) & 0xF
-        scales[:, k] = (scales[:, k] & 0x0FFF) | (nibble << 12)
-    blocks[:, 48:56] = scales.view(np.uint8).reshape(n, 8)
-    return blocks
+iq1m_blocks = tiny_qwen4.iq1m_blocks
 
 
 @pytest.mark.parametrize(

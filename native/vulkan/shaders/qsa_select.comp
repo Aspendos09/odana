@@ -1,0 +1,155 @@
+#version 450
+// Qwen4 QSA selection (Backend::QsaAttention, step 1 of 2; ARCHITECTURE
+// 4.10.1). For query row r (position p = first_position + r) one workgroup:
+//   visible blocks V = (p + 1) / ratio (block b covers b ratio .. b ratio +
+//   ratio - 1); score(b) = sum over index heads h of max(IndexQ[r][h] .
+//   Pooled[b], 0) / sqrt(index_dim); the top = min(V, top_blocks) best
+//   blocks are chosen, ties to the lower block (the CPU reference's order).
+//   Positions[r] = the chosen blocks' positions in block order, then the
+//   incomplete tail V ratio .. p; Counts[r] = how many.
+//
+// Selection without sorting: scores are >= 0, so their float bits order as
+// uints; a 4-pass radix select (8 bits per pass, shared histogram) finds the
+// top-th largest key T and how many keys equal to T are still needed; one
+// pass in block order with workgroup prefix sums then picks keys > T and the
+// first needed keys == T.
+// When V <= top every visible block is chosen (dense causal attention).
+//
+// Inputs: IndexQ [n x index_heads * index_dim], Pooled [blocks x index_dim].
+// Outputs: Keys (scratch, n x max_blocks uints), Positions (n x
+// max_positions ints), Counts (n uints).
+//
+// Extending: a top_k above the visible blocks per workgroup pass is already
+// handled by the chunk loop; a faster select can replace RadixSelect.
+layout(local_size_x = 256) in;
+const uint kThreads = 256u;
+const uint kDigits = 256u;  // 8-bit radix
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float IndexQ[]; };
+layout(set = 0, binding = 1) readonly buffer BufPooled { float Pooled[]; };
+layout(set = 0, binding = 2) buffer BufKeys { uint Keys[]; };
+layout(set = 0, binding = 3) writeonly buffer BufPositions { int Positions[]; };
+layout(set = 0, binding = 4) writeonly buffer BufCounts { uint Counts[]; };
+
+layout(push_constant) uniform PC {
+  uint first_position;
+  uint ratio;
+  uint index_heads;
+  uint index_dim;
+  uint top_blocks;
+  uint max_blocks;     // Keys row stride
+  uint max_positions;  // Positions row stride
+} pc;
+
+shared uint s_hist[kDigits];
+shared uint s_scan[kThreads];
+shared uint s_digit;
+shared uint s_need;
+
+/// Exclusive prefix sum of v over the workgroup; *total = the sum.
+uint ExclusiveScan(uint v, out uint total) {
+  uint tid = gl_LocalInvocationID.x;
+  s_scan[tid] = v;
+  barrier();
+  for (uint offset = 1u; offset < kThreads; offset *= 2u) {
+    uint add = tid >= offset ? s_scan[tid - offset] : 0u;
+    barrier();
+    s_scan[tid] += add;
+    barrier();
+  }
+  uint inclusive = s_scan[tid];
+  total = s_scan[kThreads - 1u];
+  barrier();
+  return inclusive - v;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint r = gl_WorkGroupID.x;
+  uint p = pc.first_position + r;
+  uint visible = (p + 1u) / pc.ratio;
+  uint top = min(visible, pc.top_blocks);
+  uint key_row = r * pc.max_blocks;
+  uint out_row = r * pc.max_positions;
+
+  if (visible <= top) {  // every block: positions 0 .. p
+    for (uint t = tid; t <= p; t += kThreads) Positions[out_row + t] = int(t);
+    if (tid == 0u) Counts[r] = p + 1u;
+    return;
+  }
+
+  // 1. Block scores as order-preserving uint keys.
+  float scale = inversesqrt(float(pc.index_dim));
+  uint q_row = r * pc.index_heads * pc.index_dim;
+  for (uint b = tid; b < visible; b += kThreads) {
+    float sum = 0.0;
+    for (uint h = 0u; h < pc.index_heads; ++h) {
+      float dot = 0.0;
+      for (uint i = 0u; i < pc.index_dim; ++i) {
+        dot += IndexQ[q_row + h * pc.index_dim + i] * Pooled[b * pc.index_dim + i];
+      }
+      sum += max(dot, 0.0);
+    }
+    Keys[key_row + b] = floatBitsToUint(sum * scale) & 0x7fffffffu;  // no -0
+  }
+  memoryBarrierBuffer();
+  barrier();
+
+  // 2. Radix select: the top-th largest key.
+  uint prefix = 0u, mask = 0u, rank = top;  // rank: 1-based among matches
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    s_hist[tid] = 0u;
+    barrier();
+    for (uint b = tid; b < visible; b += kThreads) {
+      uint key = Keys[key_row + b];
+      if ((key & mask) == prefix) atomicAdd(s_hist[(key >> uint(shift)) & 0xffu], 1u);
+    }
+    barrier();
+    if (tid == 0u) {
+      uint left = rank;
+      uint digit = 0u;
+      for (int d = int(kDigits) - 1; d >= 0; --d) {
+        if (s_hist[d] >= left) {
+          digit = uint(d);
+          break;
+        }
+        left -= s_hist[d];
+      }
+      s_digit = digit;
+      s_need = left;
+    }
+    barrier();
+    prefix |= s_digit << uint(shift);
+    mask |= 0xffu << uint(shift);
+    rank = s_need;
+    barrier();
+  }
+  uint threshold = prefix;  // keys > threshold all chosen, `rank` of the equal
+
+  // 3. Chosen blocks in block order, then the tail.
+  uint chosen_before = 0u, equal_before = 0u;
+  for (uint start = 0u; start < visible; start += kThreads) {
+    uint b = start + tid;
+    uint key = b < visible ? Keys[key_row + b] : 0u;
+    bool in_range = b < visible;
+    uint equal = (in_range && key == threshold) ? 1u : 0u;
+    uint equal_total;
+    uint equal_rank = equal_before + ExclusiveScan(equal, equal_total);
+    bool chosen = in_range && (key > threshold || (equal == 1u && equal_rank < rank));
+    uint chosen_total;
+    uint slot = chosen_before + ExclusiveScan(chosen ? 1u : 0u, chosen_total);
+    if (chosen) {
+      for (uint m = 0u; m < pc.ratio; ++m) {
+        Positions[out_row + slot * pc.ratio + m] = int(b * pc.ratio + m);
+      }
+    }
+    chosen_before += chosen_total;
+    equal_before += equal_total;
+  }
+  uint tail_first = visible * pc.ratio;
+  uint at = chosen_before * pc.ratio;
+  for (uint t = tail_first + tid; t <= p; t += kThreads) {
+    Positions[out_row + at + (t - tail_first)] = int(t);
+  }
+  if (tid == 0u) Counts[r] = at + (p + 1u - tail_first);
+}

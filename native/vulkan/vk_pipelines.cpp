@@ -235,7 +235,7 @@ bool VkBackend::CreatePipelines() {
     return s.shared_bytes == 0 || facts_.max_shared_bytes == 0 ||
            s.shared_bytes <= facts_.max_shared_bytes;
   };
-  const std::array<Spec, 36> specs = {{
+  const std::array<Spec, 49> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -294,6 +294,27 @@ bool VkBackend::CreatePipelines() {
        sizeof(GatedDeltaNetPC)},
       {"gated_rms_norm", &p_gated_rms_norm_, kSpvGatedRmsNorm, 4,
        sizeof(GatedRmsNormPC)},
+      // Qwen4 (ARCHITECTURE 4.10.1).
+      {"sigmoid_gated_rms_norm", &p_sigmoid_gated_rms_norm_,
+       kSpvSigmoidGatedRmsNorm, 4, sizeof(GatedRmsNormPC)},
+      {"copy_columns", &p_copy_columns_, kSpvCopyColumns, 3,
+       sizeof(Qwen4RowsPC)},
+      {"hc_low_rank", &p_hc_low_rank_, kSpvHcLowRank, 3, sizeof(Qwen4RowsPC)},
+      {"hc_mix_mean", &p_hc_mix_mean_, kSpvHcMixMean, 3, sizeof(Qwen4RowsPC)},
+      {"hc_combine", &p_hc_combine_, kSpvHcCombine, 3, sizeof(Qwen4RowsPC)},
+      {"scale_rows_sigmoid", &p_scale_rows_sigmoid_, kSpvScaleRowsSigmoid, 3,
+       sizeof(Qwen4RowsPC)},
+      {"hc_norm", &p_hc_norm_, kSpvHcNorm, 4, sizeof(HcNormPC)},
+      {"ple_gate", &p_ple_gate_, kSpvPleGate, 4, sizeof(HcNormPC)},
+      {"dilated_conv_silu_add", &p_dilated_conv_silu_add_,
+       kSpvDilatedConvSiluAdd, 5, sizeof(DilatedConvPC)},
+      {"indexer_pool", &p_indexer_pool_, kSpvIndexerPool, 4,
+       sizeof(IndexerPoolPC)},
+      {"qsa_select", &p_qsa_select_, kSpvQsaSelect, 5, sizeof(QsaSelectPC)},
+      {"qsa_attention", &p_qsa_attention_, kSpvQsaAttention, 6,
+       sizeof(QsaAttentionPC)},
+      {"qsa_attention_kv16", &p_qsa_attention_kv16_, kSpvQsaAttentionKv16, 6,
+       sizeof(QsaAttentionPC)},
   }};
   for (const Spec& s : specs) {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
@@ -334,6 +355,25 @@ bool VkBackend::CreatePipelines() {
     if (!gate || !down) return false;
     p_moe_gate_up_[i] = std::move(*gate);
     p_moe_down_[i] = std::move(*down);
+  }
+  // Separate gate / up experts (Qwen4): kMoeSplitGgmlTypes order.
+  const std::array<std::span<const uint32_t>, kMoeSplitTypes> proj_spv = {
+      kSpvMoeProjIq2Xxs, kSpvMoeProjIq2Xs,  kSpvMoeProjIq2S, kSpvMoeProjIq1S,
+      kSpvMoeProjIq1M,   kSpvMoeProjIq3Xxs, kSpvMoeProjIq3S, kSpvMoeProjIq4Nl,
+      kSpvMoeProjIq4Xs,  kSpvMoeProjQ4K};
+  const std::array<std::span<const uint32_t>, kMoeSplitTypes> split_down_spv =
+      {kSpvMoeDownIq2Xxs, kSpvMoeDownIq2Xs,  kSpvMoeDownIq2S,
+       kSpvMoeDownIq1S,   kSpvMoeDownIq1M,   kSpvMoeDownIq3Xxs,
+       kSpvMoeDownIq3S,   kSpvMoeDownIq4Nl,  kSpvMoeDownIq4Xs,
+       kSpvMoeDownQ4K};
+  for (size_t i = 0; i < kMoeSplitTypes; ++i) {
+    auto proj = CreateComputePipeline("moe_proj", proj_spv[i], 7,
+                                      sizeof(MoePC), 0, 1, mv);
+    auto down = CreateComputePipeline("moe_down", split_down_spv[i], 7,
+                                      sizeof(MoePC), 0, 1, mv);
+    if (!proj || !down) return false;
+    p_moe_proj_[i] = std::move(*proj);
+    p_moe_split_down_[i] = std::move(*down);
   }
   const std::array<std::span<const uint32_t>, kIqTypes> moe_mm_gate_spv = {
       kSpvMoeMmGateUpIq2Xxs, kSpvMoeMmGateUpIq2Xs, kSpvMoeMmGateUpIq1S,

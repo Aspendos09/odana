@@ -1,0 +1,49 @@
+#version 450
+// Backend::DilatedConvSiluAdd (Qwen4 PLE, ARCHITECTURE 4.10.1): depthwise
+// causal convolution with dilation, SiLU, then a residual add:
+// Out[r][c] += Add[r][c] + silu(sum_k K[c][k] * in(r - (taps - 1 - k) dil)[c]),
+// in(t < 0) = State row history + t, history = (taps - 1) dil rows, oldest
+// first. Afterwards State holds the last `history` inputs.
+//
+// One thread per channel walks the n rows in order (a sliding window in
+// registers), so the state update needs no synchronization.
+// Inputs: X [n x channels], K [channels x taps] (F32: F16 is widened on
+// upload), State, Add. Output: Out (+=).
+//
+// Extending: a wider window than kMaxWindow needs the window in memory.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { float K[]; };
+layout(set = 0, binding = 2) buffer BufState { float State[]; };
+layout(set = 0, binding = 3) readonly buffer BufAdd { float Add[]; };
+layout(set = 0, binding = 4) buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint channels;
+  uint n;
+  uint taps;
+  uint dilation;
+} pc;
+
+// history + 1 values; Qwen4: (4 - 1) * 3 + 1 = 10.
+const uint kMaxWindow = 32u;
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= pc.channels) return;
+  uint history = (pc.taps - 1u) * pc.dilation;
+  float window[kMaxWindow];  // window[0] oldest .. window[history] current
+  for (uint j = 0u; j < history; ++j) window[j] = State[j * pc.channels + c];
+  for (uint r = 0u; r < pc.n; ++r) {
+    window[history] = X[r * pc.channels + c];
+    float sum = 0.0;
+    for (uint k = 0u; k < pc.taps; ++k) {
+      sum += K[c * pc.taps + k] * window[history - (pc.taps - 1u - k) * pc.dilation];
+    }
+    uint at = r * pc.channels + c;
+    Out[at] += Add[at] + sum / (1.0 + exp(-sum));
+    for (uint j = 0u; j < history; ++j) window[j] = window[j + 1u];
+  }
+  for (uint j = 0u; j < history; ++j) State[j * pc.channels + c] = window[j];
+}

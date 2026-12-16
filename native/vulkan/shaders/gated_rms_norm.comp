@@ -71,7 +71,12 @@ void main() {
   bool q8 = (pc.head_dim % kQ8Block == 0u) && (pc.cols % kQ8Block == 0u);
   for (uint i = tid; i < pc.head_dim; i += 32u) {
     float z = Z[base + i];
+#if defined(SIGMOID_GATE)
+    // Backend::SigmoidGatedRmsNorm (Qwen4 DeltaNet output norm).
+    float y = X[base + i] * inv * G[i] * (1.0 / (1.0 + exp(-z)));
+#else
     float y = X[base + i] * inv * G[i] * (z / (1.0 + exp(-z)));
+#endif
     X[base + i] = y;
     // Lane tid holds value tid of this Q8_1 block (i - tid .. i - tid + 31).
     if (q8) WriteQ8(y, (base + i - tid) / kQ8Block, tid);

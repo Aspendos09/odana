@@ -3,7 +3,9 @@
 #include "engine/engine.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <utility>
 
 #include "models/gguf_lookup.h"
@@ -34,6 +36,65 @@ Str Architecture(const gguf::File& file) {
 
 /// Text of a Str as std::string (for messages).
 std::string Text(Str s) { return {s.data, s.size}; }
+
+#ifdef ODANA_WITH_VULKAN
+/// Block number of a "blk.<i>.<rest>" tensor name and its rest; -1 for other
+/// names.
+int64_t BlockOf(std::string_view name, std::string_view* rest) {
+  constexpr std::string_view kPrefix = "blk.";
+  if (!name.starts_with(kPrefix)) return -1;
+  int64_t block = 0;
+  size_t at = kPrefix.size();
+  for (; at < name.size() && name[at] >= '0' && name[at] <= '9'; ++at) {
+    block = block * 10 + (name[at] - '0');
+  }
+  if (at == kPrefix.size() || at >= name.size() || name[at] != '.') return -1;
+  *rest = name.substr(at + 1);
+  return block;
+}
+
+/// Where each weight goes on Vulkan (ARCHITECTURE 4.10.1 decision 1):
+/// blocks past the trunk (nextn_predict_layers MTP blocks, never run) are
+/// skipped; MoE expert tensors ("ffn_*_exps") of blocks >= moe_gpu_layers
+/// go to host memory (moe_gpu_layers < 0: all on the device). *host_layers:
+/// how many blocks have experts in host memory.
+std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file,
+                                              Str arch, int64_t moe_gpu_layers,
+                                              int64_t* host_layers) {
+  const auto key = [&](const char* suffix) {
+    return std::string(arch.data, arch.size) + "." + suffix;
+  };
+  const auto number = [&](const char* suffix) {
+    double value = 0;
+    const std::string k = key(suffix);
+    return models::Number(file, {k.data(), k.size()}, &value) ? int64_t(value)
+                                                              : int64_t(0);
+  };
+  const int64_t trunk = number("block_count") - number("nextn_predict_layers");
+  std::vector<vulkan::WeightPlace> places(size_t(file.tensors.size),
+                                          vulkan::WeightPlace::kDevice);
+  std::vector<bool> host_block;
+  for (uint64_t i = 0; i < file.tensors.size; ++i) {
+    const gguf::TensorInfo& t = file.tensors[i];
+    const std::string_view name(
+        reinterpret_cast<const char*>(file.bytes.data + t.name_offset),
+        size_t(t.name_size));
+    std::string_view rest;
+    const int64_t block = BlockOf(name, &rest);
+    if (block < 0) continue;
+    if (block >= trunk && trunk > 0) {
+      places[i] = vulkan::WeightPlace::kSkip;
+    } else if (moe_gpu_layers >= 0 && block >= moe_gpu_layers &&
+               rest.starts_with("ffn_") && rest.ends_with("_exps.weight")) {
+      places[i] = vulkan::WeightPlace::kHost;
+      if (host_block.size() <= size_t(block)) host_block.resize(size_t(block) + 1);
+      host_block[size_t(block)] = true;
+    }
+  }
+  *host_layers = std::count(host_block.begin(), host_block.end(), true);
+  return places;
+}
+#endif
 
 }  // namespace
 
@@ -178,7 +239,20 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
   if (use_vulkan) {
 #ifdef ODANA_WITH_VULKAN
     vk_backend_.emplace();
-    const std::string err = vk_backend_->Init(file_, tensor_data, fast_math);
+    // ODANA_MOE_GPU_LAYERS=N: experts of the first N blocks in VRAM, the
+    // rest in host memory (--moe-gpu-layers; unset: all in VRAM).
+    int64_t moe_gpu_layers = -1, host_layers = 0;
+    if (const char* env = std::getenv("ODANA_MOE_GPU_LAYERS")) {
+      moe_gpu_layers = std::max(0, std::atoi(env));
+    }
+    const std::vector<vulkan::WeightPlace> places =
+        WeightPlaces(file_, Architecture(file_), moe_gpu_layers, &host_layers);
+    if (host_layers > 0) {
+      std::fprintf(stderr, "experts in host memory: %lld layers\n",
+                   static_cast<long long>(host_layers));
+    }
+    const std::string err =
+        vk_backend_->Init(file_, tensor_data, fast_math, places);
     if (!err.empty()) {
       vk_backend_.reset();
       return "Vulkan: " + err;

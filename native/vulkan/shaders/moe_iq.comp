@@ -11,6 +11,9 @@
 //   has_scale) and writes
 //   H[t][slot][r] = beta * tanh(g / beta) * sigmoid(g) * lb * tanh(u / lb)
 //   (llama.cpp LLM_FFN_SITU; lb <= 0 skips the up clamp).
+// MOE_PROJ: one of separate gate / up expert tensors [rows = ff x cols];
+//   workgroups as MOE_GATE_UP; writes H = W_e x (gate pass) or H = silu(H)
+//   * W_e x (up pass, add = 1) (Qwen4's ffn_gate_exps / ffn_up_exps).
 // MOE_DOWN: expert weight [rows x cols], cols = ff. Workgroup (row block of
 //   4, 1, token t). One wave computes row r of the output:
 //   Y[t][r] (+)= sum over slots of Weights[t][slot] * Scale[e] *
@@ -106,6 +109,23 @@ void main() {
     float up = pc.linear_beta > 0.0 ? pc.linear_beta * tanh(u / pc.linear_beta) : u;
     Y[(t * pc.used + slot) * pc.rows + row] = act * up;
   }
+#elif defined(MOE_PROJ)
+  // One projection of separate gate / up tensors (Qwen4, ARCHITECTURE
+  // 4.10.1): u = W_e[row] . X[t]; add 0: H = u (gate pass), add 1: H =
+  // silu(H) * u (up pass, after the gate pass wrote H).
+  uint slot = gl_WorkGroupID.y;
+  uint e = Ids[t * pc.used + slot];
+  uint x_at = (pc.x_first + t) * pc.cols;
+  float u = WaveSum(RowDot(e * pc.rows * row_bytes + safe_row * row_bytes, x_at));
+  if (tid == 0u && valid) {
+    uint yi = (t * pc.used + slot) * pc.rows + row;
+    if (pc.add != 0u) {
+      float g = Y[yi];
+      Y[yi] = g / (1.0 + exp(-g)) * u;
+    } else {
+      Y[yi] = u;
+    }
+  }
 #elif defined(MOE_DOWN)
   float total = 0.0;
   for (uint slot = 0u; slot < pc.used; ++slot) {
@@ -121,6 +141,6 @@ void main() {
     Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
   }
 #else
-#error "define MOE_GATE_UP or MOE_DOWN"
+#error "define MOE_GATE_UP, MOE_PROJ or MOE_DOWN"
 #endif
 }

@@ -29,6 +29,12 @@ const uint kBlockBytes = 82u;
 #elif defined(QTYPE_IQ1_S)
 const uint kBlockValues = 256u;
 const uint kBlockBytes = 50u;
+#elif defined(QTYPE_IQ1_M)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 56u;
+#elif defined(QTYPE_Q4_K)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 144u;
 #elif defined(QTYPE_IQ3_XXS)
 const uint kBlockValues = 256u;
 const uint kBlockBytes = 98u;
@@ -135,6 +141,45 @@ void Decode8(uint base, uint j, out float v[8]) {
     int g = int(GridByte8(row, k) << 24u) >> 24;  // int8 -1/0/+1
     v[k] = dl * (float(g) + delta);
   }
+#elif defined(QTYPE_IQ1_M)
+  // No leading d: qs (32 bytes, low 8 index bits per group), qh (2 bytes
+  // per 32 values: per group 3 high index bits + a delta sign bit, low
+  // nibble for even groups, high for odd), scales (4 x uint16: 3-bit scales
+  // in 6-bit pairs; the fp16 d sits in the top nibbles of the 4 words)
+  // (dequantize_row_iq1_m).
+  uint ib = j >> 2u, l = j & 3u;
+  uint s0 = U16At(base + 48u), s1 = U16At(base + 50u);
+  uint s2 = U16At(base + 52u), s3 = U16At(base + 54u);
+  uint d_bits = (s0 >> 12u) | ((s1 >> 8u) & 0xf0u) | ((s2 >> 4u) & 0xf00u) | (s3 & 0xf000u);
+  float d = unpackHalf2x16(d_bits).x;
+  uint sc = U16At(base + 48u + 2u * (ib >> 1u)) >> (6u * (ib & 1u) + 3u * (l >> 1u));
+  float dl = d * float(2u * (sc & 7u) + 1u);
+  uint qh = ByteAt(base + 32u + 2u * ib + (l >> 1u)) >> (4u * (l & 1u));
+  float delta = (qh & 8u) != 0u ? -kIq1sDelta : kIq1sDelta;
+  uint index = ByteAt(base + j) | ((qh & 7u) << 8u);
+  uint row = kIq1sGrid + 2u * index;
+  for (uint k = 0u; k < 8u; ++k) {
+    int g = int(GridByte8(row, k) << 24u) >> 24;  // int8 -1/0/+1
+    v[k] = dl * (float(g) + delta);
+  }
+#elif defined(QTYPE_Q4_K)
+  // fp16 d, fp16 dmin, 12 bytes of 6-bit scales / mins (get_scale_min_k4),
+  // then 128 bytes: per 64 values 32 bytes, low nibbles first 32 values,
+  // high nibbles the next 32 (dequantize_row_q4_K).
+  uint chunk = j >> 3u, high = (j >> 2u) & 1u;
+  uint is = 2u * chunk + high;
+  uint sc, mn;
+  if (is < 4u) {
+    sc = ByteAt(base + 4u + is) & 63u;
+    mn = ByteAt(base + 8u + is) & 63u;
+  } else {
+    sc = (ByteAt(base + 8u + is) & 15u) | ((ByteAt(base + is) >> 6u) << 4u);
+    mn = (ByteAt(base + 8u + is) >> 4u) | ((ByteAt(base + 4u + is) >> 6u) << 4u);
+  }
+  float d = HalfAt(base) * float(sc);
+  float m = HalfAt(base + 2u) * float(mn);
+  uint at = base + 16u + 32u * chunk + 8u * (j & 3u);
+  for (uint k = 0u; k < 8u; ++k) v[k] = d * float((ByteAt(at + k) >> (4u * high)) & 15u) - m;
 #elif defined(QTYPE_IQ3_XXS)
   // qs: 2 grid indices (4 values each) per group; then per 32 values a uint32
   // of 4 x 7 sign bits + 4-bit scale.

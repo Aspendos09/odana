@@ -1,0 +1,123 @@
+#version 450
+// Qwen4 QSA attention (Backend::QsaAttention, step 2 of 2; ARCHITECTURE
+// 4.10.1): attention of query row r, head h over the cache rows listed by
+// qsa_select.comp (Positions[r][0 .. Counts[r] - 1]):
+// Out[r][h] = sum_j softmax_j(scale Q[r][h] . K[pos_j][kv]) V[pos_j][kv],
+// kv = the head's KV group. One workgroup per (head, row); positions in
+// tiles of kThreads (one thread per position for the score, then one thread
+// per value for the output), with an online softmax across tiles.
+//
+// KV16: the cache holds FP16 values (two per uint, --fast); else float.
+// Inputs: Q [n x heads * head_dim], K, V [positions x kv_heads * head_dim],
+// Positions, Counts. Output: Out [n x heads * head_dim].
+//
+// Extending: Q8 / TurboQuant caches are more defines here; a split over
+// positions (flash-decode) is the speed step once contexts pass the
+// dense limit (docs/PENDING_CHECKS.md).
+layout(local_size_x = 256) in;
+const uint kThreads = 256u;
+const uint kMaxHeadDim = 256u;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+#if defined(KV16)
+layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V[]; };
+#else
+layout(set = 0, binding = 1) readonly buffer BufK { float K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { float V[]; };
+#endif
+layout(set = 0, binding = 3) readonly buffer BufPositions { int Positions[]; };
+layout(set = 0, binding = 4) readonly buffer BufCounts { uint Counts[]; };
+layout(set = 0, binding = 5) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint heads;
+  uint kv_heads;
+  uint head_dim;
+  uint max_positions;  // Positions row stride
+  float scale;
+} pc;
+
+shared float s_q[kMaxHeadDim];
+shared float s_p[kThreads];
+shared int s_pos[kThreads];
+shared float s_red[kThreads];
+
+/// Cache value e (row-major index) as float.
+float LoadK(uint e) {
+#if defined(KV16)
+  return unpackHalf2x16(K[e >> 1u])[e & 1u];
+#else
+  return K[e];
+#endif
+}
+float LoadV(uint e) {
+#if defined(KV16)
+  return unpackHalf2x16(V[e >> 1u])[e & 1u];
+#else
+  return V[e];
+#endif
+}
+
+/// Max (is_max) or sum of v over the workgroup.
+float Reduce(float v, bool is_max) {
+  uint tid = gl_LocalInvocationID.x;
+  s_red[tid] = v;
+  barrier();
+  for (uint stride = kThreads / 2u; stride > 0u; stride /= 2u) {
+    if (tid < stride) {
+      s_red[tid] = is_max ? max(s_red[tid], s_red[tid + stride])
+                          : s_red[tid] + s_red[tid + stride];
+    }
+    barrier();
+  }
+  float result = s_red[0];
+  barrier();
+  return result;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x, r = gl_WorkGroupID.y;
+  uint d = pc.head_dim;
+  uint kv_cols = pc.kv_heads * d;
+  uint kv = (h / (pc.heads / pc.kv_heads)) * d;
+  uint q_at = (r * pc.heads + h) * d;
+  for (uint i = tid; i < d; i += kThreads) s_q[i] = Q[q_at + i];
+  barrier();
+  uint count = Counts[r];
+  float running_max = -1.0 / 0.0;
+  float running_sum = 0.0;
+  float acc = 0.0;  // output value `tid` (head_dim <= kThreads)
+  for (uint start = 0u; start < count; start += kThreads) {
+    uint j = start + tid;
+    float score = -1.0 / 0.0;
+    int pos = 0;
+    if (j < count) {
+      pos = Positions[r * pc.max_positions + j];
+      uint row = uint(pos) * kv_cols + kv;
+      float dot = 0.0;
+      for (uint i = 0u; i < d; ++i) dot += s_q[i] * LoadK(row + i);
+      score = dot * pc.scale;
+    }
+    float tile_max = Reduce(score, true);
+    float new_max = max(running_max, tile_max);
+    float p = j < count ? exp(score - new_max) : 0.0;
+    s_p[tid] = p;
+    s_pos[tid] = pos;
+    float tile_sum = Reduce(p, false);  // also orders s_p / s_pos writes
+    float rescale = exp(running_max - new_max);
+    running_sum = running_sum * rescale + tile_sum;
+    uint tile = min(kThreads, count - start);
+    if (tid < d) {
+      float sum = 0.0;
+      for (uint k = 0u; k < tile; ++k) {
+        sum += s_p[k] * LoadV(uint(s_pos[k]) * kv_cols + kv + tid);
+      }
+      acc = acc * rescale + sum;
+    }
+    running_max = new_max;
+    barrier();
+  }
+  if (tid < d) Out[q_at + tid] = acc / running_sum;
+}

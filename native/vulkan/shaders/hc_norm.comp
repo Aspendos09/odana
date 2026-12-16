@@ -1,0 +1,69 @@
+#version 450
+// Per-stream reductions of Qwen4 hyper-connection rows (ARCHITECTURE
+// 4.10.1). One workgroup per (stream s = WorkGroupID.x, row r =
+// WorkGroupID.y); rows hold hc streams of dim values, stream-major.
+//
+// HC_NORM (Backend::HcNorm): Out[r][s dim + i] = RMSNorm(X[r][s dim ..]) *
+//   G[s dim + i]. Bindings: X, G, Out (Out may be X).
+// PLE_GATE (Backend::PleGate): g = Key[r][s] . Query[r][s] / sqrt(dim);
+//   Out[r][s dim + i] = Value[r][i] * sigmoid(sign(g) sqrt(max(|g|, 1e-6))).
+//   Bindings: Key, Query, Value, Out.
+//
+// The sum is a shared-memory tree (no subgroup-size assumption).
+//
+// Extending: a per-stream LayerNorm is another define with a mean pass.
+layout(local_size_x = 256) in;
+const uint kThreads = 256u;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+layout(set = 0, binding = 3) buffer BufD { float D[]; };
+
+layout(push_constant) uniform PC {
+  uint dim;  // values per stream
+  uint hc;   // streams per row
+  float eps;
+} pc;
+
+const float kPleGateMin = 1e-6;  // llama.cpp qwen4exp: sqrt(max(|g|, 1e-6))
+
+shared float s_sum[kThreads];
+
+/// Sum of `value` over the workgroup.
+float GroupSum(float value) {
+  uint tid = gl_LocalInvocationID.x;
+  s_sum[tid] = value;
+  barrier();
+  for (uint stride = kThreads / 2u; stride > 0u; stride /= 2u) {
+    if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+    barrier();
+  }
+  float total = s_sum[0];
+  barrier();
+  return total;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint s = gl_WorkGroupID.x, r = gl_WorkGroupID.y;
+  uint base = (r * pc.hc + s) * pc.dim;
+#if defined(HC_NORM)
+  float sum = 0.0;
+  for (uint i = tid; i < pc.dim; i += kThreads) sum += A[base + i] * A[base + i];
+  float inv = inversesqrt(GroupSum(sum) / float(pc.dim) + pc.eps);
+  for (uint i = tid; i < pc.dim; i += kThreads) {
+    C[base + i] = A[base + i] * inv * B[s * pc.dim + i];
+  }
+#elif defined(PLE_GATE)
+  float sum = 0.0;
+  for (uint i = tid; i < pc.dim; i += kThreads) sum += A[base + i] * B[base + i];
+  float g = GroupSum(sum) * inversesqrt(float(pc.dim));
+  float gate = 1.0 / (1.0 + exp(-sign(g) * sqrt(max(abs(g), kPleGateMin))));
+  for (uint i = tid; i < pc.dim; i += kThreads) {
+    D[base + i] = C[r * pc.dim + i] * gate;
+  }
+#else
+#error "define HC_NORM or PLE_GATE"
+#endif
+}

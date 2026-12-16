@@ -1,0 +1,76 @@
+#version 450
+// Element-wise Qwen4 operations (Backend Feature::kQwen4, ARCHITECTURE
+// 4.10.1), one source built per operation (one define each). One thread per
+// output element; bindings A, B, C as listed (unused ones bound to any
+// buffer). Hyper-connection rows hold hc streams of dim values, stream-major.
+//
+// COPY_COLUMNS        C[r][i] = A[r][first + i]                 (a: src cols,
+//                     b: dst cols, c: first column)
+// HC_LOW_RANK         i < b:      B[r][i] = silu(A[r][i] / hc)
+//                     b <= i < b + hc (when d != 0):
+//                                 C[r][i - b] = 2 sigmoid(A[r][i] / hc)
+//                     (a: A cols, b: low-rank width, c: hc, d: has weights)
+// HC_MIX_MEAN         C[r][i] = (1/hc) sum_s A[r][s dim + i] sigmoid(B[r][s dim + i])
+//                     (b: dim, c: hc)
+// HC_COMBINE          A[r][s dim + i] += C[r][s] * B[r][i]   (b: dim, c: hc)
+// SCALE_ROWS_SIGMOID  A[r][i] *= sigmoid(B[r][0])   (a: A cols, b: B cols)
+//
+// Inputs/outputs: float rows. Leaves to others: norms (hc_norm.comp).
+//
+// Extending: another element-wise Qwen4 step is a define here and a
+// pipeline entry (vk_pipelines.cpp).
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer BufA { float A[]; };
+layout(set = 0, binding = 1) buffer BufB { float B[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform PC {
+  uint n;  // rows
+  uint a;
+  uint b;
+  uint c;
+  uint d;
+} pc;
+
+float Sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+  uint index = gl_GlobalInvocationID.x;
+#if defined(COPY_COLUMNS)
+  if (index >= pc.n * pc.b) return;
+  uint r = index / pc.b, i = index - r * pc.b;
+  C[index] = A[r * pc.a + pc.c + i];
+#elif defined(HC_LOW_RANK)
+  uint width = pc.b + (pc.d != 0u ? pc.c : 0u);
+  if (index >= pc.n * width) return;
+  uint r = index / width, i = index - r * width;
+  float v = A[r * pc.a + i] / float(pc.c);
+  if (i < pc.b) {
+    B[r * pc.b + i] = v * Sigmoid(v);
+  } else {
+    C[r * pc.c + (i - pc.b)] = 2.0 * Sigmoid(v);
+  }
+#elif defined(HC_MIX_MEAN)
+  if (index >= pc.n * pc.b) return;
+  uint r = index / pc.b, i = index - r * pc.b;
+  uint base = r * pc.c * pc.b + i;
+  float sum = 0.0;
+  for (uint s = 0u; s < pc.c; ++s) {
+    sum += A[base + s * pc.b] * Sigmoid(B[base + s * pc.b]);
+  }
+  C[index] = sum * (1.0 / float(pc.c));
+#elif defined(HC_COMBINE)
+  uint wide = pc.c * pc.b;
+  if (index >= pc.n * wide) return;
+  uint r = index / wide, j = index - r * wide;
+  uint s = j / pc.b, i = j - s * pc.b;
+  A[index] += C[r * pc.c + s] * B[r * pc.b + i];
+#elif defined(SCALE_ROWS_SIGMOID)
+  if (index >= pc.n * pc.a) return;
+  uint r = index / pc.a;
+  A[index] *= Sigmoid(B[r * pc.b]);
+#else
+#error "define one Qwen4 row operation"
+#endif
+}

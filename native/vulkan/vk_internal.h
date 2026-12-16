@@ -25,7 +25,11 @@
 namespace odana::vulkan::internal {
 
 constexpr uint32_t kGgmlF32 = 0;
+constexpr uint32_t kGgmlF16 = 1;  // widened to F32 on upload
 constexpr uint32_t kGgmlQ8_0 = 8;
+constexpr uint32_t kGgmlIq3Xxs = 18;
+constexpr uint32_t kGgmlIq3S = 21;
+constexpr uint32_t kGgmlIq1M = 29;
 constexpr uint32_t kGgmlQ4K = 12;
 constexpr uint32_t kGgmlQ5K = 13;
 constexpr uint32_t kGgmlQ6K = 14;
@@ -62,6 +66,32 @@ constexpr std::array<const char*, 13> kIqNames = {
     "linear_iq3_s",   "linear_nvfp4",  "linear_q2_0",  "linear_bf16",
     "linear_iq2_s",   "linear_iq4_xs", "linear_f32",   "linear_mxfp4",
     "linear_iq4_nl"};
+
+/// Expert weight types of the softmax-gated MoE with separate gate / up
+/// tensors (Qwen4, ARCHITECTURE 4.10.1): moe_iq.comp MOE_PROJ and MOE_DOWN
+/// builds (p_moe_proj_ / p_moe_split_down_), in this order. IQ1_M is
+/// accepted on upload only for these (no linear_iq pipeline).
+constexpr std::array<uint32_t, 10> kMoeSplitGgmlTypes = {
+    16,  // IQ2_XXS
+    17,  // IQ2_XS
+    22,  // IQ2_S
+    19,  // IQ1_S
+    29,  // IQ1_M
+    18,  // IQ3_XXS
+    21,  // IQ3_S
+    20,  // IQ4_NL
+    23,  // IQ4_XS
+    12,  // Q4_K
+};
+
+/// Slot of a type in kMoeSplitGgmlTypes, or -1.
+constexpr int MoeSlot(uint32_t type) {
+  for (size_t i = 0; i < kMoeSplitGgmlTypes.size(); ++i) {
+    if (kMoeSplitGgmlTypes[i] == type) return int(i);
+  }
+  return -1;
+}
+static_assert(MoeSlot(16) == 0 && MoeSlot(12) == 9 && MoeSlot(0) == -1);
 
 /// Slot of a type in kIqGgmlTypes, or -1 when it has no linear_iq pipeline.
 constexpr int IqSlot(uint32_t type) {
@@ -139,6 +169,7 @@ struct MoeRoutePC {
   uint32_t used;
   uint32_t has_bias;
   float weights_scale;
+  uint32_t softmax = 0;  // 1: softmax gating (Qwen4)
 };
 
 // Push constants of the other Inkling 2 Mini shaders (field meanings: the
@@ -323,7 +354,7 @@ constexpr uint32_t kLoopCtrlDownBindings = 3 + kMaxCtrlJobs;
 constexpr uint32_t kLoopCtrlApplyBindings = 4 + 2 * kMaxCtrlJobs;
 
 /// moe_route.comp's workgroup size: the most experts it can rank.
-constexpr int64_t kMaxMoeExperts = 128;
+constexpr int64_t kMaxMoeExperts = 256;
 
 struct MulMmPC {
   uint32_t rows;
@@ -547,6 +578,48 @@ struct GatedRmsNormPC {
   uint32_t head_dim;
   float eps;
 };
+
+// Qwen4 kernels (ARCHITECTURE 4.10.1; field meanings: the shaders' PC blocks).
+struct Qwen4RowsPC {  // qwen4_rows.comp: {n, a, b, c, d}
+  uint32_t values[5];
+};
+struct HcNormPC {  // hc_norm.comp (HC_NORM, PLE_GATE)
+  uint32_t dim;
+  uint32_t hc;
+  float eps;
+};
+struct DilatedConvPC {  // dilated_conv_silu_add.comp
+  uint32_t channels;
+  uint32_t n;
+  uint32_t taps;
+  uint32_t dilation;
+};
+struct IndexerPoolPC {  // indexer_pool.comp
+  uint32_t first_block;
+  uint32_t ratio;
+  uint32_t dim;
+  uint32_t rope_dims;
+  float eps;
+};
+struct QsaSelectPC {  // qsa_select.comp
+  uint32_t first_position;
+  uint32_t ratio;
+  uint32_t index_heads;
+  uint32_t index_dim;
+  uint32_t top_blocks;
+  uint32_t max_blocks;
+  uint32_t max_positions;
+};
+struct QsaAttentionPC {  // qsa_attention.comp
+  uint32_t heads;
+  uint32_t kv_heads;
+  uint32_t head_dim;
+  uint32_t max_positions;
+  float scale;
+};
+constexpr uint32_t kDilatedConvMaxWindow = 32;  // dilated_conv: kMaxWindow
+constexpr uint32_t kIndexerMaxDim = 128;        // indexer_pool: kMaxDim
+constexpr uint32_t kQsaMaxHeadDim = 256;        // qsa_attention: kMaxHeadDim
 
 constexpr uint32_t kElementwiseThreads = 256;  // sigmoid_gate, causal_conv_silu
 constexpr uint32_t kConvMaxTaps = 8;           // causal_conv_silu window size

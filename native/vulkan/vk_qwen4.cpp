@@ -1,0 +1,333 @@
+// Vulkan recordings of the Qwen4 operations (Backend Feature::kQwen4,
+// ARCHITECTURE 4.10.1): hyper-connection mixers (hc_norm.comp,
+// qwen4_rows.comp), the PLE gate and dilated convolution, the sigmoid-gated
+// DeltaNet output norm, softmax-gated MoE with separate gate / up experts
+// (moe_route.comp softmax mode + moe_iq.comp MOE_PROJ / MOE_DOWN), and QSA
+// (indexer_pool.comp, qsa_select.comp, qsa_attention.comp).
+//
+// Inputs/outputs: backend::Tensor float rows as backend.h documents each
+// operation; weights wherever Init placed them (device or host memory: the
+// kernels do not care, ARCHITECTURE 4.10.1 decision 1).
+//
+// Leaves to others: the dense attention (VkBackend::Attention, used while
+// every row's selection is the whole causal past), linears, DeltaNet.
+//
+// Extending: speed steps (a prompt GEMM for split experts, fused mixers,
+// split-K QSA attention) replace a recording here and keep its test
+// (tests/test_vk_qwen4.py).
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+
+#include "vulkan/vk_backend.h"
+#include "vulkan/vk_internal.h"
+
+namespace odana::vulkan {
+
+using namespace internal;
+
+namespace {
+
+/// Workgroups of kElementwiseThreads covering `elements` invocations.
+uint32_t ElementGroups(int64_t elements) {
+  return uint32_t((elements + kElementwiseThreads - 1) / kElementwiseThreads);
+}
+
+}  // namespace
+
+void VkBackend::DispatchQwen4Rows(const VkPipelineObj& p, const char* name,
+                                  backend::Tensor a, backend::Tensor b,
+                                  backend::Tensor c, std::array<uint32_t, 5> pc,
+                                  int64_t elements, backend::Tensor written) {
+  const std::array<VkBuffer, 3> bufs = {tensors_[a.id].buf.handle(),
+                                        tensors_[b.id].buf.handle(),
+                                        tensors_[c.id].buf.handle()};
+  DispatchSimple(p, bufs, std::as_bytes(std::span{pc}),
+                 RowsStamp(name, ProfileKind::kOther, int64_t(pc[0]),
+                           elements / std::max<int64_t>(1, pc[0])),
+                 ElementGroups(elements), 1, 1);
+  ++tensors_[written.id].version;
+}
+
+void VkBackend::CopyColumns(backend::Tensor src, int64_t n, int64_t first_col,
+                            backend::Tensor dst) {
+  DispatchQwen4Rows(p_copy_columns_, "copy_columns", src, src, dst,
+                    {uint32_t(n), uint32_t(src.cols), uint32_t(dst.cols),
+                     uint32_t(first_col), 0u},
+                    n * dst.cols, dst);
+}
+
+void VkBackend::HcLowRank(backend::Tensor v, int64_t n, int64_t hc,
+                          backend::Tensor lo, backend::Tensor weights) {
+  const bool has_weights = weights.valid();
+  DispatchQwen4Rows(p_hc_low_rank_, "hc_low_rank", v, lo,
+                    has_weights ? weights : lo,
+                    {uint32_t(n), uint32_t(v.cols), uint32_t(lo.cols),
+                     uint32_t(hc), has_weights ? 1u : 0u},
+                    n * (lo.cols + (has_weights ? hc : 0)), lo);
+  if (has_weights) ++tensors_[weights.id].version;
+}
+
+void VkBackend::HcMixMean(backend::Tensor xn, backend::Tensor gate, int64_t n,
+                          int64_t hc, backend::Tensor out) {
+  DispatchQwen4Rows(p_hc_mix_mean_, "hc_mix_mean", xn, gate, out,
+                    {uint32_t(n), 0u, uint32_t(out.cols), uint32_t(hc), 0u},
+                    n * out.cols, out);
+}
+
+void VkBackend::HcCombine(backend::Tensor res, backend::Tensor block,
+                          backend::Tensor weights, int64_t n, int64_t hc) {
+  DispatchQwen4Rows(p_hc_combine_, "hc_combine", res, block, weights,
+                    {uint32_t(n), 0u, uint32_t(block.cols), uint32_t(hc), 0u},
+                    n * hc * block.cols, res);
+}
+
+void VkBackend::ScaleRowsBySigmoid(backend::Tensor y, int64_t n,
+                                   backend::Tensor s) {
+  DispatchQwen4Rows(p_scale_rows_sigmoid_, "scale_rows_sigmoid", y, s, y,
+                    {uint32_t(n), uint32_t(y.cols), uint32_t(s.cols), 0u, 0u},
+                    n * y.cols, y);
+}
+
+void VkBackend::HcNorm(backend::Tensor x, int64_t n, int64_t hc,
+                       backend::Norm norm, backend::Tensor out) {
+  const int64_t dim = x.cols / hc;
+  const std::array<VkBuffer, 4> bufs = {
+      tensors_[x.id].buf.handle(), weights_[norm.weight.index].buf.handle(),
+      tensors_[out.id].buf.handle(), tensors_[out.id].buf.handle()};
+  const HcNormPC pc{uint32_t(dim), uint32_t(hc), norm.eps};
+  DispatchSimple(p_hc_norm_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("hc_norm", ProfileKind::kNorm, n, x.cols),
+                 uint32_t(hc), uint32_t(n), 1);
+  ++tensors_[out.id].version;
+}
+
+void VkBackend::PleGate(backend::Tensor key, backend::Tensor query,
+                        backend::Tensor value, int64_t n, int64_t hc,
+                        backend::Tensor out) {
+  const std::array<VkBuffer, 4> bufs = {
+      tensors_[key.id].buf.handle(), tensors_[query.id].buf.handle(),
+      tensors_[value.id].buf.handle(), tensors_[out.id].buf.handle()};
+  const HcNormPC pc{uint32_t(value.cols), uint32_t(hc), 0.0f};
+  DispatchSimple(p_ple_gate_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("ple_gate", ProfileKind::kOther, n, key.cols),
+                 uint32_t(hc), uint32_t(n), 1);
+  ++tensors_[out.id].version;
+}
+
+void VkBackend::DilatedConvSiluAdd(backend::Tensor x, int64_t n,
+                                   const backend::Weight& kernel,
+                                   int64_t dilation, backend::Tensor state,
+                                   backend::Tensor add, backend::Tensor out) {
+  const int64_t window = (kernel.cols - 1) * dilation + 1;
+  if (window > int64_t(kDilatedConvMaxWindow) || weights_[kernel.index].type != kGgmlF32) {
+    std::fprintf(stderr, "dilated_conv_silu_add: window %lld or type %u\n",
+                 static_cast<long long>(window), weights_[kernel.index].type);
+    return;
+  }
+  const std::array<VkBuffer, 5> bufs = {
+      tensors_[x.id].buf.handle(), weights_[kernel.index].buf.handle(),
+      tensors_[state.id].buf.handle(), tensors_[add.id].buf.handle(),
+      tensors_[out.id].buf.handle()};
+  const DilatedConvPC pc{uint32_t(x.cols), uint32_t(n), uint32_t(kernel.cols),
+                         uint32_t(dilation)};
+  DispatchSimple(p_dilated_conv_silu_add_, bufs,
+                 std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("dilated_conv_silu_add", ProfileKind::kOther, n,
+                           x.cols),
+                 ElementGroups(x.cols), 1, 1);
+  ++tensors_[state.id].version;
+  ++tensors_[out.id].version;
+}
+
+void VkBackend::SigmoidGatedRmsNorm(backend::Tensor x, int64_t n,
+                                    backend::Norm norm, int64_t head_dim,
+                                    backend::Tensor z) {
+  // Same kernel as GatedRmsNorm (sigmoid instead of SiLU), so it also
+  // writes the Q8_1 form of x for the next matvec: see q8_shadow_key_.
+  constexpr int64_t kQ8Block = 32;
+  const bool writes_q8 = head_dim % kQ8Block == 0 && x.cols % kQ8Block == 0;
+  EnsureQ8Shadow(VkDeviceSize(n * (x.cols / kQ8Block) * 9) * sizeof(uint32_t));
+  const std::array<VkBuffer, 4> bufs = {
+      tensors_[x.id].buf.handle(), weights_[norm.weight.index].buf.handle(),
+      tensors_[z.id].buf.handle(), q8_shadow_.handle()};
+  const GatedRmsNormPC pc{uint32_t(x.cols), uint32_t(head_dim), norm.eps};
+  DispatchSimple(p_sigmoid_gated_rms_norm_, bufs,
+                 std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("sigmoid_gated_rms_norm", ProfileKind::kNorm, n,
+                           x.cols),
+                 uint32_t(x.cols / head_dim), uint32_t(n), 1);
+  ++tensors_[x.id].version;
+  q8_shadow_key_ = {x.id, tensors_[x.id].version, 0, n, 0, 0.0f, writes_q8};
+}
+
+void VkBackend::DispatchMoeProj(const backend::Weight& w, int64_t experts,
+                                VkBuffer x_buf, uint32_t x_first, int64_t n,
+                                int64_t used, bool up) {
+  const int64_t ff = w.rows / experts;
+  const VkBuffer wts_buf = tensors_[moe_weights_.id].buf.handle();
+  const std::array<VkBuffer, 7> bufs = {weights_[w.index].buf.handle(),
+                                        x_buf,
+                                        tensors_[moe_h_.id].buf.handle(),
+                                        iq_grid_.handle(),
+                                        tensors_[moe_ids_.id].buf.handle(),
+                                        wts_buf,
+                                        wts_buf};
+  const MoePC pc{uint32_t(ff), uint32_t(w.cols), uint32_t(used), 0u,
+                 x_first,      0u,               up ? 1u : 0u, 0.0f, 0.0f};
+  const backend::MoeShape shape{experts, used, ff, 1.0f, 0.0f, 0.0f};
+  DispatchMoe(p_moe_proj_[size_t(MoeSlot(w.type))], bufs, &pc, sizeof(pc),
+              uint32_t(MatvecGroups(uint64_t(ff), tuning_.matvec_rows)),
+              uint32_t(used), uint32_t(n),
+              MoeStamp(up ? "moe_proj_up" : "moe_proj_gate", w, shape, n));
+}
+
+void VkBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
+                              const backend::Weight& router,
+                              const backend::Weight& gate,
+                              const backend::Weight& up,
+                              const backend::Weight& down, int64_t used,
+                              backend::Output mode, backend::Rows out) {
+  const int64_t experts = router.rows;
+  const int64_t ff = gate.rows / experts;
+  if (MoeSlot(gate.type) < 0 || MoeSlot(up.type) < 0 ||
+      MoeSlot(down.type) < 0 || experts > kMaxMoeExperts ||
+      gate.cols % 256 != 0 || ff % 256 != 0) {
+    std::fprintf(stderr, "MoeSoftmaxFfn: unsupported expert types or shapes\n");
+    return;
+  }
+  EnsureScratch(moe_logits_, n, experts);
+  EnsureScratch(moe_ids_, n, used);
+  EnsureScratch(moe_weights_, n, used);
+  EnsureScratch(moe_h_, n * used, ff);
+
+  // 1. Router logits.
+  const InputBinding in = PrepareInput(x.id, 0, n, backend::Norm::None());
+  DispatchLinear(router, in, n, backend::Output::kOverwrite, {moe_logits_, 0},
+                 true);
+  // 2. Softmax top-k and normalized weights.
+  {
+    const VkBuffer logits = tensors_[moe_logits_.id].buf.handle();
+    const std::array<VkBuffer, 4> bufs = {
+        logits, logits, tensors_[moe_ids_.id].buf.handle(),
+        tensors_[moe_weights_.id].buf.handle()};
+    const MoeRoutePC pc{uint32_t(experts), uint32_t(used), 0u, 1.0f, 1u};
+    DispatchSimple(p_moe_route_, bufs, std::as_bytes(std::span{&pc, 1}),
+                   RowsStamp("moe_route_softmax", ProfileKind::kOther, n,
+                             experts),
+                   uint32_t(n), 1, 1);
+  }
+  // 3. H = silu(gate_e x) * up_e x for the selected experts.
+  DispatchMoeProj(gate, experts, in.buffer, in.x_first, n, used, false);
+  DispatchMoeProj(up, experts, in.buffer, in.x_first, n, used, true);
+  // 4. out (+)= sum of the weighted down projections.
+  {
+    const VkBuffer wts_buf = tensors_[moe_weights_.id].buf.handle();
+    const std::array<VkBuffer, 7> bufs = {
+        weights_[down.index].buf.handle(), tensors_[moe_h_.id].buf.handle(),
+        tensors_[out.tensor.id].buf.handle(), iq_grid_.handle(),
+        tensors_[moe_ids_.id].buf.handle(), wts_buf, wts_buf};
+    const int64_t rows = down.rows / experts;
+    const MoePC pc{uint32_t(rows),
+                   uint32_t(ff),
+                   uint32_t(used),
+                   0u,
+                   0u,
+                   uint32_t(out.first),
+                   mode == backend::Output::kAdd ? 1u : 0u,
+                   0.0f,
+                   0.0f};
+    const backend::MoeShape shape{experts, used, ff, 1.0f, 0.0f, 0.0f};
+    DispatchMoe(p_moe_split_down_[size_t(MoeSlot(down.type))], bufs, &pc,
+                sizeof(pc),
+                uint32_t(MatvecGroups(uint64_t(rows), tuning_.matvec_rows)), 1,
+                uint32_t(n), MoeStamp("moe_down", down, shape, n));
+  }
+  ++tensors_[moe_h_.id].version;
+  ++tensors_[out.tensor.id].version;
+}
+
+void VkBackend::IndexerPool(backend::Tensor raw, int64_t first_block,
+                            int64_t blocks, int64_t ratio, backend::Norm norm,
+                            int64_t rope_dims, backend::Tensor table,
+                            backend::Tensor pooled) {
+  if (raw.cols > int64_t(kIndexerMaxDim)) {
+    std::fprintf(stderr, "indexer_pool: %lld values > %u\n",
+                 static_cast<long long>(raw.cols), kIndexerMaxDim);
+    return;
+  }
+  const std::array<VkBuffer, 4> bufs = {
+      tensors_[raw.id].buf.handle(), weights_[norm.weight.index].buf.handle(),
+      tensors_[table.id].buf.handle(), tensors_[pooled.id].buf.handle()};
+  const IndexerPoolPC pc{uint32_t(first_block), uint32_t(ratio),
+                         uint32_t(raw.cols), uint32_t(rope_dims), norm.eps};
+  DispatchSimple(p_indexer_pool_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("indexer_pool", ProfileKind::kNorm, blocks * ratio,
+                           raw.cols),
+                 uint32_t(blocks), 1, 1);
+  ++tensors_[pooled.id].version;
+}
+
+void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
+                             backend::Tensor keys, backend::Tensor values,
+                             const backend::AttentionShape& shape,
+                             int32_t first_position, backend::Tensor index_q,
+                             backend::Tensor pooled,
+                             const backend::QsaShape& qsa,
+                             backend::Tensor out) {
+  // While even the last row sees no more blocks than it selects, every row
+  // attends to its whole causal past: the dense kernels are exact for that.
+  const int64_t last_visible = (first_position + n) / qsa.ratio;
+  if (last_visible <= qsa.top_blocks) {
+    Attention(q, n, keys, values, shape, first_position, out);
+    return;
+  }
+  const auto kv_fmt = tensors_[keys.id].kv_fmt;
+  if ((kv_fmt != TensorRecord::KvFormat::kF32 &&
+       kv_fmt != TensorRecord::KvFormat::kF16) ||
+      shape.head_dim > int64_t(kQsaMaxHeadDim)) {
+    std::fprintf(stderr, "qsa_attention: KV format or head_dim unsupported\n");
+    return;
+  }
+  const int64_t max_positions = qsa.top_blocks * qsa.ratio + qsa.ratio;
+  EnsureScratch(qsa_keys_, n, last_visible);
+  EnsureScratch(qsa_positions_, n, max_positions);
+  EnsureScratch(qsa_counts_, n, 1);
+  {
+    const std::array<VkBuffer, 5> bufs = {
+        tensors_[index_q.id].buf.handle(), tensors_[pooled.id].buf.handle(),
+        tensors_[qsa_keys_.id].buf.handle(),
+        tensors_[qsa_positions_.id].buf.handle(),
+        tensors_[qsa_counts_.id].buf.handle()};
+    const QsaSelectPC pc{uint32_t(first_position),  uint32_t(qsa.ratio),
+                         uint32_t(qsa.index_heads), uint32_t(qsa.index_dim),
+                         uint32_t(qsa.top_blocks),  uint32_t(last_visible),
+                         uint32_t(max_positions)};
+    DispatchSimple(p_qsa_select_, bufs, std::as_bytes(std::span{&pc, 1}),
+                   RowsStamp("qsa_select", ProfileKind::kAttention, n,
+                             last_visible),
+                   uint32_t(n), 1, 1);
+  }
+  {
+    const std::array<VkBuffer, 6> bufs = {
+        tensors_[q.id].buf.handle(),
+        tensors_[keys.id].buf.handle(),
+        tensors_[values.id].buf.handle(),
+        tensors_[qsa_positions_.id].buf.handle(),
+        tensors_[qsa_counts_.id].buf.handle(),
+        tensors_[out.id].buf.handle()};
+    const QsaAttentionPC pc{uint32_t(shape.heads), uint32_t(shape.kv_heads),
+                            uint32_t(shape.head_dim), uint32_t(max_positions),
+                            shape.scale};
+    const bool kv16 = kv_fmt == TensorRecord::KvFormat::kF16;
+    DispatchSimple(kv16 ? p_qsa_attention_kv16_ : p_qsa_attention_, bufs,
+                   std::as_bytes(std::span{&pc, 1}),
+                   AttentionStamp("qsa_attention", shape, n, first_position,
+                                  keys.cols, kv16 ? 2.0 : 4.0),
+                   uint32_t(shape.heads), uint32_t(n), 1);
+  }
+  ++tensors_[out.id].version;
+}
+
+}  // namespace odana::vulkan

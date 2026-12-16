@@ -1,0 +1,61 @@
+#version 450
+// Backend::IndexerPool (Qwen4 QSA, ARCHITECTURE 4.10.1): block keys of the
+// lightning indexer. For block b = first_block + WorkGroupID.x:
+// Pooled[b] = RoPE(RMSNorm(mean of Raw rows b ratio .. b ratio + ratio - 1)
+// * G) with the angles of Table row b ratio (NEOX on the first rope_dims
+// values: Table row = rope_dims / 2 cosines, then sines).
+//
+// One workgroup per block, one thread per value (dim <= kMaxDim).
+// Inputs: Raw [positions x dim], G [dim], Table. Output: Pooled [blocks x dim].
+//
+// Extending: a dim above kMaxDim loops per thread.
+layout(local_size_x = 128) in;
+const uint kThreads = 128u;
+const uint kMaxDim = 128u;  // Qwen4 indexer.key_length
+
+layout(set = 0, binding = 0) readonly buffer BufRaw { float Raw[]; };
+layout(set = 0, binding = 1) readonly buffer BufG { float G[]; };
+layout(set = 0, binding = 2) readonly buffer BufTable { float Table[]; };
+layout(set = 0, binding = 3) writeonly buffer BufPooled { float Pooled[]; };
+
+layout(push_constant) uniform PC {
+  uint first_block;
+  uint ratio;
+  uint dim;
+  uint rope_dims;
+  float eps;
+} pc;
+
+shared float s_v[kMaxDim];
+shared float s_sum[kThreads];
+
+void main() {
+  uint i = gl_LocalInvocationID.x;
+  uint b = pc.first_block + gl_WorkGroupID.x;
+  float mean = 0.0;
+  if (i < pc.dim) {
+    float sum = 0.0;
+    for (uint m = 0u; m < pc.ratio; ++m) sum += Raw[(b * pc.ratio + m) * pc.dim + i];
+    mean = sum / float(pc.ratio);
+  }
+  s_sum[i] = mean * mean;
+  barrier();
+  for (uint stride = kThreads / 2u; stride > 0u; stride /= 2u) {
+    if (i < stride) s_sum[i] += s_sum[i + stride];
+    barrier();
+  }
+  float inv = inversesqrt(s_sum[0] / float(pc.dim) + pc.eps);
+  if (i < pc.dim) s_v[i] = mean * inv * G[i];
+  barrier();
+  if (i >= pc.dim) return;
+  uint half_dims = pc.rope_dims / 2u;
+  float out_v = s_v[i];
+  uint angles = b * pc.ratio * pc.rope_dims;
+  if (i < half_dims) {
+    out_v = s_v[i] * Table[angles + i] - s_v[i + half_dims] * Table[angles + half_dims + i];
+  } else if (i < pc.rope_dims) {
+    uint k = i - half_dims;
+    out_v = s_v[k] * Table[angles + half_dims + k] + s_v[i] * Table[angles + k];
+  }
+  Pooled[b * pc.dim + i] = out_v;
+}

@@ -1,8 +1,11 @@
 #version 450
-// MoE routing (ARCHITECTURE 5.3.8 step 2; llama.cpp build_moe_ffn with
-// SIGMOID gating): for token t, p = sigmoid(logits[t]), the `used` experts
-// with the largest p + bias (ties: lower index first) are selected, and
-// their weights are p / (sum of the selected p + 1e-20) * weights_scale.
+// MoE routing (ARCHITECTURE 5.3.8 step 2; llama.cpp build_moe_ffn).
+// SIGMOID gating (softmax 0, Inkling): for token t, p = sigmoid(logits[t]),
+// the `used` experts with the largest p + bias (ties: lower index first) are
+// selected, and their weights are p / (sum of the selected p + 1e-20) *
+// weights_scale. SOFTMAX gating (softmax 1, Qwen4, ARCHITECTURE 4.10.1):
+// p = softmax(logits[t]) over the experts, no bias, weights p / max(sum of
+// the selected p, 6.103515625e-5) (norm_w with llama.cpp's clamp).
 //
 // One workgroup per token, one invocation per expert (experts <= kMaxExperts).
 // Each invocation ranks its own expert by counting the experts that beat it,
@@ -11,8 +14,8 @@
 // Inputs: Logits [n x experts], Bias [experts] (F32; has_bias 0 = none).
 // Outputs: Ids [n x used] (uint), Weights [n x used] (float).
 //
-// Extending: softmax gating is another p formula here.
-layout(local_size_x = 128) in;
+// Extending: another gating is another p formula here.
+layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0) readonly buffer BufLogits { float Logits[]; };
 layout(set = 0, binding = 1) readonly buffer BufBias { float Bias[]; };
@@ -24,10 +27,31 @@ layout(push_constant) uniform PC {
   uint used;
   uint has_bias;
   float weights_scale;
+  uint softmax;
 } pc;
 
-const uint kMaxExperts = 128u;
+const uint kMaxExperts = 256u;  // local_size_x
 const float kNormEps = 1e-20;  // hparams.expert_weights_norm_eps (inkling2)
+const float kSoftmaxSumMin = 6.103515625e-5;  // llama.cpp norm_w clamp (fp16 min)
+
+shared float s_reduce[kMaxExperts];
+
+/// Max (is_max) or sum of v over the workgroup's experts.
+float Reduce(float v, bool is_max) {
+  uint e = gl_LocalInvocationID.x;
+  s_reduce[e] = v;
+  barrier();
+  for (uint stride = kMaxExperts / 2u; stride > 0u; stride /= 2u) {
+    if (e < stride) {
+      s_reduce[e] = is_max ? max(s_reduce[e], s_reduce[e + stride])
+                           : s_reduce[e] + s_reduce[e + stride];
+    }
+    barrier();
+  }
+  float result = s_reduce[0];
+  barrier();
+  return result;
+}
 
 shared float s_select[kMaxExperts];
 shared float s_prob[kMaxExperts];
@@ -38,8 +62,14 @@ void main() {
   uint t = gl_WorkGroupID.x;
   bool in_range = e < pc.experts;
   float p = 0.0;
+  if (pc.softmax != 0u) {
+    float logit = in_range ? Logits[t * pc.experts + e] : -1.0 / 0.0;
+    float top = Reduce(logit, true);
+    float ex = in_range ? exp(logit - top) : 0.0;
+    p = ex / Reduce(ex, false);
+  }
   if (in_range) {
-    p = 1.0 / (1.0 + exp(-Logits[t * pc.experts + e]));
+    if (pc.softmax == 0u) p = 1.0 / (1.0 + exp(-Logits[t * pc.experts + e]));
     s_prob[e] = p;
     s_select[e] = p + (pc.has_bias != 0u ? Bias[e] : 0.0);
   }
@@ -57,7 +87,8 @@ void main() {
   if (e == 0u) {
     float sum = 0.0;
     for (uint s = 0u; s < pc.used; ++s) sum += s_prob[s_slot_expert[s]];
-    float scale = pc.weights_scale / (sum + kNormEps);
+    float scale = pc.softmax != 0u ? 1.0 / max(sum, kSoftmaxSumMin)
+                                   : pc.weights_scale / (sum + kNormEps);
     for (uint s = 0u; s < pc.used; ++s) {
       uint chosen = s_slot_expert[s];
       Ids[t * pc.used + s] = chosen;

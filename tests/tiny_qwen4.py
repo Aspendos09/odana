@@ -30,8 +30,12 @@ file "<stem>-00002-of-00002.gguf" (and names the first "-00001-of-00002") with
 split.* keys, as the real UD files are laid out. Output: the paths. The weights
 mean nothing; tests compare the engine with tests/qwen4_reference.py.
 
-Extending: IQ1_M joins the gate/up cycle when the backends decode it
-(ARCHITECTURE 4.10.1 step f).
+Gate and up types differ within a layer (gate IQ2_XXS / IQ2_XS / IQ2_S /
+IQ1_S, up IQ1_M / IQ2_XXS / Q4_K / IQ2_S), as the real UD files allow, so a
+backend that assumed one type for both is caught.
+
+Extending: a new expert type is an entry in a cycle (and in `_matrix` when it
+needs its own block generator).
 """
 
 from dataclasses import dataclass
@@ -68,10 +72,35 @@ CONV_CHANNELS = 2 * K_HEADS * STATE + V_HEADS * STATE
 INNER = V_HEADS * STATE
 
 Q8_0, Q4_K, Q5_K, Q6_K, F16 = 8, 12, 13, 14, 1
-GATE_UP_TYPES = [IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S]
+IQ1_M = 29
+IQ1M_BYTES = 56  # bytes per 256-value IQ1_M block
+GATE_TYPES = [IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S]
+UP_TYPES = [IQ1_M, IQ2_XXS, Q4_K, IQ2_S]
 DOWN_TYPES = [IQ2_XS, IQ2_S, IQ3_XXS, Q4_K]
 EMBED_SCALE_RANGE = (0.001, 0.004)
 OUTPUT_SCALE_RANGE = (0.00002, 0.00008)
+
+
+def iq1m_blocks(rng, n: int) -> np.ndarray:
+    """Random IQ1_M blocks whose fp16 super-block scale (spread over the top
+    nibbles of the 4 scale words) is a finite value in 0.001 .. 0.004."""
+    blocks = rng.integers(0, 256, size=(n, IQ1M_BYTES), dtype=np.uint8)
+    d = rng.uniform(0.001, 0.004, size=n).astype(np.float16).view(np.uint16)
+    scales = blocks[:, 48:56].copy().view("<u2")  # 4 uint16 words
+    for k in range(4):
+        nibble = (d >> (4 * k)) & 0xF
+        scales[:, k] = (scales[:, k] & 0x0FFF) | (nibble << 12)
+    blocks[:, 48:56] = scales.view(np.uint8).reshape(n, 8)
+    return blocks
+
+
+def _matrix(w: _Writer, name: str, qtype: int, rows: int, cols: int, extra: list[int] = ()) -> None:
+    """w.matrix, plus IQ1_M (which tiny_inkling's generator does not know)."""
+    if qtype != IQ1_M:
+        w.matrix(name, qtype, rows, cols, extra)
+        return
+    count = rows * int(np.prod(extra)) if extra else rows
+    w.raw(name, [cols, rows, *extra], qtype, iq1m_blocks(w.rng, count * cols // 256))
 
 
 @dataclass
@@ -192,9 +221,8 @@ def _ple(w: _Writer, p: str) -> None:
 def _moe(w: _Writer, p: str, i: int) -> None:
     rng = w.rng
     w.f32(p + "ffn_gate_inp.weight", rng.standard_normal((EXPERTS, DIM)) * 0.1)
-    gate_type = GATE_UP_TYPES[i % len(GATE_UP_TYPES)]
-    w.matrix(p + "ffn_gate_exps.weight", gate_type, FF, DIM, [EXPERTS])
-    w.matrix(p + "ffn_up_exps.weight", gate_type, FF, DIM, [EXPERTS])
+    _matrix(w, p + "ffn_gate_exps.weight", GATE_TYPES[i % len(GATE_TYPES)], FF, DIM, [EXPERTS])
+    _matrix(w, p + "ffn_up_exps.weight", UP_TYPES[i % len(UP_TYPES)], FF, DIM, [EXPERTS])
     w.matrix(p + "ffn_down_exps.weight", DOWN_TYPES[i % len(DOWN_TYPES)], DIM, FF, [EXPERTS])
     w.f32(p + "ffn_gate_inp_shexp.weight", rng.standard_normal(DIM) * 0.1)
     w.matrix(p + "ffn_gate_shexp.weight", Q4_K, FF, DIM)

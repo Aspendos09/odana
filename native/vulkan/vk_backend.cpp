@@ -31,6 +31,7 @@
 #endif
 
 #include "vulkan/vk_internal.h"
+#include "quants/dequant.h"
 
 namespace odana::vulkan {
 
@@ -246,6 +247,15 @@ VkBackend::~VkBackend() {
     p_causal_conv_silu_.Reset();
     p_gated_delta_net_.Reset();
     p_gated_rms_norm_.Reset();
+    for (VkPipelineObj* p :
+         {&p_sigmoid_gated_rms_norm_, &p_copy_columns_, &p_hc_low_rank_,
+          &p_hc_mix_mean_, &p_hc_combine_, &p_scale_rows_sigmoid_, &p_hc_norm_,
+          &p_ple_gate_, &p_dilated_conv_silu_add_, &p_indexer_pool_,
+          &p_qsa_select_, &p_qsa_attention_, &p_qsa_attention_kv16_}) {
+      p->Reset();
+    }
+    for (VkPipelineObj& p : p_moe_proj_) p.Reset();
+    for (VkPipelineObj& p : p_moe_split_down_) p.Reset();
     for (VkFence f : fences_) {
       if (f != VK_NULL_HANDLE) fns_.vkDestroyFence(device_, f, nullptr);
     }
@@ -618,10 +628,12 @@ bool VkBackend::CreateDevice() {
 }
 
 uint32_t VkBackend::FindMemoryType(uint32_t type_bits,
-                                   VkMemoryPropertyFlags want) const {
+                                   VkMemoryPropertyFlags want,
+                                   VkMemoryPropertyFlags avoid) const {
   for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
-    if ((type_bits & (1u << i)) &&
-        (mem_props_.memoryTypes[i].propertyFlags & want) == want) {
+    const VkMemoryPropertyFlags flags = mem_props_.memoryTypes[i].propertyFlags;
+    if ((type_bits & (1u << i)) && (flags & want) == want &&
+        (flags & avoid) == 0) {
       return i;
     }
   }
@@ -630,7 +642,7 @@ uint32_t VkBackend::FindMemoryType(uint32_t type_bits,
 
 std::optional<VkBufferAlloc> VkBackend::CreateBuffer(
     VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
-    bool map_memory) {
+    bool map_memory, bool avoid_device_local) {
   const VkDeviceSize alloc_size = std::max<VkDeviceSize>(size, 16);
   VkBufferCreateInfo bci{};
   bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -644,7 +656,16 @@ std::optional<VkBufferAlloc> VkBackend::CreateBuffer(
 
   VkMemoryRequirements req{};
   fns_.vkGetBufferMemoryRequirements(device_, handle, &req);
-  uint32_t mem_type = FindMemoryType(req.memoryTypeBits, props);
+  uint32_t mem_type =
+      avoid_device_local
+          ? FindMemoryType(req.memoryTypeBits, props,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+          : FindMemoryType(req.memoryTypeBits, props);
+  if (mem_type == UINT32_MAX && avoid_device_local) {
+    // Unified memory (Lavapipe, integrated GPUs): every host-visible type is
+    // also device-local, and there is no VRAM to save.
+    mem_type = FindMemoryType(req.memoryTypeBits, props);
+  }
   if (mem_type == UINT32_MAX) {
     mem_type = FindMemoryType(req.memoryTypeBits,
                               props & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -859,7 +880,11 @@ bool VkBackend::ReadDeviceProfile(bool is_cpu_dev) {
 }
 
 std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
-                            bool fast_math) {
+                            bool fast_math,
+                            std::span<const WeightPlace> places) {
+  if (!places.empty() && places.size() != file.tensors.size) {
+    return "weight placement does not cover every tensor";
+  }
   tensor_infos_ = file.tensors;
   tensor_data_ = tensor_data;
   fast_math_ = fast_math;
@@ -909,22 +934,50 @@ std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
     weights_[i].type = uint32_t(ti.type);
     weights_[i].cols = int64_t(ti.dims[0]);
     weights_[i].rows = rows;
+    const WeightPlace place = places.empty() ? WeightPlace::kDevice : places[i];
+    if (place == WeightPlace::kSkip) continue;
     const uint32_t type = uint32_t(ti.type);
-    if (type != kGgmlF32 && type != kGgmlQ4K && type != kGgmlQ6K &&
-        type != kGgmlQ5K && type != kGgmlQ8_0 && IqSlot(type) < 0) {
+    if (type != kGgmlF32 && type != kGgmlF16 && type != kGgmlQ4K &&
+        type != kGgmlQ6K && type != kGgmlQ5K && type != kGgmlQ8_0 &&
+        IqSlot(type) < 0 && MoeSlot(type) < 0) {
       return "unsupported ggml tensor type on Vulkan: " +
              std::to_string(uint32_t(ti.type));
     }
-    const std::span<const std::byte> src{
+    std::span<const std::byte> src{
         reinterpret_cast<const std::byte*>(tensor_data.data + ti.offset),
         size_t(ti.nbytes)};
-    auto uploaded = UploadBytes(src);
+    // F16 weights (small: conv kernels) are widened once so every kernel
+    // that reads float weights reads them.
+    std::vector<float> widened;
+    if (type == kGgmlF16) {
+      widened.resize(size_t(weights_[i].cols * rows));
+      quants::Dequantize(type, tensor_data.data + ti.offset,
+                         int64_t(widened.size()), widened.data());
+      src = std::as_bytes(std::span(widened));
+      weights_[i].type = kGgmlF32;
+    }
+    auto uploaded =
+        place == WeightPlace::kHost ? UploadBytesHost(src) : UploadBytes(src);
     if (!uploaded) {
-      return "failed to upload weight tensor " + std::to_string(i);
+      return "failed to upload weight tensor " + std::to_string(i) +
+             (place == WeightPlace::kHost ? " to host memory" : "");
     }
     weights_[i].buf = std::move(*uploaded);
   }
   return "";
+}
+
+std::optional<VkBufferAlloc> VkBackend::UploadBytesHost(
+    std::span<const std::byte> src) {
+  constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  auto dst = CreateBuffer(VkDeviceSize(src.size()),
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHost, true,
+                          /*avoid_device_local=*/true);
+  if (!dst) return std::nullopt;
+  std::memcpy(dst->mapped().data(), src.data(), src.size());
+  dst->Unmap();
+  return dst;
 }
 
 void VkBackend::EnableProfiling(bool enable) {
