@@ -1357,8 +1357,9 @@ sonra hızlı model ekleme yöntemi, en son başka GPU mimarileri.
 
 ### 4.10 Qwen4-35B-A3B (`qwen4exp`): tasarım (taslak, 2026-12-13)
 
-**Durum: beklemede.** Sahip aynı gün vazgeçti; port yapılmayacak, model indirilmedi (yarım indirme silindi).
-Bölüm, ileride bu mimari ya da HC / PLE / QSA kullanan bir model gelirse diye duruyor.
+**Durum: yeniden açıldı (2026-12-16, `qwen4exp` dalı).** Sahip 2026-12-13'te vazgeçmişti; 2026-12-16'da
+"Qwen4 UD-IQ2_XXS ve UD-IQ1_S'i uygula ve hızlandır" dedi. Dosyalar ve uygulama kararları: 4.10.1. Aşağıdaki
+tasarım (2026-12-13, UD-Q4_K_M için yazıldı) geçerli; 4.10.1 farkları söyler.
 
 Sahibin isteği (2026-12-13): Qwen4-35B-A3B evdeki PC'de (RX 6700 XT 12 GB, 32 GB RAM) **odana ile** çalışsın,
 OpenCode'un goal modunda (`/goal <hedef>`) uzun görevlerde döngüye girmesin; ikisi de ölçülsün. Dosya: unsloth
@@ -1475,6 +1476,73 @@ Döngü iki düzeyde olur:
 Karşı önlemler, ölçüm sırasıyla: modelin önerdiği örnekleme (düşünme: temp 1,0, top-p 0,95, top-k 20; düşünmesiz:
 temp 0,7, top-p 0,8, `presence_penalty` 1,5), `reasoning_effort`, ajan kurallarında (`opencode_AGENTS.md`) ilerleme
 notu. Her önlem tek tek ve önce/sonra olarak ölçülür.
+
+#### 4.10.1 Uygulama: UD-IQ2_XXS ve UD-IQ1_S (2026-12-16)
+
+**Dosyalar** (`unsloth/Qwen4-35B-A3B-GGUF`, `E:\local-llm\models\qwen4-35b-a3b\`; başlıklar HTTP Range ile okundu):
+
+| Dosya | 1. parça | 2. parça | Uzman türleri | Gövdenin geri kalanı |
+|---|---|---|---|---|
+| UD-IQ2_XXS (sahibin seçimi: "daha zeki olan") | 11,88 GB | 11,52 GB | gate/up IQ2_XXS · IQ2_XS · IQ2_S · Q4_K; down IQ2_XS · IQ2_S · IQ3_XXS · Q4_K | Q8_0, Q4_K, Q6_K, Q5_K (çıkış), BF16 (indexer), IQ4_NL (gömme) |
+| UD-IQ1_S | 9,75 GB | aynı dosya (aynı SHA256) | gate/up IQ1_S · IQ1_M · IQ2_XXS · Q4_K; down IQ2_XXS · IQ2_XS · Q4_K | Q4_K, Q5_K, Q8_0, BF16, IQ4_NL |
+
+- 2. parça iki quant'ta aynı: yalnız `per_layer_token_embd.weight` (IQ4_NL, 128 × 160 003 584 satır). PLE tablosu
+  hiç GPU'ya gitmez (4.10 madde 2).
+- Mimari başlıkta 2026-12-13 tasarımıyla aynı; ek olarak `ple.image_token_id`, `rope.dimension_count = 64`,
+  `ple.layers = [1]` (2026-12-13 notundaki "2. katman" 0 tabanlı sayımda **1. katman**dır).
+- Tüm türler Vulkan'da var (5.3.8), tek istisna **IQ1_M** (IQ1_S dosyası, 16 uzman tensörü): `linear_iq` /
+  `moe_iq` / `moe_dec`'e yeni bir `Decode8` dalı ve CPU dequant (4.10.1 adım 6).
+
+**Referanstan netleşen ayrıntılar** (llama.cpp `master` `src/models/qwen4exp.cpp`, `llama-graph.cpp`
+`build_moe_ffn`; 2026-12-16 okundu):
+- DeltaNet'in tek farkı: kapılı norm `RMSNorm(o) · w · sigmoid(z)` (Qwen3.5'te `silu(z)`). `attn_qkv_gate` birleşik
+  ağırlık: ilk `2·16·128 + 32·128 = 8192` satır qkv, son 4096 satır z; `ssm_beta_alpha` ilk 32 satır beta, son 32
+  alpha.
+- MoE: yönlendirici softmax (256), en büyük 8, ağırlıklar seçilenlerin toplamına bölünür (toplam `6,1e-5`'e
+  kırpılır), `expert_weights_scale` yok (0 → ölçek yok), aktivasyon SiLU (`silu(g)·u`). Paylaşılan uzman:
+  `sigmoid(ffn_gate_inp_shexp · x)` ile çarpılıp eklenir.
+- HC karıştırıcı: `xn = RMSNorm_akış(x) · γ` (γ `[2048 × 4]`, `1 + w` katlanmış), `[lo | inject] = (down_inject ·
+  xn) / 4`, `gate = up · silu(lo)`, `mixed = (1/4) Σ_s xn_s · sigmoid(gate_s)`. Birleştirme:
+  `res_s += 2·sigmoid(inject_s) · blok`. Çıkış karıştırıcısı inject'siz.
+- QSA seçimi: blok = sıradaki 4 token; blok son üyesinden itibaren görünür. Puan
+  `Σ_h relu(q_h · k_blok) / √128`; en çok `min(n_blok, 512)` görünür blok + kuyruk (tokenin kendi henüz dolmamış
+  bloğu, kendisi dahil, en çok 3 hücre; blok dolunca kuyruk boş, çünkü blok görünür olur). **Görünür blok ≤ 512 iken
+  (bağlam ≤ 2051) seçim bütün geçmişi kapsar: QSA = yoğun nedensel dikkat.** Havuzlanmış anahtar: ham anahtarların
+  ortalaması → `indexer.k_norm` → bloğun ilk üyesinin konumuyla RoPE (128 boyutun ilk 64'ü, NEOX). Sorgu:
+  `q_proj` → baş başına `q_norm` → tokenin konumuyla RoPE.
+- PLE: `ple_key` / `ple_value` girdisi 16 baş × 128 = 2048 float; `res_hc` PLE katmanında karıştırıcıdan **önce**
+  güncellenir. Conv çekirdeği F16 `[4 × 8192]`, genişleme 3, geçmiş 9 satır (sohbet durumu).
+
+**Uygulama kararları:**
+1. **RAM'deki uzmanlar GPU'dan okunur, CPU'da hesaplanmaz.** 2026-12-13 tasarımındaki CPU uzman çekirdekleri
+   (AVX2, beş i-quant türü) ve katman başına GPU ↔ CPU turu yerine: VRAM'e sığmayan katmanların uzman tensörleri
+   Vulkan'da **host-görünür sistem belleğine** (`HOST_VISIBLE`, cihaz yerel olmayan yığın) konur, mevcut
+   `moe_iq` / `moe_dec` çekirdekleri onları PCIe üzerinden doğrudan okur. Yeni çekirdek yok, senkronizasyon yok;
+   decode'da RAM katmanı başına seçilen 8 uzmanın ~7 MB'ı okunur (PCIe 4.0 x16 ~25 GB/s → ~0,3 ms). Prefill'de
+   uzman başına okuma tekrarlanır; ölçülür, gerekirse parça başına VRAM'e kopya (4.10 "Prefill") sonra.
+   Bayrak `--moe-gpu-layers N` (ilk N katmanın uzmanları VRAM'de); varsayılan boş VRAM'den hesaplanır.
+   UD-IQ2_XXS ~11,6 GB cihaz verisi ister (gömme hariç), UD-IQ1_S ~9,5 GB.
+2. **Bölünmüş GGUF.** `Engine` `split.count > 1` görürse `-0000k-of-0000N` kardeşlerini de eşler. Model ikinci
+   parçadan yalnız host tarafında okunan tensörleri (PLE tablosu) alır; arka uca yalnız 1. parça gider.
+3. **Yeni arka uç işlemleri** (`Feature::kQwen4`, her biri CPU referansı + Vulkan çekirdeği):
+   - `HcNorm(x, n, hc, norm, out)`: akış başına RMSNorm · γ_s.
+   - `HcLowRank(lo_inject, n, low_rank, hc, lo, weights)`: `lo = silu(v/hc)`, `weights = 2·sigmoid(v/hc)`.
+   - `HcMixMean(xn, gate, n, hc, out)`: `out = (1/hc) Σ_s xn_s · sigmoid(gate_s)`.
+   - `HcCombine(res, block, weights, n, hc)`: `res_s += weights_s · block`.
+   - `PleGate(key, query, value, n, hc, out)`: akış başına `s = key_s·query_s/√dim`, kapı
+     `sigmoid(sgn(s)·√max(|s|,1e-6))`, `out_s = value · kapı_s` (key/query HcNorm'lu gelir).
+   - `DilatedConvSiluAdd(x, n, kernel, dilation, state, add, out)`: derinlemesine nedensel conv + SiLU,
+     `out += add + conv` (geçmiş `(K−1)·dilation` satır).
+   - `GatedRmsNorm` kapı türü parametresi (SiLU / sigmoid).
+   - `MoeShape`: yönlendirme (sigmoid / softmax) ve aktivasyon (SITU / SiLU) alanları; `ScaleRowsSigmoid` (paylaşılan
+     uzman kapısı).
+   - `IndexerPool` (blok anahtarı), `IndexerSelect` (puan + top-k + kuyruk → hücre listesi), `SparseAttention`
+     (listedeki hücrelere dikkat). İlk sürüm: bağlam ≤ 2051 iken QSA katmanı mevcut `Attention`'ı çağırır (yukarıdaki
+     eşdeğerlik); seçim yolu ayrı adım.
+4. **Sıra (TDD):** (a) `Qwen4Config` + tensör bulma; (b) numpy oracle `tests/qwen4_reference.py` + küçük GGUF
+   `tests/tiny_qwen4.py`; (c) CPU arka ucu uçtan uca = oracle (`odana_eval`); (d) Vulkan `exact` = oracle; (e) uzman
+   yerleşimi + bölünmüş GGUF, gerçek UD-IQ2_XXS ilk tokenler llama.cpp (`E:\local-llm\bin`, `qwen4exp` destekli)
+   ile; (f) IQ1_M + UD-IQ1_S; (g) seçim yolu (uzun bağlam); (h) hız: `llama-bench` ile aynı dosya.
 
 ## 5. Arka uçlar
 
