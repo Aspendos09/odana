@@ -235,7 +235,7 @@ bool VkBackend::CreatePipelines() {
     return s.shared_bytes == 0 || facts_.max_shared_bytes == 0 ||
            s.shared_bytes <= facts_.max_shared_bytes;
   };
-  const std::array<Spec, 52> specs = {{
+  const std::array<Spec, 53> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -276,6 +276,8 @@ bool VkBackend::CreatePipelines() {
       {"linear_q5k", &p_linear_q5k_, kSpvLinearQ5k, 3, sizeof(LinearPC), 0, 1, mv},
       {"mul_mm_q5k", &p_mul_mm_q5k_, kSpvMulMmQ5k, 3, sizeof(MulMmPC), 0, 1, mm},
       {"linear_q8_0", &p_linear_q8_0_, kSpvLinearQ8_0, 3, sizeof(LinearPC), 0, 1, mv},
+      {"linear_q8_0_split_k", &p_linear_q8_0_split_k_, kSpvLinearQ8_0SplitK, 3,
+       sizeof(LinearPC), 0, 1, mv},
       {"head_norm_rope", &p_head_norm_rope_, kSpvHeadNormRope, 4,
        sizeof(HeadNormRopePC)},
       {"head_norm_rope_kv", &p_head_norm_rope_kv_, kSpvHeadNormRopeKv, 9,

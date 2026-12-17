@@ -298,8 +298,12 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
         (q8_buf != VK_NULL_HANDLE) ? q8_buf : QuantizeInputQ8(in, w.cols, n);
     x_first = 0u;
   }
+  // Few-row Q8_0 matvecs (one token): one row per workgroup, its waves
+  // splitting the columns, so the dispatch has enough waves to stream.
+  const bool split_k = w.type == kGgmlQ8_0 && n == 1 && w.rows < kSplitKMaxRows;
   const VkPipelineObj& p =
       (w.type == kGgmlQ5K)    ? (use_dp4a ? p_linear_q5k_dp4a_ : p_linear_q5k_)
+      : split_k               ? p_linear_q8_0_split_k_
       : (w.type == kGgmlQ8_0) ? p_linear_q8_0_
       : use_dp4a
           ? ((w.type == kGgmlQ6K) ? p_linear_q6k_dp4a_ : p_linear_q4k_dp4a_)
@@ -316,13 +320,15 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
   fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   const int64_t row_groups =
-      int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
+      split_k ? w.rows
+              : int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
   const uint32_t gx =
       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
   const uint32_t gy =
       uint32_t((row_groups + kMaxWorkgroupsX - 1) / kMaxWorkgroupsX);
   const char* name =
       (w.type == kGgmlQ5K)    ? (use_dp4a ? "linear_q5k_dp4a" : "linear_q5k")
+      : split_k               ? "linear_q8_0_split_k"
       : (w.type == kGgmlQ8_0) ? "linear_q8_0"
       : (w.type == kGgmlQ6K)  ? (use_dp4a ? "linear_q6k_dp4a" : "linear_q6k")
                               : (use_dp4a ? "linear_q4k_dp4a" : "linear_q4k");

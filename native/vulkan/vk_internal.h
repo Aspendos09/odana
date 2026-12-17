@@ -130,6 +130,10 @@ constexpr uint32_t kMaxStorageBufDescs = 32768;
 constexpr uint32_t kMaxDevices = 16;
 constexpr uint32_t kMaxQueueFamilies = 16;
 constexpr uint32_t kMaxWorkgroupsX = 65535;
+// Q8_0 matvecs with fewer rows than this (one token) use linear_q8_0's
+// SPLIT_K form: one row per workgroup. 4x the waves of the row-per-wave
+// form; above ~1K rows that form already fills the RX 6700 XT's 40 CUs.
+constexpr int64_t kSplitKMaxRows = 1024;
 
 struct RmsNormPC {
   uint32_t x_first;

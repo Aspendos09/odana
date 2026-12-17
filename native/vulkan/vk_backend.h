@@ -911,6 +911,8 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_linear_q5k_dp4a_{};  // --fast
   VkPipelineObj p_mul_mmq_q5k_{};      // --fast
   VkPipelineObj p_linear_q8_0_{};
+  // One row per workgroup, its waves splitting the columns (few-row matvecs).
+  VkPipelineObj p_linear_q8_0_split_k_{};
   VkPipelineObj p_head_norm_rope_{};
   VkPipelineObj p_head_norm_rope_kv_{};    // FP32 cache (exact)
   VkPipelineObj p_head_norm_rope_kv16_{};   // FP16 cache (--fast)

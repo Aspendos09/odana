@@ -10,6 +10,11 @@
 // Rows per workgroup: specialization constant 0 (Tuning::matvec_rows,
 // ARCHITECTURE 5.3.11; default 4). The 32 lanes per row are the lane
 // mapping and stay fixed.
+// SPLIT_K (few rows, one token): the workgroup's waves share ONE row, each
+// summing every kRowsPerGroup-th trip of its blocks, then a shared-memory
+// sum. Qwen4's 260 x 8192 hyper-connection and 64 x 2048 DeltaNet projections
+// otherwise ran on 260 / 64 waves in all, too few to keep the GPU's memory
+// pipes busy.
 layout(local_size_x = 32, local_size_y = 4, local_size_y_id = 0) in;
 const uint kRowsPerGroup = gl_WorkGroupSize.y;
 
@@ -38,6 +43,44 @@ float HalfAt(uint offset) {  // offset is even
 
 shared float s_acc[kRowsPerGroup][32];
 
+#ifdef SPLIT_K
+shared float s_sum[kRowsPerGroup * 32u];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;  // column slice
+  uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;  // uniform
+  uint t = gl_WorkGroupID.z;
+  uint blocks = pc.cols / kBlockValues;
+  uint xrow = (pc.x_first + t) * pc.cols;
+  uint row_base = row * blocks * kBlockBytes;
+  uint lane = tid % kLanesPerBlock;
+  float acc = 0.0;
+  for (uint b = ry * kBlocksPerTrip + tid / kLanesPerBlock; b < blocks;
+       b += kBlocksPerTrip * kRowsPerGroup) {
+    uint base = row_base + b * kBlockBytes;
+    uint q_at = base + 2u + lane * 4u;
+    uint x_at = xrow + b * kBlockValues + lane * 4u;
+    float sum = 0.0;
+    for (uint i = 0u; i < 4u; ++i) {
+      int q = int(ByteAt(q_at + i) << 24u) >> 24;  // sign-extend int8
+      sum += float(q) * X[x_at + i];
+    }
+    acc += HalfAt(base) * sum;
+  }
+  uint slot = ry * 32u + tid;
+  s_sum[slot] = acc;
+  barrier();
+  for (uint stride = kRowsPerGroup * 16u; stride > 0u; stride >>= 1u) {
+    if (slot < stride) s_sum[slot] += s_sum[slot + stride];
+    barrier();
+  }
+  if (slot == 0u && row < pc.rows) {
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + s_sum[0]) : s_sum[0];
+  }
+}
+#else
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint ry = gl_LocalInvocationID.y;
@@ -84,3 +127,4 @@ void main() {
     Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
   }
 }
+#endif
