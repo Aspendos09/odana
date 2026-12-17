@@ -474,6 +474,9 @@ struct AttentionDecPC {
   uint32_t first_pos;
   uint32_t num_splits;
   float scale;
+  // Workgroups per KV head: a group above kDecMaxGroup runs as slices of
+  // kDecMaxGroup query heads sharing the KV head (Qwen4: 8 = 2 x 4).
+  uint32_t kv_split = 1;
 };
 
 // Key slices for attention_dec_f16 over total_kv positions:

@@ -48,6 +48,7 @@ layout(push_constant) uniform PC {
   uint first_pos;  // position of the token; keys 0..first_pos
   uint num_splits;
   float scale;     // 1 / sqrt(head_dim)
+  uint kv_split;   // workgroups per KV head (group > kMaxGroup: slices of kMaxGroup heads; 0 = 1)
 } pc;
 
 const uint kThreads = 128u;
@@ -102,7 +103,8 @@ float GroupReduce(float v, uint g, bool is_max) {
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
-  uint kvh = gl_WorkGroupID.x;
+  uint qslot = gl_WorkGroupID.x;  // kv_split slices of one KV head's query heads
+  uint kvh = qslot / max(pc.kv_split, 1u);
   uint s = gl_WorkGroupID.y;
   uint group = pc.group;
 
@@ -119,7 +121,7 @@ void main() {
 #ifdef KV_TURBO
   vec4 qv[kMaxGroup][8];
   [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
-    uint h = kvh * group + min(g, group - 1u);
+    uint h = qslot * group + min(g, group - 1u);
     [[unroll]] for (uint w = 0u; w < 8u; ++w) {
       qv[g][w] = Q4[h * kHead4 + lane * 8u + w] * qscale;
     }
@@ -160,7 +162,7 @@ void main() {
   uint q8[kMaxGroup][8];
   float q_sc[kMaxGroup];
   [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
-    uint h = kvh * group + min(g, group - 1u);
+    uint h = qslot * group + min(g, group - 1u);
     vec4 qv[8];
     float qmax = 0.0;
     [[unroll]] for (uint w = 0u; w < 8u; ++w) {
@@ -205,7 +207,7 @@ void main() {
 #else
   uint q[kMaxGroup][kWordsPerLane];
   [[unroll]] for (uint g = 0u; g < kMaxGroup; ++g) {
-    uint h = kvh * group + min(g, group - 1u);
+    uint h = qslot * group + min(g, group - 1u);
     [[unroll]] for (uint w = 0u; w < kWordsPerLane / 2u; ++w) {
       vec4 v = Q4[h * kHead4 + lane * (kWordsPerLane / 2u) + w] * qscale;
       q[g][2u * w] = packHalf2x16(v.xy);
@@ -367,7 +369,7 @@ void main() {
         uint b = (g * kRowSlots + sl) * kD + 4u * tid;
         sum += vec4(shS[b], shS[b + 1u], shS[b + 2u], shS[b + 3u]);
       }
-      uint h = kvh * group + g;
+      uint h = qslot * group + g;
       uint base = (h * pc.num_splits + s) * stride;
       Part4[base + tid] = sum;
       if (tid == 0u) Part4[base + kHead4] = vec4(m[g], count > 0u ? l[g] : 0.0, 0.0, 0.0);

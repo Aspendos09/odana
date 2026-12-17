@@ -1585,8 +1585,11 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
       (is_q8 ? has_int_dot_ : has_fp16_) && dec_pipe.handle() != VK_NULL_HANDLE;
   const bool dec =
       compressed_kv && dec_pipe_ready && UseDecodeAttention(shape, n);
+  // Decode workgroups per KV head (kv_split slices of kDecMaxGroup heads).
+  const uint32_t kv_split =
+      group > uint32_t(kDecMaxGroup) ? group / uint32_t(kDecMaxGroup) : 1u;
   const uint32_t splits =
-      dec ? DecodeSplits(total_kv, shape.kv_heads)
+      dec ? DecodeSplits(total_kv, shape.kv_heads * kv_split)
       : (!is_q8 && !is_turbo && n == 1 && total_kv >= 24)
           ? std::min<uint32_t>(32u, uint32_t((total_kv + 11) / 12))
           : 1u;
@@ -1615,9 +1618,10 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                                uint32_t(first_position),
                                splits,
                                shape.scale};
-    const AttentionDecPC dpc{
-        uint32_t(shape.heads),    group,  uint32_t(keys.cols),
-        uint32_t(first_position), splits, shape.scale};
+    const AttentionDecPC dpc{uint32_t(shape.heads), group / kv_split,
+                             uint32_t(keys.cols),   uint32_t(first_position),
+                             splits,                shape.scale,
+                             kv_split};
     if (dec) {
       fns_.vkCmdPushConstants(cmd_, p_split.layout(),
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc),
@@ -1634,8 +1638,8 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
     StampBegin(AttentionStamp(skernel, shape, n, first_position, keys.cols,
                               kv_bytes_per_elem));
     if (dec) {
-      // One workgroup per KV head and key slice.
-      fns_.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads), splits, 1);
+      // One workgroup per KV head slice and key slice.
+      fns_.vkCmdDispatch(cmd_, uint32_t(shape.kv_heads) * kv_split, splits, 1);
     } else {
       fns_.vkCmdDispatch(cmd_, head_wgs, uint32_t(n), splits);
     }
@@ -1723,9 +1727,10 @@ bool VkBackend::UseDecodeAttention(const backend::AttentionShape& shape,
   const char* env = std::getenv("ODANA_VK_ATTN");
   if (env && std::strcmp(env, "serial") == 0) return false;
   const int64_t group = shape.heads / shape.kv_heads;
+  // Larger groups run as kDecMaxGroup-head slices (AttentionDecPC kv_split).
   return fast_math_ && has_fp16_ && n == 1 &&
          (shape.head_dim == kFaHeadDim || shape.head_dim == kFaHeadDimWide) &&
-         group > 0 && group <= kDecMaxGroup;
+         group > 0 && (group <= kDecMaxGroup || group % kDecMaxGroup == 0);
 }
 
 void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,
