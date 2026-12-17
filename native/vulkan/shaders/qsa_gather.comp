@@ -1,0 +1,35 @@
+#version 450
+// Qwen4 QSA decode gather (Backend::QsaAttention, step 3 for one query row;
+// ARCHITECTURE 4.10.1): copies the cache rows qsa_select.comp listed for row
+// 0 (Positions[0 .. count - 1]) of K and V into contiguous scratch caches, so
+// the dense decode attention kernels (split-KV flash decoding) attend to them
+// as a causal cache of `count` rows. Rows are copied as raw 32-bit words, so
+// one kernel serves every cache format (float, FP16 pairs, Q8 blocks).
+//
+// Inputs: Positions (ints), K, V [cache rows x row_words]. Outputs: GK, GV
+// [count x row_words]. Thread i copies word i % row_words of row i /
+// row_words in both caches.
+//
+// Extending: several query rows would need one scratch cache each; the
+// prompt path uses qsa_attention.comp instead.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufPositions { int Positions[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V[]; };
+layout(set = 0, binding = 3) writeonly buffer BufGK { uint GK[]; };
+layout(set = 0, binding = 4) writeonly buffer BufGV { uint GV[]; };
+
+layout(push_constant) uniform PC {
+  uint count;      // rows to copy
+  uint row_words;  // 32-bit words per cache row
+} pc;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.count * pc.row_words) return;
+  uint row = i / pc.row_words, word = i % pc.row_words;
+  uint src = uint(Positions[row]) * pc.row_words + word;
+  GK[i] = K[src];
+  GV[i] = V[src];
+}

@@ -3,7 +3,9 @@
 // qwen4_rows.comp), the PLE gate and dilated convolution, the sigmoid-gated
 // DeltaNet output norm, softmax-gated MoE with separate gate / up experts
 // (moe_route.comp softmax mode + moe_iq.comp MOE_PROJ / MOE_DOWN), and QSA
-// (indexer_pool.comp, qsa_select.comp, qsa_attention.comp).
+// (indexer_pool.comp, qsa_score.comp, qsa_select.comp, then
+// qsa_attention.comp for prompt rows or qsa_gather.comp + the dense decode
+// attention for one row).
 //
 // Inputs/outputs: backend::Tensor float rows as backend.h documents each
 // operation; weights wherever Init placed them (device or host memory: the
@@ -33,6 +35,20 @@ namespace {
 uint32_t ElementGroups(int64_t elements) {
   return uint32_t((elements + kElementwiseThreads - 1) / kElementwiseThreads);
 }
+
+/// ceil(a / b) for positive b.
+constexpr int64_t CeilDiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
+static_assert(CeilDiv(513, 32) == 17 && CeilDiv(512, 32) == 16);
+
+/// Bytes of one cache row of `cols` values (AllocateKv's layouts: FP16, Q8
+/// blocks of 128 values in 144 bytes, else float).
+constexpr VkDeviceSize KvRowBytes(bool f16, bool q8, int64_t cols) {
+  constexpr VkDeviceSize kQ8BlockBytes = 144, kQ8BlockValues = 128;
+  if (f16) return VkDeviceSize(cols) * 2;
+  if (q8) return VkDeviceSize(cols) / kQ8BlockValues * kQ8BlockBytes;
+  return VkDeviceSize(cols) * sizeof(float);
+}
+static_assert(KvRowBytes(false, true, 512) == 576);
 
 }  // namespace
 
@@ -289,24 +305,45 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
     std::fprintf(stderr, "qsa_attention: KV format or head_dim unsupported\n");
     return;
   }
+  if (qsa.index_heads > int64_t(kQsaMaxIndexHeads) ||
+      qsa.index_dim > int64_t(kIndexerMaxDim) || qsa.index_dim % 4 != 0) {
+    std::fprintf(stderr, "qsa_score: indexer shape unsupported\n");
+    return;
+  }
   const int64_t max_positions = qsa.top_blocks * qsa.ratio + qsa.ratio;
   EnsureScratch(qsa_keys_, n, last_visible);
   EnsureScratch(qsa_positions_, n, max_positions);
   EnsureScratch(qsa_counts_, n, 1);
   {
-    const std::array<VkBuffer, 5> bufs = {
-        tensors_[index_q.id].buf.handle(), tensors_[pooled.id].buf.handle(),
+    const std::array<VkBuffer, 3> bufs = {tensors_[index_q.id].buf.handle(),
+                                          tensors_[pooled.id].buf.handle(),
+                                          tensors_[qsa_keys_.id].buf.handle()};
+    const QsaScorePC pc{uint32_t(first_position),  uint32_t(qsa.ratio),
+                        uint32_t(qsa.index_heads), uint32_t(qsa.index_dim),
+                        uint32_t(qsa.top_blocks),  uint32_t(last_visible)};
+    DispatchSimple(p_qsa_score_, bufs, std::as_bytes(std::span{&pc, 1}),
+                   RowsStamp("qsa_score", ProfileKind::kAttention, n,
+                             last_visible),
+                   uint32_t(CeilDiv(last_visible, int64_t(kQsaScoreBlocks))),
+                   uint32_t(n), 1);
+  }
+  {
+    const std::array<VkBuffer, 3> bufs = {
         tensors_[qsa_keys_.id].buf.handle(),
         tensors_[qsa_positions_.id].buf.handle(),
         tensors_[qsa_counts_.id].buf.handle()};
-    const QsaSelectPC pc{uint32_t(first_position),  uint32_t(qsa.ratio),
-                         uint32_t(qsa.index_heads), uint32_t(qsa.index_dim),
-                         uint32_t(qsa.top_blocks),  uint32_t(last_visible),
+    const QsaSelectPC pc{uint32_t(first_position), uint32_t(qsa.ratio),
+                         uint32_t(qsa.top_blocks), uint32_t(last_visible),
                          uint32_t(max_positions)};
     DispatchSimple(p_qsa_select_, bufs, std::as_bytes(std::span{&pc, 1}),
                    RowsStamp("qsa_select", ProfileKind::kAttention, n,
                              last_visible),
                    uint32_t(n), 1, 1);
+  }
+  if (n == 1) {
+    QsaDecodeAttention(q, keys, values, shape, first_position, qsa,
+                       max_positions, out);
+    return;
   }
   {
     const std::array<VkBuffer, 6> bufs = {
@@ -321,15 +358,64 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
                             shape.scale};
     const bool kv16 = kv_fmt == TensorRecord::KvFormat::kF16;
     const bool kv8 = kv_fmt == TensorRecord::KvFormat::kQ8;
+    // A workgroup serves up to kQsaHeadsPerGroup query heads of one KV head.
+    const int64_t head_chunks =
+        CeilDiv(shape.heads / shape.kv_heads, int64_t(kQsaHeadsPerGroup));
     DispatchSimple(kv8 ? p_qsa_attention_kv8_
                        : (kv16 ? p_qsa_attention_kv16_ : p_qsa_attention_),
                    bufs,
                    std::as_bytes(std::span{&pc, 1}),
                    AttentionStamp("qsa_attention", shape, n, first_position,
                                   keys.cols, kv8 ? 1.125 : (kv16 ? 2.0 : 4.0)),
-                   uint32_t(shape.heads), uint32_t(n), 1);
+                   uint32_t(shape.kv_heads * head_chunks), uint32_t(n), 1);
   }
   ++tensors_[out.id].version;
+}
+
+void VkBackend::QsaDecodeAttention(backend::Tensor q, backend::Tensor keys,
+                                   backend::Tensor values,
+                                   const backend::AttentionShape& shape,
+                                   int32_t first_position,
+                                   const backend::QsaShape& qsa,
+                                   int64_t max_positions, backend::Tensor out) {
+  // The row selects top_blocks whole blocks plus its incomplete tail block:
+  // the same count qsa_select.comp writes, known here without a readback.
+  const int64_t p = first_position;
+  const int64_t visible = (p + 1) / qsa.ratio;
+  const int64_t count = qsa.top_blocks * qsa.ratio + (p + 1 - visible * qsa.ratio);
+  // A copy, not a reference: allocating scratch below grows tensors_.
+  const TensorRecord::KvFormat kv_fmt = tensors_[keys.id].kv_fmt;
+  const VkDeviceSize row_bytes =
+      KvRowBytes(kv_fmt == TensorRecord::KvFormat::kF16,
+                 kv_fmt == TensorRecord::KvFormat::kQ8, keys.cols);
+  const uint32_t row_words = uint32_t(row_bytes / sizeof(uint32_t));
+  // Scratch caches in the cache's own format, so Attention picks the same
+  // kernels (and reads Q8 / FP16 rows as it does the real cache).
+  const auto ensure = [&](backend::Tensor& t) {
+    if (t.valid() && t.rows >= max_positions &&
+        tensors_[t.id].kv_fmt == kv_fmt && t.cols == keys.cols) {
+      return;
+    }
+    t = AllocateBytes(max_positions, keys.cols,
+                      row_bytes * VkDeviceSize(max_positions), kv_fmt);
+  };
+  ensure(qsa_gather_k_);
+  ensure(qsa_gather_v_);
+  const std::array<VkBuffer, 5> bufs = {
+      tensors_[qsa_positions_.id].buf.handle(), tensors_[keys.id].buf.handle(),
+      tensors_[values.id].buf.handle(), tensors_[qsa_gather_k_.id].buf.handle(),
+      tensors_[qsa_gather_v_.id].buf.handle()};
+  const QsaGatherPC pc{uint32_t(count), row_words};
+  DispatchSimple(p_qsa_gather_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("qsa_gather", ProfileKind::kOther, count,
+                           int64_t(row_words)),
+                 uint32_t(CeilDiv(count * int64_t(row_words),
+                                  int64_t(kQsaGatherThreads))),
+                 1, 1);
+  ++tensors_[qsa_gather_k_.id].version;
+  ++tensors_[qsa_gather_v_.id].version;
+  // Causal over the `count` gathered rows: the last one is "position" count-1.
+  Attention(q, 1, qsa_gather_k_, qsa_gather_v_, shape, int32_t(count - 1), out);
 }
 
 }  // namespace odana::vulkan

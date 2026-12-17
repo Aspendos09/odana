@@ -251,7 +251,7 @@ VkBackend::~VkBackend() {
          {&p_sigmoid_gated_rms_norm_, &p_copy_columns_, &p_hc_low_rank_,
           &p_hc_mix_mean_, &p_hc_combine_, &p_scale_rows_sigmoid_, &p_hc_norm_,
           &p_ple_gate_, &p_dilated_conv_silu_add_, &p_indexer_pool_,
-          &p_qsa_select_, &p_qsa_attention_, &p_qsa_attention_kv16_,
+          &p_qsa_score_, &p_qsa_select_, &p_qsa_gather_, &p_qsa_attention_, &p_qsa_attention_kv16_,
           &p_qsa_attention_kv8_}) {
       p->Reset();
     }
@@ -1187,7 +1187,12 @@ void VkBackend::Barrier() {
       submit_every_ > 0 && barriers_since_submit_ >= submit_every_;
   const bool first = submit_first_ > 0 && !first_submitted_ &&
                      barriers_since_submit_ >= submit_first_;
-  if (!profiling_ && (every || first)) {
+  // Prompt chunks: Windows resets a device whose one submission runs past
+  // ~2 s (TDR; a 512-row Qwen4 chunk with host-memory experts took ~2.6 s
+  // and ended in VK_ERROR_DEVICE_LOST, 2026-12-17), so batch steps submit
+  // every kBatchSubmitEvery barriers. Decode steps (one row) are unchanged.
+  const bool batch = step_rows_ > 1 && barriers_since_submit_ >= kBatchSubmitEvery;
+  if (!profiling_ && (every || first || batch)) {
     first_submitted_ = true;
     SubmitCurrent();
     NextCmdSlot();
@@ -1225,7 +1230,13 @@ void VkBackend::SubmitCurrent() {
   si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
-  fns_.vkQueueSubmit(queue_, 1, &si, fence_);
+  const VkResult submitted = fns_.vkQueueSubmit(queue_, 1, &si, fence_);
+  if (submitted != VK_SUCCESS) {
+    // Waiting on this fence would never return: fail loudly instead.
+    std::fprintf(stderr, "vulkan: vkQueueSubmit failed (VkResult %d)\n",
+                 int(submitted));
+    std::abort();
+  }
   if (host_timing_.on) {
     const auto us = [](Clock::duration d) {
       return std::chrono::duration<double, std::micro>(d).count();
@@ -1239,10 +1250,28 @@ void VkBackend::SubmitCurrent() {
   recording_ = false;
 }
 
+void VkBackend::WaitFence(int slot) {
+  // Long enough for any real step (a 512-token prompt chunk takes ~2 s on
+  // host-memory experts), short enough to flag a stall while it happens.
+  constexpr uint64_t kFenceReportNs = 20'000'000'000ULL;
+  VkResult r =
+      fns_.vkWaitForFences(device_, 1, &fences_[slot], VK_TRUE, kFenceReportNs);
+  if (r == VK_TIMEOUT) {
+    std::fprintf(stderr, "vulkan: GPU work still running after %llu s\n",
+                 static_cast<unsigned long long>(kFenceReportNs / 1'000'000'000ULL));
+    r = fns_.vkWaitForFences(device_, 1, &fences_[slot], VK_TRUE, UINT64_MAX);
+  }
+  if (r != VK_SUCCESS) {
+    std::fprintf(stderr, "vulkan: vkWaitForFences failed (VkResult %d)\n",
+                 int(r));
+    std::abort();
+  }
+}
+
 void VkBackend::NextCmdSlot() {
   cmd_slot_ = (cmd_slot_ + 1) % kCmdRing;
   if (in_flight_[cmd_slot_]) {
-    fns_.vkWaitForFences(device_, 1, &fences_[cmd_slot_], VK_TRUE, UINT64_MAX);
+    WaitFence(cmd_slot_);
     fns_.vkResetCommandPool(device_, cmd_pools_[cmd_slot_], 0);
     in_flight_[cmd_slot_] = false;
   }
@@ -1268,13 +1297,14 @@ void VkBackend::TransferBarrier() {
 
 void VkBackend::Flush() {
   first_submitted_ = false;  // the next step may submit early again
+  step_rows_ = 0;            // the next step says its own size
   if (recording_) SubmitCurrent();
   bool any = false;
   const auto wait_start = std::chrono::steady_clock::now();
   for (int i = 0; i < kCmdRing; ++i) {
     if (!in_flight_[i]) continue;
     any = true;
-    fns_.vkWaitForFences(device_, 1, &fences_[i], VK_TRUE, UINT64_MAX);
+    WaitFence(i);
   }
   if (any) ++host_waits_.waits;
   if (host_timing_.on && any) {
@@ -1649,6 +1679,7 @@ backend::StepTicket VkBackend::SubmitStep() {
     return {uint32_t(cmd_slot_), 0, token_slot};
   }
   first_submitted_ = false;  // the next step may submit early again
+  step_rows_ = 0;            // the next step says its own size
   if (recording_) SubmitCurrent();
   const backend::StepTicket ticket{uint32_t(cmd_slot_), submit_serial_,
                                    token_slot};
@@ -1662,7 +1693,7 @@ int32_t VkBackend::WaitToken(backend::StepTicket ticket) {
       slot_serial_[slot] == ticket.serial) {
     ++host_waits_.waits;
     if (submit_serial_ > ticket.serial) ++host_waits_.overlapped;
-    fns_.vkWaitForFences(device_, 1, &fences_[slot], VK_TRUE, UINT64_MAX);
+    WaitFence(slot);
   }
   uint32_t token = 0;
   std::memcpy(

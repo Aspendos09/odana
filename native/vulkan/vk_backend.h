@@ -415,6 +415,14 @@ class VkBackend final : public backend::Backend {
                     backend::Tensor out) override;
 
  private:
+  /// One decode row of QsaAttention: gathers the selected rows (qsa_select
+  /// already ran) into contiguous scratch caches and runs the dense decode
+  /// attention over them. max_positions: Positions row stride.
+  void QsaDecodeAttention(backend::Tensor q, backend::Tensor keys,
+                          backend::Tensor values,
+                          const backend::AttentionShape& shape,
+                          int32_t first_position, const backend::QsaShape& qsa,
+                          int64_t max_positions, backend::Tensor out);
   /// One qwen4_rows.comp dispatch over `elements` outputs; pc: the shader's
   /// push constants {n, a, b, c, d}; written: the tensor whose version
   /// moves.
@@ -589,6 +597,10 @@ class VkBackend final : public backend::Backend {
   void Flush();
   /// Ends and submits the current command buffer without waiting.
   void SubmitCurrent();
+  /// Waits for command slot `slot`'s fence. A failed wait (device lost) is
+  /// fatal with a message instead of a silent hang; a wait past
+  /// kFenceReportNs prints once, so a stalled GPU shows up in the log.
+  void WaitFence(int slot);
   /// Moves to the next ring slot, waiting for it first if still in flight.
   void NextCmdSlot();
   void ClearDescCache();
@@ -805,6 +817,12 @@ class VkBackend final : public backend::Backend {
   static constexpr uint32_t kDefaultSubmitFirst = 64;
   uint32_t submit_first_ = kDefaultSubmitFirst;
   bool first_submitted_ = false;
+  // Rows of the step being recorded (the largest n Linear / LinearMany saw
+  // since the last Flush): above one, Barrier() submits every
+  // kBatchSubmitEvery barriers so no submission nears the OS GPU timeout.
+  // 64 barriers is 2-3 Qwen4 layers, ~0.2 s of a 512-row chunk.
+  static constexpr uint32_t kBatchSubmitEvery = 64;
+  int64_t step_rows_ = 0;
   // ODANA_VK_HOST_TIMING=1: host time spent recording command buffers (from
   // BeginCmd to submit), in vkQueueSubmit and waiting on fences in Flush,
   // printed at shutdown; locates GPU idle time between tokens (RESEARCH 21).
@@ -913,7 +931,9 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_ple_gate_{};
   VkPipelineObj p_dilated_conv_silu_add_{};
   VkPipelineObj p_indexer_pool_{};
+  VkPipelineObj p_qsa_score_{};
   VkPipelineObj p_qsa_select_{};
+  VkPipelineObj p_qsa_gather_{};
   VkPipelineObj p_qsa_attention_{};
   VkPipelineObj p_qsa_attention_kv16_{};
   VkPipelineObj p_qsa_attention_kv8_{};
@@ -922,6 +942,8 @@ class VkBackend final : public backend::Backend {
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_split_down_{};
   // QSA scratch: block keys, chosen positions, counts (per query row).
   backend::Tensor qsa_keys_{}, qsa_positions_{}, qsa_counts_{};
+  // A decode row's selected K / V rows, contiguous (qsa_gather.comp).
+  backend::Tensor qsa_gather_k_{}, qsa_gather_v_{};
   // Inkling 2 Mini weight types (linear_iq.comp, ARCHITECTURE 5.3.8): one
   // matvec pipeline per type, slot from IqSlot(); the i-quant grids they read
   // (core/quants/iq_grids.h, binding 3).

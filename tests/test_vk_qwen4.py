@@ -68,8 +68,35 @@ def tiny_split(tmp_path_factory):
     return tiny_qwen4.write(tmp_path_factory.mktemp("tiny4split") / "tiny-qwen4.gguf", split=True)
 
 
-def run_eval(evaluator, model_path, out, env_extra: dict[str, str], flags=()) -> tuple[list[int], str]:
-    """Runs odana_eval on PROMPT for STEPS greedy steps (extra CLI flags,
+@pytest.fixture(scope="module")
+def tiny_long(tmp_path_factory):
+    """The tiny model with top_k LONG_TOP_K (the real model's selection sizes
+    in blocks are 512 of thousands; here 256 of up to 425)."""
+    saved = tiny_qwen4.INDEX_TOP_K
+    tiny_qwen4.INDEX_TOP_K = LONG_TOP_K
+    try:
+        return tiny_qwen4.write(tmp_path_factory.mktemp("tiny4long") / "tiny-qwen4.gguf")
+    finally:
+        tiny_qwen4.INDEX_TOP_K = saved
+
+
+# Long-context case: top_k 1024 (256 blocks, more than one workgroup's 256
+# threads see) and a 1700-token prompt, so the chunk 1024 .. 1535 is a full
+# 512-row selection chunk (the real model hung on its first full one,
+# 2026-12-17) and each row attends to more than 1024 positions (many tiles).
+LONG_TOP_K = 1024
+LONG_PROMPT_LEN = 1700
+LONG_PROMPT_SEED = 5
+
+
+def long_prompt() -> list[int]:
+    """LONG_PROMPT_LEN random tokens (EOS included now and then)."""
+    rng = np.random.default_rng(LONG_PROMPT_SEED)
+    return [int(t) for t in rng.integers(0, tiny_qwen4.VOCAB, LONG_PROMPT_LEN)]
+
+
+def run_eval(evaluator, model_path, out, env_extra: dict[str, str], flags=(), prompt=PROMPT) -> tuple[list[int], str]:
+    """Runs odana_eval on `prompt` for STEPS greedy steps (extra CLI flags,
     e.g. --fast); (tokens, log)."""
     command, convert, env = evaluator
     env = {**env, **env_extra}
@@ -77,7 +104,7 @@ def run_eval(evaluator, model_path, out, env_extra: dict[str, str], flags=()) ->
         # Windows processes see WSL variables only when listed in WSLENV.
         env["WSLENV"] = os.environ.get("WSLENV", "") + "".join(":" + k for k in env_extra)
     result = subprocess.run(
-        [*command, convert(model_path), ",".join(map(str, PROMPT)), str(STEPS), convert(out), "--vulkan", *flags],
+        [*command, convert(model_path), ",".join(map(str, prompt)), str(STEPS), convert(out), "--vulkan", *flags],
         capture_output=True, text=True, timeout=RUN_TIMEOUT_S, env={**os.environ, **env},
     )
     log = result.stdout + result.stderr
@@ -89,10 +116,10 @@ def run_eval(evaluator, model_path, out, env_extra: dict[str, str], flags=()) ->
     return tokens, log
 
 
-def check_against_oracle(model, out, tokens: list[int]) -> None:
+def check_against_oracle(model, out, tokens: list[int], prompt=PROMPT) -> None:
     got = np.fromfile(out, dtype="<f4").reshape(STEPS + 1, tiny_qwen4.VOCAB)
     oracle = Qwen4Reference(model.path, model.extra)
-    rows = list(oracle.run(PROMPT))[-1:]
+    rows = list(oracle.run(prompt))[-1:]
     for token in tokens[:STEPS]:
         rows.append(oracle.step(token))
     expected = np.stack(rows)
@@ -108,6 +135,15 @@ def test_vulkan_qwen4_matches_oracle(evaluator, tiny, tmp_path, max_batch):
     out = tmp_path / "logits.bin"
     tokens, _ = run_eval(evaluator, tiny.path, out, {} if max_batch is None else {"ODANA_MAX_BATCH": max_batch})
     check_against_oracle(tiny, out, tokens)
+
+
+def test_vulkan_qwen4_long_context_selection_matches_oracle(evaluator, tiny_long, tmp_path):
+    """Full 512-row selection chunks and decode rows over many attention
+    tiles (selection kernels past one workgroup's width) equal the oracle."""
+    out = tmp_path / "logits.bin"
+    prompt = long_prompt()
+    tokens, _ = run_eval(evaluator, tiny_long.path, out, {}, prompt=prompt)
+    check_against_oracle(tiny_long, out, tokens, prompt)
 
 
 def test_vulkan_qwen4_split_model_matches_oracle(evaluator, tiny_split, tmp_path):

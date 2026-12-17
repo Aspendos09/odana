@@ -235,7 +235,7 @@ bool VkBackend::CreatePipelines() {
     return s.shared_bytes == 0 || facts_.max_shared_bytes == 0 ||
            s.shared_bytes <= facts_.max_shared_bytes;
   };
-  const std::array<Spec, 50> specs = {{
+  const std::array<Spec, 52> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC)},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -310,7 +310,9 @@ bool VkBackend::CreatePipelines() {
        kSpvDilatedConvSiluAdd, 5, sizeof(DilatedConvPC)},
       {"indexer_pool", &p_indexer_pool_, kSpvIndexerPool, 4,
        sizeof(IndexerPoolPC)},
-      {"qsa_select", &p_qsa_select_, kSpvQsaSelect, 5, sizeof(QsaSelectPC)},
+      {"qsa_score", &p_qsa_score_, kSpvQsaScore, 3, sizeof(QsaScorePC)},
+      {"qsa_select", &p_qsa_select_, kSpvQsaSelect, 3, sizeof(QsaSelectPC)},
+      {"qsa_gather", &p_qsa_gather_, kSpvQsaGather, 5, sizeof(QsaGatherPC)},
       {"qsa_attention", &p_qsa_attention_, kSpvQsaAttention, 6,
        sizeof(QsaAttentionPC)},
       {"qsa_attention_kv16", &p_qsa_attention_kv16_, kSpvQsaAttentionKv16, 6,

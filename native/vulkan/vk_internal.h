@@ -601,15 +601,29 @@ struct IndexerPoolPC {  // indexer_pool.comp
   uint32_t rope_dims;
   float eps;
 };
-struct QsaSelectPC {  // qsa_select.comp
+struct QsaScorePC {  // qsa_score.comp
   uint32_t first_position;
   uint32_t ratio;
   uint32_t index_heads;
   uint32_t index_dim;
   uint32_t top_blocks;
   uint32_t max_blocks;
+};
+struct QsaSelectPC {  // qsa_select.comp
+  uint32_t first_position;
+  uint32_t ratio;
+  uint32_t top_blocks;
+  uint32_t max_blocks;
   uint32_t max_positions;
 };
+struct QsaGatherPC {  // qsa_gather.comp
+  uint32_t count;
+  uint32_t row_words;
+};
+constexpr uint32_t kQsaScoreBlocks = 32;     // qsa_score: kBlocks per group
+constexpr uint32_t kQsaMaxIndexHeads = 8;    // qsa_score: kMaxIndexHeads
+constexpr uint32_t kQsaHeadsPerGroup = 8;    // qsa_attention: kHeads
+constexpr uint32_t kQsaGatherThreads = 256;  // qsa_gather local size
 struct QsaAttentionPC {  // qsa_attention.comp
   uint32_t heads;
   uint32_t kv_heads;

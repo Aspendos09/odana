@@ -1539,6 +1539,15 @@ notu. Her önlem tek tek ve önce/sonra olarak ölçülür.
    - `IndexerPool` (blok anahtarı), `IndexerSelect` (puan + top-k + kuyruk → hücre listesi), `SparseAttention`
      (listedeki hücrelere dikkat). İlk sürüm: bağlam ≤ 2051 iken QSA katmanı mevcut `Attention`'ı çağırır (yukarıdaki
      eşdeğerlik); seçim yolu ayrı adım.
+   - **Vulkan seçim yolu (2026-12-17):** `qsa_score.comp` (satır × 32 blokluk iş grupları, blok başına 8 iş parçacığı
+     vec4 okur; decode'da tek iş grubu yerine onlarcası) → `qsa_select.comp` (radix seçim, satır başına bir iş grubu)
+     → prompt satırları için `qsa_attention.comp` (iş grubu = bir KV başı + 8 sorgu başı + bir satır; 32 hücrelik K/V
+     karoları paylaşımlı bellekte, GQA başları aynı karoyu paylaşır) ya da tek decode satırı için `qsa_gather.comp`
+     (seçili K/V satırlarını önbellek biçiminde bitişik tampona kopyalar) + mevcut yoğun decode dikkati (split-KV).
+     Eski çekirdek (pozisyon başına bir iş parçacığı, küresel bellekten seri nokta çarpım) decode'da katman başına
+     2,3 ms tutuyordu; 512 satırlık parçada GPU'yu Windows zaman aşımına (TDR → `VK_ERROR_DEVICE_LOST`) götürüyordu.
+   - **Prompt gönderim sınırı:** satır > 1 olan adımlar her 64 bariyerde bir gönderilir (`kBatchSubmitEvery`); host
+     bellekteki uzmanlarla 512 satırlık parça ~2,6 s sürüyor, tek gönderim 2 s TDR sınırını aşıyordu.
 4. **Sıra (TDD):** (a) `Qwen4Config` + tensör bulma; (b) numpy oracle `tests/qwen4_reference.py` + küçük GGUF
    `tests/tiny_qwen4.py`; (c) CPU arka ucu uçtan uca = oracle (`odana_eval`); (d) Vulkan `exact` = oracle; (e) uzman
    yerleşimi + bölünmüş GGUF, gerçek UD-IQ2_XXS ilk tokenler llama.cpp (`E:\local-llm\bin`, `qwen4exp` destekli)

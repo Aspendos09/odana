@@ -1,12 +1,11 @@
 #version 450
-// Qwen4 QSA selection (Backend::QsaAttention, step 1 of 2; ARCHITECTURE
+// Qwen4 QSA selection (Backend::QsaAttention, step 2 of 3; ARCHITECTURE
 // 4.10.1). For query row r (position p = first_position + r) one workgroup:
 //   visible blocks V = (p + 1) / ratio (block b covers b ratio .. b ratio +
-//   ratio - 1); score(b) = sum over index heads h of max(IndexQ[r][h] .
-//   Pooled[b], 0) / sqrt(index_dim); the top = min(V, top_blocks) best
-//   blocks are chosen, ties to the lower block (the CPU reference's order).
-//   Positions[r] = the chosen blocks' positions in block order, then the
-//   incomplete tail V ratio .. p; Counts[r] = how many.
+//   ratio - 1), scored by qsa_score.comp (Keys); the top = min(V,
+//   top_blocks) best blocks are chosen, ties to the lower block (the CPU
+//   reference's order). Positions[r] = the chosen blocks' positions in block
+//   order, then the incomplete tail V ratio .. p; Counts[r] = how many.
 //
 // Selection without sorting: scores are >= 0, so their float bits order as
 // uints; a 4-pass radix select (8 bits per pass, shared histogram) finds the
@@ -15,9 +14,8 @@
 // first needed keys == T.
 // When V <= top every visible block is chosen (dense causal attention).
 //
-// Inputs: IndexQ [n x index_heads * index_dim], Pooled [blocks x index_dim].
-// Outputs: Keys (scratch, n x max_blocks uints), Positions (n x
-// max_positions ints), Counts (n uints).
+// Inputs: Keys (n x max_blocks uints, qsa_score.comp). Outputs: Positions
+// (n x max_positions ints), Counts (n uints).
 //
 // Extending: a top_k above the visible blocks per workgroup pass is already
 // handled by the chunk loop; a faster select can replace RadixSelect.
@@ -25,17 +23,13 @@ layout(local_size_x = 256) in;
 const uint kThreads = 256u;
 const uint kDigits = 256u;  // 8-bit radix
 
-layout(set = 0, binding = 0) readonly buffer BufQ { float IndexQ[]; };
-layout(set = 0, binding = 1) readonly buffer BufPooled { float Pooled[]; };
-layout(set = 0, binding = 2) buffer BufKeys { uint Keys[]; };
-layout(set = 0, binding = 3) writeonly buffer BufPositions { int Positions[]; };
-layout(set = 0, binding = 4) writeonly buffer BufCounts { uint Counts[]; };
+layout(set = 0, binding = 0) readonly buffer BufKeys { uint Keys[]; };
+layout(set = 0, binding = 1) writeonly buffer BufPositions { int Positions[]; };
+layout(set = 0, binding = 2) writeonly buffer BufCounts { uint Counts[]; };
 
 layout(push_constant) uniform PC {
   uint first_position;
   uint ratio;
-  uint index_heads;
-  uint index_dim;
   uint top_blocks;
   uint max_blocks;     // Keys row stride
   uint max_positions;  // Positions row stride
@@ -78,24 +72,7 @@ void main() {
     return;
   }
 
-  // 1. Block scores as order-preserving uint keys.
-  float scale = inversesqrt(float(pc.index_dim));
-  uint q_row = r * pc.index_heads * pc.index_dim;
-  for (uint b = tid; b < visible; b += kThreads) {
-    float sum = 0.0;
-    for (uint h = 0u; h < pc.index_heads; ++h) {
-      float dot = 0.0;
-      for (uint i = 0u; i < pc.index_dim; ++i) {
-        dot += IndexQ[q_row + h * pc.index_dim + i] * Pooled[b * pc.index_dim + i];
-      }
-      sum += max(dot, 0.0);
-    }
-    Keys[key_row + b] = floatBitsToUint(sum * scale) & 0x7fffffffu;  // no -0
-  }
-  memoryBarrierBuffer();
-  barrier();
-
-  // 2. Radix select: the top-th largest key.
+  // 1. Radix select: the top-th largest key.
   uint prefix = 0u, mask = 0u, rank = top;  // rank: 1-based among matches
   for (int shift = 24; shift >= 0; shift -= 8) {
     s_hist[tid] = 0u;
@@ -126,7 +103,7 @@ void main() {
   }
   uint threshold = prefix;  // keys > threshold all chosen, `rank` of the equal
 
-  // 3. Chosen blocks in block order, then the tail.
+  // 2. Chosen blocks in block order, then the tail.
   uint chosen_before = 0u, equal_before = 0u;
   for (uint start = 0u; start < visible; start += kThreads) {
     uint b = start + tid;

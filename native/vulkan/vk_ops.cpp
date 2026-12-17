@@ -1214,6 +1214,7 @@ void VkBackend::MoePrompt(const InputBinding& in, int64_t n,
 void VkBackend::Linear(const backend::Weight& w, backend::Rows x, int64_t n,
                        backend::Norm norm, backend::Output mode,
                        backend::Rows y) {
+  step_rows_ = std::max(step_rows_, n);
   if (UsesQ8Input(w, n)) {
     // DP4A matvec (n < 4) and int8 MMQ GEMM (n >= 4) both read Q8_1.
     const VkBuffer q8_buf = PrepareInputQ8(x.tensor.id, x.first, n, norm);
@@ -1234,6 +1235,7 @@ bool VkBackend::UsesQ8Input(const backend::Weight& w, int64_t n) const {
 void VkBackend::LinearMany(Span<const backend::Weight> weights, backend::Rows x,
                            int64_t n, backend::Norm norm,
                            Span<const backend::Rows> outputs) {
+  step_rows_ = std::max(step_rows_, n);
   // Every input form is prepared first (one barrier after them),
   // then the products, which only read them and write separate outputs, are
   // recorded back to back with one barrier at the end. Preparing a form

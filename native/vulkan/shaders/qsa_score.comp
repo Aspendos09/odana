@@ -1,0 +1,84 @@
+#version 450
+// Qwen4 QSA block scores (Backend::QsaAttention, step 1 of 3; ARCHITECTURE
+// 4.10.1). For query row r (position p = first_position + r) with more
+// visible blocks V = (p + 1) / ratio than it selects (top_blocks), block b < V
+// gets key(b) = bits of sum over index heads h of max(IndexQ[r][h] .
+// Pooled[b], 0) / sqrt(index_dim), as an order-preserving uint (scores are
+// >= 0). Rows that select every visible block are skipped (qsa_select.comp
+// lists them densely).
+//
+// Layout: workgroup (x, r) scores blocks x * kBlocks .. + kBlocks - 1 of row
+// r; kLanes threads per block read its pooled key as vec4s (contiguous across
+// the lanes) and their partial dots are summed in shared memory. Many
+// workgroups per row keep the GPU busy at decode (one row), where the old
+// per-thread serial dot took ~0.6 ms per layer on the RX 6700 XT.
+//
+// Inputs: IndexQ [n x index_heads * index_dim] (float), Pooled [blocks x
+// index_dim] (float, index_dim % 4 == 0). Output: Keys [n x max_blocks].
+//
+// Extending: a larger index head count raises kMaxIndexHeads (shared memory
+// grows by kThreads floats per head).
+layout(local_size_x = 256) in;
+const uint kThreads = 256u;
+const uint kLanes = 8u;                     // threads per block
+const uint kBlocks = kThreads / kLanes;     // blocks per workgroup
+const uint kMaxIndexHeads = 8u;
+const uint kMaxIndexDim = 128u;             // indexer_pool.comp's limit
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float IndexQ[]; };
+layout(set = 0, binding = 1) readonly buffer BufPooled { vec4 Pooled4[]; };
+layout(set = 0, binding = 2) writeonly buffer BufKeys { uint Keys[]; };
+
+layout(push_constant) uniform PC {
+  uint first_position;
+  uint ratio;
+  uint index_heads;
+  uint index_dim;
+  uint top_blocks;
+  uint max_blocks;  // Keys row stride
+} pc;
+
+shared vec4 s_q[kMaxIndexHeads * kMaxIndexDim / 4u];
+shared float s_part[kMaxIndexHeads * kThreads];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint r = gl_WorkGroupID.y;
+  uint p = pc.first_position + r;
+  uint visible = (p + 1u) / pc.ratio;
+  uint first_block = gl_WorkGroupID.x * kBlocks;
+  if (visible <= pc.top_blocks || first_block >= visible) return;  // uniform
+
+  uint dim4 = pc.index_dim / 4u;
+  uint q_row = r * pc.index_heads * pc.index_dim;
+  for (uint i = tid; i < pc.index_heads * dim4; i += kThreads) {
+    uint at = q_row + 4u * i;
+    s_q[i] = vec4(IndexQ[at], IndexQ[at + 1u], IndexQ[at + 2u], IndexQ[at + 3u]);
+  }
+  barrier();
+
+  uint slot = tid / kLanes, lane = tid % kLanes;
+  uint b = first_block + slot;
+  bool live = b < visible;
+  for (uint h = 0u; h < pc.index_heads; ++h) {
+    float dot = 0.0;
+    if (live) {
+      for (uint i = lane; i < dim4; i += kLanes) {
+        vec4 k = Pooled4[b * dim4 + i];
+        vec4 q = s_q[h * dim4 + i];
+        dot += q.x * k.x + q.y * k.y + q.z * k.z + q.w * k.w;
+      }
+    }
+    s_part[h * kThreads + tid] = dot;
+  }
+  barrier();
+  if (lane != 0u || !live) return;
+  float sum = 0.0;
+  for (uint h = 0u; h < pc.index_heads; ++h) {
+    float dot = 0.0;
+    for (uint l = 0u; l < kLanes; ++l) dot += s_part[h * kThreads + tid + l];
+    sum += max(dot, 0.0);
+  }
+  float scale = inversesqrt(float(pc.index_dim));
+  Keys[r * pc.max_blocks + b] = floatBitsToUint(sum * scale) & 0x7fffffffu;  // no -0
+}
