@@ -95,6 +95,26 @@ def tiny_256_experts(tmp_path_factory):
 REAL_EXPERTS = 256
 
 
+@pytest.fixture(scope="module")
+def tiny_group8(tmp_path_factory):
+    """The tiny model with eight query heads per KV head, the real model's
+    group (16 / 2): --fast decode attention runs it as two slices of four."""
+    saved = tiny_qwen4.HEADS, tiny_qwen4.KV_HEADS
+    tiny_qwen4.HEADS, tiny_qwen4.KV_HEADS = REAL_GROUP, 1
+    try:
+        return tiny_qwen4.write(tmp_path_factory.mktemp("tiny4g8") / "tiny-qwen4.gguf")
+    finally:
+        tiny_qwen4.HEADS, tiny_qwen4.KV_HEADS = saved
+
+
+REAL_GROUP = 8
+# Decode attention against the serial kernel on the same cache, relative to
+# the largest logit: the decode kernel's FP16 / int8 query rounding, which the
+# random tiny model amplifies (group 2, unsliced: 0.004 FP16 / 0.010 Q8;
+# group 8 sliced: 0.007 / 0.013). Wrong heads in a slice give errors near 1.
+DECODE_VS_SERIAL_TOLERANCE = 3e-2
+
+
 # Long-context case: top_k 1024 (256 blocks, more than one workgroup's 256
 # threads see) and a 1700-token prompt, so the chunk 1024 .. 1535 is a full
 # 512-row selection chunk (the real model hung on its first full one,
@@ -194,6 +214,33 @@ def test_vulkan_qwen4_kv_q8_matches_fp16_cache(evaluator, tiny, tmp_path):
     error = np.abs(q8 - f16).max(axis=1) / np.abs(f16).max()
     assert error.max() < KV_Q8_VS_F16_TOLERANCE, np.array2string(error, precision=3)
     assert q8_tokens == f16_tokens
+
+
+def test_vulkan_qwen4_group8_matches_oracle(evaluator, tiny_group8, tmp_path):
+    """Eight query heads per KV head on the exact path equal the oracle."""
+    out = tmp_path / "logits.bin"
+    tokens, _ = run_eval(evaluator, tiny_group8.path, out, {})
+    check_against_oracle(tiny_group8, out, tokens)
+
+
+@pytest.mark.parametrize("kv_q8", ["0", "1"], ids=["kv-f16", "kv-q8"])
+def test_vulkan_qwen4_group8_decode_attention_matches_serial(evaluator, tiny_group8, tmp_path, kv_q8):
+    """--fast decode rows with eight query heads per KV head: the sliced
+    decode attention (AttentionDecPC::kv_split) gives the serial attention's
+    logits (ODANA_VK_ATTN=serial; same cache, everything else unchanged).
+    Against the exact path the random tiny model's --fast rounding is too
+    large to see an attention bug."""
+    sliced_out, serial_out = tmp_path / "sliced.bin", tmp_path / "serial.bin"
+    env = {"ODANA_KV_Q8": kv_q8}
+    sliced_tokens, _ = run_eval(evaluator, tiny_group8.path, sliced_out, env, ["--fast"])
+    serial_tokens, _ = run_eval(
+        evaluator, tiny_group8.path, serial_out, {**env, "ODANA_VK_ATTN": "serial"}, ["--fast"]
+    )
+    serial = np.fromfile(serial_out, dtype="<f4").reshape(STEPS + 1, tiny_qwen4.VOCAB)
+    sliced = np.fromfile(sliced_out, dtype="<f4").reshape(STEPS + 1, tiny_qwen4.VOCAB)
+    error = np.abs(sliced - serial).max(axis=1) / np.abs(serial).max()
+    assert error.max() < DECODE_VS_SERIAL_TOLERANCE, np.array2string(error, precision=3)
+    assert sliced_tokens == serial_tokens
 
 
 KV_Q8_MESSAGE = "KV Q8"
