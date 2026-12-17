@@ -262,6 +262,8 @@ VkBackend::~VkBackend() {
     for (VkPipelineObj& p : p_moe_split_down_) p.Reset();
     for (VkPipelineObj& p : p_moe_mm_proj_) p.Reset();
     for (VkPipelineObj& p : p_moe_mm_split_down_) p.Reset();
+    for (VkPipelineObj& p : p_moe_mm_proj_f16_) p.Reset();
+    for (VkPipelineObj& p : p_moe_mm_split_down_f16_) p.Reset();
     for (VkFence f : fences_) {
       if (f != VK_NULL_HANDLE) fns_.vkDestroyFence(device_, f, nullptr);
     }

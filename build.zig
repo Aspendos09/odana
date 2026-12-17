@@ -415,6 +415,27 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq4_nl.h", .symbol = "kSpvMoeMmSdownIq4Nl", .define = "-DQTYPE_IQ4_NL", .define2 = "-DMOE_MM_DOWN" },
     .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq4_xs.h", .symbol = "kSpvMoeMmSdownIq4Xs", .define = "-DQTYPE_IQ4_XS", .define2 = "-DMOE_MM_DOWN" },
     .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_q4_k.h", .symbol = "kSpvMoeMmSdownQ4K", .define = "-DQTYPE_Q4_K", .define2 = "-DMOE_MM_DOWN" },
+    // ... and their --fast forms (FP16 tiles in shared memory).
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_iq2_xxs_f16.h", .symbol = "kSpvMoeMmProjIq2XxsF16", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_iq2_xs_f16.h", .symbol = "kSpvMoeMmProjIq2XsF16", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_iq2_s_f16.h", .symbol = "kSpvMoeMmProjIq2SF16", .define = "-DQTYPE_IQ2_S", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_iq1_s_f16.h", .symbol = "kSpvMoeMmProjIq1SF16", .define = "-DQTYPE_IQ1_S", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_iq1_m_f16.h", .symbol = "kSpvMoeMmProjIq1MF16", .define = "-DQTYPE_IQ1_M", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_iq3_xxs_f16.h", .symbol = "kSpvMoeMmProjIq3XxsF16", .define = "-DQTYPE_IQ3_XXS", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_iq3_s_f16.h", .symbol = "kSpvMoeMmProjIq3SF16", .define = "-DQTYPE_IQ3_S", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_iq4_nl_f16.h", .symbol = "kSpvMoeMmProjIq4NlF16", .define = "-DQTYPE_IQ4_NL", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_iq4_xs_f16.h", .symbol = "kSpvMoeMmProjIq4XsF16", .define = "-DQTYPE_IQ4_XS", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_proj_q4_k_f16.h", .symbol = "kSpvMoeMmProjQ4KF16", .define = "-DQTYPE_Q4_K", .define2 = "-DMOE_MM_PROJ", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq2_xxs_f16.h", .symbol = "kSpvMoeMmSdownIq2XxsF16", .define = "-DQTYPE_IQ2_XXS", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq2_xs_f16.h", .symbol = "kSpvMoeMmSdownIq2XsF16", .define = "-DQTYPE_IQ2_XS", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq2_s_f16.h", .symbol = "kSpvMoeMmSdownIq2SF16", .define = "-DQTYPE_IQ2_S", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq1_s_f16.h", .symbol = "kSpvMoeMmSdownIq1SF16", .define = "-DQTYPE_IQ1_S", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq1_m_f16.h", .symbol = "kSpvMoeMmSdownIq1MF16", .define = "-DQTYPE_IQ1_M", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq3_xxs_f16.h", .symbol = "kSpvMoeMmSdownIq3XxsF16", .define = "-DQTYPE_IQ3_XXS", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq3_s_f16.h", .symbol = "kSpvMoeMmSdownIq3SF16", .define = "-DQTYPE_IQ3_S", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq4_nl_f16.h", .symbol = "kSpvMoeMmSdownIq4NlF16", .define = "-DQTYPE_IQ4_NL", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_iq4_xs_f16.h", .symbol = "kSpvMoeMmSdownIq4XsF16", .define = "-DQTYPE_IQ4_XS", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
+    .{ .file = "native/vulkan/shaders/moe_mm.comp", .header = "spv_moe_mm_sdown_q4_k_f16.h", .symbol = "kSpvMoeMmSdownQ4KF16", .define = "-DQTYPE_Q4_K", .define2 = "-DMOE_MM_DOWN", .define3 = "-DMOE_MM_F16" },
 };
 
 fn addWasmModule(

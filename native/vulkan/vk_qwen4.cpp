@@ -228,6 +228,10 @@ void VkBackend::MoeSplitPrompt(const InputBinding& in, int64_t n,
                    1);
   }
   const backend::MoeShape shape{experts, used, ff, 1.0f, 0.0f, 0.0f};
+  // --fast: FP16 tiles in shared memory (FP32 accumulation), as MoePrompt.
+  const bool f16 = fast_math_ && has_fp16_;
+  const auto& proj_pipes = f16 ? p_moe_mm_proj_f16_ : p_moe_mm_proj_;
+  const auto& down_pipes = f16 ? p_moe_mm_split_down_f16_ : p_moe_mm_split_down_;
   // Gate pass writes H = gate_e x; the up pass H = silu(H) * up_e x.
   for (const bool up_pass : {false, true}) {
     const backend::Weight& w = up_pass ? up : gate;
@@ -237,7 +241,7 @@ void VkBackend::MoeSplitPrompt(const InputBinding& in, int64_t n,
     MoeMmPC pc{uint32_t(ff),    uint32_t(w.cols),    uint32_t(used), 0u,
                in.x_first,      uint32_t(experts),   0.0f,           0.0f};
     pc.add = up_pass ? 1u : 0u;
-    DispatchSimple(p_moe_mm_proj_[size_t(MoeSlot(w.type))], bufs,
+    DispatchSimple(proj_pipes[size_t(MoeSlot(w.type))], bufs,
                    std::as_bytes(std::span{&pc, 1}),
                    MoeStamp(up_pass ? "moe_mm_proj_up" : "moe_mm_proj_gate", w,
                             shape, n),
@@ -253,7 +257,7 @@ void VkBackend::MoeSplitPrompt(const InputBinding& in, int64_t n,
                                           wts_buf};
     const MoeMmPC pc{uint32_t(rows), uint32_t(ff),       uint32_t(used), 0u,
                      0u,             uint32_t(experts), 0.0f,           0.0f};
-    DispatchSimple(p_moe_mm_split_down_[size_t(MoeSlot(down.type))], bufs,
+    DispatchSimple(down_pipes[size_t(MoeSlot(down.type))], bufs,
                    std::as_bytes(std::span{&pc, 1}),
                    MoeStamp("moe_mm_split_down", down, shape, n),
                    uint32_t((rows + kMoeTileRows - 1) / kMoeTileRows), tiles, 1);

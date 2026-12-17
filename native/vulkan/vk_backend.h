@@ -952,6 +952,8 @@ class VkBackend final : public backend::Backend {
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_split_down_{};
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_proj_{};
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_split_down_{};
+  std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_proj_f16_{};
+  std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_split_down_f16_{};
   // QSA scratch: block keys, chosen positions, counts (per query row).
   backend::Tensor qsa_keys_{}, qsa_positions_{}, qsa_counts_{};
   // A decode row's selected K / V rows, contiguous (qsa_gather.comp).

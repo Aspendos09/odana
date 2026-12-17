@@ -656,6 +656,30 @@ bool VkBackend::CreatePipelines() {
       p_moe_mm_down_f16_[i] = std::move(*down);
     }
   }
+  if (has_fp16_) {  // Qwen4 split-expert prompt GEMMs, --fast form
+    const std::array<std::span<const uint32_t>, kMoeSplitTypes> proj_f16 = {
+        kSpvMoeMmProjIq2XxsF16, kSpvMoeMmProjIq2XsF16,  kSpvMoeMmProjIq2SF16,
+        kSpvMoeMmProjIq1SF16,   kSpvMoeMmProjIq1MF16,   kSpvMoeMmProjIq3XxsF16,
+        kSpvMoeMmProjIq3SF16,   kSpvMoeMmProjIq4NlF16,  kSpvMoeMmProjIq4XsF16,
+        kSpvMoeMmProjQ4KF16};
+    const std::array<std::span<const uint32_t>, kMoeSplitTypes> sdown_f16 = {
+        kSpvMoeMmSdownIq2XxsF16, kSpvMoeMmSdownIq2XsF16,  kSpvMoeMmSdownIq2SF16,
+        kSpvMoeMmSdownIq1SF16,   kSpvMoeMmSdownIq1MF16,   kSpvMoeMmSdownIq3XxsF16,
+        kSpvMoeMmSdownIq3SF16,   kSpvMoeMmSdownIq4NlF16,  kSpvMoeMmSdownIq4XsF16,
+        kSpvMoeMmSdownQ4KF16};
+    for (size_t i = 0; i < kMoeSplitTypes; ++i) {
+      auto proj = CreateComputePipeline("moe_mm_proj_f16", proj_f16[i], 7,
+                                        sizeof(MoeMmPC), wave);
+      auto down = CreateComputePipeline("moe_mm_split_down_f16", sdown_f16[i],
+                                        7, sizeof(MoeMmPC), wave);
+      if (!proj || !down) {
+        has_fp16_ = false;
+        break;
+      }
+      p_moe_mm_proj_f16_[i] = std::move(*proj);
+      p_moe_mm_split_down_f16_[i] = std::move(*down);
+    }
+  }
   return true;
 }
 
