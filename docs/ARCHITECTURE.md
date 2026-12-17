@@ -1559,12 +1559,18 @@ notu. Her önlem tek tek ve önce/sonra olarak ölçülür.
      | 64K F16 KV (6 katman host) | 1194 | 73,2 | 1282 | 72,8 |
      | **64K varsayılan: Q8 KV** (3 katman host) | 1312 | 78,6 | 1378 | 78,6 |
      | 128K F16 (12 katman host) | 1028 | 66,2 | 1126 | 65,6 |
+     | 128K Q8 KV (8 katman host) | 1161 | 70,9 | 1270 | 71,0 |
+     | 256K Q8 KV (17 katman host) | 976 | 61,1 | 1102 | 61,6 |
+     | 512K Q8 KV (39 katman host) | 882 | 47,3 | 1015 | 47,3 |
      | llama.cpp (aynı dosya, FA açık) | 127 | ~32 | - | - |
 
      8K'da d4096: pp512 1141, tg128 78,0. 5488 tokenlik needle prompt'u 64K'da doğru cevap.
    - **Qwen4 `--fast` varsayılanı Q8 KV (2026-12-17):** engine `SetKvQ8Default(qwen4)`; `ODANA_KV_Q8=0` F16'ya döner.
      Decode dikkati grup > 4 için 4'lük dilimlerle çalışıyor (`AttentionDecPC::kv_split`); önce Q8 seri çekirdeğe
-     düşüp d1024'te 37,9 tok/s veriyordu, şimdi 84. KL(exact‖fast+Q8) cevap boyunca ≤ 0,0033 (RESEARCH 36).
+     düşüp d1024'te 37,9 tok/s veriyordu, şimdi 84. KL(exact‖fast+Q8) cevap boyunca ≤ 0,0035 (RESEARCH 36).
+   - **Bağlam sınırı:** model 1M token eğitimli; 12 GB'ta KV VRAM'de kaldığı için en çok ~512K (KV 9,4 GB). Varsayılan
+     64K (tüm modellerde ortak `kMaxContextVulkanFast`); daha uzun bağlam `ODANA_MAX_CONTEXT` ile, uzmanlar otomatik
+     host belleğe kayar. 1M için KV'nin bir kısmını host belleğe taşımak gerekir (açık iş).
 4. **Sıra (TDD):** (a) `Qwen4Config` + tensör bulma; (b) numpy oracle `tests/qwen4_reference.py` + küçük GGUF
    `tests/tiny_qwen4.py`; (c) CPU arka ucu uçtan uca = oracle (`odana_eval`); (d) Vulkan `exact` = oracle; (e) uzman
    yerleşimi + bölünmüş GGUF, gerçek UD-IQ2_XXS ilk tokenler llama.cpp (`E:\local-llm\bin`, `qwen4exp` destekli)
