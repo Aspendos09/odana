@@ -951,6 +951,8 @@ class VkBackend final : public backend::Backend {
   // (core/quants/iq_grids.h, binding 3).
   static constexpr size_t kIqTypes = 13;  // kIqGgmlTypes.size() (vk_internal.h)
   std::array<VkPipelineObj, kIqTypes> p_linear_iq_{};
+  // linear_iq.comp SPLIT_K builds: F32 / BF16 products of few rows.
+  VkPipelineObj p_linear_f32_split_k_{}, p_linear_bf16_split_k_{};
   // MoeFfn (moe_route.comp, moe_iq.comp per type and stage).
   VkPipelineObj p_moe_route_{};
   // The other Inkling 2 Mini operations (ARCHITECTURE 5.3.8 step 3).

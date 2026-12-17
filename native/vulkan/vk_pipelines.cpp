@@ -342,6 +342,21 @@ bool VkBackend::CreatePipelines() {
     if (!pipe) return false;
     p_linear_iq_[i] = std::move(*pipe);
   }
+  struct SplitKSpec {
+    VkPipelineObj* slot;
+    std::span<const uint32_t> spv;
+    const char* name;
+  };
+  const std::array<SplitKSpec, 2> split_k_specs = {{
+      {&p_linear_f32_split_k_, kSpvLinearF32SplitK, "linear_f32_split_k"},
+      {&p_linear_bf16_split_k_, kSpvLinearBf16SplitK, "linear_bf16_split_k"},
+  }};
+  for (const SplitKSpec& s : split_k_specs) {
+    auto pipe =
+        CreateComputePipeline(s.name, s.spv, 4, sizeof(LinearPC), 0, 1, mv);
+    if (!pipe) return false;
+    *s.slot = std::move(*pipe);
+  }
   const std::array<std::span<const uint32_t>, kIqTypes> moe_gate_spv = {
       kSpvMoeGateUpIq2Xxs, kSpvMoeGateUpIq2Xs, kSpvMoeGateUpIq1S,
       kSpvMoeGateUpIq3Xxs, kSpvMoeGateUpIq3S,  kSpvMoeGateUpNvfp4,

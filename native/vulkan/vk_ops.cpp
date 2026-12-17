@@ -374,7 +374,13 @@ void VkBackend::DispatchLinearIq(const backend::Weight& w, size_t slot,
                                  InputBinding in, int64_t n,
                                  backend::Output mode, VkBuffer dst,
                                  uint32_t y_first, bool with_barrier) {
-  const VkPipelineObj& p = p_linear_iq_[slot];
+  // F32 / BF16 products of few rows for one token: one row per workgroup.
+  const bool split_k = n == 1 && w.rows < kSplitKMaxRows &&
+                       (slot == kIqSlotF32 || slot == kIqSlotBf16);
+  const VkPipelineObj& p =
+      !split_k ? p_linear_iq_[slot]
+               : (slot == kIqSlotF32 ? p_linear_f32_split_k_
+                                     : p_linear_bf16_split_k_);
   BeginCmd();
   const std::array<VkBuffer, 4> bufs = {weights_[w.index].buf.handle(),
                                         in.buffer, dst, iq_grid_.handle()};
@@ -387,7 +393,8 @@ void VkBackend::DispatchLinearIq(const backend::Weight& w, size_t slot,
   fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   const int64_t row_groups =
-      int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
+      split_k ? w.rows
+              : int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
   const uint32_t gx =
       uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
   const uint32_t gy =

@@ -239,6 +239,8 @@ VkBackend::~VkBackend() {
     p_mul_mmq_q5k_.Reset();
     p_linear_q8_0_.Reset();
     p_linear_q8_0_split_k_.Reset();
+    p_linear_f32_split_k_.Reset();
+    p_linear_bf16_split_k_.Reset();
     p_head_norm_rope_.Reset();
     p_head_norm_rope_kv_.Reset();
     p_head_norm_rope_kv16_.Reset();

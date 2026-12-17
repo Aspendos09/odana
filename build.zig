@@ -219,6 +219,8 @@ const vk_shaders: []const ShaderSpec = &.{
     .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq2_s.h", .symbol = "kSpvLinearIq2S", .define = "-DQTYPE_IQ2_S" },
     .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_iq4_xs.h", .symbol = "kSpvLinearIq4Xs", .define = "-DQTYPE_IQ4_XS" },
     .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_f32.h", .symbol = "kSpvLinearF32", .define = "-DQTYPE_F32" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_f32_split_k.h", .symbol = "kSpvLinearF32SplitK", .define = "-DQTYPE_F32", .define2 = "-DSPLIT_K" },
+    .{ .file = "native/vulkan/shaders/linear_iq.comp", .header = "spv_linear_bf16_split_k.h", .symbol = "kSpvLinearBf16SplitK", .define = "-DQTYPE_BF16", .define2 = "-DSPLIT_K" },
     .{ .file = "native/vulkan/shaders/moe_route.comp", .header = "spv_moe_route.h", .symbol = "kSpvMoeRoute" },
     .{ .file = "native/vulkan/shaders/moe_sort.comp", .header = "spv_moe_sort.h", .symbol = "kSpvMoeSort" },
     .{ .file = "native/vulkan/shaders/moe_combine.comp", .header = "spv_moe_combine.h", .symbol = "kSpvMoeCombine" },

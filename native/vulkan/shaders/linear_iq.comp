@@ -45,6 +45,41 @@ layout(push_constant) uniform PC {
 
 shared float s_acc[kRowsPerGroup][32];
 
+#ifdef SPLIT_K
+// Few rows, one token (linear_q8_0.comp's SPLIT_K): the workgroup's waves
+// share ONE row, wave ry taking every kRowsPerGroup-th trip of 32 groups.
+// Qwen4's F32 router (256 rows), shared-expert gate (1 row) and BF16
+// indexer projections (128 / 512 rows) otherwise ran on a handful of waves.
+shared float s_sum[kRowsPerGroup * 32u];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint ry = gl_LocalInvocationID.y;
+  uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;  // uniform
+  uint t = gl_WorkGroupID.z;
+  uint groups = pc.cols / 8u;
+  uint xrow = (pc.x_first + t) * pc.cols;
+  uint row_base = row * (pc.cols / kBlockValues) * kBlockBytes;
+  float acc = 0.0;
+  for (uint g = ry * 32u + tid; g < groups; g += 32u * kRowsPerGroup) {
+    float v[8];
+    Decode8(row_base + (g / kGroupsPerBlock) * kBlockBytes, g % kGroupsPerBlock, v);
+    uint x_at = xrow + 8u * g;
+    for (uint k = 0u; k < 8u; ++k) acc += v[k] * X[x_at + k];
+  }
+  uint slot = ry * 32u + tid;
+  s_sum[slot] = acc;
+  barrier();
+  for (uint stride = kRowsPerGroup * 16u; stride > 0u; stride >>= 1u) {
+    if (slot < stride) s_sum[slot] += s_sum[slot + stride];
+    barrier();
+  }
+  if (slot == 0u && row < pc.rows) {
+    uint yi = (pc.y_first + t) * pc.rows + row;
+    Y[yi] = (pc.add != 0u) ? (Y[yi] + s_sum[0]) : s_sum[0];
+  }
+}
+#else
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint ry = gl_LocalInvocationID.y;
@@ -80,3 +115,4 @@ void main() {
     Y[yi] = (pc.add != 0u) ? (Y[yi] + total) : total;
   }
 }
+#endif

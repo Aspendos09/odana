@@ -61,6 +61,9 @@ constexpr std::array<uint32_t, 13> kIqGgmlTypes = {
     39,  // MXFP4 (unsloth UD-Q2_K_XL: one ffn_down_exps)
     20,  // IQ4_NL (unsloth UD-IQ3_XXS: four ffn_down_exps)
 };
+// Slots with a SPLIT_K build (few-row one-token products, linear_iq.comp).
+constexpr size_t kIqSlotBf16 = 7, kIqSlotF32 = 10;
+static_assert(kIqGgmlTypes[kIqSlotBf16] == 30 && kIqGgmlTypes[kIqSlotF32] == 0);
 constexpr std::array<const char*, 13> kIqNames = {
     "linear_iq2_xxs", "linear_iq2_xs", "linear_iq1_s", "linear_iq3_xxs",
     "linear_iq3_s",   "linear_nvfp4",  "linear_q2_0",  "linear_bf16",
