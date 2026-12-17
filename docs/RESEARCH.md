@@ -2028,3 +2028,15 @@ bozmasının (`range(80, 100)` → `range(80, 10)`, `200-400` → `20-4`, `100-2
   Unicode 15.1 kategori aralık tablosu kullanıldı; böylece Türkçe harfler, CamelCase (`o200k_base` Büyük/Küçük/İşaret
   ayrımı), birleştirici imler ve `—`, `❯`, `∙`, `🐍` gibi noktalama/semboller doğru sınıflanır.
 
+## 36. Qwen4-35B-A3B UD-IQ2_XXS: `--fast` KL, hız ve uzun bağlam (2026-12-17) [D]
+
+- **KL(exact‖fast)** (`scratch/qwen4_kl.py`, `odana_eval`, RX 6700 XT, 8K bağlam; prompt: depo kaydı içinde gizli kod,
+  2 247 token, QSA seçimi + uzman prompt GEMM'i + toplanmış decode dikkati çalışır, 16 açgözlü adım): cevap ve tur sonu
+  boyunca (satır 0–11) greedy eşleşme tam, KL adım 0 `0,0019`, en çok `0,0082`, ortalama ~`0,001`. EOS'tan (248044)
+  sonraki satırlarda KL `0,26`'ya çıkıyor (model yeni tur açıyor; yüksek entropi). ~500 tokenlik promptta da aynı tablo
+  (adım 0 `0,00085`). Sonuç: `--fast` bu iki promptta KL < 0,01 kapısını geçiyor; geniş panel (`panel_bench.py`) açık.
+- **Hız** (`--bench`, ARCHITECTURE 4.10.1 tablosu): 8K'da pp512 1 342, tg128 83,7; 64K varsayılan 1 194 / 73,2;
+  128K F16 1 028 / 66,2. llama.cpp aynı dosyada 127 / ~32 (pp ~9x, tg ~2,3x).
+- **Uzun bağlam:** 2 051 tokeni geçen promptlar (QSA seçimi) önceden ya çok yavaştı (decode 2 247 tokende ~20 tok/s)
+  ya da Windows TDR ile `VK_ERROR_DEVICE_LOST` (sessiz asılma) veriyordu; yeni çekirdeklerle 5 488 token 64K'da doğru.
+
