@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(dir="/mnt/e/odana_tmp") as d:
     ids = subprocess.run([cli, model, text, "--ids"], capture_output=True, text=True).stdout.strip()
     print("prompt tokens:", len(ids.split(",")))
     exe = str(build.build_vulkan_win(root / "b")["eval"])
-    env = {**os.environ, "ODANA_MAX_CONTEXT": "8192", "WSLENV": os.environ.get("WSLENV", "") + ":ODANA_MAX_CONTEXT"}
+    env = {**os.environ, "ODANA_MAX_CONTEXT": os.environ.get("KL_CONTEXT", "8192"), "WSLENV": os.environ.get("WSLENV", "") + ":ODANA_MAX_CONTEXT"}
     rows = {}
     for mode in ("exact", "fast"):
         out = root / f"{mode}.bin"
