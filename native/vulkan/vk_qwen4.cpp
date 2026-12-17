@@ -199,6 +199,80 @@ void VkBackend::DispatchMoeProj(const backend::Weight& w, int64_t experts,
               MoeStamp(up ? "moe_proj_up" : "moe_proj_gate", w, shape, n));
 }
 
+void VkBackend::MoeSplitPrompt(const InputBinding& in, int64_t n,
+                               const backend::Weight& gate,
+                               const backend::Weight& up,
+                               const backend::Weight& down, int64_t experts,
+                               int64_t used, backend::Output mode,
+                               backend::Rows out) {
+  const int64_t ff = gate.rows / experts;
+  const int64_t rows = down.rows / experts;
+  const int64_t entries = n * used;
+  EnsureScratch(moe_offsets_, 1, 2 * (experts + 1));
+  EnsureScratch(moe_order_, 1, entries);
+  EnsureScratch(moe_d_, entries, rows);
+  const VkBuffer ids_buf = tensors_[moe_ids_.id].buf.handle();
+  const VkBuffer wts_buf = tensors_[moe_weights_.id].buf.handle();
+  const VkBuffer h_buf = tensors_[moe_h_.id].buf.handle();
+  const VkBuffer d_buf = tensors_[moe_d_.id].buf.handle();
+  const VkBuffer offsets_buf = tensors_[moe_offsets_.id].buf.handle();
+  const VkBuffer order_buf = tensors_[moe_order_.id].buf.handle();
+  // Upper bound of the tiles: every expert's last tile may be partial.
+  const uint32_t tiles =
+      uint32_t((entries + kMoeTileEntries - 1) / kMoeTileEntries + experts);
+  {
+    const std::array<VkBuffer, 3> bufs = {ids_buf, offsets_buf, order_buf};
+    const MoeSortPC pc{uint32_t(entries), uint32_t(experts)};
+    DispatchSimple(p_moe_sort_, bufs, std::as_bytes(std::span{&pc, 1}),
+                   RowsStamp("moe_sort", ProfileKind::kOther, 1, entries), 1, 1,
+                   1);
+  }
+  const backend::MoeShape shape{experts, used, ff, 1.0f, 0.0f, 0.0f};
+  // Gate pass writes H = gate_e x; the up pass H = silu(H) * up_e x.
+  for (const bool up_pass : {false, true}) {
+    const backend::Weight& w = up_pass ? up : gate;
+    const std::array<VkBuffer, 7> bufs = {
+        weights_[w.index].buf.handle(), in.buffer, h_buf, iq_grid_.handle(),
+        order_buf, offsets_buf, wts_buf};
+    MoeMmPC pc{uint32_t(ff),    uint32_t(w.cols),    uint32_t(used), 0u,
+               in.x_first,      uint32_t(experts),   0.0f,           0.0f};
+    pc.add = up_pass ? 1u : 0u;
+    DispatchSimple(p_moe_mm_proj_[size_t(MoeSlot(w.type))], bufs,
+                   std::as_bytes(std::span{&pc, 1}),
+                   MoeStamp(up_pass ? "moe_mm_proj_up" : "moe_mm_proj_gate", w,
+                            shape, n),
+                   uint32_t((ff + kMoeTileRows - 1) / kMoeTileRows), tiles, 1);
+  }
+  {
+    const std::array<VkBuffer, 7> bufs = {weights_[down.index].buf.handle(),
+                                          h_buf,
+                                          d_buf,
+                                          iq_grid_.handle(),
+                                          order_buf,
+                                          offsets_buf,
+                                          wts_buf};
+    const MoeMmPC pc{uint32_t(rows), uint32_t(ff),       uint32_t(used), 0u,
+                     0u,             uint32_t(experts), 0.0f,           0.0f};
+    DispatchSimple(p_moe_mm_split_down_[size_t(MoeSlot(down.type))], bufs,
+                   std::as_bytes(std::span{&pc, 1}),
+                   MoeStamp("moe_mm_split_down", down, shape, n),
+                   uint32_t((rows + kMoeTileRows - 1) / kMoeTileRows), tiles, 1);
+  }
+  {
+    const std::array<VkBuffer, 5> bufs = {
+        d_buf, tensors_[out.tensor.id].buf.handle(), ids_buf, wts_buf, wts_buf};
+    const MoeCombinePC pc{uint32_t(rows), uint32_t(used), 0u,
+                          uint32_t(out.first),
+                          mode == backend::Output::kAdd ? 1u : 0u};
+    DispatchSimple(
+        p_moe_combine_, bufs, std::as_bytes(std::span{&pc, 1}),
+        RowsStamp("moe_combine", ProfileKind::kOther, n, rows),
+        uint32_t((rows + kMoeCombineThreads - 1) / kMoeCombineThreads),
+        uint32_t(n), 1);
+  }
+  ++tensors_[moe_d_.id].version;
+}
+
 void VkBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
                               const backend::Weight& router,
                               const backend::Weight& gate,
@@ -233,6 +307,13 @@ void VkBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
                    RowsStamp("moe_route_softmax", ProfileKind::kOther, n,
                              experts),
                    uint32_t(n), 1, 1);
+  }
+  // Prompt: expert weights once per tile.
+  if (n >= kMoeGemmMinTokens && experts <= kMoeSortMaxExperts) {
+    MoeSplitPrompt(in, n, gate, up, down, experts, used, mode, out);
+    ++tensors_[moe_h_.id].version;
+    ++tensors_[out.tensor.id].version;
+    return;
   }
   // 3. H = silu(gate_e x) * up_e x for the selected experts.
   DispatchMoeProj(gate, experts, in.buffer, in.x_first, n, used, false);

@@ -80,6 +80,21 @@ def tiny_long(tmp_path_factory):
         tiny_qwen4.INDEX_TOP_K = saved
 
 
+@pytest.fixture(scope="module")
+def tiny_256_experts(tmp_path_factory):
+    """The tiny model with the real model's 256 experts (the prompt GEMM's
+    expert sort once held 128, 2026-12-17)."""
+    saved = tiny_qwen4.EXPERTS
+    tiny_qwen4.EXPERTS = REAL_EXPERTS
+    try:
+        return tiny_qwen4.write(tmp_path_factory.mktemp("tiny4e256") / "tiny-qwen4.gguf")
+    finally:
+        tiny_qwen4.EXPERTS = saved
+
+
+REAL_EXPERTS = 256
+
+
 # Long-context case: top_k 1024 (256 blocks, more than one workgroup's 256
 # threads see) and a 1700-token prompt, so the chunk 1024 .. 1535 is a full
 # 512-row selection chunk (the real model hung on its first full one,
@@ -144,6 +159,14 @@ def test_vulkan_qwen4_long_context_selection_matches_oracle(evaluator, tiny_long
     prompt = long_prompt()
     tokens, _ = run_eval(evaluator, tiny_long.path, out, {}, prompt=prompt)
     check_against_oracle(tiny_long, out, tokens, prompt)
+
+
+def test_vulkan_qwen4_256_experts_prompt_gemm_matches_oracle(evaluator, tiny_256_experts, tmp_path):
+    """The 16-token prompt in one chunk takes the expert prompt GEMMs
+    (moe_sort + moe_mm) with 256 experts, the real model's count."""
+    out = tmp_path / "logits.bin"
+    tokens, _ = run_eval(evaluator, tiny_256_experts.path, out, {})
+    check_against_oracle(tiny_256_experts, out, tokens)
 
 
 def test_vulkan_qwen4_split_model_matches_oracle(evaluator, tiny_split, tmp_path):

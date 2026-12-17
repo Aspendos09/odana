@@ -1546,6 +1546,9 @@ notu. Her önlem tek tek ve önce/sonra olarak ölçülür.
      (seçili K/V satırlarını önbellek biçiminde bitişik tampona kopyalar) + mevcut yoğun decode dikkati (split-KV).
      Eski çekirdek (pozisyon başına bir iş parçacığı, küresel bellekten seri nokta çarpım) decode'da katman başına
      2,3 ms tutuyordu; 512 satırlık parçada GPU'yu Windows zaman aşımına (TDR → `VK_ERROR_DEVICE_LOST`) götürüyordu.
+   - **Ayrık uzman prompt GEMM'i (2026-12-17):** n ≥ 8 tokende `moe_sort` (256 uzmana büyütüldü) → `moe_mm.comp`
+     `MOE_MM_PROJ` gate (H = u) ve up (H = silu(H)·u) → `MOE_MM_DOWN` → `moe_combine`; uzman ağırlıkları 64 girişlik
+     karo başına bir kez okunur (önce her token için). pp512 351 → 547 t/s (RX 6700 XT, 8K).
    - **Prompt gönderim sınırı:** satır > 1 olan adımlar her 64 bariyerde bir gönderilir (`kBatchSubmitEvery`); host
      bellekteki uzmanlarla 512 satırlık parça ~2,6 s sürüyor, tek gönderim 2 s TDR sınırını aşıyordu.
 4. **Sıra (TDD):** (a) `Qwen4Config` + tensör bulma; (b) numpy oracle `tests/qwen4_reference.py` + küçük GGUF

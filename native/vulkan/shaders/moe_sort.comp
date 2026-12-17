@@ -26,7 +26,7 @@ layout(push_constant) uniform PC {
   uint experts;
 } pc;
 
-const uint kMaxExperts = 128u;
+const uint kMaxExperts = 256u;  // Qwen4: 256 (vk_internal.h kMoeSortMaxExperts)
 const uint kTile = 64u;  // entries per moe_mm tile
 
 shared uint s_count[kMaxExperts];

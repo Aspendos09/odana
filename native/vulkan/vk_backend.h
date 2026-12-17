@@ -481,7 +481,15 @@ class VkBackend final : public backend::Backend {
                  const backend::Weight& down, const backend::Weight& down_scale,
                  const backend::MoeShape& shape, backend::Output mode,
                  backend::Rows out, int gate_slot, int down_slot);
-  /// First memory type in type_bits with all `want` flags and none of
+  /// Prompt form of MoeSoftmaxFfn steps 3-4 (n >= kMoeGemmMinTokens): entries
+  /// sorted by expert (moe_sort), tiled GEMMs for gate, up and down
+  /// (moe_mm.comp MOE_MM_PROJ / MOE_MM_DOWN), weighted slot sum
+  /// (moe_combine). Ids and weights are routed already.
+  void MoeSplitPrompt(const InputBinding& in, int64_t n,
+                      const backend::Weight& gate, const backend::Weight& up,
+                      const backend::Weight& down, int64_t experts,
+                      int64_t used, backend::Output mode, backend::Rows out);
+  ///First memory type in type_bits with all `want` flags and none of
   /// `avoid`; UINT32_MAX when none.
   [[nodiscard]] uint32_t FindMemoryType(uint32_t type_bits,
                                         VkMemoryPropertyFlags want,
@@ -942,6 +950,8 @@ class VkBackend final : public backend::Backend {
   static constexpr size_t kMoeSplitTypes = 10;  // kMoeSplitGgmlTypes.size()
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_proj_{};
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_split_down_{};
+  std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_proj_{};
+  std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_split_down_{};
   // QSA scratch: block keys, chosen positions, counts (per query row).
   backend::Tensor qsa_keys_{}, qsa_positions_{}, qsa_counts_{};
   // A decode row's selected K / V rows, contiguous (qsa_gather.comp).

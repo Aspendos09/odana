@@ -396,6 +396,26 @@ bool VkBackend::CreatePipelines() {
     p_moe_proj_[i] = std::move(*proj);
     p_moe_split_down_[i] = std::move(*down);
   }
+  // Their prompt GEMMs (moe_mm.comp MOE_MM_PROJ / MOE_MM_DOWN).
+  const std::array<std::span<const uint32_t>, kMoeSplitTypes> mm_proj_spv = {
+      kSpvMoeMmProjIq2Xxs, kSpvMoeMmProjIq2Xs,  kSpvMoeMmProjIq2S,
+      kSpvMoeMmProjIq1S,   kSpvMoeMmProjIq1M,   kSpvMoeMmProjIq3Xxs,
+      kSpvMoeMmProjIq3S,   kSpvMoeMmProjIq4Nl,  kSpvMoeMmProjIq4Xs,
+      kSpvMoeMmProjQ4K};
+  const std::array<std::span<const uint32_t>, kMoeSplitTypes> mm_sdown_spv = {
+      kSpvMoeMmSdownIq2Xxs, kSpvMoeMmSdownIq2Xs,  kSpvMoeMmSdownIq2S,
+      kSpvMoeMmSdownIq1S,   kSpvMoeMmSdownIq1M,   kSpvMoeMmSdownIq3Xxs,
+      kSpvMoeMmSdownIq3S,   kSpvMoeMmSdownIq4Nl,  kSpvMoeMmSdownIq4Xs,
+      kSpvMoeMmSdownQ4K};
+  for (size_t i = 0; i < kMoeSplitTypes; ++i) {
+    auto proj = CreateComputePipeline("moe_mm_proj", mm_proj_spv[i], 7,
+                                      sizeof(MoeMmPC), wave);
+    auto down = CreateComputePipeline("moe_mm_split_down", mm_sdown_spv[i], 7,
+                                      sizeof(MoeMmPC), wave);
+    if (!proj || !down) return false;
+    p_moe_mm_proj_[i] = std::move(*proj);
+    p_moe_mm_split_down_[i] = std::move(*down);
+  }
   const std::array<std::span<const uint32_t>, kIqTypes> moe_mm_gate_spv = {
       kSpvMoeMmGateUpIq2Xxs, kSpvMoeMmGateUpIq2Xs, kSpvMoeMmGateUpIq1S,
       kSpvMoeMmGateUpIq3Xxs, kSpvMoeMmGateUpIq3S,  kSpvMoeMmGateUpNvfp4,

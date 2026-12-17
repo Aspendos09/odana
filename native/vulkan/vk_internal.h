@@ -231,6 +231,7 @@ struct MoeMmPC {
   uint32_t experts;
   float beta;
   float linear_beta;
+  uint32_t add = 0;  // MOE_MM_PROJ: 0 gate pass, 1 up pass
 };
 // moe_sort.comp push constants.
 struct MoeSortPC {
@@ -249,6 +250,9 @@ struct MoeCombinePC {
 // matvecs (moe_iq) read fewer weight bytes than one 64-entry tile per
 // touched expert. Tuned on the RX 6700 XT (RESEARCH 13.2).
 constexpr int64_t kMoeGemmMinTokens = 8;
+// moe_sort.comp's shared table size (kMaxExperts): more experts take the
+// per-token path.
+constexpr int64_t kMoeSortMaxExperts = 256;
 // moe_mm tile: weight rows x entries (moe_sort kTile).
 constexpr int64_t kMoeTileRows = 64;
 constexpr int64_t kMoeTileEntries = 64;

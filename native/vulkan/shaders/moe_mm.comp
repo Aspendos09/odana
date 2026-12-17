@@ -15,6 +15,11 @@
 // MOE_MM_DOWN: expert weight [rows x ff]. A tile is 64 rows x 64 entries; it
 //   writes D[i][r] = W_e[r] . H[i] (no weights or scales: moe_combine.comp
 //   applies them and sums the slots in a fixed order).
+// MOE_MM_PROJ: one of separate gate / up expert weights [ff rows x cols]
+//   (Qwen4, ARCHITECTURE 4.10.1; moe_iq.comp MOE_PROJ's prompt form). A tile
+//   is 64 rows x 64 entries, X row of entry i: token i / used; u = W_e[r] .
+//   X: add 0 writes H[i][r] = u (gate pass), add 1 H[i][r] = silu(H[i][r]) *
+//   u (up pass).
 //
 // Workgroup (row tile, global tile): the global tile index is mapped to an
 // expert by a binary search of the tile offsets; indices past the last tile
@@ -32,7 +37,11 @@ layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) readonly buffer BufW { uint W[]; };
 layout(set = 0, binding = 1) readonly buffer BufX { vec4 X4[]; };
+#if defined(MOE_MM_PROJ)
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };  // up pass reads H
+#else
 layout(set = 0, binding = 2) writeonly buffer BufY { float Y[]; };
+#endif
 layout(set = 0, binding = 3) readonly buffer BufGrid { uint G[]; };
 layout(set = 0, binding = 4) readonly buffer BufOrder { uint Order[]; };
 layout(set = 0, binding = 5) readonly buffer BufOffsets { uint Offsets[]; };
@@ -47,6 +56,7 @@ layout(push_constant) uniform PC {
   uint experts;
   float beta;         // situ gate softcap
   float linear_beta;  // situ up softcap (<= 0: none)
+  uint add;           // MOE_MM_PROJ: 0 gate pass, 1 up pass
 } pc;
 
 #include "quant_decode.glsl"
@@ -127,7 +137,7 @@ void main() {
     uint m = idx / 8u;
     x_valid[it] = m < count;
     uint entry = x_valid[it] ? Order[first + m] : 0u;
-#if defined(MOE_MM_GATE_UP)
+#if defined(MOE_MM_GATE_UP) || defined(MOE_MM_PROJ)
     uint x_row = pc.x_first + entry / pc.used;
 #else
     uint x_row = entry;
@@ -223,7 +233,24 @@ void main() {
       Y[Order[first + m] * pc.rows + r] = acc[i][c];
     }
   }
+#elif defined(MOE_MM_PROJ)
+  for (uint i = 0u; i < 8u; ++i) {
+    uint r = r_base + ty + i * 8u;
+    if (r >= pc.rows) continue;
+    for (uint c = 0u; c < 4u; ++c) {
+      uint m = tx + c * 16u;
+      if (m >= count) continue;
+      uint yi = Order[first + m] * pc.rows + r;
+      float u = acc[i][c];
+      if (pc.add != 0u) {
+        float g = Y[yi];
+        Y[yi] = g / (1.0 + exp(-g)) * u;
+      } else {
+        Y[yi] = u;
+      }
+    }
+  }
 #else
-#error "define MOE_MM_GATE_UP or MOE_MM_DOWN"
+#error "define MOE_MM_GATE_UP, MOE_MM_DOWN or MOE_MM_PROJ"
 #endif
 }
