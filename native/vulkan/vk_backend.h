@@ -199,6 +199,10 @@ class VkBackend final : public backend::Backend {
   /// Bytes of VRAM free for this process now (VK_EXT_memory_budget when the
   /// device has it).
   [[nodiscard]] int64_t FreeDeviceBytes() const;
+  /// Before Init: whether --fast keeps KV caches in Q8 while ODANA_KV_Q8 is
+  /// unset (the engine turns it on for Qwen4, RESEARCH 36).
+  void SetKvQ8Default(bool on) { kv_q8_default_ = on; }
+  [[nodiscard]] bool kv_q8() const { return kv_q8_; }
 
   [[nodiscard]] const std::string& device_name() const { return device_name_; }
   /// One line: GPU family, subgroup sizes, features and the tuning in use
@@ -759,6 +763,7 @@ class VkBackend final : public backend::Backend {
   bool rebar_active_ = false;
   bool fast_math_ = false;
   bool kv_q8_ = false;  // ODANA_KV_Q8=1 (or --kv-q8) with fast_math_
+  bool kv_q8_default_ = false;  // SetKvQ8Default: used while ODANA_KV_Q8 is unset
   // ODANA_KV_TURBO: 0=off, 1=mixed (kTurbo4 on rows>2048, kQ8 on <=2048), 2=all.
   int kv_turbo_mode_ = 0;
   bool has_int_dot_ = false;

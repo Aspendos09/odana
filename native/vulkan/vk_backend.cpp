@@ -443,7 +443,9 @@ bool VkBackend::CreateDevice() {
   const char* fast_env = std::getenv("ODANA_VK_FAST");
   if (fast_env && std::strcmp(fast_env, "1") == 0) fast_math_ = true;
   const char* kv_q8_env = std::getenv("ODANA_KV_Q8");
-  kv_q8_ = fast_math_ && kv_q8_env && std::strcmp(kv_q8_env, "1") == 0;
+  // ODANA_KV_Q8 wins (1 on, anything else off); unset, the model's default.
+  kv_q8_ = fast_math_ && (kv_q8_env ? std::strcmp(kv_q8_env, "1") == 0
+                                    : kv_q8_default_);
   const char* kv_turbo_env = std::getenv("ODANA_KV_TURBO");
   kv_turbo_mode_ = 0;
   if (fast_math_ && kv_turbo_env) {

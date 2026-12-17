@@ -2039,6 +2039,9 @@ bozmasının (`range(80, 100)` → `range(80, 10)`, `200-400` → `20-4`, `100-2
   128K F16 1 028 / 66,2. llama.cpp aynı dosyada 127 / ~32 (pp ~9x, tg ~2,3x).
 - **Uzun bağlam:** 2 051 tokeni geçen promptlar (QSA seçimi) önceden ya çok yavaştı (decode 2 247 tokende ~20 tok/s)
   ya da Windows TDR ile `VK_ERROR_DEVICE_LOST` (sessiz asılma) veriyordu; yeni çekirdeklerle 5 488 token 64K'da doğru.
+- **Q8 KV:** KL(exact‖fast + Q8 KV), 2 247 tokenlik prompt: adım 0 `0,0004`, cevap boyunca en çok `0,0033`. Decode
+  dikkati 8'lik grupları 4'lük dilimlerle çalıştırınca Q8 decode d1024'te 37,9 → 84 tok/s; 64K'da Q8 ile 37 blok VRAM'de,
+  tg128 73,2 → 78,6. Qwen4 `--fast` varsayılanı Q8 KV oldu.
 - **Olumsuz sonuçlar:** (1) `moe_iq.comp` decode çekirdeklerinde IQ2_XXS / IQ2_XS ızgarasını iş grubu başına paylaşımlı
   belleğe kopyalamak (llama.cpp `init_iq_shmem` gibi) tg128'i **83,8 → 78,9** düşürdü: 4 satırlık iş grubu ~2 KB ağırlık
   okurken 2–4 KB ızgara yüklüyor; geri alındı. (2) `matvec_rows` 2 / 8: tg128 79,0 / 81,0 (4: 83,7); varsayılan kaldı.

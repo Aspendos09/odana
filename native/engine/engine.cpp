@@ -107,6 +107,8 @@ std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file,
 /// are placed automatically (measured on Qwen4 at max_batch 512: see
 /// docs/ARCHITECTURE.md 4.10.1).
 constexpr int64_t kActivationReserveBytes = int64_t(512) << 20;
+// Q8 KV cache bytes per value: 144 bytes per 128 values (vk AllocateKv).
+constexpr double kQ8KvBytesPerValue = 144.0 / 128.0;
 
 /// The most blocks whose experts fit in free_bytes of VRAM next to every
 /// other device weight (all_device places), context_bytes and the reserve;
@@ -299,21 +301,20 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
         if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
           context = std::max(1, std::atoi(env));
         }
-        const char* kv_q8 = std::getenv("ODANA_KV_Q8");
+        // Init decided the cache format before placing weights.
+        const bool kv_q8 = vk_backend_->kv_q8();
         const double kv_value_bytes =
-            !fast_math ? 4.0
-                       : (kv_q8 != nullptr && std::strcmp(kv_q8, "1") == 0 ? 1.125
-                                                                          : 2.0);
+            !fast_math ? 4.0 : (kv_q8 ? kQ8KvBytesPerValue : 2.0);
         const int64_t context_bytes =
             models::Qwen4ContextBytes(file_, context, kv_value_bytes);
         moe_gpu_layers = AutoMoeGpuLayers(
             file_, WeightPlaces(file_, arch, -1, true, &host_layers),
             free_bytes, context_bytes);
         std::fprintf(stderr,
-                     "vram free %.2f GB, context %lld needs %.2f GB: experts "
+                     "vram free %.2f GB, context %lld%s needs %.2f GB: experts "
                      "of %s blocks in VRAM\n",
                      double(free_bytes) / 1e9, static_cast<long long>(context),
-                     double(context_bytes) / 1e9,
+                     kv_q8 ? " (KV Q8)" : "", double(context_bytes) / 1e9,
                      moe_gpu_layers < 0 ? "all"
                                         : std::to_string(moe_gpu_layers).c_str());
       }
@@ -325,6 +326,9 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
       }
       return places;
     };
+    // Qwen4 --fast: Q8 KV cache by default (KL against exact <= 0.0033 over
+    // the answer, RESEARCH 36); the room goes to experts in VRAM.
+    vk_backend_->SetKvQ8Default(qwen4);
     const std::string err =
         vk_backend_->Init(file_, tensor_data, fast_math, place);
     if (!err.empty()) {

@@ -187,13 +187,26 @@ def test_vulkan_qwen4_kv_q8_matches_fp16_cache(evaluator, tiny, tmp_path):
     """Selection-path attention over a Q8 KV cache (the prompt passes the QSA
     budget) gives the FP16 cache's logits and tokens."""
     f16_out, q8_out = tmp_path / "f16.bin", tmp_path / "q8.bin"
-    f16_tokens, _ = run_eval(evaluator, tiny.path, f16_out, {}, ["--fast"])
+    f16_tokens, _ = run_eval(evaluator, tiny.path, f16_out, {"ODANA_KV_Q8": "0"}, ["--fast"])
     q8_tokens, _ = run_eval(evaluator, tiny.path, q8_out, {"ODANA_KV_Q8": "1"}, ["--fast"])
     f16 = np.fromfile(f16_out, dtype="<f4").reshape(STEPS + 1, tiny_qwen4.VOCAB)
     q8 = np.fromfile(q8_out, dtype="<f4").reshape(STEPS + 1, tiny_qwen4.VOCAB)
     error = np.abs(q8 - f16).max(axis=1) / np.abs(f16).max()
     assert error.max() < KV_Q8_VS_F16_TOLERANCE, np.array2string(error, precision=3)
     assert q8_tokens == f16_tokens
+
+
+KV_Q8_MESSAGE = "KV Q8"
+
+
+def test_vulkan_qwen4_fast_defaults_to_q8_kv(evaluator, tiny, tmp_path):
+    """--fast Qwen4 keeps its KV cache in Q8 unless ODANA_KV_Q8=0 (KL against
+    exact <= 0.0033 over the answer on the real model, RESEARCH 36; the cache
+    room goes to experts in VRAM: 64K tg128 73 -> 79 tok/s)."""
+    _, log = run_eval(evaluator, tiny.path, tmp_path / "a.bin", {}, ["--fast"])
+    assert KV_Q8_MESSAGE in log, log
+    _, log = run_eval(evaluator, tiny.path, tmp_path / "b.bin", {"ODANA_KV_Q8": "0"}, ["--fast"])
+    assert KV_Q8_MESSAGE not in log, log
 
 
 def test_vulkan_qwen4_host_memory_experts_match_oracle(evaluator, tiny, tmp_path):
