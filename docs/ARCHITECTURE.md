@@ -1551,6 +1551,17 @@ notu. Her önlem tek tek ve önce/sonra olarak ölçülür.
      karo başına bir kez okunur (önce her token için). pp512 351 → 547 t/s (RX 6700 XT, 8K).
    - **Prompt gönderim sınırı:** satır > 1 olan adımlar her 64 bariyerde bir gönderilir (`kBatchSubmitEvery`); host
      bellekteki uzmanlarla 512 satırlık parça ~2,6 s sürüyor, tek gönderim 2 s TDR sınırını aşıyordu.
+   - **Ölçülen (2026-12-17, RX 6700 XT, UD-IQ2_XXS, `--fast`, `--bench`):**
+
+     | Ayar | pp512 d0 | tg128 d0 | pp512 d1024 | tg128 d1024 |
+     |---|---:|---:|---:|---:|
+     | 8K, tüm uzmanlar VRAM'de | 1342 | 83,7 | 1395 | 82,5 |
+     | 64K varsayılan (6 katman host) | 1194 | 73,2 | 1282 | 72,8 |
+     | 128K F16 (12 katman host) | 1028 | 66,2 | 1126 | 65,6 |
+     | llama.cpp (aynı dosya, FA açık) | 127 | ~32 | - | - |
+
+     8K'da d4096: pp512 918, tg128 78,1. 5488 tokenlik needle prompt'u 64K'da doğru cevap. Q8 KV 64K'da d1024
+     decode'u yarıya düşürüyor (`PENDING_CHECKS` 0).
 4. **Sıra (TDD):** (a) `Qwen4Config` + tensör bulma; (b) numpy oracle `tests/qwen4_reference.py` + küçük GGUF
    `tests/tiny_qwen4.py`; (c) CPU arka ucu uçtan uca = oracle (`odana_eval`); (d) Vulkan `exact` = oracle; (e) uzman
    yerleşimi + bölünmüş GGUF, gerçek UD-IQ2_XXS ilk tokenler llama.cpp (`E:\local-llm\bin`, `qwen4exp` destekli)
