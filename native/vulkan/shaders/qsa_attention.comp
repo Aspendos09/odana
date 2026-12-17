@@ -54,7 +54,13 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared vec4 s_q[kHeads * kMaxVec4];
-shared vec4 s_kv[kTile * kStride4];  // the K tile, then the V tile
+// The K tile, then the V tile. KV16 keeps the cache's FP16 pairs packed
+// (uvec2 = 4 values): half the shared memory, so two workgroups fit per CU.
+#if defined(KV16)
+shared uvec2 s_kv[kTile * kStride4];
+#else
+shared vec4 s_kv[kTile * kStride4];
+#endif
 shared float s_p[kHeads * kTile];    // scores, then probabilities
 shared int s_pos[kTile];
 
@@ -70,17 +76,20 @@ vec4 LoadV4(uint e) {
   return unpackSnorm4x8(V[at + 4u + (j >> 2u)]) * uintBitsToFloat(V[at + (j >> 5u)]);
 }
 #elif defined(KV16)
-vec4 LoadK4(uint e) {
-  uint w = e >> 1u;
-  return vec4(unpackHalf2x16(K[w]), unpackHalf2x16(K[w + 1u]));
-}
-vec4 LoadV4(uint e) {
-  uint w = e >> 1u;
-  return vec4(unpackHalf2x16(V[w]), unpackHalf2x16(V[w + 1u]));
-}
+uvec2 LoadK4(uint e) { return uvec2(K[e >> 1u], K[(e >> 1u) + 1u]); }
+uvec2 LoadV4(uint e) { return uvec2(V[e >> 1u], V[(e >> 1u) + 1u]); }
 #else
 vec4 LoadK4(uint e) { return vec4(K[e], K[e + 1u], K[e + 2u], K[e + 3u]); }
 vec4 LoadV4(uint e) { return vec4(V[e], V[e + 1u], V[e + 2u], V[e + 3u]); }
+#endif
+
+/// Tile entry `at` as four floats; Zero4: an empty tile entry.
+#if defined(KV16)
+vec4 Kv4(uint at) { return vec4(unpackHalf2x16(s_kv[at].x), unpackHalf2x16(s_kv[at].y)); }
+const uvec2 kZero4 = uvec2(0u);  // +0.0 halves
+#else
+vec4 Kv4(uint at) { return s_kv[at]; }
+const vec4 kZero4 = vec4(0.0);
 #endif
 
 void main() {
@@ -117,14 +126,14 @@ void main() {
     for (uint e = tid; e < kTile * d4; e += kThreads) {
       uint j = e / d4, c = e % d4;
       s_kv[j * kStride4 + c] =
-          j < tile ? LoadK4(uint(s_pos[j]) * kv_cols + kv + 4u * c) : vec4(0.0);
+          j < tile ? LoadK4(uint(s_pos[j]) * kv_cols + kv + 4u * c) : kZero4;
     }
     barrier();
     float score = -1.0 / 0.0;
     if (head_live && lane < tile) {
       float dot4 = 0.0;
       for (uint c = 0u; c < d4; ++c) {
-        dot4 += dot(s_q[lh * kMaxVec4 + c], s_kv[lane * kStride4 + c]);
+        dot4 += dot(s_q[lh * kMaxVec4 + c], Kv4(lane * kStride4 + c));
       }
       score = dot4;
     }
@@ -138,7 +147,7 @@ void main() {
     for (uint e = tid; e < kTile * d4; e += kThreads) {
       uint j = e / d4, c = e % d4;
       s_kv[j * kStride4 + c] =
-          j < tile ? LoadV4(uint(s_pos[j]) * kv_cols + kv + 4u * c) : vec4(0.0);
+          j < tile ? LoadV4(uint(s_pos[j]) * kv_cols + kv + 4u * c) : kZero4;
     }
     barrier();
     if (head_live) {
@@ -150,7 +159,7 @@ void main() {
         uint c = lane + kTile * j;
         if (c >= d4) break;
         vec4 sum = vec4(0.0);
-        for (uint k = 0u; k < tile; ++k) sum += s_p[lh * kTile + k] * s_kv[k * kStride4 + c];
+        for (uint k = 0u; k < tile; ++k) sum += s_p[lh * kTile + k] * Kv4(k * kStride4 + c);
         acc[j] = acc[j] * rescale + sum;
       }
       running_max = new_max;
