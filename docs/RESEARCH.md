@@ -2049,7 +2049,8 @@ bozmasının (`range(80, 100)` → `range(80, 10)`, `200-400` → `20-4`, `100-2
   `HcCombine` 0,3 ms, geri kalan (PLE, çıkış katmanı, gömme) 1,6 ms. `CopyColumns` (120 dispatch) atlamak +%0,5:
   **dispatch sayısı asıl sorun değil**; tembel bariyerle küçük çekirdekler ucuz. En büyük pay: uzman matvec'lerinin
   bant genişliği (satır başına az iş: down 512 sütun = 2 blok / 32 şerit, 8 uzman sırayla). Up geçişi ~0,8 ms;
-  gate+up birleştirmek aynı baytı okur (tahmini ≤ %3).
+  gate+up birleştirmek aynı baytı okur (tahmini ≤ %3). Yalnız MoE için iş grubu başına satır 1 / 2 / 8: tg128 80,5 /
+  83,5 / 82,4 (4: 83,9); değişmedi — kazanç çekirdeğin iç yapısında (şerit başına iş), ızgara boyutunda değil.
 - **Olumsuz sonuçlar:** (1) `moe_iq.comp` decode çekirdeklerinde IQ2_XXS / IQ2_XS ızgarasını iş grubu başına paylaşımlı
   belleğe kopyalamak (llama.cpp `init_iq_shmem` gibi) tg128'i **83,8 → 78,9** düşürdü: 4 satırlık iş grubu ~2 KB ağırlık
   okurken 2–4 KB ızgara yüklüyor; geri alındı. (2) `matvec_rows` 2 / 8: tg128 79,0 / 81,0 (4: 83,7); varsayılan kaldı.
