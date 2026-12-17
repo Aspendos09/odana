@@ -2039,4 +2039,9 @@ bozmasının (`range(80, 100)` → `range(80, 10)`, `200-400` → `20-4`, `100-2
   128K F16 1 028 / 66,2. llama.cpp aynı dosyada 127 / ~32 (pp ~9x, tg ~2,3x).
 - **Uzun bağlam:** 2 051 tokeni geçen promptlar (QSA seçimi) önceden ya çok yavaştı (decode 2 247 tokende ~20 tok/s)
   ya da Windows TDR ile `VK_ERROR_DEVICE_LOST` (sessiz asılma) veriyordu; yeni çekirdeklerle 5 488 token 64K'da doğru.
+- **Olumsuz sonuçlar:** (1) `moe_iq.comp` decode çekirdeklerinde IQ2_XXS / IQ2_XS ızgarasını iş grubu başına paylaşımlı
+  belleğe kopyalamak (llama.cpp `init_iq_shmem` gibi) tg128'i **83,8 → 78,9** düşürdü: 4 satırlık iş grubu ~2 KB ağırlık
+  okurken 2–4 KB ızgara yüklüyor; geri alındı. (2) `matvec_rows` 2 / 8: tg128 79,0 / 81,0 (4: 83,7); varsayılan kaldı.
+- **Gerçek dosyanın uzman tipleri** (`scratch/gguf_keys.py`): gate/up 24 katman IQ2_XXS, 8 IQ2_XS, 8 IQ2_S; down 24
+  IQ2_XS, 8 IQ2_S, 8 IQ3_XXS; MTP bloğu Q4_K.
 
