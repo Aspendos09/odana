@@ -9,29 +9,29 @@
 // Layout: one workgroup per (KV group, up to kHeads of its query heads, row):
 // the group's heads share every K / V tile, so the cache is read once per
 // group instead of once per head (8x less traffic on Qwen4's 16 / 2 heads).
-// A tile is kTile listed positions, loaded with consecutive threads on
-// consecutive values into shared memory (rows padded by one float: the score
-// step reads one row per thread without bank conflicts). Thread (head lh,
-// lane) scores position `lane` for head lh, then owns output values lane +
-// kTile * j; an online softmax runs across tiles. The old kernel (one thread
-// per position, a serial dot from global memory, one workgroup per head)
-// took 2.3 ms per layer at one row and stalled the GPU on 512-row chunks.
+// A tile is kTile listed positions, loaded as vec4s (consecutive threads on
+// consecutive values) into shared memory, rows padded by one vec4. Thread
+// (head lh, lane) scores position `lane` for head lh with vec4 reads, then
+// owns output vec4s lane + kTile * j; an online softmax runs across tiles.
+// vec4 shared reads (one per 4 multiply-adds instead of two scalar reads per
+// one) took a 512-row chunk at depth 4096 from 51 ms per layer (RX 6700 XT).
 //
 // KV16: the cache holds FP16 values (two per uint, --fast); KV8: Q8 blocks of
 // 128 values (--kv-q8: 4 float scales per 32 values, then 32 words of
 // snorm4x8, head_norm_rope_kv.comp); else float.
 // Inputs: Q [n x heads * head_dim], K, V [positions x kv_heads * head_dim],
-// Positions, Counts. Output: Out [n x heads * head_dim].
+// Positions, Counts. Output: Out [n x heads * head_dim]. head_dim % 4 == 0.
 //
-// Extending: TurboQuant caches are another LoadK / LoadV pair; head_dim above
-// kMaxHeadDim needs more output slots per thread.
+// Extending: TurboQuant caches are another LoadK4 / LoadV4 pair; head_dim
+// above kMaxHeadDim needs more output slots per thread.
 layout(local_size_x = 256) in;
 const uint kThreads = 256u;
-const uint kTile = 32u;                     // positions per tile
-const uint kHeads = kThreads / kTile;       // query heads per workgroup
+const uint kTile = 32u;                       // positions per tile
+const uint kHeads = kThreads / kTile;         // query heads per workgroup
 const uint kMaxHeadDim = 256u;
-const uint kStride = kMaxHeadDim + 1u;      // padded shared row (bank spread)
-const uint kSlots = kMaxHeadDim / kTile;    // output values per thread
+const uint kMaxVec4 = kMaxHeadDim / 4u;       // vec4s per head row
+const uint kStride4 = kMaxVec4 + 1u;          // padded shared row (vec4s)
+const uint kSlots4 = kMaxVec4 / kTile;        // output vec4s per thread
 
 layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
 #if defined(KV16) || defined(KV8)
@@ -53,39 +53,39 @@ layout(push_constant) uniform PC {
   float scale;
 } pc;
 
-shared float s_q[kHeads * kMaxHeadDim];
-shared float s_kv[kTile * kStride];  // the K tile, then the V tile
+shared vec4 s_q[kHeads * kMaxVec4];
+shared vec4 s_kv[kTile * kStride4];  // the K tile, then the V tile
 shared float s_p[kHeads * kTile];    // scores, then probabilities
 shared int s_pos[kTile];
 
-/// Cache value e (row-major index) as float.
+/// Cache values e .. e + 3 (row-major index, e % 4 == 0) as a vec4.
 #if defined(KV8)
 const uint kQ8BlockWords = 36u;  // 4 scales + 32 snorm4x8 words per 128 values
-#endif
-float LoadK(uint e) {
-#if defined(KV8)
+vec4 LoadK4(uint e) {
   uint at = (e >> 7u) * kQ8BlockWords, j = e & 127u;
-  return unpackSnorm4x8(K[at + 4u + (j >> 2u)])[j & 3u] * uintBitsToFloat(K[at + (j >> 5u)]);
-#elif defined(KV16)
-  return unpackHalf2x16(K[e >> 1u])[e & 1u];
-#else
-  return K[e];
-#endif
+  return unpackSnorm4x8(K[at + 4u + (j >> 2u)]) * uintBitsToFloat(K[at + (j >> 5u)]);
 }
-float LoadV(uint e) {
-#if defined(KV8)
+vec4 LoadV4(uint e) {
   uint at = (e >> 7u) * kQ8BlockWords, j = e & 127u;
-  return unpackSnorm4x8(V[at + 4u + (j >> 2u)])[j & 3u] * uintBitsToFloat(V[at + (j >> 5u)]);
-#elif defined(KV16)
-  return unpackHalf2x16(V[e >> 1u])[e & 1u];
-#else
-  return V[e];
-#endif
+  return unpackSnorm4x8(V[at + 4u + (j >> 2u)]) * uintBitsToFloat(V[at + (j >> 5u)]);
 }
+#elif defined(KV16)
+vec4 LoadK4(uint e) {
+  uint w = e >> 1u;
+  return vec4(unpackHalf2x16(K[w]), unpackHalf2x16(K[w + 1u]));
+}
+vec4 LoadV4(uint e) {
+  uint w = e >> 1u;
+  return vec4(unpackHalf2x16(V[w]), unpackHalf2x16(V[w + 1u]));
+}
+#else
+vec4 LoadK4(uint e) { return vec4(K[e], K[e + 1u], K[e + 2u], K[e + 3u]); }
+vec4 LoadV4(uint e) { return vec4(V[e], V[e + 1u], V[e + 2u], V[e + 3u]); }
+#endif
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
-  uint d = pc.head_dim;
+  uint d = pc.head_dim, d4 = pc.head_dim / 4u;
   uint group = pc.heads / pc.kv_heads;  // query heads per KV head
   uint chunks = (group + kHeads - 1u) / kHeads;
   uint g = gl_WorkGroupID.x / chunks;
@@ -97,31 +97,36 @@ void main() {
   uint lh = tid / kTile, lane = tid % kTile;
   bool head_live = lh < local_heads;
 
-  for (uint i = tid; i < kHeads * d; i += kThreads) {
-    uint hh = i / d, c = i % d;
-    s_q[hh * kMaxHeadDim + c] =
-        hh < local_heads ? Q[(r * pc.heads + first_head + hh) * d + c] * pc.scale : 0.0;
+  for (uint i = tid; i < kHeads * d4; i += kThreads) {
+    uint hh = i / d4, c = i % d4;
+    uint at = (r * pc.heads + first_head + hh) * d + 4u * c;
+    s_q[hh * kMaxVec4 + c] = hh < local_heads
+        ? vec4(Q[at], Q[at + 1u], Q[at + 2u], Q[at + 3u]) * pc.scale
+        : vec4(0.0);
   }
   uint count = Counts[r];
   float running_max = -1.0 / 0.0;
   float running_sum = 0.0;
-  float acc[kSlots];
-  for (uint j = 0u; j < kSlots; ++j) acc[j] = 0.0;
+  vec4 acc[kSlots4];
+  for (uint j = 0u; j < kSlots4; ++j) acc[j] = vec4(0.0);
 
   for (uint start = 0u; start < count; start += kTile) {
     uint tile = min(kTile, count - start);
     if (tid < kTile) s_pos[tid] = tid < tile ? Positions[r * pc.max_positions + start + tid] : 0;
     barrier();
-    for (uint e = tid; e < kTile * d; e += kThreads) {
-      uint j = e / d, c = e % d;
-      s_kv[j * kStride + c] = j < tile ? LoadK(uint(s_pos[j]) * kv_cols + kv + c) : 0.0;
+    for (uint e = tid; e < kTile * d4; e += kThreads) {
+      uint j = e / d4, c = e % d4;
+      s_kv[j * kStride4 + c] =
+          j < tile ? LoadK4(uint(s_pos[j]) * kv_cols + kv + 4u * c) : vec4(0.0);
     }
     barrier();
     float score = -1.0 / 0.0;
     if (head_live && lane < tile) {
-      float dot = 0.0;
-      for (uint c = 0u; c < d; ++c) dot += s_q[lh * kMaxHeadDim + c] * s_kv[lane * kStride + c];
-      score = dot;
+      float dot4 = 0.0;
+      for (uint c = 0u; c < d4; ++c) {
+        dot4 += dot(s_q[lh * kMaxVec4 + c], s_kv[lane * kStride4 + c]);
+      }
+      score = dot4;
     }
     s_p[lh * kTile + lane] = score;
     barrier();
@@ -130,9 +135,10 @@ void main() {
     float p = (head_live && lane < tile) ? exp(score - new_max) : 0.0;
     barrier();  // every head's max is read before probabilities overwrite it
     s_p[lh * kTile + lane] = p;
-    for (uint e = tid; e < kTile * d; e += kThreads) {
-      uint j = e / d, c = e % d;
-      s_kv[j * kStride + c] = j < tile ? LoadV(uint(s_pos[j]) * kv_cols + kv + c) : 0.0;
+    for (uint e = tid; e < kTile * d4; e += kThreads) {
+      uint j = e / d4, c = e % d4;
+      s_kv[j * kStride4 + c] =
+          j < tile ? LoadV4(uint(s_pos[j]) * kv_cols + kv + 4u * c) : vec4(0.0);
     }
     barrier();
     if (head_live) {
@@ -140,11 +146,11 @@ void main() {
       for (uint k = 0u; k < tile; ++k) tile_sum += s_p[lh * kTile + k];
       float rescale = exp(running_max - new_max);  // 0 on the first tile
       running_sum = running_sum * rescale + tile_sum;
-      for (uint j = 0u; j < kSlots; ++j) {
+      for (uint j = 0u; j < kSlots4; ++j) {
         uint c = lane + kTile * j;
-        if (c >= d) break;
-        float sum = 0.0;
-        for (uint k = 0u; k < tile; ++k) sum += s_p[lh * kTile + k] * s_kv[k * kStride + c];
+        if (c >= d4) break;
+        vec4 sum = vec4(0.0);
+        for (uint k = 0u; k < tile; ++k) sum += s_p[lh * kTile + k] * s_kv[k * kStride4 + c];
         acc[j] = acc[j] * rescale + sum;
       }
       running_max = new_max;
@@ -152,9 +158,14 @@ void main() {
     barrier();  // the next tile overwrites s_pos, s_kv and s_p
   }
   if (!head_live) return;
-  for (uint j = 0u; j < kSlots; ++j) {
+  for (uint j = 0u; j < kSlots4; ++j) {
     uint c = lane + kTile * j;
-    if (c >= d) break;
-    Out[(r * pc.heads + first_head + lh) * d + c] = acc[j] / running_sum;
+    if (c >= d4) break;
+    uint at = (r * pc.heads + first_head + lh) * d + 4u * c;
+    vec4 o = acc[j] / running_sum;
+    Out[at] = o.x;
+    Out[at + 1u] = o.y;
+    Out[at + 2u] = o.z;
+    Out[at + 3u] = o.w;
   }
 }

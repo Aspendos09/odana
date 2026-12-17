@@ -386,7 +386,7 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
   }
   const auto kv_fmt = tensors_[keys.id].kv_fmt;
   if (kv_fmt == TensorRecord::KvFormat::kTurbo4 ||
-      shape.head_dim > int64_t(kQsaMaxHeadDim)) {
+      shape.head_dim > int64_t(kQsaMaxHeadDim) || shape.head_dim % 4 != 0) {
     std::fprintf(stderr, "qsa_attention: KV format or head_dim unsupported\n");
     return;
   }
