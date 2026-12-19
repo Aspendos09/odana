@@ -2105,8 +2105,8 @@ Kaynak: https://loyal.ai/packofpups (17 Aralık 2026; otomatik okuyucuya 403, ta
 https://huggingface.co/LoyalAI/Pack-of-Pups. Sayılar yayıncının [U] (bizde ölçülmedi).
 - **Ne:** Qwen4-35B-A3B'den türetilmiş, Apache-2.0. Uzmanlar (32,2 milyar ağırlık) −1/0/+1, 8,71 GB; dikkat ve
   paylaşılan katmanlar "çoğu 8 bit", 2,92 GB; "Engram" 4,42 GB, üçlü. Toplam 16,05 GB (BF16: 111,04 GB). Görüntü kısmı yok.
-  **Engram = bizim PLE tablosu** (`per_layer_token_embd`, 128 × 160 M ≈ 20,5 milyar satır, son tokenlerle arama; bizim
-  UD-IQ2_XXS dosyasında IQ4_NL ~10 GB, ARCHITECTURE 4.10). [D: boyut eşleşmesi]
+  **Engram = bizim PLE tablosu** (`per_layer_token_embd`, 160 M satır × 128 ≈ 20,5 milyar değer, son tokenlerle arama; bizim
+  UD-IQ2_XXS dosyasında IQ4_NL 11,52 GB, ARCHITECTURE 4.10). [D: boyut eşleşmesi]
 - **Kalite (ilk checkpoint, BF16 Qwen4'e göre "korunan"):** τ²-bench 78,8 / 79,9 (%99), τ³ 71,9 / 77,8 (%92), BFCL v4
   67,2 / 70,4 (%96), IFEval 80,0 / 87,1 (%92), IFBench 41,0 / 53,0 (%77), MuSR %95, MBPP+ 65,3 / 70,9 (%92); ortalama
   %92 (matematik dışarıda). Sonraki "factuality" revizyonunda 22 dikkat izdüşümü değişti, skorlar yeniden koşulmadı.
@@ -2115,8 +2115,19 @@ https://huggingface.co/LoyalAI/Pack-of-Pups. Sayılar yayıncının [U] (bizde �
 - **Biçim:** kendi paketlenmiş üçlü biçimi; resmi yol `unpack.py` ile BF16'ya açıp (≈112 GB ek disk) vLLM. GGUF yok
   (HF'de 1 türev quant listeleniyor, bakılmadı). odana için: ya biçim okuyucu ya GGUF'a üçlü tiple dönüştürücü; üçlü
   çekirdek Bonsai hedefiyle ortak (ARCHITECTURE 2.2, H3).
-- **Bizim için anlamı:** (1) Disk/RAM: 23,4 GB'lık UD-IQ2_XXS yerine 16 GB; PLE tablosu ~10 → 4,4 GB host RAM.
-  (2) VRAM: uzman + gövde ~11,6 GB, bizim dosyada ~11–12 GB; 12 GB kartta kazanç küçük (birkaç uzman bloğu daha).
+- **Paketleme (`unpack.py`, HF `raw/main/unpack.py`) [D]:** safetensors (`experts-*` 4 × 1,67 GB, `expert-steps-*`
+  4 × 503 MB, `shared` 1,81 GB, `embeddings` 1,03 GB, `small` 59 MB), `lookup/` ve düzeni tarif eden `pack.json`.
+  - *Uzman:* üçlü değerler taban 3, bayt başına 5 basamak (en düşük önce); 256 değerde bir ölçek; 4 değerde bir 2 bitlik
+    kod: `adım = clamp(1 + levels[kod] / sqrt(max(1, 4'lükteki sıfır olmayan sayısı)), 0.125, 2)`.
+    `T' = T · ölçek · adım` olmak üzere `W = T' · diag(işaret_n) · H₅₁₂` (normalize, simetrik Hadamard; girdi boyutunda
+    512'lik bloklar). Yani `W·x = T' · (işaret_n ⊙ (H₅₁₂·x))`: **önce Hadamard, sonra işaret**. Döndürme ağırlık yerine
+    girdiye uygulanabilir; işaretler yalnız girdi genişliğine bağlı. Gate / up için girdi uzmanlar arasında ortak (tek
+    dönüşüm); down'ın girdisi uzman başına farklı (seçilen uzman başına bir dönüşüm).
+  - *Diğer ağırlıklar:* 8 bit, `kod − 127`, 128 değerde bir ölçek; bir kısmı paketlenmemiş. *Engram / PLE:* önce tüm üçlü
+    kodlar, sonra satır başına FP16 ölçek.
+- **Bizim için anlamı:** (1) Disk/RAM: 23,40 GB'lık UD-IQ2_XXS yerine 16,05 GB; PLE tablosu 11,52 → 4,42 GB host RAM.
+  (2) VRAM: uzmanlar 2,16 bit / ağırlık, 8,71 GB; bizim dosyanın tip sayılarından (bölüm 36) ortalama 2,34 bit, 9,41 GB:
+  yalnız **%7** daha az bayt, yani bayt sayısı tek başına belirgin hız getirmez; üstüne Hadamard işi eklenir.
   (3) Hız: üçlü çözme ızgara tablosu istemez (IQ2'nin dolaylı okumaları yok); en kötü kalemimiz MoE uzman matvec'i
   (%25–27 verim, bölüm 37) için daha basit bir mikro-çekirdek. Ölçülmeden kazanç iddia edilmez. (4) Kalite: bizim
   UD-IQ2_XXS'in BF16'ya göre benchmark kaybı bilinmiyor; karşılaştırma için aynı testler gerekir. (5) SSD'den uzman

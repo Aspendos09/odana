@@ -3061,3 +3061,29 @@ Bu çerçevenin hiçbir parçası CPU'da gerçek boyutta hesap yapmaz:
   bağlanacak).
 - **Kural:** CPU'da çalışan yeni bir adım, en büyük desteklenen modelde süresi ölçülmeden (ya da sınırı kanıtlanmadan)
   eklenmez.
+
+### 16.11 Biçimden bağımsız yükleme: GGUF dışındaki kaplar (tasarım, 2026-12-19; uygulanmadı)
+
+Bugün yalnız GGUF okunur: okuyucu ve quant tanımları llama.cpp ile birebir kıyaslanabiliyor (4.2) ve tek dosyada meta
+veri, tokenizer ve şablon var. Bu bir ilke değil; bölüm 7 başka kapların yeni okuyucu + tür ile geleceğini söylüyor.
+Eksik olan: GGUF'u çıkmamış ya da GGUF'ta karşılığı olmayan paketlemeler (RESEARCH 38) çalışmıyor.
+
+```mermaid
+flowchart LR
+  G[GGUF] --> TS["TensorSource<br/>ad, şekil, depolama tipi,<br/>bayt aralığı, meta veri"]
+  S["safetensors<br/>+ config.json / pack.json"] --> TS
+  TS --> MAP["Mimari eşleme tablosu<br/>HF adı → GGUF adı"]
+  TS --> COD["Codec kaydı<br/>tip → mikro-çekirdek<br/>+ girdi dönüşümü"]
+  MAP --> MC[ModelConfig + tensör tablosu]
+  COD --> BE[Arka uç çekirdekleri]
+```
+
+- **`TensorSource`:** GGUF okuyucusu bir uygulaması olur. safetensors: 8 bayt başlık uzunluğu + JSON başlık + ham veri.
+- **Eşleme tablosu:** HF anahtar ve tensör adları llama.cpp adlarına tabloyla çevrilir (4.1 kuralı); grafik değişmez.
+- **Codec kaydı:** depolama tipi → CPU referansı + arka uç mikro-çekirdeği (16.2) + isteğe bağlı **girdi dönüşümü** (ör.
+  Hadamard-512, sonra işaret). Codec `OpKey`'in tip alanına girer.
+- **Tokenizer:** HF `tokenizer.json` okuyucusu, GGUF tokenizer'ıyla aynı testlerden geçer.
+- **Dönüştürme adımı yok:** dosya olduğu gibi okunur; 16.10 CPU bütçesi geçerlidir.
+- **Test:** her codec için Python'da üretilen küçük sentetik paket; gerçek dosyada birkaç satır yayıncının koduyla
+  karşılaştırılır (tam açma yok).
+- **Sıra:** safetensors kaynağı → eşleme tablosu → codec'ler (CPU, sonra Vulkan) → tokenizer → `--plan` sıfır fallback.
