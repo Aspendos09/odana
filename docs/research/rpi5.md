@@ -307,3 +307,22 @@ Uygulanan değişiklikler (`native/cpu/`, `build.zig`):
 - **Son doğrulama (`clang-format` sonrası):** `tests/test_cpu_fast.py` yerel x86_64 `10 passed`, Pi 5 ARM64 `10 passed
   (0,92 s)`.
 
+### 42.3 Gerçek çok-parçalı uzun bağlam NIAH doğrulaması (~14,5K token) [D]
+
+512 tokenlik 29 parça boyunca RoPE konumları, causal mask, `Q8_0` GQA gruplamalı dikkat (`DotQ8_0_Q8_0_Group` /
+`AccumQ8_0_F32_Group`), `FastExpF32x4` softmax ve hibrit Gated DeltaNet durum aktarımının uçtan uca doğrulanması için
+çeşitli sensör kayıtlarından oluşan **36 953 karakter / 265 satırlık** günlük içine 3 derinlikte kod yerleştirildi:
+%10 (`Project Orion`: `KESTREL-4829`), %50 (`Sector Delta`: `MARBLE-7315`), %90 (`Node Vega`: `COBALT-9164`).
+
+| Model (`--fast --kv-q8 --threads 4`) | Gerçek token (parça) | Prefill | Decode | Max RSS *(vs `pp532`)* | Duvar süresi | Hatırlama |
+|---|---:|---:|---:|---:|---:|---:|
+| **Qwen3.5-2B-Q4_K_M** (`ctx 262 144`, 3:1 DeltaNet) | **14 638** (29× 512) | **34,56 tok/s** | **6,50 tok/s** *(62 tok)* | **1,61 GiB** *(+0,08 GiB)* | 434,56 s | **3/3** |
+| **Qwen3-1.7B-Q4_K_M** (`ctx 40 960`, 28 tam dikkat) | **14 401** (29× 512) | 9,58 tok/s | 3,74 tok/s *(72 tok)* | 2,01 GiB *(+0,78 GiB)* | 1 524,40 s | **3/3** |
+
+- **Mimari fark (aynı ~14,5K bağlamda):** `pp532`'de benzer hızda olan iki modelden **Qwen3.5-2B** (6 tam dikkat + 18
+  DeltaNet katmanı), **Qwen3-1.7B**'ye (28 tam $O(N^2)$ dikkat katmanı) kıyasla **3,61× daha hızlı prefill**, **1,74×
+  daha hızlı decode** ve **0,40 GiB daha az RAM** tüketti.
+- **Termal (32 dk 40 sn kesintisiz yük):** `PRE 55,4 °C →` (ara ölçüm `80,7 °C`) `→ POST 75,2 °C`, `arm=2400 MHz`,
+  `get_throttled=0xf0000` (aktif alt nibble `0x0`, **aktif throttling yok**).
+- İki model de `--kv-q8` ile 3/3 eksiksiz geçtiği için FP16 KV geri dönüş koşusuna gerek kalmadı.
+
