@@ -1,0 +1,104 @@
+// Residual-matvec epilogue (included by linear_q{4,5,6}k_dp4a.comp built with
+// -DNORM_EPILOGUE; --fast decode, one token). The matvec adds W x to the
+// residual row Y (pc.rows values). The workgroups count themselves in
+// Count[0]; the last one computes the next RMSNorm of the whole row,
+// Y * Gamma / sqrt(mean(Y^2) + pc.next_eps), and writes it twice: Q8_1 to
+// XqNext (9 words per 32 values) and float to NormNext. Its first 64
+// invocations repeat rms_norm_q8_1.comp's loops and reductions, so XqNext is
+// bit-identical to that pass. The next PrepareInputQ8 / PrepareInput then
+// find both cached: no norm pass and no barrier (RESEARCH 11.12).
+// Needs from the includer: Y declared coherent, pc.rows, pc.next_eps, and
+// every invocation of the workgroup calling NormEpilogue().
+// Extending: another reduction of the finished output fits the same pattern.
+
+layout(set = 0, binding = 3) readonly buffer BufGamma { float Gamma[]; };
+layout(set = 0, binding = 4) writeonly buffer BufXqNext { uint XqNext[]; };
+layout(set = 0, binding = 5) writeonly buffer BufNormNext { float NormNext[]; };
+layout(set = 0, binding = 6) coherent buffer BufCount { uint Count[]; };
+
+const uint kNormThreads = 64u;  // rms_norm_q8_1.comp's workgroup size
+const uint kNormParts = 16u;    // its s_part size
+
+shared bool s_norm_last;
+shared float s_norm_part[kNormParts];
+
+vec4 RowVec4(uint i4) {
+  return vec4(Y[4u * i4], Y[4u * i4 + 1u], Y[4u * i4 + 2u], Y[4u * i4 + 3u]);
+}
+
+vec4 GammaVec4(uint i4) {
+  return vec4(Gamma[4u * i4], Gamma[4u * i4 + 1u], Gamma[4u * i4 + 2u],
+              Gamma[4u * i4 + 3u]);
+}
+
+uint PackQ8x4(ivec4 q) {
+  return (uint(q.x) & 0xffu) | ((uint(q.y) & 0xffu) << 8u) |
+         ((uint(q.z) & 0xffu) << 16u) | ((uint(q.w) & 0xffu) << 24u);
+}
+
+// Sum of squares of Y with rms_norm_q8_1.comp's order (lid < 64 only).
+float NormSumOfSquares(uint lid, uint num_blocks) {
+  float sum = 0.0;
+  if (lid < kNormThreads) {
+    for (uint b = lid; b < num_blocks; b += kNormThreads) {
+      for (uint k = 0u; k < 8u; ++k) {
+        vec4 v = RowVec4(b * 8u + k);
+        sum += dot(v, v);
+      }
+    }
+  }
+  float sg = subgroupAdd(sum);  // invocations >= 64 add zeros
+  if (gl_SubgroupSize >= kNormThreads) return sg;  // invocation 0's subgroup
+  if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < kNormParts) {
+    s_norm_part[gl_SubgroupID] = sg;
+  }
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < kNormThreads / gl_SubgroupSize; ++i) {
+    total += s_norm_part[i];
+  }
+  return total;
+}
+
+void NormEpilogue() {
+  uint lid = gl_LocalInvocationIndex;
+  uint groups = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+  memoryBarrierBuffer();  // release this workgroup's Y writes
+  barrier();
+  if (lid == 0u) s_norm_last = atomicAdd(Count[0], 1u) == groups - 1u;
+  barrier();
+  if (!s_norm_last) return;  // workgroup-uniform
+  memoryBarrierBuffer();     // acquire the other workgroups' Y writes
+
+  uint num_blocks = pc.rows >> 5u;
+  float total = NormSumOfSquares(lid, num_blocks);
+  float inv = inversesqrt(total / float(pc.rows) + pc.next_eps);
+  if (lid < kNormThreads) {
+    for (uint b = lid; b < num_blocks; b += kNormThreads) {
+      vec4 vals[8];
+      float amax = 0.0;
+      for (uint k = 0u; k < 8u; ++k) {
+        vec4 v = RowVec4(b * 8u + k) * inv * GammaVec4(b * 8u + k);
+        vals[k] = v;
+        vec4 av = abs(v);
+        amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
+      }
+      float d = amax / 127.0;
+      float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+      uint out_base = b * 9u;
+      int qsum = 0;
+      for (uint k = 0u; k < 8u; ++k) {
+        ivec4 q = clamp(ivec4(round(vals[k] * inv_d)), ivec4(-127), ivec4(127));
+        qsum += q.x + q.y + q.z + q.w;
+        XqNext[out_base + 1u + k] = PackQ8x4(q);
+        uint f = (b * 8u + k) * 4u;
+        NormNext[f] = vals[k].x;
+        NormNext[f + 1u] = vals[k].y;
+        NormNext[f + 2u] = vals[k].z;
+        NormNext[f + 3u] = vals[k].w;
+      }
+      XqNext[out_base] = packHalf2x16(vec2(d, d * float(qsum)));
+    }
+  }
+  if (lid == 0u) Count[0] = 0u;  // every other workgroup has counted
+}

@@ -1,0 +1,104 @@
+#version 450
+// Gated delta rule for prompts (n > 1 tokens), the same math as
+// gated_delta_net.comp (ARCHITECTURE 2.1 steps 3-5; inputs, state layout and
+// push constants identical): one workgroup = one wave of 32 invocations = 32
+// value columns j of value head h, each holding all k_dim (<= 128) state rows
+// S[i][j] in registers. The recurrence is sequential over tokens, so the cost
+// per token is what matters: here no cross-slice reductions and only the two
+// barriers that guard the shared q / k (one wave: cheap), where
+// gated_delta_net.comp splits the key rows over 4 waves and pays three
+// workgroup barriers per token. Decode (n = 1) keeps gated_delta_net.comp,
+// whose 4x more waves read and write the state at full bandwidth.
+// Every invocation sums the q and k norms over all key rows itself (no
+// subgroup operations: their width varies between devices).
+// Extending: a chunked (parallel-in-tokens) form would replace the token loop.
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQkv { float Qkv[]; };
+layout(set = 0, binding = 1) readonly buffer BufAlpha { float Alpha[]; };
+layout(set = 0, binding = 2) readonly buffer BufBeta { float BetaRaw[]; };
+layout(set = 0, binding = 3) readonly buffer BufDtBias { float DtBias[]; };
+layout(set = 0, binding = 4) readonly buffer BufDecay { float A[]; };
+layout(set = 0, binding = 5) buffer BufState { float State[]; };
+layout(set = 0, binding = 6) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint k_heads;
+  uint v_heads;
+  uint k_dim;
+  uint v_dim;
+  uint n;
+  uint qkv_cols;
+  float eps;
+  float scale;  // 1 / sqrt(k_dim)
+} pc;
+
+const uint kColumns = 32u;     // value columns per workgroup (one wave)
+const uint kMaxKeyDim = 128u;  // state rows per invocation (zero past k_dim)
+// Above this input softplus(x) = x to float precision (same cut-off as the CPU
+// reference and ggml).
+const float kSoftplusLinear = 20.0;
+
+shared float s_q[kMaxKeyDim];
+shared float s_k[kMaxKeyDim];
+
+float Softplus(float x) { return x > kSoftplusLinear ? x : log(1.0 + exp(x)); }
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x;
+  uint j = gl_WorkGroupID.y * kColumns + lane;
+  bool in_range = j < pc.v_dim;
+  uint kh = h % pc.k_heads;
+  uint key_width = pc.k_heads * pc.k_dim;
+  uint state_base = h * pc.k_dim * pc.v_dim + j;
+  float dt_bias = DtBias[h];
+  float a = A[h];
+
+  float s[kMaxKeyDim];
+  [[unroll]] for (uint i = 0u; i < kMaxKeyDim; ++i) {
+    s[i] = (in_range && i < pc.k_dim) ? State[state_base + i * pc.v_dim] : 0.0;
+  }
+
+  for (uint r = 0u; r < pc.n; ++r) {
+    uint row = r * pc.qkv_cols;
+    [[unroll]] for (uint m = 0u; m < kMaxKeyDim / kColumns; ++m) {
+      uint i = m * kColumns + lane;
+      bool key = i < pc.k_dim;
+      s_q[i] = key ? Qkv[row + kh * pc.k_dim + i] : 0.0;
+      s_k[i] = key ? Qkv[row + key_width + kh * pc.k_dim + i] : 0.0;
+    }
+    float alpha = Alpha[r * pc.v_heads + h];
+    float beta_raw = BetaRaw[r * pc.v_heads + h];
+    float v = in_range ? Qkv[row + 2u * key_width + h * pc.v_dim + j] : 0.0;
+    barrier();  // q, k of token r in shared memory
+
+    float nq = 0.0, nk = 0.0, kv_sum = 0.0;
+    [[unroll]] for (uint i = 0u; i < kMaxKeyDim; ++i) {
+      float q = s_q[i];
+      float k = s_k[i];
+      nq += q * q;
+      nk += k * k;
+      kv_sum += s[i] * k;
+    }
+    float inv_q = inversesqrt(nq + pc.eps);
+    float inv_k = inversesqrt(nk + pc.eps);
+    float decay = exp(Softplus(alpha + dt_bias) * a);
+    float beta = 1.0 / (1.0 + exp(-beta_raw));
+    float kv = decay * inv_k * kv_sum;
+    float delta_k = (v - kv) * beta * inv_k;
+    float o = 0.0;
+    [[unroll]] for (uint i = 0u; i < kMaxKeyDim; ++i) {
+      s[i] = s[i] * decay + s_k[i] * delta_k;
+      o += s[i] * s_q[i];
+    }
+    if (in_range) {
+      Out[r * pc.v_heads * pc.v_dim + h * pc.v_dim + j] = o * inv_q * pc.scale;
+    }
+    barrier();  // s_q, s_k free for token r + 1
+  }
+
+  [[unroll]] for (uint i = 0u; i < kMaxKeyDim; ++i) {
+    if (in_range && i < pc.k_dim) State[state_base + i * pc.v_dim] = s[i];
+  }
+}
