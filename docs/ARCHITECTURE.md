@@ -2861,3 +2861,169 @@ Motor kendisini kullanan uygulamalara iki yoldan girer:
   noktalar).
 - Motor hiçbir ev sahibine bağımlı değildir: alana özgü bilgi, araçlar ve doğrulayıcılar ev sahibinde kalır.
 - Her ev sahibi içe aktardığı sürümü kendi testleriyle doğrular (panel kapısı, bölüm 8.4).
+
+## 16. Model bağımsız optimizasyon çerçevesi (tasarım, 2026-12-19)
+
+**Sorun (RESEARCH 36–37).** Her yeni model (Qwen4 gecesi) ayrı bir elle optimizasyon turu istiyor. İşin yaklaşık üçte
+ikisi modelin kendisinden değil, motorun beş eksiğinden çıktı:
+
+| # | Eksik | Qwen4'te görülen | Literatürdeki karşılık |
+|---|---|---|---|
+| E1 | **Ölçülebilir hedef yok:** tavan boyuttan bağımsız alınıyor; profil küçük çekirdekleri yanlış ölçüyor (`TOP_OF_PIPE`) | "decode tavanın %42'si" yanlış ölçütle; ablasyon gerekti | Roofline; Top-Down |
+| E2 | **Seçimler görünmüyor:** desteklenmeyen şekil sessizce yavaş ya da yanlış yola düşüyor | grup 8 → seri dikkat; 256 uzman → yanlış `moe_sort`; ayrı gate/up → GEMM yok | Optimization Coaching; JIT uçurumları |
+| E3 | **Ayar problem başına değil, GPU başına tek** (`Tuning`) | split-K eşiği, `matvec_rows`, karo boyları elle | ATLAS; FFTW wisdom; MIOpen PerfDb |
+| E4 | **Algoritma ile düzen iç içe:** her (işlem × tip × düzen) ayrı çekirdek; sabit sınırlar (`kDecMaxGroup`, `kMoeSortMaxExperts`) | ayrı gate/up için 20 yeni SPIR-V | Halide; BLIS |
+| E5 | **Modeller arası regresyon kontrolü yok;** politika model adına bağlı (`if (qwen4)`) | Q8 KV ve uzman yerleşimi yalnız Qwen4'te | MongoDB değişim noktası (ICPE 2020) |
+
+**İlke.** Yeni bir model yalnız **gerçekten yeni işlemleri** (QSA, GDN gibi) yazdırmalı. Yeni şekil, tip, düzen ya da
+cihaz için kod değil, **veri** (ayar kaydı) ve **ölçüm** gerekir. Her seçim görünür; her hedef ölçülmüş, boyuta göre
+tavana göredir.
+
+```mermaid
+flowchart LR
+  M["Model grafiği<br/>(arka uçtan habersiz)"] -->|işlem çağrısı| K["OpKey<br/>işlem, tip, düzen,<br/>şekil sınıfı, cihaz"]
+  K --> S["Seçici Select<br/>saf fonksiyon"]
+  R["Uygunluk kuralları<br/>Eligible + gerekçe"] --> S
+  DB[("Perf DB<br/>sistem + kullanıcı")] --> S
+  T["Tuning varsayılanları<br/>+ ODANA_VK_TUNE"] --> S
+  S --> C["Choice<br/>varyant + parametreler"]
+  S --> L["Karar günlüğü<br/>fallback + gerekçe"]
+  C --> D["Dispatch<br/>mekanik"]
+  L --> P["--plan raporu"]
+  D --> PR["Profil: OpKey başına<br/>süre, bayt, boyuta göre tavan"]
+  PR --> LM["Kayıp ms sıralaması"]
+  LM -->|ayar araması| DB
+```
+
+### 16.1 Problem anahtarı (`OpKey`) ve şekil sınıfları
+
+- `OpKey` = { işlem (`enum class Op`: Linear, LinearMany, MoeExperts, Attention, ...), ağırlık tipi (ggml tipi),
+  düzen (`enum class Layout`: ör. birleşik / ayrı gate-up), satır sınıfı, sütun sınıfı, token sınıfı, işleme özgü
+  küçük alanlar (grup, uzman sayısı, baş boyu), hassasiyet (`exact` / `fast`), cihaz kimliği }.
+- **Şekil sınıfları** sonsuz şekli sonlu anahtara indirir: satır/sütun ikinin kuvveti kovaları (`ceil(log2)`); token
+  sınıfı `n = 1`, `2–7`, `8–63`, `64–511`, `≥ 512`. Küçük sayılabilir alanlar (grup, baş boyu) kovalanmaz. Sınıf
+  fonksiyonları `constexpr` ve `static_assert` ile sınanır.
+- Anahtarı her arka uç kendisi üretir (model anahtarı bilmez); tarayıcı arka uçları aynı yapıyı kullanır.
+
+### 16.2 Seçici: saf seçim, mekanik dispatch (E2, E4)
+
+- Bugün seçim, dispatch kodunun içindeki `if` zincirlerinde (`UseDecodeAttention`, `MoeSoftmaxFfn` içindeki
+  `n >= kMoeGemmMinTokens`, split-K eşiği ...). Bunlar **saf** bir katmana taşınır:
+  `native/vulkan/vk_select.{h,cpp}`: `Choice Select(const OpKey&, const DeviceFacts&, const Tuning&, const PerfDb*)`.
+  Vulkan başlığı yok, GPU yok; `static_assert` ve CPU testleriyle sınanır.
+- Her varyant bir **uygunluk kuralı** bildirir: `Eligibility Eligible(Variant, const OpKey&, const DeviceFacts&)` →
+  `{ok, gerekçe}` (ör. "grup 8 > kDecMaxGroup 4"). Seçim sırası: Perf DB kaydı (uygunsa) → varsayılan kural (bugünkü
+  sezgi, davranış değişmez) → genel yedek.
+- **Yedek (fallback) bildirilir:** varyant tablosunda her varyantın bir sınıfı var (`kFast`, `kGeneric`, `kSerial`,
+  `kHost`). `kFast` dışındaki her seçim **karar günlüğüne** yazılır, her anahtar için de bir kez stderr'e:
+  `perf fallback: <işlem> <anahtar>: <seçilen> (<reddedilenler ve gerekçeleri>)`.
+- **Sabit sınır kuralı:** bir çekirdekteki sabit sınır (grup, uzman sayısı, baş boyu, paylaşımlı bellek) ya dilim /
+  döngüyle genelleştirilir (örnek: `AttentionDecPC::kv_split`) ya da `Eligible` içinde gerekçeli bir red olur. Sınırı
+  aşan girdide sessiz yanlış sonuç ya da sessiz yavaş yol yasak.
+- **Çekirdek ailesi = iskelet + mikro-çekirdek (BLIS):** matvec, GEMM, uzman matvec/GEMM ve dikkat için az sayıda
+  iskelet; quant çözme `quant_decode.glsl` içindeki tip başına mikro-çekirdektir. Yeni quant tipi = yeni mikro-çekirdek
+  + tip tablosu satırı; iskelet değişmez. Sayılar specialization constant (5.3.11 kuralı); değerleri Perf DB verir.
+- **Yüklemede tek düzen:** ağırlık düzeni farkları (birleşik / ayrı gate-up, satır sırası) yükleme anında tek bir
+  kanonik düzene ya da kanonik bir görünüme (tampon + satır ofseti) çevrilir. Çekirdekler tek düzen görür. `Layout`
+  yalnız anahtarda kalır; yeni bir düzen yeni çekirdek değil, yükleme kodu ister.
+
+### 16.3 `--plan`: GPU'suz kuru çalışma (E2)
+
+- `odana_vk MODEL --plan [--context N] [--fast]`: yalnız GGUF başlığı okunur. Model grafiği bir **kayıt arka ucu**
+  ile bir kez `n = 1`, bir kez `n = 512` için yürütülür (tensörler sanal, veri yok). Her çağrının `OpKey`'i
+  `Select`'e verilir (cihaz bilgisi gerçek cihazdan ya da `--device-profile <dosya>`'dan).
+- Çıktı: anahtar başına token başına çağrı sayısı, seçilen varyant ve sınıfı, reddedilenlerin gerekçeleri, okunacak
+  bayt / FLOP ve boyuta göre tavandan beklenen süre (16.4). Sonda: fallback sayısı, desteklenmeyen işlemler,
+  beklenen tavan tok/s.
+- **Kapsam testi:** desteklenen her mimarinin küçük test modeli için `--plan` sıfır fallback verir. `~/models`
+  altında bulunan gerçek modeller için aynı test başlık okunarak koşar (dosya yoksa atlanır). Yeni bir model
+  **ancak** `--plan` sıfır fallback verdiğinde "destekleniyor" sayılır.
+
+### 16.4 Ölçüm: boyuta göre tavan ve kayıp ms raporu (E1)
+
+- **Boyuta göre tavan eğrisi:** `--roofline` okuma tavanını birkaç boyutta ölçer (64 KiB … 512 MiB, ikinin kuvveti;
+  RESEARCH 36: 8 MiB 178, 512 MiB 380 GB/s), ayrıca sabit dispatch maliyetini (`roof_dispatch`). Cihaz başına bir kez
+  ölçülür, Perf DB'nin yanında saklanır. Bir işlemin tavan süresi = max(bayt / okuma(bayt), FLOP / hesap tepesi) +
+  dispatch maliyeti.
+- **Yalıtılmış profil modu:** `--profile` her damgadan önce tam bariyer koyar; böylece başlangıç damgası önceki
+  çekirdeğin süresini almaz (bugünkü `TOP_OF_PIPE` hatası). Rapor bunun "yalıtılmış süre" olduğunu yazar; duvar süresi
+  ayrı satırdır.
+- **Rapor:** `OpKey` başına çağrı, süre, bayt, FLOP, tavan süresi, verim (= tavan / süre) ve **kayıp ms** (= süre −
+  tavan); kayıp ms'ye göre sıralı. Uçtan uca tavan = Σ tavan süreleri. "Bitti" tanımı: anahtar başına verim ≥ hedef
+  (sahibin hedefi: ölçülmüş tavanın %80'i) ya da RESEARCH'te gerekçeli bir istisna.
+- **Elle çekirdek işi yalnız sıralamanın başındaki anahtara** yapılır. Hedefi ve sonucu RESEARCH'e, o anahtarın
+  boyuta göre tavanının yüzdesi olarak yazılır.
+
+### 16.5 Perf DB: problem başına ampirik ayar (E3)
+
+- **Kayıt:** `OpKey` → `Choice` {varyant, specialization sabitleri}. Sürüm başlıklı metin satırları, anahtar ve değer
+  `alan=değer` biçiminde. Bozuk ya da tanınmayan satır atlanır ve bir kez uyarılır.
+- **İki katman (MIOpen gibi):** *sistem DB'si* repodaki `native/vulkan/perfdb/<cihaz ailesi>.txt` dosyalarından derleme
+  anında `constexpr` tabloya gömülür (bilinen kartlar: RX 6700 XT). *Kullanıcı DB'si* yerel diskte durur
+  (Windows `%LOCALAPPDATA%\odana\perfdb\`, Linux `~/.cache/odana/perfdb/`, tarayıcıda IndexedDB) ve önce gelir.
+  Anahtara exe derleme kimliği ve sürücü sürümü eklenir; bunlar değişince kullanıcı kaydı yok sayılır.
+- **Mod (`ODANA_TUNE`):**
+  - `use` (varsayılan): kayıt varsa kullan, yoksa varsayılan kural.
+  - `search`: kaydı olmayan her anahtarı ilk görüşte ara ve yaz.
+  - `refresh`: mevcut kayıtları da yeniden ara.
+  - `off`: yalnız varsayılan kural.
+
+  `odana_vk MODEL --tune`, `--plan` listesindeki tüm anahtarları arar ve çıkar.
+- **Arama:** uygun varyantlar × specialization ızgarası, anahtarın şekliyle sentetik veride; ısınma + en az 5
+  tekrar, en kısası alınır. Bütçe anahtar başına ≤ 2 s; `--tune` toplamı raporlar. **Doğruluk kapısı:** aday önce aynı
+  girdide `exact` yola karşı çekirdek denetiminden geçer (`odana_kernel_check` toleransları); geçemeyen aday hiç
+  zamanlanmaz. Bir kez yazılan seçim sabittir; böylece `--fast` aynı GPU'da koşudan koşuya deterministik kalır.
+- `ODANA_VK_TUNE` (5.3.11) cihaz geneli varsayılanları ezmeye devam eder; anahtar düzeyinde Perf DB onun üstündedir.
+
+### 16.6 Politikalar model özelliklerinden (E5)
+
+- Motor (`native/engine`) ve arka uçlarda **performans politikası** model adına bağlanmaz. `ModelProperties`
+  (GGUF başlığından: MoE mi, uzman baytları, katman başına KV baytı, bağlam, ağırlık toplamı) → `Policy` (uzman
+  yerleşimi, KV biçimi, bağlam varsayılanı, toplu iş boyu).
+- **Kalite kapılı varsayılanlar:** daha ucuz bir biçim (ör. Q8 KV) bir model için varsayılan olur, ancak o modelde
+  KL(exact‖fast) < 0,01 ölçülüp RESEARCH'e yazıldıysa. Kayıt `docs/quality.md` tablosundadır (model dosyası, biçim, KL,
+  tarih). Politika tablosu bu kaydı okur; `if (arch == ...)` yazılmaz.
+- Bugünkü ihlaller (geçiş listesi): `engine.cpp`'deki `qwen4` dalları (`AutoMoeGpuLayers`, `SetKvQ8Default(qwen4)`,
+  `Qwen4ContextBytes`).
+
+### 16.7 Modeller arası performans matrisi (E5)
+
+- `tools/perf_matrix.py`: desteklenen her model × {pp512, tg128} × {d0, d4096} × {varsayılan bağlam}. Sonuçlar
+  `reports/perf/history.jsonl`'e (repo dışı) cihaz, commit ve sürücüyle eklenir.
+- **Kabul kuralı:** seçici, Perf DB, çekirdek ya da politika değişikliği bir modeli gürültü bandının ötesinde
+  (dönüşümlü ölçüm, RESEARCH'teki ±%1) yavaşlatıyorsa birleşmez ya da gerekçesi RESEARCH'e yazılır. Geçmiş birikince
+  değişim noktası tespiti (E-Divisive) eklenir.
+
+### 16.8 Yeni model iş akışı
+
+```mermaid
+flowchart TD
+  A[Yeni model GGUF] --> B[--plan]
+  B -->|desteklenmeyen işlem| C["Yeni işlem: test + çekirdek<br/>(yalnız gerçekten yeni olanlar)"]
+  B -->|fallback| D["Sınırı genelleştir ya da<br/>gerekçeli varyant ekle"]
+  C --> B
+  D --> B
+  B -->|sıfır fallback| E["--tune: yeni anahtarlar<br/>Perf DB'ye"]
+  E --> F["Kalite: KL exact vs fast<br/>docs/quality.md"]
+  F --> G[Kayıp ms raporu]
+  G -->|ilk anahtar hedefin altında| H["Elle çekirdek işi<br/>yalnız o anahtar"]
+  H --> G
+  G -->|hepsi hedefte ya da gerekçeli| I["Perf matrisi:<br/>regresyon yok"]
+  I --> J[Destekleniyor]
+```
+
+### 16.9 Aşamalar (TDD sırası)
+
+1. **Ölçüm (E1):** yalıtılmış profil modu + boyuta göre tavan eğrisi + kayıp ms raporu. Test: Lavapipe'ta rapor
+   satırları `OpKey` başına, `kayıp = süre − tavan`; tavan eğrisi boyut arttıkça azalmıyor.
+2. **Seçici + karar günlüğü (E2):** mevcut seçim kuralları, davranış değişmeden `vk_select`'e taşınır. Bugünkü
+   seçimler `static_assert` ile sabitlenir; kasıtlı uygun olmayan bir anahtarla fallback günlüğü testi.
+3. **`--plan` + kapsam testi (E2):** kayıt arka ucu; küçük modellerde sıfır fallback; gerçek model başlıkları.
+4. **Perf DB `use` (E3):** sistem DB'si (bugünkü RX 6700 XT değerleri, davranış aynı) + kullanıcı DB'sini okuma.
+5. **Perf DB `search` / `--tune` (E3):** doğruluk kapılı arama.
+6. **Politikalar (E5):** `ModelProperties → Policy`, `docs/quality.md`; `engine.cpp`'deki `qwen4` dalları kaldırılır.
+7. **Perf matrisi (E5).**
+8. **Düzen kanonikleştirme ve sabit sınırların genelleştirilmesi (E4):** `--plan`'ın gösterdiği sırayla.
+
+Her aşama ayrı commit'tir ve RX 6700 XT'de hız değişmemelidir: aşama 1–4 davranışı değiştirmez, perf matrisiyle
+doğrulanır.
