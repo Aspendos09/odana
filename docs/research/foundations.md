@@ -1,0 +1,186 @@
+# Temel Araştırma: Tarayıcı, Mimariler ve Sistem Tasarımı
+
+> Dizin: [RESEARCH.md](../RESEARCH.md) · Bölümler: §1, §2, §3, §4, §5, §6, §7, §8, §9, §10
+
+Bu dosya [RESEARCH.md](../RESEARCH.md) dizininin bir parçasıdır. **[D]** = kaynağında ya da ölçümle doğrulandı, **[U]** = yalnızca yazarın iddiası ya da doğrulanamadı.
+
+## 1. Tarayıcıda GPU: kim ne zaman çalışıyor
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| Chrome, Linux + NVIDIA'da WebGPU'yu "modern NVIDIA drivers (2024-05) on Wayland" için açtı (Chrome 147-148). X11 anılmıyor | [D] | https://developer.chrome.com/blog/new-in-webgpu-147-148 |
+| `shader-f16` Linux'ta "recent NVIDIA GPU drivers" için Chrome 155-156'da geldi; sürücü sürümü yazılmamış | [D] | https://developer.chrome.com/blog/new-in-webgpu-155-156 |
+| Dawn, NVIDIA Vulkan'da f16'yı eski sürücü hataları yüzünden kapatıyordu; `vulkan_enable_f16_on_nvidia` anahtarı bunu aşar | [D] | https://issues.chromium.org/issues/338730587 |
+| Windows'ta Chrome, dizüstülerde WebGPU için de tümleşik kartı seçiyor; `powerPreference` güvenilir değil. Çözüm: Windows Grafik ayarlarında Chrome → Yüksek performans | [D] | https://developer.chrome.com/docs/web-platform/webgpu/troubleshooting-tips |
+| D3D12'de f16 için SM 6.2 + `Native16BitShaderOpsSupported` gerekli (öneri metni); GTX 10xx'te yok | [U] | https://github.com/gpuweb/gpuweb/issues/2512 |
+| Firefox'ta WebGPU Linux'ta yalnız Nightly'de varsayılan açık | [D] | https://github.com/gpuweb/gpuweb/wiki/Implementation-Status |
+| WebGPU açık Chrome oturumlarının yaklaşık %93-95'inde `shader-f16` var | [D] (örneklem küçük) | https://webgpu.report/features/shader-f16 |
+| WSL2'de gerçek GPU: Playwright Chromium 153 **pencereli** (`headless=False`), `--use-angle=gl --ignore-gpu-blocklist`, ortam `GALLIUM_DRIVER=d3d12 DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir LD_LIBRARY_PATH=/usr/lib/wsl/lib` → WebGL2 `ANGLE (Microsoft Corporation, D3D12 (AMD Radeon RX 6700 XT), OpenGL 4.6)`. Headless kabuk ve `--use-angle=vulkan` yalnız SwiftShader/llvmpipe veriyor | [D] (bizim denememiz, 2026-12-05) | — |
+| GPU'suz Chromium 153 (Playwright, `--disable-gpu --use-angle=swiftshader --enable-unsafe-swiftshader`, `file://`): WebGPU adaptörü `null`; WebGL2 SwiftShader (Vulkan), `EXT_color_buffer_float` var, `MAX_TEXTURE_SIZE` 8192; Blob çalışanı açılıyor; `crossOriginIsolated` false. `--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader` eklenince WebGPU yazılım adaptörü (`architecture: swiftshader`, `isFallbackAdapter`, `shader-f16` yok) ve aygıt geliyor | [D] (bizim denememiz, 2026-12-04) | — |
+
+## 2. Tarayıcı motorları
+
+| Motor | WebGPU şart mı | `shader-f16` şart mı | `file://`'da çok iş parçacığı | Qwen3.5 | Not |
+|---|---|---|---|---|---|
+| wllama (llama.cpp WASM) | hayır (CPU'ya düşer) | GPU için evet | hayır (COOP/COEP gerekir) | evet (llama.cpp) | Bugün en yaygın tarayıcı içi seçenek |
+| ggml-webgpu (llama.cpp) | - | **evet, f32 yolu yok** | - | - | #23844, PR #23879 yalnız çökmeyi önler [D] |
+| WebLLM (MLC) | evet | `q4f32_1` modellerinde hayır | CPU yolu yok | evet, MLC biçiminde | Ağırlıklar MLC'ye derlenmeli; `file://` [U] |
+| Transformers.js / ONNX Runtime Web | hayır (WASM varsayılan) | [U] | hayır (`crossOriginIsolated` gerekir) | topluluk ONNX'leri [U] | |
+| ONNX Runtime Web WebGL | - | - | - | - | Durumu [U], LLM için kullanılan yok |
+| picoLLM | [U] | [U] | [U] | yok | İnternetten erişim anahtarı doğrulaması ister |
+| LiteRT-LM (MediaPipe'ın devamı) | evet | [U] | [U] | yok (Gemma 4) | |
+| LlamaWeb (llama.cpp WebGPU) | evet | | | | Çözümleme WebLLM'den %54 hızlı, prompt %21-51 yavaş (yazarların makalesi) |
+
+Kaynaklar: https://github.com/ngxson/wllama, https://github.com/ggml-org/llama.cpp/issues/23844,
+https://github.com/ggml-org/llama.cpp/pull/23879, https://webllm.mlc.ai/models,
+https://onnxruntime.ai/docs/tutorials/web/env-flags-and-session-options.html,
+https://huggingface.co/docs/transformers.js/guides/dtypes, https://github.com/Picovoice/picollm.
+
+**Sonuç:** WebGPU'suz ya da f16'sız makinede GPU kullanan bir tarayıcı motoru yok. `file://`'da CPU'yu çok çekirdekli
+kullanan bir motor da yok. Motorun tarayıcı tarafındaki iki arka ucunun (WebGL2, çok çalışanlı CPU) gerekçesi bu.
+
+## 3. Model mimarileri
+
+Ayrıntılar `ARCHITECTURE.md` bölüm 2'de. Kaynaklar:
+- Qwen3.5-4B: https://huggingface.co/Qwen/Qwen3.5-4B/raw/main/config.json,
+  https://github.com/ggml-org/llama.cpp/blob/master/src/models/qwen35.cpp [D]
+- Gemma 4: https://huggingface.co/google/gemma-4-E4B/raw/main/config.json, `-E2B`, `-12B-it`,
+  https://github.com/ggml-org/llama.cpp/blob/master/src/models/gemma4.cpp [D]. MatFormer bilgisi bulunamadı [U].
+- Inkling 2 Mini: https://huggingface.co/thinkingmachines/Inkling-2-Mini,
+  https://github.com/ggml-org/llama.cpp/blob/master/src/models/inkling2-loop.cpp [D]. Yönlendirici türü,
+  `attn_res`, `qk_l2_clip`, `log_scaling` [U] (`inkling2.cpp` okunmadı). Unsloth dosyası "UD-IQ2_XXS" bir karışım,
+  düz IQ2_XXS değil.
+- Ternary Bonsai 2.5 27B: https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF [D]: `qwen35`, 64 blok,
+  Hadamard tabanında üçlü ağırlık, `Q2_0` stok llama.cpp'de b11556'dan beri. Gizli boyut ve sözlük [U].
+- `Q2_0` ve `IQ2_XXS` blok tanımları: https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h [D].
+  `IQ2_XXS`'in işaret ve ızgara bitlerinin yerleşimi `ggml-quants.c`'de, okunmadı [U].
+
+Açık doğrulama: Gated DeltaNet'te q'nun `1/√128` ile ölçeklenmesi (`src/models/delta-net-base.cpp`, okunmadı).
+
+## 4. Yerel sunucu (llama-server) bulguları
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| `--ctx-checkpoints` varsayılan 32, `--checkpoint-min-step` (`-cms`) varsayılan **8192** token, `--cache-ram` varsayılan 8192 MiB | [D] | https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md |
+| Hibrit modellerde her tur bütün prompt yeniden işleniyor: 12k token ≈ 11 s; denetim noktası düzeltmesiyle yalnız 31 yeni token 115 ms | [D] (sorun kaydı) | https://github.com/ggml-org/llama.cpp/issues/22384 |
+| llama.cpp #24086: DeltaNet işlemi başlangıç durumu ve anlık görüntü sayısı alıyor (b12676) | [D] | https://newreleases.io/project/github/ggml-org/llama.cpp/release/b12676 |
+| Parçalı (chunked) DeltaNet prompt yolu PP-512'de 165 → 220 (+%30); özel Vulkan gölgelendirici taslağı küçük iGPU'da daha yavaş | [D] | https://github.com/ggml-org/llama.cpp/pull/20377, https://github.com/ggml-org/llama.cpp/pull/20340 |
+| SWA modellerinde denetim noktası döngüsü hatası var | [U] | araştırma ajanı raporu |
+| RX 6700 XT Vulkan, Llama 2 7B Q4_0: pp512 1247 → 1305, tg128 84 → 88 (FA ile) | [D] (eski, farklı model) | https://github.com/ggml-org/llama.cpp/discussions/10879 |
+| RDNA2'de cooperative matrix yok; Vulkan'da int8 dot product varlığı | [U] | https://github.com/ggml-org/llama.cpp/pull/12135 |
+| Spekülatif çözümleme kapalı tutulur: sıcaklık 0'da bile metni değiştirdi (T2) | [D] (bizim ölçümümüz) | yerel bench ölçümü |
+
+## 5. "Bizim motor daha hızlı" iddiaları
+
+Çoğu [U]. Ayrıntılı tablo:
+
+| Motor | İddia | Donanım / model | İşaret | Teknik | Bize uyar mı |
+|---|---|---|---|---|---|
+| PrismML (Bonsai) | tg 150'ye karşı 109; MTP ile 194 → 296 | H200, `-np 1`, yalnız tg | [U] | Kendi paketleme, Hadamard ağırlığa gömülü, MTP | MTP evet; biçimler çatallarına bağlı; MTP prompt'u %9-23 yavaşlatıyor |
+| ZINC (Zig, Vulkan) | prompt %105-208, tg %101-151 | RDNA4 (R9700) | [U]; aynı yazar RX 9070 XT'de Qwen3.5-9B prompt'unda 219'a karşı 973 (llama.cpp lehine) bildiriyor | Sabit çözümleme grafiği, birleştirilmiş işlemler, daha az dispatch | Vulkan'da evet; RDNA2'de gösterilmedi |
+| ik_llama.cpp | CPU prompt'ta daha iyi | CPU | karışık (bir kullanıcıda 8 kat yavaş, birinde %6 hızlı) | IQK nicemleme, yeniden paketleme | yalnız CPU |
+| ExLlamaV3 | prompt 2,5 kat, tg %15-21 yavaş | RTX 5090 | [U] | EXL3, tensör çekirdekleri | hayır (CUDA, GGUF yok) |
+| llamafile / tinyBLAS | prompt %30-500 | CPU, 2024 | çekirdekleri llama.cpp'ye girdi | Yazmaç bloklu matmul | WASM SIMD'de fikir olarak |
+| PowerInfer | 11,7 kat | RTX 4090, 2023 | [U], ReLU modelleri | Sıcak/soğuk nöron | hayır (SwiGLU) |
+| Hazy "No Bubbles" / MPK | 1,5-2,5 kat (vLLM/SGLang'e karşı) | H100/B200, yalnız tg | kısmen / hakemli | Megaçekirdek | hayır (Vulkan/WebGPU çalışma grupları arası senkron vermiyor); "daha az başlatma" fikri evet |
+| mistral.rs | Gemma 4 E4B prompt 27,7k'ya karşı 12k | B200, farklı nicemleme | [U] | Önek önbelleği varsayılan | fikir |
+| uzu | 92'ye karşı 22 | Apple M5, Qwen3.5-9B | [U], kazancın çoğu spekülatif | | fikir |
+| bitnet.cpp / T-MAC | 1,4-6,5 kat | CPU, fp16 ile karşılaştırma | [U] | Arama tablolu üçlü çekirdek | Bonsai için WASM CPU'da |
+
+Kaynak listesi araştırma ajanının raporundan: https://zolotukhin.ai/blog/2026-07-01-amd-rdna-zinc-faster-than-llama-cpp-measured-sweep/,
+https://docs.prismml.com/models/bonsai-2-5-27b, https://arxiv.org/abs/2412.06464 (Gated DeltaNet),
+https://arxiv.org/abs/2512.22219, https://arxiv.org/pdf/2611.26020,
+https://discuss.vllm.ai/t/rfc-pr-stack-application-directed-prefix-checkpoints-for-hybrid-gdn-mamba-up-to-7-6x-speedup-on-l40s/2949.md,
+https://pytorch.org/blog/hybrid-models-meet-sglang-more-than-full-attention/,
+https://llmrequirements.com/news/2026-05-17-llama-cpp-mtp-merged.
+
+**Şüphecilik kuralları** (iddiaları okurken):
+- Başlık rakamlarının çoğu toplu iş 1 çözümleme (tg). Bizim iş yükümüz çoğunlukla prompt işleme.
+- Bazı karşılaştırmalar yanlış ayarlı ya da eski llama.cpp'ye karşı yapılmış (CPU'ya taşınmış katmanlar, fp16,
+  farklı nicemleme).
+- `llama-bench` ile sunucu farklı davranabilir. Uçtan uca ve ısınmış ölçüm yapın; hibrit modellerde ilk istek yavaştır.
+
+## 6. Bize en çok kazandıracak teknikler (sıralı)
+
+1. **Uygulamanın seçtiği yerlerde önek anlık görüntüsü** (sistem metni + araç şemaları sonu, her tur sonu; KV + DeltaNet
+   durumu). Sabit ızgara yetmez. Beklenen: N. turda 10-100 kat. Her hedefte, WASM dahil, çalışır.
+   → `ARCHITECTURE.md` bölüm 6, H1/H4.
+2. **Parçalı Gated DeltaNet prompt işleme** (WY/UT biçimi, yaklaşık 64 tokenlik parçalar): taramayı matris çarpımına
+   çevirir. → bölüm 5.2, H2.
+3. **Daha az dispatch:** işlemleri birleştirme, önceden kaydedilmiş komut tamponları. Dispatch başına maliyet WebGPU/Vulkan'da
+   24-36 µs. WebGL2'de çizim maliyeti ölçüm sayfasında ölçülecek.
+4. **Tensör çekirdeksiz donanıma göre prompt matmul'ü:** int8 dot (DP4A + Q8_1 etkinleştirme), alt grup (subgroup)
+   işlemleri. RDNA2'de int8 dot desteği [U].
+5. **MTP / spekülatif çözümleme:** cevaplar kısa olduğu için kazanç az, prompt'u yavaşlatıyor. T2
+   kuralı gereği metni değiştirmediği kanıtlanmadan kullanılmaz.
+
+## 7. Aygıtta yaşayan arka uç için literatür taraması (2026-12-05)
+
+Ucuz bir ajanın (Haiku) taraması. [D]/[U] işaretleri ajanındır; ben kaynakları ayrıca açmadım. Karar vermeden önce
+kritik olanlar birincil kaynaktan doğrulanmalı.
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| WebGL2'de LLM matvec hızı ölçen birincil kaynak bulunamadı; TF.js ve ORT-Web WebGL LLM çözümlemesi yapmıyor | — | (bulunamadı) |
+| WebGL2'de eşzamansız geri okuma: `readPixels` → `PIXEL_PACK_BUFFER`, `fenceSync`, sonra `getBufferSubData`; tampon halkasıyla boru hattı | [U] | https://www.khronos.org/webgl/public-mailing-list/public_webgl/1701/msg00039.php |
+| Batch 1'de baskın maliyet dispatch sayısı: Chrome'da sıralı dispatch 23-67 µs, Firefox'ta ~1 ms. Birleştirme (RMSNorm 6→1, gate/up/SiLU 3→1) Qwen2.5-0.5B'de 876→564 dispatch, 13,5→20,6 tok/s (Dawn, RTX 5090); Chrome Vulkan'da RMSNorm birleştirme yalnız 1,06 kat | [D] | https://arxiv.org/html/2604.02344v1 |
+| LlamaWeb: f32 biriktirme (f16 biriktirme Apple'da Qwen2.5'i bozdu); q8_0 çözümlemede f16'dan %20-53 hızlı; WebLLM'den %54 hızlı çözümleme, ama prompt işleme WebLLM'in %49'u | [D] | https://arxiv.org/abs/2605.20706 |
+| WebGPU paketli int8 nokta çarpım (`dot4I8Packed`): 8 bit matvec f16'dan 1,6-2,8 kat hızlı (Chrome'un kendi ölçümü) | [D] | https://developer.chrome.com/blog/io24-webassembly-webgpu-2 |
+| Prompt-lookup decoding (prompttan n-gram taslak, taslak model yok): bağlamı kopyalayan çıktıda 1,5-2 kat; kodlama ajanları için uygun | [D] | https://github.com/apoorvumang/prompt-lookup-decoding |
+| Flash-Decoding (KV'yi parçalara bölüp log-sum-exp ile birleştirme): uzun bağlamda dikkatte 8 kata kadar | [D] | https://crfm.stanford.edu/2023/10/12/flashdecoding.html |
+| Megakernel: H100'de batch 1'de 1,5-2,5 kat; karşı çalışma farkın sıralama düzeltmesiyle %5,7'ye indiğini söylüyor. WebGPU/WebGL2'de ızgara bariyeri yok, uygulanamaz | [D] | https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles ; https://arxiv.org/pdf/2611.00495 |
+| Spekülatif doğrulama toplu ileri geçişle yapılır; toplu yol batch-1 ile bit düzeyinde aynı değil (T2 riski, bölüm 4) | [U] | ajanın çıkarımı |
+
+## 8. CPU+GPU hibrit çıkarım taraması (2026-12-05)
+
+Ucuz bir ajanın (Haiku) taraması; ajan çoğunlukla özetleri okudu, sayılar yazarların beyanı. [D]/[U] işaretleri ajanındır.
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| Katman/uzman bölme (llama.cpp `-ot`, Fiddler, KTransformers) VRAM'e sığmayan MoE için; 1,7-4B yoğun modelde kazanç beklenmez | [D] | https://arxiv.org/abs/2402.07033 |
+| PowerInfer sıcak/soğuk nöron ayrımı ReLU seyrekliğine dayanır; SwiGLU'da seyreklik zayıf: bizim için tuzak | [D] | https://arxiv.org/abs/2406.06282 |
+| Birleşik bellekte (Snapdragon 8 Gen 3) tensör düzeyinde CPU+GPU bölme katman düzeyinden ~%40 iyi; tek işlemci SoC bant genişliğini doyurmuyor (ikisi birlikte 68 GB/s'nin ~60'ı); bölme prompt ve çözümleme için farklı | [D] | https://arxiv.org/pdf/2501.14794v2 |
+| Apple M4'te CPU-GPU birlikte koşmak çözümlemeyi veri yolu çekişmesiyle yavaşlatıyor | [U] | https://arxiv.org/pdf/2610.03394 |
+| Tokenler arası boru hattı (N+1. adımı N'nin geri okumasından önce kuyruğa koymak): WebLLM'de 19,1 → 11,0 ms/token (Qwen2.5-0.5B) | [U] | https://arxiv.org/pdf/2610.39761 |
+| CPU'da taslak + GPU'da doğrulama (DuoDecoding); batch 1 analizi yok. Toplu doğrulama batch-1 ile bit düzeyinde aynı değil (T2) | [D] | https://arxiv.org/html/2503.00784v1 |
+| Dikkat/KV'yi CPU'ya taşımak (NEO, InfiniGen) büyük toplu sunucu ya da VRAM'e sığmayan KV için; batch 1'de değil | [D] | https://arxiv.org/abs/2411.01142 |
+| Pi 5 V3D için llama.cpp tok/s ölçümü bulunamadı; Pi 4'te GPU'nun CPU'dan yavaş olduğu bildirilmiş | [U] | (birincil kaynak yok) |
+
+**Bizim için sonuç (2026-12-05):** Bugünkü hedeflerde (yoğun 1,7-4B model, ayrık GPU'ya sığıyor) hibrit çözümleme
+kazandırmaz. Kazanç olası yerler: önek KV anlık görüntülerinin ana bellekte tutulması (bölüm 6), prompt-lookup
+taslağı CPU'da (GPU ile çakışır), Pi 5'te ölçülmüş prompt bölmesi. Arayüz etkisi: `Backend` arayüzü bir "bileşik
+arka uç" ile (işlemi tensörün bulunduğu aygıta yönlendiren) genişletilebilir, grafik değişmez; bu yüzden aygıt
+etiketi, eşzamansız gönderim ve KV anlık görüntüsü işlemi gerektiğinde eklenir (ARCHITECTURE 4.5).
+
+## 9. Sahibinin paylaştığı üç iddia (2026-12-05)
+
+Ucuz bir ajanın (Haiku) incelemesi; bazı sayfalar özetleyici üzerinden okundu. [D]/[U] işaretleri ajanındır.
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| llm.asm gerçek: Qwen3-0.6B Q8_0, çıplak donanım çekirdeği, 2 MiB büyük sayfalar, 32 konumluk sayfalı KV. `FAST_Q8=1`: etkinleştirme matmul başına bir kez int8'e (32'lik blok, max/127 ölçek), sonra int8×int8 (`vpmaddubsw`/`vpmaddwd`) | [D] | https://github.com/alesha-pro/llm.asm/tree/main/02-baremetal-os |
+| llm.asm'in paylaşılan başlık sayıları (+31-54%, 24 KB, +%10 büyük sayfa, PyTorch eşleşmesi) depoda yok. Depodaki tablo: EPYC 7642'de llama.cpp Q8_0'a göre +%18-36; llama.cpp sürümü ve bayrakları yazmıyor; SMP ölçümleri QEMU/KVM altında | [D] | aynı depo, kök README |
+| llama.cpp #32768 (Inkling 2 Mini döngü KV paylaşımı) açık, bakımcı yanıtı yok; yama satır sayısı ve PPL/NIAH sonuçları yok. Yapılandırma: 24 katman, 6-17 arası 3 geçiş, global katmanlar 5/11/17/23 | [D] | https://github.com/ggml-org/llama.cpp/issues/32768 |
+| vLLM'de `loop_share_cache` var ama yalnız varloop araştırma checkpoint'inde; vLLM bunu Inkling 2 Mini gibi sabit döngülü checkpoint'lerde reddediyor. vLLM ölçümünde kapasite kazancı ~%11 (geçiş başına durum önbellekleri kalıyor) | [D] | vLLM blogu (2026-11-20, ajan) |
+| Döngü KV paylaşımında, parçalı prompt işlemede aynı parçadaki tokenler çözümlemeden farklı bir geçişe bakabilir: yalnız bellek değil doğruluk riski | [D] | #32768 |
+| openset-llm gerçek: llama.cpp üstüne üçlü (ternary) çekirdek yaması (AVX-512, AVX2/VNNI), MTP spekülatif başlık, KV sıkıştırma. Manşetteki 19,67 tok/s spekülatif; spekülatifsiz rakiplerle kıyaslanıyor. Adil oran: 10,01 / 4,58 = 2,2 kat (ik_llama.cpp), 3,2 kat (PrismML) | [D] | https://github.com/opensetlabs/openset-llm |
+| openset-llm modeli Bonsai 2 27B (Qwen3.8 tabanı), bizim Bonsai 2.5 (`qwen35`, FWHT, Q2_0) değil; rakiplerin iş parçacığı sayısı ve prompt uzunluğu yayımlanmamış; spekülatif çıktının açgözlüyle aynı olduğu gösterilmemiş | [D]/[U] | aynı depo |
+
+*Mimari ve performans kararları (büyük sayfalar, `Q8_1`/DP4A, spekülatif çözümleme ve determinizm ayrımı) `ARCHITECTURE.md` bölüm 1.2, 5.3 ve 8'de tanımlıdır.*
+
+## 10. Resizable BAR (ReBAR) / AMD Smart Access Memory (SAM) (2026-12-05)
+
+BIOS'tan açılan ReBAR/SAM, CPU'nun PCIe üzerinden GPU VRAM'ine erişim penceresini klasik **256 MiB** sınırından
+**tüm VRAM'e** genişletir.
+
+| Bulgu | İşaret | Kaynak |
+|---|---|---|
+| Tarayıcıda (WebGL2/WebGPU) doğrudan VRAM eşleme API'si yoktur; uygulama ReBAR'ı seçemez, yalnızca sürücünün doku yükleme yolundan dolaylı yararlanır | [D] | https://registry.khronos.org/webgl/specs/latest/2.0/ ve https://www.w3.org/TR/webgpu/ |
+| Yerel Vulkan'da ReBAR açıkken `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT \| HOST_VISIBLE_BIT \| HOST_COHERENT_BIT` yığını tüm VRAM'i kapsar; kapalıyken yalnız 256 MiB'tir | [D] | https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-vulkan/ggml-vulkan.cpp |
+| Model tamamen VRAM'e sığdığında (ör. Qwen3-1.7B → RX 6700 XT 12 GB) çözümleme ve prompt hızı GPU'nun kendi GDDR6 bant genişliğine (~384 GB/s) bağlıdır; ReBAR yalnız yükleme/aktarım (PCIe) yolunu hızlandırır | [D] | Yerel ölçüm (RX 6700 XT: 1,03 GiB yükleme 0,77 s, staging yok) |
+| VRAM'e sığmayan MoE/hibrit yüklerde uzman kopyalamada staging baypası ile hızlanma bildirilmiştir | [U] | llama.cpp Vulkan SAM/ReBAR PR tartışmaları |
+
+**Bizim için:**
+- Bugünkü **WebGL2** arka ucu ReBAR'ı doğrudan kullanamaz (tarayıcı API'si buna izin vermez).
+- **Yerel Vulkan Compute** arka ucunu yazarken ReBAR'dan doğrudan yararlanacağız: yığın boyutu ≥ VRAM ise `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` bellek seçilerek (1) ara staging tamponu olmadan anlık model yükleme, (2) tek token gömme/çıktı için sıfır kopyalı CPU↔VRAM erişimi, (3) önek KV + DeltaNet anlık görüntülerinin (bölüm 6) ve ileride Bonsai 27B / MoE gibi VRAM'i zorlayan modellerin hızlı aktarımı sağlanır. ReBAR kapalı sistemlerde ise (yığın ≤ 256 MiB) güvenli şekilde saf `DEVICE_LOCAL` + staging yoluna düşülür.
+

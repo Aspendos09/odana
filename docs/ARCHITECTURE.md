@@ -1614,8 +1614,70 @@ sequenceDiagram
     Note over W1,W2: RMSNorm, gate/up (kendi dilimi), SiLU, down kısmi
     W1-->>M: kısmi toplam
     W2-->>M: kısmi toplam
+    M->>W1: RMSNorm, gate/up (kendi dilimi), SiLU, down kısmi
+    W1-->>M: kısmi toplam
+    W2-->>M: kısmi toplam
     Note over M: topla, artığa ekle → sonraki katman
 ```
+
+### 5.1.1 Yerel hızlı CPU arka ucu (`native/cpu/`, ARM64 NEON/SDOT + x86-64, 2026-12-19)
+
+`core/backend/cpu_backend` tek iş parçacıklı, `libc`'siz **tam referans** (WASM ve doğruluk kâhini) olarak kalır.
+Yerel `--fast` (Vulkan'sız) yolu ise `native/cpu/` altındaki **`CpuFastBackend`**'dir: çok iş parçacıklı, çalışma
+zamanı ISA algılamalı, bölüm 16 (model bağımsız seçici + boyuta göre tavan + kayıp ms raporu) uyumlu ve Raspberry Pi 5
+(8 GB RAM, Cortex-A76 `SDOT` + `FP16`) için hem **en yüksek hız** hem **en geniş bağlam** hedefiyle tasarlanmıştır.
+
+```mermaid
+flowchart LR
+  M["Model grafiği<br/>(arka uçtan habersiz)"] --> B["CpuFastBackend<br/>(--fast, Vulkan'sız)"]
+  B --> S["CpuSelect<br/>(saf constexpr, Eligibility,<br/>perf fallback günlüğü)"]
+  F["CpuFacts<br/>çekirdek, sayfa, hwcap<br/>(DOTPROD/FP16/AVX2)"] --> S
+  S --> K["Çekirdekler<br/>ARM64 SDOT matvec /<br/>4x4 repacked GEMM /<br/>Q8_0+FP16 KV dikkat /<br/>NEON GDN + genel yedek"]
+  K --> P["CpuPool<br/>(düşük gecikmeli spin+futex bariyer)"]
+  B --> R["CpuRoofline<br/>(64 KiB..64 MiB okuma eğrisi,<br/>FP32/FP16/SDOT, bariyer ms)"]
+  B --> PMU["CpuPmu (isteğe bağlı)<br/>Linux perf_event_open(2)<br/>yetkisiz Cortex-A76 PMU"]
+  R --> LM["Kayıp ms raporu<br/>(LostCsv / PrintLost)"]
+  B --> KV["Talep üzerine sayfalanan<br/>mmap KV önbelleği<br/>(FP32 / FP16 / Q8_0)"]
+```
+
+- **Modüller:**
+  - `cpu_pool.{h,cpp}`: yeniden kullanılabilir işçi havuzu (`--threads N` / `ODANA_THREADS`, varsayılan donanım çekirdek
+    sayısı). Kısa aktif bekleme (`spin`) + uyku geri çekilmesi ile bariyer gecikmesini düşük tutar.
+  - `cpu_pmu.{h,cpp}`: Linux `perf_event_open(2)` (`SYS_perf_event_open`, `exclude_kernel=1`, `exclude_hv=1`) ile
+    `sudo` gerektirmeden süreç içi donanım sayaçları (`cycles`, `instructions`, `stall_backend`, `l1d_cache_refill`,
+    `ll_cache_miss_rd`, `dtlb_walk`). Yalnız `ODANA_CPU_PMU=1` iken açılır; diğer işletim sistemlerinde boş işlemdir.
+  - `cpu_select.{h,cpp}`: Vulkan'daki `vk_select` tasarımının (bölüm 16.2) CPU karşılığı. Saf `constexpr`, `CpuOpKey`,
+    `CpuVariant` sınıfı (`kFast`, `kGeneric`, `kFallback`), `Eligibility` + gerekçe, `static_assert` testleri ve
+    anahtar başına bir kez `perf fallback:` günlüğü. Model adı içermez.
+  - `cpu_roofline.cpp`: `VkBackend` ile **aynı CSV ve tablo şemasında** (bölüm 16.4) `RooflineCsv()`,
+    `RoofTimeUs(bytes, flops)`, `LostCsv()`, `PrintLost()`, `PrintProfile()`: çok iş parçacıklı boyuta göre okuma eğrisi
+    (64 KiB … 64 MiB, her tekrarda taze bölge, monoton eğri), FP32/FP16/`SDOT` hesap tavanları ve paralel bariyer maliyeti
+    (`roof_barrier`).
+  - `cpu_fast_backend.{h,cpp}`: `backend::Backend` uygulaması; `AllocateKv`, işlem başına süre/bayt/FLOP profili,
+    isteğe bağlı ağırlık yeniden paketleme (`Q4_K`/`Q6_K` 4-satır şeritli düzen).
+  - `cpu_kernels_arm64.{h,cpp}` / `cpu_kernels_generic.{h,cpp}`: çalışma zamanında `getauxval(AT_HWCAP)` ile
+    `ASIMDDP` (`SDOT`) ve `FPHP`/`ASIMDHP` (`FP16`) algılanır; ikili genel `aarch64` kalır, hızlı çekirdekler ayrı
+    hedef bayrağıyla derlenir.
+- **8 GB RAM'de maksimum bağlam ve düşük bellek izi:**
+  1. **Talep üzerine sayfalanan KV önbelleği:** Linux'ta `AllocateKv` anonim `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` kullanır
+     ve **baştan sıfırlamaz**. 64K–128K bağlam ayırmak ilk yazıma kadar ≈ 0 MB RSS ve ≈ 0 ms açılış maliyeti tutar.
+     `TensorBytes` / `ReadBytesAt` / `UploadBytesAt` önek kontrol noktalarıyla tam uyumludur.
+  2. **Sıkıştırılmış KV biçimleri (`FP16` ve `Q8_0`):** `--kv-q8` / `ODANA_KV_Q8=1` ile KV önbelleği `Q8_0`
+     (32 değerde 34 bayt = **1,0625 B/değer**, FP32'den ~3,76× küçük) saklanır; çözümlemede Q anlık `Q8_0`'a
+     nicemlenip `Q × K^T` doğrudan **`SDOT` (`vdotq_s32`)** ile hesaplanır. Varsayılan `--fast` KV biçimi `FP16`
+     (2 B/değer); `Q8_0` ancak KL < 0,01 doğrulaması `docs/quality.md`'ye işlendikten sonra varsayılan adayı olur.
+  3. **Belleğe duyarlı dinamik bağlam politikası (bölüm 16.6):** Sabit 4096 sınırı yerine `CpuFastBackend`, GGUF
+     başlığındaki KV bayt/token değeri + `/proc/meminfo` `MemAvailable` − sabit güvenlik rezervi hesabından (model adı
+     olmadan) `context_length`'e kadar en büyük sığan bağlamı seçer. `--ctx` / `ODANA_MAX_CONTEXT` her zaman önceliklidir.
+  4. **Yeniden paketlemede `MADV_DONTNEED`:** `Q4_K`/`Q6_K` 4-satır şeritli kopya oluşturulduktan hemen sonra kaynak
+     `mmap` sayfaları `madvise(MADV_DONTNEED)` ile bırakılır; böylece RSS ≈ **1× model boyutu** kalır (2× değil).
+     Yeniden paketleme süresi ve bellek kazancı yükleme anında raporlanır (bölüm 16.10).
+- **Hassasiyet ve seçim kuralı (bölüm 8):**
+  - `--fast` yok → `CpuBackend` (tam FP32 referans, mevcut testlerle birebir aynı).
+  - `--fast` var (Vulkan'sız) → `CpuFastBackend` (`Q8_K`/`Q8_0` aktivasyon + `SDOT` + `FP16`/`Q8_0` KV). Gerçek
+    modellerde KL < 0,01 kapısı `docs/quality.md`'de tutulur.
+  - Toplu iş sınırı `CpuFastBackend` için 512 (`pp512` tek geçişte 4×4 `SDOT` GEMM'e gider); referans `CpuBackend` 64
+    kalır.
 
 ### 5.2 WebGL2 (yalnız tarayıcı)
 

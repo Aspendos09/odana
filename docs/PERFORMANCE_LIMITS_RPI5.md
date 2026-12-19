@@ -1,11 +1,8 @@
 # Performans Limitleri ve Kaçış Yolları (Raspberry Pi 5 / BCM2712)
 
-Bu doküman, `odana`’nın üçüncü hedefi olan **Raspberry Pi 5** (`ARCHITECTURE.md` bölüm 1.4) için donanım tavanlarını, CPU / GPU / NPU karşılaştırmasını, mevcut Vulkan çekirdeklerimizle uyumsuzluk noktalarını ve kaçış yollarını derler. Henüz Pi 5’te kendi ölçümümüz yapılmadı. **[D]** yalnız kaynağı `RESEARCH.md` bölüm 12'de verilen ya da mimari
-tanımından doğrudan hesaplanan değerlerde kullanılır; kaynaksız veya çelişkili bilgiler ve tahmini hedefler **[U]**'dur.
+Bu doküman, `odana`’nın üçüncü hedefi olan **Raspberry Pi 5** (`ARCHITECTURE.md` bölüm 1.4) için donanım tavanlarını, CPU / GPU / NPU karşılaştırmasını, Mesa `v3dv` sınırlarını ve kaçış yollarını derler. **[D]** doğrudan bu Pi 5 (`yesil`) üzerinde ölçülen değerlerde, kaynağı `RESEARCH.md` bölüm 12'de verilen bilgilerde ya da mimari tanımından doğrudan hesaplanan tavanlarda kullanılır; kaynaksız veya tahmini hedefler **[U]**'dur.
 
-> **Durum (2026-12-05):** İlk taslak Gemini tarafından yazıldı, Claude tarafından düzeltildi: kaynaksız [D]'ler [U]'ya
-> çekildi, GPU ve bellek değerleri bulunan kaynaklara göre güncellendi, 16 KB sayfa (`kernel_2712`) düzeltmesi eklendi.
-> `v3dv` sınırları Mesa kaynağından (Fuchsia yansısı) doğrulandı.
+> **Durum (2026-12-19):** Pi 5 (`yesil`, `Linux 6.18.50+rpt-rpi-2712`, `Mesa 26.2.2-1~bpo13+0~rpt1`) üzerinde CPU roofline, V3D 7.1.7.0 roofline, `vulkaninfo` ve `llama.cpp` karşılaştırması **bizzat ölçüldü**. Önceki 2026-12-05 taslağındaki `[U]` bant genişliği ve eski Mesa `v3dv` sınırları (16 KB LDS, `shaderFloat16` kapalı) güncellendi; ayrıntılı sonuçlar `RESEARCH.md` bölüm 39'dadır.
 
 ---
 
@@ -14,34 +11,35 @@ tanımından doğrudan hesaplanan değerlerde kullanılır; kaynaksız veya çel
 | Bileşen | Özellik / Tavan | İşaret | Not |
 |---|---|---:|---|
 | **Bellek veri yolu** | 32-bit LPDDR4X-4267 → **17,07 GB/s** teorik | [D] | CPU ve GPU **aynı 32-bit yolu paylaşır** |
-| **Pratik bellek bant genişliği** | **~9–14 GB/s** (bildirilen; STREAM değil) | [U] | Geerling: ilk yazılımla ~14, güncel donanım yazılımıyla 9,3 GB/s (RESEARCH 12). Pi'de STREAM ile ölçülecek; tablodaki ~12 GB/s varsayımdır |
-| **CPU** | 4× ARM Cortex-A76 @ 2,4 GHz (ARMv8.2-A) | [D] | 64 KB L1I + 64 KB L1D / çekirdek; 512 KB L2 / çekirdek (2 MB); 2 MB ortak L3 |
-| **CPU ISA uzantıları** | `asimddp` (**`SDOT`/`UDOT`**), `fphp`, `asimdhp` (**FP16 NEON**) | [D] | **`i8mm` (`SMMLA`) ve `BF16` YOK** (ARMv8.6-A’da geldi) |
-| **CPU FP32 tavanı** | **153,6 GFLOPS** (`4 × 2,4 GHz × 2 boru × 4 × 2`) | [D] | 2× 128-bit ASIMD / çekirdek |
-| **CPU FP16 tavanı (`asimdhp`)** | **307,2 GFLOPS** (`2 × FP32`) | [D] | Attention (dikkat) için kritik |
-| **CPU int8 tavanı (`SDOT`)** | **614,4 GOPS** (0,614 TOPS; 2 `SDOT`/çevrim/çekirdek) | [D] | Gecikme 2 çevrim, verim 2 komut/çevrim (Arm Cortex-A76 Opt. Guide) |
-| **GPU (VideoCore VII / V3D 7.1)** | 12 çekirdek (QPU) @ 800 MHz → **~120 GFLOPS FP32** (üçüncü taraf tahmini) | [U] | Kaynaklar çelişkili, birincil kaynak yok (RESEARCH 12); Mesa `v3dv` sürücüsü |
+| **Ölçülen CPU okuma bant genişliği** | **12,67 GB/s** (64 MiB); 64K/256K/1M/4M/16M/64M: **6,73 / 10,78 / 9,75 / 12,65 / 12,73 / 12,67 GB/s** | [D] | `odana --fast --roofline --threads 4` (teorik tavanın %74,2'si) |
+| **Ölçülen CPU bariyer gecikmesi** | **0,52 µs/dispatch** | [D] | `CpuPool` (`seq_cst` Dekker el sıkışması + spin) |
+| **CPU** | 4× ARM Cortex-A76 @ 2,4 GHz (ARMv8.2-A, `ondemand` 1,5–2,4 GHz) | [D] | 64 KB L1D / çekirdek; 512 KB L2 / çekirdek; 2 MB ortak L3 |
+| **CPU ISA uzantıları** | `fp asimd fphp asimdhp asimddp` (**`SDOT`/`UDOT`**, **FP16 NEON**) | [D] | **`i8mm` (`SMMLA`) ve `BF16` YOK** (ARMv8.6-A’da geldi) |
+| **CPU FP32 tavanı (teorik / ölçülen)** | **153,6 GFLOPS** / **0,15 TFLOPS** (%97,7) | [D] | 2× 128-bit ASIMD / çekirdek |
+| **CPU FP16 tavanı (teorik / ölçülen)** | **307,2 GFLOPS** / **0,30 TFLOPS** (%97,7) | [D] | Attention (dikkat) için kritik |
+| **CPU int8 tavanı (teorik / ölçülen)** | **614,4 GOPS** / **0,60 TOPS** (%97,7) | [D] | 2 `SDOT`/çevrim/çekirdek |
+| **GPU (VideoCore VII / V3D 7.1.7.0)** | `Mesa 26.2.2`: **12,49 GB/s** okuma, **27,69 µs** dispatch (`23,62 µs` free), **0,10 TFLOPS FP16**, **0,18 TFLOPS mix**, **0,01 TOPS int8** | [D] | `odana_vk --vulkan --fast --roofline` (`ODANA_MAX_CONTEXT=512 ODANA_VK_ROOF_MB=16 ODANA_VK_ROOF_ITERS=128`); `roof_fp32` 0,00 TFLOPS |
 | **NPU** | Yerleşik yok (PCIe ×1 üzerinden isteğe bağlı Hailo) | [D] | Sahibinin Pi'sinde kart yok (bölüm 4.4; sahibi teyit etti) |
-| **Çekirdek sayfa boyutu** | Raspberry Pi OS varsayılanı `kernel_2712.img`: **16 KB sayfa** (`kernel8.img` 4 KB) | [D] | RESEARCH 12; `getconf PAGESIZE` ile kontrol |
+| **Çekirdek sayfa boyutu** | `kernel_2712`: **16 KB sayfa** (`getconf PAGESIZE = 16384`), GLIBC `2.41` | [D] | `yesil` üzerinde ölçüldü; `MADV_HUGEPAGE` kazanç vermedi (`3,38 → 3,36 tok/s`) |
 
 ---
 
-## 2. Büyük Mimari Sonuçlar (Başlamadan Bilinmesi Gerekenler)
+## 2. Büyük Mimari Sonuçlar (Ölçümlerle Doğrulandı)
 
-1. **Pi 5’te ana hesaplama motoru CPU’dur (V3D GPU değil):**
-   * CPU’nun tek başına int8 `SDOT` tavanı (**614,4 GOPS**) ve FP16 tavanı (**307,2 GFLOPS**), VideoCore VII GPU’nun tahmini FP32 tavanının (**~120 GFLOPS** [U]) **2,5–5 katıdır**.
-   * Üstelik CPU ve GPU aynı ~9–14 GB/s'lik LPDDR4X veri yolunu paylaşır. Decode zaten tamamen bellek-sınırlı olduğu için GPU’ya taşımak veya CPU+GPU bölmek hız kazandırmaz (bellek çekişmesiyle yavaşlatabilir).
-   * V3D GPU yalnız **prompt işlemede** (CPU 614 + GPU ~120 [U] ≈ en fazla +%15–20 ek hesap) hibrit yardımcı olarak teorik değer taşır; ancak 16 KB LDS kısıtı ve Vulkan gönderim yükü yüzünden Pi 5’te `--roofline` ile ölçülmeden V3D’ye yatırım yapılmamalıdır.
+1. **Pi 5’te ana hesaplama motoru açık ara CPU’dur (V3D GPU değil) [D]:**
+   * CPU’nun ölçülen int8 `SDOT` tavanı (**0,60 TOPS**), V3D 7.1.7.0’ın ölçülen `roof_int8` tavanının (**0,01 TOPS**) **~60 katıdır**; CPU FP16 (**0,30 TFLOPS**), V3D FP16’nın (**0,10 TFLOPS**) **3 katıdır**.
+   * CPU bariyer/dispatch maliyeti (**0,52 µs**), V3D Vulkan dispatch maliyetinden (**27,69 µs**; free **23,62 µs**) **~53 kat** düşüktür.
+   * Gerçek model ölçümünde `odana_vk` (`Qwen3-1.7B`, `ODANA_MAX_CONTEXT=2048 --vulkan --fast`) `pp5` **0,44 tok/s**, `tg4` **0,48 tok/s** (yükleme `4,49 s`, `"Paris. The capital"`) verdi — yani CPU `cpu-fast`'ten decode'da **~20×**, prompt'ta **~85×** yavaş.
+   * Aynı 12,5–12,7 GB/s LPDDR4X veri yolunu paylaştıkları için decode'da V3D'ye iş taşımak anlamsızdır; **bu ölçümle V3D için ayrı gölgelendirici yolu yazılmamasına kesin olarak karar verildi.**
 
-2. **Mevcut Vulkan `--fast` gölgelendiricilerimiz Pi 5 `v3dv`’de doğrudan çalışmaz [D]:**
-   `v3dv` sınırları Mesa kaynağından (`v3dv_device.c`, `v3d_limits.h`; Fuchsia yansısı, `RESEARCH.md` bölüm 12)
-   doğrulandı. Kurulu Mesa sürümünün değerleri Pi'de `vulkaninfo` ile de bakılmalı:
-   * `maxComputeSharedMemorySize = 16384` (**16 KB**) → Bizim `mul_mmq_q4k` (~16,6 KB), `mul_mmq_q6k` (24,6 KB) ve `attention_fa_f16` (30,2 KB) pipeline oluşturmada **`VUID-RuntimeSpirv-Workgroup-06530`** ile reddedilir.
-   * `subgroupSize = 16` (**32 değil**) → `linear_*_dp4a.comp`’taki `gl_SubgroupSize == 32u` kontrolü `v3dv`’de yavaş LDS yedek yoluna düşer.
-   * `maxComputeWorkGroupInvocations = 256`.
-   * `shaderFloat16`: `v3dv`'nin `get_features`'ında açılmıyor; FP16 aritmetiğe dayanan `--fast` çekirdekleri ayrıca
-     bu yüzden çalışmaz (Gemini'nin "Mesa 26.2+ yazılımsal düşürme" notu doğrulanmadı [U]).
-   * `shaderIntegerDotProduct = true` [D] (Vulkan 1.3 zorunluluğu); ancak V3D 7.1’de masaüstü DP4A hızında donanım birimi yok [U] (Pi 5’te `--roofline` ile doğrulanacak).
+2. **`Mesa 26.2.2` (`v3dv`, V3D 7.1.7.0) gerçek sınırları [D]:**
+   2026-12-05'te eski Mesa kaynağından alınan sınırlar Pi 5 üzerinde `vulkaninfo` ve `odana_vk` ile yeniden ölçüldü; birkaçı güncellenmiş:
+   * `maxComputeSharedMemorySize = 32768` (**32 KB**, eski kaynaklardaki 16 KB değil).
+   * `maxComputeWorkGroupInvocations = 256`, `subgroupSize = 16` (**32 değil** → `linear_*_dp4a.comp`'taki `gl_SubgroupSize == 32u` kontrolü yine yavaş yola düşer).
+   * `shaderFloat16 = true`, `storageBuffer16BitAccess = true`, `storageBuffer8BitAccess = true`.
+   * `shaderIntegerDotProduct = true` (ancak ölçülen `roof_int8` yalnız **0,01 TOPS**).
+   * `timestampComputeAndGraphics = true`, `timestampPeriod = 1 ns`.
+   * Varsayılan 65K bağlamda 8 GB RAM'li Pi'de eager FP16 KV (`~7,5 GB`) `MESA: Failed to allocate device memory for BO` hatası verir; küçük bağlamla (`ODANA_MAX_CONTEXT=512`) ve kısa roofline boyutlarıyla (`ODANA_VK_ROOF_MB=16 ODANA_VK_ROOF_ITERS=128`) hatasız çalışır.
 
 3. **Hailo NPU arka ucu yazılmayacak** (sahibinin kartı yok [D]; aşağıdaki Hailo ürün bilgileri kaynaksız [U]):
    * Hailo-8 / 8L yalnız görüntü (CNN) modelleri içindir.
@@ -49,19 +47,16 @@ tanımından doğrudan hesaplanan değerlerde kullanılır; kaynaksız veya çel
 
 ---
 
-## 3. Özet Tablo: Pi 5 Performans Tavanları (CPU `SDOT` + `FP16`)
+## 3. Özet Tablo: Pi 5 Performans Tavanları (Ölçülen `cpu-fast` `SDOT` + `FP16`)
 
-| İş Yükü / Model | Bağlı Olduğu Duvar | Ham Tavan | Gerçekçi Fiziksel Tavan [U] | Pratik Hedef [U] |
+| İş Yükü / Model | Bağlı Olduğu Duvar | Ham Tavan [D] | Ölçülen `odana cpu-fast` [D] | `llama.cpp` [D] |
 |---|---|---:|---:|---:|
-| **Decode (`tg128`) — Qwen3-1.7B Q4_K_M** (~1,03 GB) | 32-bit LPDDR4X (~12 GB/s) | ~11,6 tok/s | ~10–11 tok/s | **8–10 tok/s** |
-| **Decode (`tg128`) — Qwen3.5-4B Q4_K_M** (~2,5 GB) | 32-bit LPDDR4X (~12 GB/s) | ~4,8 tok/s | ~4,2–4,6 tok/s | **3,5–4,5 tok/s** |
-| **Prompt (`pp512`) — Qwen3-1.7B Q4_K_M** (~3,4 GFLOP/tok) | CPU `SDOT` (614 GOPS) | ~180 tok/s | ~100–120 tok/s *(repacked)* | **80–100 tok/s** |
-| **Prompt (`pp512`) — Qwen3.5-4B Q4_K_M** (~8,0 GFLOP/tok) | CPU `SDOT` (614 GOPS) | ~77 tok/s | ~42–50 tok/s *(repacked)* | **35–42 tok/s** |
-| **Prompt Dikkati (CPU FP16)** | CPU `asimdhp` (307 GFLOPS) | 307 GFLOPS | ~160–200 GFLOPS | ~140–180 GFLOPS |
-| **Uzun Bağlam KV (FP16, 4k–8k)** | 32-bit LPDDR4X (~12 GB/s) | 12 GB/s | ~10–11 GB/s | *Q8_0 KV ile 2×* |
-
-*(Doğrulama referansı: `llama.cpp` Pi 5’te 3B Q4_K_M/Q4_0 modellerde decode **4–6 tok/s**, repacked Q4_0 ile `pp512` **35–40+ tok/s** alıyor [U] — kaynak verilmedi; doğrulanınca RESEARCH 12'ye URL'siyle eklenecek. Hesapla
-uyumlu görünüyor ama bağımsız kanıt değil.)*
+| **Decode — Qwen3-1.7B Q4_K_M** (~1,03 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~12,3 tok/s | **9,55 tok/s** *(d5'te 10,26; d0 prob 10,38)* | 8,84 tok/s |
+| **Decode — Qwen3.5-4B Q4_K_M** (~2,5 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~5,0 tok/s | **3,76 tok/s** *(d0 prob 3,82)* | 3,18 tok/s |
+| **Prompt (`pp532`) — Qwen3-1.7B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~180 tok/s | **37,70 tok/s** | **49,36 tok/s** |
+| **Prompt (`pp532`) — Qwen3.5-4B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~77 tok/s | **14,77 tok/s** | **18,32 tok/s** |
+| **Prompt Dikkati (CPU FP16)** | CPU `asimdhp` (**0,30 TFLOPS**) | 307 GFLOPS | *NEON FP16 + SDOT Q8_0 KV* | — |
+| **Uzun Bağlam KV (Q8_0, demand-paged)** | 32-bit LPDDR4X (**12,67 GB/s**) | 12,67 GB/s | `ctx 40K` (1.7B) / `177K–183K` (4B) | `ctx 4K` (RSS 2× daha büyük) |
 
 ---
 
@@ -70,11 +65,10 @@ uyumlu görünüyor ama bağımsız kanıt değil.)*
 ### 4.1 Decode: 32-bit LPDDR4X Bellek Duvarı (~12 GB/s)
 * **Neden sınırlı:** Model ağırlıkları L3’e (2 MB) sığmaz; her token üretiminde bütün ağırlık LPDDR4X’ten 1 kez okunur. 4 Cortex-A76 çekirdeği 12 GB/s’yi kolayca doyurur.
 * **Kaçış yolları:**
-  1. **Sayfa boyutu ve büyük sayfalar [U]:** Raspberry Pi OS'un varsayılan `kernel_2712` çekirdeği zaten **16 KB
-     sayfa** kullanıyor [D], yani 4 KB'a göre TLB baskısı 4 kat düşük. 16 KB taneciklikte PMD büyük sayfası 32 MiB'tır;
-     2 MiB'lık eşleme ancak bitişik-PTE (mTHP) ile olur. `madvise(MADV_HUGEPAGE)` + `mmap` + `__builtin_prefetch`
-     denenebilir, ama kazanç önce Pi'de ölçülmeli (kaynaksız "10 → 12–13 GB/s" iddiası kaldırıldı). Kod 4 KB
-     sayfa varsaymamalı (`sysconf(_SC_PAGESIZE)`); `kernel8.img` ile koşan kullanıcılar da var.
+  1. **Sayfa boyutu ve büyük sayfalar [D]:** Raspberry Pi OS'un varsayılan `kernel_2712` çekirdeği **16 KB
+     sayfa** kullanıyor (`getconf PAGESIZE = 16384`), yani 4 KB'a göre TLB baskısı 4 kat düşük. `madvise(MADV_HUGEPAGE)`
+     (`ODANA_CPU_THP=1`) Pi 5 üzerinde ölçüldü ve kazanç vermedi (`3,38 → 3,36 tok/s`); varsayılan olarak kapalı tutuldu.
+     Kod `sysconf(_SC_PAGESIZE)` kullanır (`kernel8.img` 4 KB uyumlu).
   2. **Daha az bayt/parametre (nicemleme):** Decode hızı bayt/parametreyle ters orantılıdır. 4-bit (`Q4_K`) yerine 3-bit (`IQ3_XXS`) veya 2-bit üçlü (**Bonsai 2.5 `Q2_0`**, T-MAC/LUT çekirdeği) doğrudan ~1,5–2× decode hızı verir.
   3. **Q8_0 / Q4_0 KV önbelleği:** 12 GB/s duvarında uzun bağlam dikkat okumasını 2–4× küçültür.
   4. **Spekülatif çözümleme (prompt-lookup / MTP):** Ağırlığı bir kez okuyup birden fazla token doğrulamak, 12 GB/s duvarını aşmanın tek yoludur *(T2 determinizm doğrulamasıyla)*.
