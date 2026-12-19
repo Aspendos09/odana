@@ -2057,3 +2057,32 @@ bozmasının (`range(80, 100)` → `range(80, 10)`, `200-400` → `20-4`, `100-2
 - **Gerçek dosyanın uzman tipleri** (`scratch/gguf_keys.py`): gate/up 24 katman IQ2_XXS, 8 IQ2_XS, 8 IQ2_S; down 24
   IQ2_XS, 8 IQ2_S, 8 IQ3_XXS; MTP bloğu Q4_K.
 
+
+## 37. Model başına elle optimizasyon: genel bir optimizasyon sorunu olarak literatür (2026-12-19)
+
+Soru: yeni her model (Qwen4 gibi) neden ayrı bir optimizasyon gecesi istiyor; büyük projeler ve CS literatürü aynı
+sorunu ("iş yükü × donanım × çekirdek" çarpımı) nasıl çözüyor? Kaynaklar arama sonucu başlık/özetten doğrulandı [D];
+tam metin okunmadı.
+
+| Yaklaşım | Kaynak | Fikir | Bize karşılığı |
+|---|---|---|---|
+| Ampirik otomatik ayar (AEOS) | ATLAS, Whaley–Petitet–Dongarra, *Parallel Computing* 27 (2001); https://www.netlib.org/utk/people/JackDongarra/pdf/atlas-sc98.pdf [D] | Elle ayar "aylarca uzman emeği"; parametre uzayı kurulum anında ölçülerek aranır, satıcı BLAS'ına eşit/üstün | `matvec_rows`, split-K eşiği, karo boyutu elle denendi |
+| Planlayıcı + "wisdom" | FFTW, Frigo–Johnson, *Proc. IEEE* 2005; https://math.mit.edu/~stevenj/papers/FrigoJo05.pdf [D] | Problem (boyut) → kurallarla ayrıştır, adayları ölç, en iyi planı **problem başına** sakla ve yeniden kullan; hızlı "makul plan" modu da var | Ayarlarımız GPU başına tek ve global; şekil başına değil |
+| Problem-config anahtarlı perf DB | MIOpen PerfDb (sistem + kullanıcı DB, `miopen.udb`, `MIOPEN_FIND_ENFORCE`); https://rocm.docs.amd.com/projects/MIOpen/en/latest/perfdatabase.html [D] | Ayar, tensör tanımlarının belirlediği "problem configuration" başına; bilinenler hazır gelir, yeni anahtar ilk görüldüğünde aranır | Doğrudan uygulanabilir model |
+| Algoritma / zamanlama ayrımı | Halide, Ragan-Kelley vd., PLDI 2013; https://people.csail.mit.edu/jrk/halide-pldi13.pdf [D] | Ne hesaplandığı ile nasıl (karo, paralellik, sıra) ayrı; zamanlama uzayında arama | Çekirdeklerimiz (işlem × tip × düzen) başına elle yazılı: ayrı gate/up = 20 yeni SPIR-V |
+| Mikro-çekirdek çerçevesi | BLIS, Van Zee–van de Geijn, *ACM TOMS* 41(3) 2015; https://www.cs.utexas.edu/~flame/pubs/blis1_toms_rev3.pdf [D] | Taşıma işi tek mikro-çekirdeğe + blok boyutlarına iner; döngüler/paketleme çerçeveden | Quant çözme = mikro-çekirdek, matvec/GEMM/dikkat iskeleti ortak |
+| Öğrenen maliyet modeli + arama | Ansor (TVM), Zheng vd., OSDI 2020; https://www.usenix.org/conference/osdi20/presentation/zheng [D] | Hiyerarşik arama uzayı + evrimsel arama + öğrenen maliyet modeli; alt grafları uçtan uca kazanca göre önceliklendiren görev zamanlayıcı | Önceliklendirme fikri: ayar bütçesi en çok ms kaybettiren işleme |
+| Ortak derleyici altyapısı | MLIR, Lattner vd., CGO 2021; https://arxiv.org/abs/2002.11054 [D] | N çerçeve × M donanım için N derleyici yazmak yerine ortak çok seviyeli IR | Bizim ölçekte tam derleyici gereksiz; ders: dönüşümleri tek yerde topla |
+| GPU çekirdek ayarlayıcı | Kernel Tuner, van Werkhoven, *FGCS* 90 (2019) 347–358; https://github.com/KernelTuner/kernel_tuner [D] | Çekirdeği izole ölçen, 20+ arama algoritmalı dış ayarlayıcı | Arama motoru tasarımı için örnek |
+| Performans modeli (teşhis) | Roofline, Williams–Waterman–Patterson, *CACM* 2009; https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/EECS-2008-134.html [D] | İşlem yoğunluğuna göre bellek/hesap tavanı; "kusursuz değil, yol gösterici" | `--roofline` var; işlem başına değil, global kullanıyoruz |
+| Hiyerarşik darboğaz teşhisi | Top-Down, Yasin, ISPASS 2014, doi:10.1109/ISPASS.2014.6844459 [D] | Zamanı hiyerarşik kategorilere böl, en büyük kategoriden in | Bizim ablasyon dökümü (RESEARCH 36) bunun elle hali |
+| Sessiz optimizasyon hatası | Optimization Coaching, St-Amour–Tobin-Hochstadt–Felleisen, OOPSLA 2012; https://users.cs.northwestern.edu/~stamourv/papers/optimization-coaching.pdf [D]; JS sürümü ECOOP 2015 ("optimizers fail silently") | Derleyici neyi optimize edemediğini ve neden olduğunu söylemeli | Grup 8 → seri dikkat, 256 uzman → yanlış sıralama, hiçbiri haber vermedi |
+| Performans uçurumları | JIT performans hataları (arXiv 2603.06551), deopt (arXiv 2203.02340) [D] | Hızlı yol hatasız yavaş yola düşer; ayrıca test edilmeli | Aynı sınıf hata |
+| Sürekli performans regresyon tespiti | Daly vd., ICPE 2020 (MongoDB, E-Divisive değişim noktası); https://arxiv.org/abs/2003.00584 [D] | Eşik tabanlı uyarı yetmedi; CI'da değişim noktası tespiti yanlış pozitifi çok düşürdü | Bir modeldeki ayar başka modeli bozabilir; şu an elle fark ediliyor |
+| İşlem × arka uç kapsam matrisi | llama.cpp `test-backend-ops` (test / perf / grad modları), `docs/ops.md` (`test-backend-ops support --output csv`) [D, ayna kopyalardan] | Her işlem/şekil için arka uç desteği ve hız ayrı ölçülür, tablo üretilir | `--plan` + kapsam testi fikrinin endüstri örneği |
+
+**Ortak sonuç:** literatür sorunu tek bir şeyle değil dört katmanla çözüyor: (1) **ölçülebilir hedef** (işlem başına
+performans modeli), (2) **görünür kararlar** (hangi yol seçildi, neden düşüldü), (3) **problem başına saklanan ampirik
+arama** (ATLAS/FFTW/MIOpen), (4) **algoritma ile zamanlamanın ayrılması** (Halide/BLIS), artı (5) **çok iş yüküne karşı
+sürekli regresyon kontrolü**. Hiçbiri gerçekten yeni bir algoritmayı (QSA gibi) bedavaya getirmiyor; Ansor bile arama
+uzayının elle tasarlanmasını gerektiriyor.
