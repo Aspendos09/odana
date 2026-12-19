@@ -1,6 +1,6 @@
 # Raspberry Pi 5 (BCM2712, ARM64 Cortex-A76)
 
-> Dizin: [RESEARCH.md](../RESEARCH.md) · Bölümler: §12, §39
+> Dizin: [RESEARCH.md](../RESEARCH.md) · Bölümler: §12, §39, §40, §41, §42
 
 Bu dosya [RESEARCH.md](../RESEARCH.md) dizininin bir parçasıdır. **[D]** = kaynağında ya da ölçümle doğrulandı, **[U]** = yalnızca yazarın iddiası ya da doğrulanamadı.
 
@@ -186,4 +186,124 @@ doygunluğunu artırmaktır.
 - **Kalan 4 ortam farkı + 8 skip:** `test_server_sampler::test_unfiltered_draw_is_fast` (`0,52 ms` vs x86 `0,40 ms`
   bütçesi), `test_probe` (2 WebGPU testi: Debian ARM64 headless Chromium'da WebGPU yazılım adaptörü yok),
   `test_make_release` (`/tmp` kopyasında `.git` yok), `test_inference` (`8 skipped`, `~/models/qwen3-1.7b/` yolu yok).
+
+## 40. Pi 5 (Cortex-A76) için uç nokta ARM64 optimizasyon araştırması (2026-12-19)
+
+Arm Cortex-A76 Software Optimization Guide ve güncel çıkarım motoru bulguları (`llama.cpp`, `T-MAC`, `SuffixDecoding`)
+taranarak §39 profil sonuçlarına eşleştirildi:
+
+- **`MLA.4S` yürütme darboğazı [D]:** Arm Cortex-A76'da vektör tam sayı `MLA.4S` (Q-biçimi) yalnız **`V0` hattında
+  0,5 komut/çevrim** verimlidir; buna karşılık `SDOT`, `FMLA.4S` ve `ADDP.4S` **`V0+V1` hatlarında 2 komut/çevrim**
+  (4× daha yüksek verim) çalışır. §39'daki `Q4_K`/`Q5_K`/`Q6_K` GEMM'lerde `vmlaq_n_s32` kullanımı prefill'i %17–21
+  verimde kilitliyordu; `ADDP+FMLA` dönüşümü doğrudan `SDOT` boru hattı doygunluğunu açar.
+- **GQA KV-baş yeniden kullanımı [D]:** §39'da `Attention` her Q başı için K/V önbelleğini yeniden okuyordu; bu,
+  12,67 GB/s duvarında teorik verimi `1/group` (`Qwen3-1.7B`'de `group=2` → %50; `Qwen3.5-4B`'de `group=4` → %25)
+  ile sınırlıyordu. K/V satırını tek kez okuyup `group` Q başına paylaştırmak hem prefill hem uzun bağlam decode'da
+  doğrudan kazanç sağlar.
+- **Derleyici hedefi ve çekirdek sabitleme [D]:** `build.zig` `aarch64` hedefinde `cortex_a76` ve `-O3` açık
+  değildi; ayrıca `CpuPool` üzerinde Linux `sched_setaffinity` (iş parçacığı → çekirdek 0..3) yoktu.
+- **L3 baskısı (`ssm_out`) [D]:** `Qwen3.5-4B`'de `linear Q5_K 2560×4096` (`ssm_out`) 7,91 GB/s'ye düşüyor; öncesindeki
+  2,0 MiB kirli `GatedDeltaNet` durumu Pi 5'in 2 MB ortak L3 önbelleğinin tamamını dolduruyor. Gelecek aday: FP16
+  durum (FP32 güncelleme) + KL/NIAH kapısı.
+- **Gelecek sıçrama adayları:**
+  - **T-MAC (`vqtbl1q_u8`) LUT:** Yalnız ≤2-bit/üçlü nicemlemede anlamlıdır (3B BitNet için Pi 5'te ~11 tok/s [U]);
+    4-bit `Q4_K` için `SDOT` daha hızlıdır.
+  - **Sıfır-RAM spekülatif çözümleme (n-gram / SuffixDecoding):** `SDOT` tam sayı toplama deterministik olduğundan
+    T2 bit-özdeş doğrulama ile ek RAM/model gerektirmeden 12,67 GB/s LPDDR4X duvarını aşabilir.
+
+## 41. Od Ana Pi 5 zarfına göre güncel model araştırması ve Loyal AI Pack of Pups analizi (2026-12-19)
+
+`llama.cpp` yerine doğrudan Od Ana'nın Pi 5 zarfına göre hesaplandı:
+`RSS_GiB ≈ 1,10 × GGUF_GB` (8 GB Pi'de rahat tavan **~4,5–5,0 GB GGUF**) ve `tok/s ≈ 10,8 GB/s / etkin_GB`.
+
+| Kategori | Model | Boyut / Quant | Beklenen / Durum | Not |
+|---|---|---:|---|---|
+| **Bugün hazır** | `Qwen3.5-4B` | 2,6 GB `Q4_K_M` | ~3,6–3,8 tok/s, ~160K–181K ctx | §42'de doğrulandı |
+| **Bugün hazır** | `Qwen3.5-2B` | 1,28 GB `Q4_K_M` | ~8,0 tok/s, **256K ctx** | §42'de indirildi ve doğrulandı |
+| **Bugün hazır** | `Qwen3.5-0.8B` | 0,53 GB `Q4_K_M` | ~17 tok/s, **256K ctx** | §42'de indirildi ve doğrulandı |
+| **Bugün hazır** | `Qwen3-1.7B` | 1,1 GB `Q4_K_M` | ~9,8 tok/s, 40K ctx | §42'de doğrulandı |
+| **Sıfır yeni grafik** | `Ternary-Bonsai-2-9B` | 2,00 GB `PTQ1_0` (`PQ2_0`: 2,42 GB) | ~5,0–5,4 tok/s, 256K ctx [U] | Üçlü/LUT çekirdeği gerekir (HF API [D]) |
+| **Sıfır yeni grafik** | `Ternary-Bonsai-2-4B` | 0,95 GB `PTQ1_0` (`PQ2_0`: 1,15 GB) | ~9–10,5 tok/s [U] | HF API ile doğrulandı [D] |
+| **Sıfır yeni grafik** | `Bonsai-27B` (1-bit) | ~3,9 GB `Q1_0_g128` | ~2,7 tok/s [U] | 1-bit çekirdek gerekir |
+| **Yeni grafik** | `LFM2.5-8B-A1B` / `Gemma 4 E2B/E4B` | — | ~10–13 tok/s (MoE) / multimodal [U] | Yeni mimari grafiği gerekir |
+| **Kapsam dışı** | `Inkling 2 Mini` (8,5 GB), `Qwen4-35B` (23,4 GB), `Ternary-Bonsai-2.5-27B` (5,95 GB), `Qwen3.5-9B Q4_K_M` (5,68 GB), `BitNet b1.58 2B4T` (4K ctx) | — | RAM/ctx uyumsuz | — |
+
+- **Loyal AI "Pack of Pups" (`3,4 GB RAM` iddiası) Pi 5 incelemesi [D]:**
+  Model (`LoyalAI/Pack-of-Pups`, 16,05 GB; 2,92 GB 8-bit paylaşımlı + 8,71 GB üçlü uzman + 4,42 GB Engram/PLE)
+  "3,4 GB RAM" (`pp 21 / tg 14 tok/s` [U]) sonucunu **Apple M5 Max üzerinde ~7 GB/s NVMe SSD'den** uzman akıtarak
+  elde ediyor. `yesil` Pi 5'te `lsblk` ile doğrulandı: **NVMe SSD yok**, kök disk **`mmcblk0` (59,7 GB microSD, 27 GB boş)**.
+  Rastgele okuma tavanı microSD'de ~15–40 MB/s olduğundan token başına ~110–270 MB uzman okuması **~0,1–0,5 tok/s**
+  verir. Yalnız PCIe Gen3 NVMe HAT (~800 MB/s) takıldığında veya Windows PC'de (`RX 6700 XT` + 32 GB DDR4 + NVMe)
+  mantıklıdır; ayrıca `CpuFastBackend` henüz `Feature::kQwen4` desteklemez.
+
+## 42. Uygulanan optimizasyonlar (Faz 1–4): `pp532` ve uzun bağlamda `llama.cpp`'yi geçme (2026-12-19) [D]
+
+Uygulanan değişiklikler (`native/cpu/`, `build.zig`):
+- **Faz 1 (derleyici + sabitleme + `LinearMany`):** `build.zig`'de `-O3` ve `.cortex_a76`; `cpu_pool.cpp`'de Linux
+  `sched_setaffinity` (çekirdek 0..3 sabitleme, `ODANA_CPU_PIN=0` ile kapatılır; tekil A/B'de `pin=1` `pp532`
+  `35,55 → 36,71 tok/s` +%3,3); `LinearMany` içinde `QuantizeInputFor` ağırlıklar arasında tek kez kaldırıldı
+  (`linear_many Q8_0` `0,621 → 0,490 ms` +%27).
+- **Faz 2 (sıfır-`MLA.4S` `ADDP+FMLA` GEMM ve `Q8_K` paketleme):** `n == 1` için özel `MatvecQ{4,5,6}KRepacked4`
+  (`mla=0`); `n >= 2` için `PackQ8KPanel4` (`q8k_packed_`) + `kTileP = 16` (64 token) karolarında
+  `GemmQ{4,5,6}K4x4Packed`.
+  - **`GemmQ4K4x4Packed`:** açık Lo/Hi blokları (`insns=412, sdot=64, mla=0, fmla=12, str_q_sp=2`) → **`191,0–191,1 GOPS`**.
+    *(Not: `for (int hi = 0; hi < 2)` döngüsü Clang'de çalışma zamanı dallanması bırakıp `sdot=32, 155 GOPS`'a düşürdüğünden
+    açık bloklara geri alındı.)*
+  - **`GemmQ5K4x4Packed`:** `ExtractQhBit4` derleme zamanı kaydırmalı `run_pair` (`insns=1120, sdot=256, mla=0, fmla=36,
+    str_q_sp=15`) → **`148,6 GOPS`**.
+  - **`GemmQ6K4x4Packed`:** **`m`-outer + `mask30`** (`insns=232, sdot=16, mla=0, fmla=5, str_q_sp=0` — önceki **39**
+    yazmaç taşması **0'a** indi!) → **`108,3–114,6 GOPS`** (önceki `91–99 GOPS`).
+- **Faz 3 (GQA KV-baş gruplamalı dikkat):** `DotQ8_0_Q8_0_Group`, `AccumQ8_0_F32_Group`, `DotF16_F32_Group`,
+  `AccumF16_F32_Group`, NEON `SoftmaxRowF32` ve önceden ayrılmış `thread_q_q8_`.
+- **Olumsuz sonuç (Faz 2b):** `#pragma clang loop unroll(disable)` + dinamik kaydırma denemesi `Q4_K`'yı `192 → 158`,
+  `Q5_K`'yı `~150 → 127`, `Q6_K`'yı `97 → 92 GOPS`'a ve `pp532`'yi `49,86 → 38,22–43,57` (1.7B) / `19,69 → 17,17–17,32`
+  (4B) seviyesine düşürdü; tamamen geri alındı.
+
+### 42.1 Önce → Sonra ve `llama.cpp` karşılaştırması (tam 532 token prompt, `-t 4`, `Q8_0` KV)
+
+| Model | Metrik | §39 öncesi | **Faz 1–3 (`odana cpu-fast`)** | `llama.cpp` | `odana` / `llama.cpp` |
+|---|---|---:|---:|---:|---:|
+| **Qwen3-1.7B-Q4_K_M** | `pp532` | 37,70 tok/s | **51,22 tok/s** *(PMU: 51,24 / 50,70)* | 49,36 tok/s | **+3,8%** *(+35,9% vs §39)* |
+| | `tg128` | 9,55 tok/s | **9,75 tok/s** | 8,84 tok/s | **+10,3%** |
+| | Max RSS | 1,23 GiB | **1,23 GiB** | 2,41 GiB | **1,96× az** |
+| | Bağlam (`ctx`) | 40 960 | **40 960** | 4 096 | **10×** |
+| **Qwen3.5-4B-Q4_K_M** | `pp532` | 14,77 tok/s | **19,96–20,58 tok/s** *(temiz: 19,96; PMU: 20,46 / 20,58)* | 18,32 tok/s | **+9,0%..+12,3%** *(+35–39% vs §39)* |
+| | `tg128` | 3,76 tok/s | **3,63 tok/s** | 3,18 tok/s | **+14,2%** |
+| | Max RSS | 2,99 GiB | **2,99 GiB** | 5,47 GiB | **1,83× az** |
+| | Bağlam (`ctx`) | 181 248 | **154 624–165 888** *(dinamik)* | 4 096 | **~38–40×** |
+| **Qwen3.5-2B-Q4_K_M** | `pp532` | — | **51,91 tok/s** | 47,61 tok/s | **+9,0%** |
+| | `tg128` | — | **7,98 tok/s** | 7,32 tok/s | **+9,0%** |
+| | Max RSS | — | **1,53 GiB** | 2,67 GiB | **1,75× az** |
+| | Bağlam (`ctx`) | — | **262 144** *(256K!)* | 4 096 | **64×** |
+| **Qwen3.5-0.8B-Q4_K_M** | `pp532` | — | **125,92 tok/s** | — | — |
+| | `tg128` | — | **17,14 tok/s** | — | — |
+| | Max RSS | — | **0,79 GiB** *(load 1,06 s, repack 0,13 s)* | — | — |
+| | Bağlam (`ctx`) | — | **262 144** *(256K!)* | — | — |
+
+- Termal: `54,9 → 77,9 °C`, `arm=2400 MHz`, `get_throttled=0xf0000` (aktif alt nibble `0x0`, **aktif throttling yok**).
+- `Qwen3.5-2B` ve `0.8B` tutarlılık testi (`"What is the capital of France? Answer in one sentence."`): ikisi de
+  `'The capital of France is Paris.'` üretti. `llama-server` geçici `18089` portunda koşuldu ve kapatıldı (`closed=True`).
+
+### 42.2 PMU ve uzun bağlam (`d=40K` / `d=130K`) karşılaştırması
+
+| Koşu | Duvar süresi | IPC | `stall_be` | `inst` | `l1d_refill` | `ll_miss_rd` | `dtlb_walk` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Qwen3-1.7B decode** (128 tok) | `102,27 ms/adım` | 1,15 | %67,9 | 36,0B | 371,1M | 608,1M | 2,97M |
+| **Qwen3-1.7B `pp532`** | `10 421 ms` *(§39: 14 925)* | 2,46 | %33,0 | **60,2B** *(−%40,4 vs 100,9B)* | 545,8M | 43,3M | 229,6K |
+| **Qwen3.5-4B decode** (128 tok) | `274,98 ms/adım` | 1,03 | %71,1 | 86,8B | 869,1M | 1499,3M | 6,40M |
+| **Qwen3.5-4B `pp532`** | `25 747 ms` *(§39: 38 237)* | 2,42 | %34,1 | **144,4B** *(−%43,5 vs 255,7B)* | 1388,1M | 112,9M | 782,5K |
+
+- **Dikkat hızlanması:** `Qwen3-1.7B` prefill `1506 → 1044 ms` (`%43,2 → %61,1`), decode `7,57 → 6,17 ms` (`%44,6 → %55,8`);
+  `Qwen3.5-4B` prefill `713 → 384 ms` (**1,86×**, `%25,6 → %55,3`), decode `3,45 → 2,06 ms` (**1,67×**, `%27,5 → %49,7`).
+- **Uzun bağlam ölçekleme (`Q8_0` KV, `swap=0,00 GiB`):**
+  - `Qwen3-1.7B` (`ctx=40960`, `rss=1,18 GiB`): `d=0` `10,41` / `d=1024` `9,64` / `d=8192` **`6,32`** *(§39: 5,59)* /
+    `d=32768` **`2,96`** *(§39: 2,35)* / `d=40000` **`2,53 tok/s`** *(§39: 2,01 → **+%25,9**)*.
+  - `Qwen3.5-4B` (`ctx=131072`, `state=50,3 MiB`, `rss=2,99–3,00 GiB`): `d=0` `3,65` / `d=1024` `3,62` / `d=8192` `3,37` /
+    `d=32768` **`2,70`** *(§39: 2,42)* / `d=65536` **`2,20`** *(§39: 1,76)* / `d=130000` **`1,57 tok/s`** *(§39: 1,16 → **+%35,3**)*.
+- **KL kapısı (`docs/quality.md`):** Dört modelin tamamında `fast_f16` ve `fast_q8` **KL < 0,01** ve `top1_match=True`
+  geçti (`Qwen3.5-4B` `fast_q8`: `0,000214`, `16/16`; `Qwen3.5-2B` `fast_q8`: `0,001911`, `16/16`; `Qwen3.5-0.8B`
+  `fast_q8`: `0,000283`, `16/16`; `Qwen3-1.7B` `fast_q8`: `0,001963`, `top1=True`, `greedy16=2/16` — `". The"` sonrası
+  eş-olasılıklı ayrılma).
+- **Son doğrulama (`clang-format` sonrası):** `tests/test_cpu_fast.py` yerel x86_64 `10 passed`, Pi 5 ARM64 `10 passed
+  (0,92 s)`.
 

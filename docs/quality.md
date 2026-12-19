@@ -10,10 +10,14 @@ satırlar sayılmaz), ayrıntı RESEARCH'te.
 | Qwen4-35B-A3B UD-IQ2_XXS | `--fast`, FP16 KV | ~2,2K token | 0,008 | 12/12 cevap satırı | 2026-12-17 | RESEARCH 36 |
 | Qwen4-35B-A3B UD-IQ2_XXS | `--fast`, Q8 KV | ~2,2K token | 0,0033 | 15/17 (EOS sonrası ayrışma) | 2026-12-17 | RESEARCH 36 |
 | Qwen4-35B-A3B UD-IQ2_XXS | `--fast`, Q8 KV | ~4,5K token (QSA seçimi) | 0,0035 | 17/17 | 2026-12-17 | RESEARCH 36 |
-| Qwen3-1.7B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 21 token | 0,000091 *(max diff 0,8425)* | 220/220 (top-1) | 2026-12-19 | RESEARCH 39 |
-| Qwen3-1.7B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 21 token | 0,000572 *(max diff 0,9843)* | 220/220 (top-1) | 2026-12-19 | RESEARCH 39 |
-| Qwen3.5-4B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 21 token | 0,000034 *(max diff 0,3144)* | 220/220 (top-1) | 2026-12-19 | RESEARCH 39 |
-| Qwen3.5-4B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 21 token | 0,000294 *(max diff 0,3210)* | 220/220 (top-1) | 2026-12-19 | RESEARCH 39 |
+| Qwen3-1.7B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 21 token | 0,003377 *(max diff 0,9239)* | top-1 OK; 16/16 greedy | 2026-12-19 | RESEARCH 42 |
+| Qwen3-1.7B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 21 token | 0,001963 *(max diff 1,2970)* | top-1 OK; 2/16 greedy *(nokta sonrası ayrılma)* | 2026-12-19 | RESEARCH 42 |
+| Qwen3.5-4B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 20 token | 0,000261 *(max diff 0,4559)* | top-1 OK; 16/16 greedy | 2026-12-19 | RESEARCH 42 |
+| Qwen3.5-4B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 20 token | 0,000214 *(max diff 0,3552)* | top-1 OK; 16/16 greedy | 2026-12-19 | RESEARCH 42 |
+| Qwen3.5-2B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 20 token | 0,000523 *(max diff 0,5258)* | top-1 OK; 16/16 greedy | 2026-12-19 | RESEARCH 42 |
+| Qwen3.5-2B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 20 token | 0,001911 *(max diff 0,5834)* | top-1 OK; 16/16 greedy | 2026-12-19 | RESEARCH 42 |
+| Qwen3.5-0.8B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 20 token | 0,000352 *(max diff 0,5870)* | top-1 OK; 10/16 greedy | 2026-12-19 | RESEARCH 42 |
+| Qwen3.5-0.8B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 20 token | 0,000283 *(max diff 0,5804)* | top-1 OK; 16/16 greedy | 2026-12-19 | RESEARCH 42 |
 
 Diğer modellerin (Qwen3.5, Inkling 2 Mini) mevcut KL ölçümleri RESEARCH'te; bu tabloya taşınması politika aşamasının
 (ARCHITECTURE 16.9 adım 6) parçası.

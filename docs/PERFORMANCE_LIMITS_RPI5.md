@@ -51,12 +51,16 @@ Bu doküman, `odana`’nın üçüncü hedefi olan **Raspberry Pi 5** (`ARCHITEC
 
 | İş Yükü / Model | Bağlı Olduğu Duvar | Ham Tavan [D] | Ölçülen `odana cpu-fast` [D] | `llama.cpp` [D] |
 |---|---|---:|---:|---:|
-| **Decode — Qwen3-1.7B Q4_K_M** (~1,03 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~12,3 tok/s | **9,55 tok/s** *(d5'te 10,26; d0 prob 10,38)* | 8,84 tok/s |
-| **Decode — Qwen3.5-4B Q4_K_M** (~2,5 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~5,0 tok/s | **3,76 tok/s** *(d0 prob 3,82)* | 3,18 tok/s |
-| **Prompt (`pp532`) — Qwen3-1.7B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~180 tok/s | **37,70 tok/s** | **49,36 tok/s** |
-| **Prompt (`pp532`) — Qwen3.5-4B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~77 tok/s | **14,77 tok/s** | **18,32 tok/s** |
-| **Prompt Dikkati (CPU FP16)** | CPU `asimdhp` (**0,30 TFLOPS**) | 307 GFLOPS | *NEON FP16 + SDOT Q8_0 KV* | — |
-| **Uzun Bağlam KV (Q8_0, demand-paged)** | 32-bit LPDDR4X (**12,67 GB/s**) | 12,67 GB/s | `ctx 40K` (1.7B) / `177K–183K` (4B) | `ctx 4K` (RSS 2× daha büyük) |
+| **Decode — Qwen3-1.7B Q4_K_M** (~1,03 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~12,3 tok/s | **9,75 tok/s** *(d0 prob 10,41; d40K 2,53)* | 8,84 tok/s |
+| **Decode — Qwen3.5-4B Q4_K_M** (~2,5 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~5,0 tok/s | **3,63 tok/s** *(§39: 3,76; d130K 1,57)* | 3,18 tok/s |
+| **Decode — Qwen3.5-2B Q4_K_M** (~1,28 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~9,9 tok/s | **7,98 tok/s** *(RSS 1,53 GiB, ctx 256K)* | 7,32 tok/s *(RSS 2,67 GiB)* |
+| **Decode — Qwen3.5-0.8B Q4_K_M** (~0,53 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~23,9 tok/s | **17,14 tok/s** *(RSS 0,79 GiB, ctx 256K)* | — |
+| **Prompt (`pp532`) — Qwen3-1.7B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~180 tok/s | **51,22 tok/s** *(§39: 37,70)* | 49,36 tok/s |
+| **Prompt (`pp532`) — Qwen3.5-4B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~77 tok/s | **19,96–20,58 tok/s** *(§39: 14,77)* | 18,32 tok/s |
+| **Prompt (`pp532`) — Qwen3.5-2B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~148 tok/s | **51,91 tok/s** | 47,61 tok/s |
+| **Prompt (`pp532`) — Qwen3.5-0.8B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~360 tok/s | **125,92 tok/s** | — |
+| **Prompt Dikkati (CPU FP16)** | CPU `asimdhp` (**0,30 TFLOPS**) | 307 GFLOPS | *GQA gruplu NEON + SDOT Q8_0 KV* | — |
+| **Uzun Bağlam KV (Q8_0, demand-paged)** | 32-bit LPDDR4X (**12,67 GB/s**) | 12,67 GB/s | `ctx 40K` (1.7B) / `155–181K` (4B) / **`256K`** (2B, 0.8B) | `ctx 4K` (RSS 1,75–1,96× büyük) |
 
 ---
 

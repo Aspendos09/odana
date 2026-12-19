@@ -13,9 +13,9 @@ Bu doküman motorun tasarım kararlarının dayandığı dış bilgiyi ve ölç�
 | [inkling2.md](research/inkling2.md) | §13, §16, §17, §18, §23, §31, §32, §34, §35 | İleri geçiş, kontrol noktası, Q8 KV, 128K NIAH, decode profili, HumanEval+, quant adayları, örnekleme ve `o200k_base` tokenizer kök nedeni. |
 | [models_vision_qwen4.md](research/models_vision_qwen4.md) | §24, §25, §26, §29, §36, §38 | Güncel açık modeller, görüntü/ses kodlayıcıları, Qwen3.5 GPU görüntü doğrulaması, kodlama model seçimi, Qwen4-35B ve Loyal Pack of Pups. |
 | [benchmarks_and_methodology.md](research/benchmarks_and_methodology.md) | §22, §30, §33, §37 | Toplu `odana` vs `llama.cpp` karşılaştırmaları, sunucu logit okuma darboğazı ve model bağımsız optimizasyon çerçevesi literatürü. |
-| [rpi5.md](research/rpi5.md) | §12, §39 | Pi 5 donanım bilgileri, profilleme katmanları (PMU, roofline, lost-ms), CPU `--fast` arka ucu, uzun bağlam, V3D ölçümü ve tam test süiti. |
+| [rpi5.md](research/rpi5.md) | §12, §39–§42 | Pi 5 donanım bilgileri, profilleme, CPU `--fast` arka ucu, uç nokta optimizasyon/model araştırmaları, Pack of Pups analizi ve Faz 1–4 sonuçları (`llama.cpp`'yi geçme, uzun bağlam, `Qwen3.5-2B`/`0.8B`). |
 
-## Bölüm dizini (§1–§39)
+## Bölüm dizini (§1–§42)
 
 | § | Başlık | Dosya |
 |---:|---|---|
@@ -57,3 +57,6 @@ Bu doküman motorun tasarım kararlarının dayandığı dış bilgiyi ve ölç�
 | 37 | Model başına elle optimizasyon: genel bir optimizasyon sorunu olarak literatür (2026-12-19) | [benchmarks_and_methodology.md](research/benchmarks_and_methodology.md) |
 | 38 | Loyal "Pack of Pups": Qwen4-35B-A3B'nin üçlü (ternary) sürümü (2026-12-19) | [models_vision_qwen4.md](research/models_vision_qwen4.md) |
 | 39 | Raspberry Pi 5 (BCM2712, ARM64 Cortex-A76): profilleme, CPU `--fast` arka ucu ve uzun bağlam (2026-12-19) [D] | [rpi5.md](research/rpi5.md) |
+| 40 | Pi 5 (Cortex-A76) için uç nokta ARM64 optimizasyon araştırması (2026-12-19) | [rpi5.md](research/rpi5.md) |
+| 41 | Od Ana Pi 5 zarfına göre güncel model araştırması ve Loyal AI Pack of Pups analizi (2026-12-19) | [rpi5.md](research/rpi5.md) |
+| 42 | Uygulanan optimizasyonlar (Faz 1–4): `pp532` ve uzun bağlamda `llama.cpp`'yi geçme (2026-12-19) [D] | [rpi5.md](research/rpi5.md) |
