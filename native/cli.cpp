@@ -81,7 +81,8 @@ std::string EncodeImageFile(const char* mmproj, const char* image_path,
     return "mmproj: " + err;
   }
   image->load_seconds = std::chrono::duration<double>(
-      std::chrono::steady_clock::now() - load_start).count();
+                            std::chrono::steady_clock::now() - load_start)
+                            .count();
   const auto& c = vision.config();
   if (c.projection != hidden) {
     return "mmproj projects to " + std::to_string(c.projection) +
@@ -95,11 +96,12 @@ std::string EncodeImageFile(const char* mmproj, const char* image_path,
   image->rows.resize(size_t(tokens * c.projection));
   if (profile) vision.EnableProfiling(true);
   const auto encode_start = std::chrono::steady_clock::now();
-  const int64_t floats = vision.EncodeImage(
-      {rgb.data(), rgb.size()}, size, min_pixels, max_pixels,
-      {image->rows.data(), image->rows.size()});
+  const int64_t floats =
+      vision.EncodeImage({rgb.data(), rgb.size()}, size, min_pixels, max_pixels,
+                         {image->rows.data(), image->rows.size()});
   image->encode_seconds = std::chrono::duration<double>(
-      std::chrono::steady_clock::now() - encode_start).count();
+                              std::chrono::steady_clock::now() - encode_start)
+                              .count();
   if (profile && floats >= 0) {
     std::fprintf(stderr, "\n== profile: vision encoder ==\n");
     vision.PrintProfile(1);
@@ -426,9 +428,9 @@ void RunVisionBench(odana::engine::Engine& model, const char* mmproj,
     std::vector<double> enc_ms, pre_ms, ttft_ms;
     for (int r = 0; r < kReps; ++r) {
       const auto t0 = std::chrono::steady_clock::now();
-      const int64_t floats = vision.EncodeImage(
-          {rgb.data(), rgb.size()}, sz, min_pixels, max_pixels,
-          {img.rows.data(), img.rows.size()});
+      const int64_t floats =
+          vision.EncodeImage({rgb.data(), rgb.size()}, sz, min_pixels,
+                             max_pixels, {img.rows.data(), img.rows.size()});
       const double e_ms = Seconds(t0) * 1000.0;
       if (floats < 0) {
         std::fprintf(stderr, "error: encode failed for %dx%d\n", b.width,
@@ -473,7 +475,8 @@ void PrintRoofline(odana::engine::Engine& model) {
   const std::string csv = model.RooflineCsv();
   if (csv.empty()) {
     std::fprintf(stderr,
-                 "roofline needs --vulkan on a device with timestamps\n");
+                 "roofline needs --fast (CPU) or --vulkan on a device with "
+                 "timestamps\n");
     return;
   }
   constexpr double kGigaPerTera = 1e3;
@@ -492,8 +495,8 @@ void PrintRoofline(odana::engine::Engine& model) {
     }
     const bool bytes = std::strcmp(unit.data(), "byte") == 0;
     if (std::strcmp(unit.data(), "dispatch") == 0) {  // GPU time per dispatch
-      std::printf("| %s | %8.2f us/dispatch | %s |\n", kernel.data(),
-                  us / work, ok ? "ok" : "MISMATCH");
+      std::printf("| %s | %8.2f us/dispatch | %s |\n", kernel.data(), us / work,
+                  ok ? "ok" : "MISMATCH");
       continue;
     }
     std::printf("| %s | %8.2f %s | %s |\n", kernel.data(),
@@ -529,7 +532,8 @@ int main(int argc, char** argv) {
       image_path = argv[i + 1];
     }
     if (std::strcmp(argv[i], "--image-tokens") == 0 && i + 1 < argc) {
-      image_tokens = std::max<int64_t>(kMinImageTokens, std::atoll(argv[i + 1]));
+      image_tokens =
+          std::max<int64_t>(kMinImageTokens, std::atoll(argv[i + 1]));
     }
     raw = raw || std::strcmp(argv[i], "--raw") == 0;
     ids_only = ids_only || std::strcmp(argv[i], "--ids") == 0;
@@ -554,6 +558,20 @@ int main(int argc, char** argv) {
     }
     if (std::strcmp(argv[i], "--depth") == 0 && i + 1 < argc) {
       depth = std::max(1, std::atoi(argv[i + 1]));
+    }
+    if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+#ifdef _WIN32
+      _putenv_s("ODANA_THREADS", argv[i + 1]);
+#else
+      setenv("ODANA_THREADS", argv[i + 1], 1);
+#endif
+    }
+    if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) {
+#ifdef _WIN32
+      _putenv_s("ODANA_MAX_CONTEXT", argv[i + 1]);
+#else
+      setenv("ODANA_MAX_CONTEXT", argv[i + 1], 1);
+#endif
     }
   }
   if ((mmproj == nullptr && image_path != nullptr) ||
@@ -596,10 +614,11 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "error: %s\n", err.c_str());
       return 1;
     }
-    std::fprintf(stderr,
-                 "[image %dx%d tokens, encoded in %.3f s (mmproj load %.2f s)]\n",
-                 image.grid.width, image.grid.height, image.encode_seconds,
-                 image.load_seconds);
+    std::fprintf(
+        stderr,
+        "[image %dx%d tokens, encoded in %.3f s (mmproj load %.2f s)]\n",
+        image.grid.width, image.grid.height, image.encode_seconds,
+        image.load_seconds);
   }
   const auto ids = model.tokenizer().Encode(prompt);
   if (ids_only) {  // for web/demo.html, which has no tokenizer yet
@@ -609,6 +628,10 @@ int main(int argc, char** argv) {
     std::printf("\n");
     return 0;
   }
+  const bool prof_prompt =
+      profile && std::getenv("ODANA_PROF_PROMPT") != nullptr &&
+      std::strcmp(std::getenv("ODANA_PROF_PROMPT"), "1") == 0;
+  if (prof_prompt) model.EnableProfiling(true);
   auto start = std::chrono::steady_clock::now();
   int32_t position = int32_t(ids.size());
   const int32_t next =
@@ -616,10 +639,15 @@ int main(int argc, char** argv) {
           ? ForwardWithImage(model, image, prefix, prompt, &position)
           : model.Forward(ids, 0);  // the whole prompt in one call
   const double prompt_s = Seconds(start);
-  if (profile) model.EnableProfiling(true);
+  if (prof_prompt) {
+    std::fprintf(stderr, "\n== profile: prompt %zu tok ==\n", ids.size());
+    model.PrintProfile(1);
+    model.EnableProfiling(false);
+  }
+  if (profile && !prof_prompt) model.EnableProfiling(true);
   start = std::chrono::steady_clock::now();
-  const int generated = DecodeGreedy(
-      model, next, position, max_new, [&](int32_t token) {
+  const int generated =
+      DecodeGreedy(model, next, position, max_new, [&](int32_t token) {
         if (token == model.tokenizer().eos() || token == kImEnd) return false;
         std::fputs(model.tokenizer().Decode(token).c_str(), stdout);
         std::fflush(stdout);
@@ -629,6 +657,6 @@ int main(int argc, char** argv) {
                "\n[prompt %zu tok, %.2f tok/s; generated %d tok, %.2f tok/s]\n",
                ids.size(), double(ids.size()) / prompt_s, generated,
                generated / Seconds(start));
-  if (profile) model.PrintProfile(generated);
+  if (profile && !prof_prompt) model.PrintProfile(generated);
   return 0;
 }

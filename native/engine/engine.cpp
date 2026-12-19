@@ -61,8 +61,8 @@ int64_t BlockOf(std::string_view name, std::string_view* rest) {
 /// skip_embedding: token_embd is only read on the host (Qwen4: Embed reads
 /// the mapped file). *host_layers: how many blocks have experts in host
 /// memory.
-std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file,
-                                              Str arch, int64_t moe_gpu_layers,
+std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file, Str arch,
+                                              int64_t moe_gpu_layers,
                                               bool skip_embedding,
                                               int64_t* host_layers) {
   const auto key = [&](const char* suffix) {
@@ -95,7 +95,8 @@ std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file,
     } else if (moe_gpu_layers >= 0 && block >= moe_gpu_layers &&
                rest.starts_with("ffn_") && rest.ends_with("_exps.weight")) {
       places[i] = vulkan::WeightPlace::kHost;
-      if (host_block.size() <= size_t(block)) host_block.resize(size_t(block) + 1);
+      if (host_block.size() <= size_t(block))
+        host_block.resize(size_t(block) + 1);
       host_block[size_t(block)] = true;
     }
   }
@@ -128,7 +129,8 @@ int64_t AutoMoeGpuLayers(const gguf::File& file,
     const int64_t block = BlockOf(name, &rest);
     if (block >= 0 && rest.starts_with("ffn_") &&
         rest.ends_with("_exps.weight")) {
-      if (expert_bytes.size() <= size_t(block)) expert_bytes.resize(size_t(block) + 1);
+      if (expert_bytes.size() <= size_t(block))
+        expert_bytes.resize(size_t(block) + 1);
       expert_bytes[size_t(block)] += int64_t(t.nbytes);
     } else {
       other += int64_t(t.nbytes);
@@ -212,6 +214,12 @@ bool MappedFile::Open(const char* path) {
             : MAP_FAILED;
   close(fd);
   if (map == MAP_FAILED) return false;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  if (const char* thp = std::getenv("ODANA_CPU_THP");
+      thp != nullptr && std::strcmp(thp, "1") == 0) {
+    (void)madvise(map, size_t(st.st_size), MADV_HUGEPAGE);
+  }
+#endif
   bytes_ = {static_cast<const uint8_t*>(map), uint64_t(st.st_size)};
   return true;
 #endif
@@ -219,7 +227,8 @@ bool MappedFile::Open(const char* path) {
 
 std::string Engine::OpenSplitParts(const std::string& path) {
   double count = 0;
-  if (!models::Number(file_, "split.count"_str, &count) || count <= 1) return "";
+  if (!models::Number(file_, "split.count"_str, &count) || count <= 1)
+    return "";
   // llama.cpp split naming: "<prefix>-%05d-of-%05d.gguf".
   constexpr const char* kFirst = "-00001-of-";
   constexpr size_t kNumberDigits = 5;
@@ -297,7 +306,8 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
       if (moe_env != nullptr) {
         moe_gpu_layers = std::max(0, std::atoi(moe_env));
       } else if (qwen4) {
-        int64_t context = fast_math ? kMaxContextVulkanFast : kMaxContextVulkanExact;
+        int64_t context =
+            fast_math ? kMaxContextVulkanFast : kMaxContextVulkanExact;
         if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
           context = std::max(1, std::atoi(env));
         }
@@ -315,8 +325,9 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
                      "of %s blocks in VRAM\n",
                      double(free_bytes) / 1e9, static_cast<long long>(context),
                      kv_q8 ? " (KV Q8)" : "", double(context_bytes) / 1e9,
-                     moe_gpu_layers < 0 ? "all"
-                                        : std::to_string(moe_gpu_layers).c_str());
+                     moe_gpu_layers < 0
+                         ? "all"
+                         : std::to_string(moe_gpu_layers).c_str());
       }
       std::vector<vulkan::WeightPlace> places =
           WeightPlaces(file_, arch, moe_gpu_layers, qwen4, &host_layers);
@@ -347,8 +358,17 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     (void)fast_math;
     return "built without Vulkan support";
 #endif
+  } else if (fast_math) {
+    cpu_fast_backend_.emplace();
+    cpu_fast_backend_->Attach(file_, tensor_data);
+    chosen = &*cpu_fast_backend_;
+    max_batch = kMaxBatchVulkan;  // 512: matches tiled GEMM prefill chunks
+    max_context = cpu::ComputeMaxCpuContext(
+        file_, bytes.size, cpu_fast_backend_->kv_format(), kMaxContextCpu,
+        cpu_fast_backend_->avail_ram_before_repack());
+    backend_info_ =
+        cpu_fast_backend_->Describe() + ", ctx " + std::to_string(max_context);
   } else {
-    (void)fast_math;
     cpu_backend_.Attach(file_, tensor_data, Heap());
     backend_info_ = "cpu";
   }

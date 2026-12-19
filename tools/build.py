@@ -100,14 +100,22 @@ def build_core(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     return {"wasm": out / "odana_core.wasm", "native": out / "libodana_core.so"}
 
 
-def build_native(out_dir: Path = DEFAULT_OUT, arch: str | None = None) -> dict[str, Path]:
+def build_native(
+    out_dir: Path = DEFAULT_OUT, arch: str | None = None
+) -> dict[str, Path]:
     """Linux CPU engine; `arch` (e.g. "aarch64") cross-compiles."""
     out = Path(out_dir)
     _zig_build("native", out, _arch_args(arch))
-    return {"lib": out / "libodana.so", "cli": out / "odana", "server": out / "odana_server"}
+    return {
+        "lib": out / "libodana.so",
+        "cli": out / "odana",
+        "server": out / "odana_server",
+    }
 
 
-def build_vulkan(out_dir: Path = DEFAULT_OUT, arch: str | None = None) -> dict[str, Path]:
+def build_vulkan(
+    out_dir: Path = DEFAULT_OUT, arch: str | None = None
+) -> dict[str, Path]:
     """Linux Vulkan engine; `arch` (e.g. "aarch64") cross-compiles."""
     out = Path(out_dir)
     glslang = find_glslang()
@@ -186,20 +194,25 @@ def main(argv: list[str]) -> int:
         choices=["kernels", "probe", "core", "native", "vulkan", "vulkan-win", "web"],
     )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--arch", choices=["x86_64", "aarch64"], default=None)
     args = parser.parse_args(argv)
     try:
         if args.target == "probe":
             print(build_probe(args.out))
             return 0
-        builders = {
-            "kernels": build_kernels,
-            "core": build_core,
-            "native": build_native,
-            "vulkan": build_vulkan,
-            "vulkan-win": build_vulkan_win,
-            "web": build_web,
-        }
-        for path in builders[args.target](args.out).values():
+        if args.target == "native":
+            paths = build_native(args.out, arch=args.arch)
+        elif args.target == "vulkan":
+            paths = build_vulkan(args.out, arch=args.arch)
+        else:
+            builders = {
+                "kernels": build_kernels,
+                "core": build_core,
+                "vulkan-win": build_vulkan_win,
+                "web": build_web,
+            }
+            paths = builders[args.target](args.out)
+        for path in paths.values():
             print(path)
     except (ZigNotFoundError, GlslangNotFoundError) as error:
         print(f"error: {error}", file=sys.stderr)

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "backend/cpu_backend.h"
+#include "cpu/cpu_fast_backend.h"
 #include "engine/tokenizer.h"
 #include "gguf/gguf.h"
 #include "models/inkling2.h"
@@ -77,14 +78,14 @@ class Engine {
   void EnableProfiling(bool enable) {
 #ifdef ODANA_WITH_VULKAN
     if (vk_backend_) vk_backend_->EnableProfiling(enable);
-#else
-    (void)enable;
 #endif
+    if (cpu_fast_backend_) cpu_fast_backend_->EnableProfiling(enable);
   }
   void ResetProfile() {
 #ifdef ODANA_WITH_VULKAN
     if (vk_backend_) vk_backend_->ResetProfile();
 #endif
+    if (cpu_fast_backend_) cpu_fast_backend_->ResetProfile();
   }
   /// Prints the per-kernel profile, then the lost-time table against the
   /// size-aware ceiling (VkBackend::PrintLost, ARCHITECTURE 16.4).
@@ -94,39 +95,45 @@ class Engine {
       vk_backend_->PrintProfile(steps);
       vk_backend_->PrintLost(steps);
     }
-#else
-    (void)steps;
 #endif
+    if (cpu_fast_backend_) {
+      cpu_fast_backend_->PrintProfile(steps);
+      cpu_fast_backend_->PrintLost(steps);
+    }
   }
   /// The profile against the device's ceilings as CSV (VkBackend::LostCsv);
-  /// empty on the CPU backend.
+  /// empty on the reference CPU backend.
   [[nodiscard]] std::string LostCsv() {
 #ifdef ODANA_WITH_VULKAN
     if (vk_backend_) return vk_backend_->LostCsv();
 #endif
+    if (cpu_fast_backend_) return cpu_fast_backend_->LostCsv();
     return "";
   }
-  /// GPU span of the profiled work, microseconds (VkBackend::profile_wall_us).
+  /// Device span of the profiled work, microseconds.
   [[nodiscard]] double ProfileWallUs() const {
 #ifdef ODANA_WITH_VULKAN
     if (vk_backend_) return vk_backend_->profile_wall_us();
 #endif
+    if (cpu_fast_backend_) return cpu_fast_backend_->profile_wall_us();
     return 0;
   }
-  /// The backend's per-kernel profile as CSV (VkBackend::ProfileCsv); empty
-  /// on the CPU backend, which has no profiler.
+  /// The backend's per-kernel profile as CSV; empty on the reference CPU
+  /// backend, which has no profiler.
   [[nodiscard]] std::string ProfileCsv() const {
 #ifdef ODANA_WITH_VULKAN
     if (vk_backend_) return vk_backend_->ProfileCsv();
 #endif
+    if (cpu_fast_backend_) return cpu_fast_backend_->ProfileCsv();
     return "";
   }
-  /// The Vulkan device's measured ceilings as CSV (VkBackend::RooflineCsv);
-  /// empty on the CPU backend.
+  /// The active backend's measured ceilings as CSV; empty on the reference
+  /// CPU backend.
   [[nodiscard]] std::string RooflineCsv() {
 #ifdef ODANA_WITH_VULKAN
     if (vk_backend_) return vk_backend_->RooflineCsv();
 #endif
+    if (cpu_fast_backend_) return cpu_fast_backend_->RooflineCsv();
     return "";
   }
   [[nodiscard]] int32_t Forward(std::span<const int32_t> tokens,
@@ -232,6 +239,7 @@ class Engine {
   models::KvOverrides overrides_;  // parsed override-kv lines
   gguf::File file_;
   backend::CpuBackend cpu_backend_;
+  std::optional<cpu::CpuFastBackend> cpu_fast_backend_;
 #ifdef ODANA_WITH_VULKAN
   std::optional<vulkan::VkBackend> vk_backend_;
 #endif

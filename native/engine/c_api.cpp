@@ -99,6 +99,15 @@ int32_t odana_model_load_vulkan(const char* path) {
   return g_error.empty() ? 0 : 1;
 }
 
+/// Loads path on the multi-threaded fast CPU backend (--fast without
+/// --vulkan, ARCHITECTURE 5.1.1). 0 ok, 1 error.
+ODANA_EXPORT(odana_model_load_fast)
+int32_t odana_model_load_fast(const char* path) {
+  g_model.emplace();
+  g_error = g_model->Load(path, false, true);
+  return g_error.empty() ? 0 : 1;
+}
+
 /// Loads path with llama.cpp-style metadata overrides (ARCHITECTURE 4.1):
 /// overrides is "KEY=TYPE:VALUE[,KEY=TYPE:VALUE...]" or "" (nullptr = none),
 /// use_vulkan 0 = CPU reference backend, 1 = Vulkan exact. 0 ok, 1 error.
@@ -391,7 +400,8 @@ int32_t odana_detect_loop(const int32_t* tokens, int32_t n, int32_t* period_out,
   return match.period > 0 ? 1 : 0;
 }
 
-/// Same as odana_detect_loop, with allow_ngram controlling the noisy 4-gram check.
+/// Same as odana_detect_loop, with allow_ngram controlling the noisy 4-gram
+/// check.
 ODANA_EXPORT(odana_detect_loop_ex)
 int32_t odana_detect_loop_ex(const int32_t* tokens, int32_t n,
                              int32_t allow_ngram, int32_t* period_out,
@@ -408,11 +418,12 @@ int32_t odana_detect_loop_ex(const int32_t* tokens, int32_t n,
 /// Returns 1 if new_calls repeats an earlier non-mutating tool call in
 /// messages, 0 if not, or -1 on invalid JSON.
 ODANA_EXPORT(odana_detect_tool_loop)
-int32_t odana_detect_tool_loop(const char* messages_json, const char* calls_json,
-                               int32_t* repeats_out, int32_t* consecutive_out) {
+int32_t odana_detect_tool_loop(const char* messages_json,
+                               const char* calls_json, int32_t* repeats_out,
+                               int32_t* consecutive_out) {
   std::string err;
-  auto messages = odana::server::json::Parse(
-      messages_json ? messages_json : "[]", &err);
+  auto messages =
+      odana::server::json::Parse(messages_json ? messages_json : "[]", &err);
   auto calls = odana::server::json::Parse(calls_json ? calls_json : "[]", &err);
   if (!messages || !calls) return -1;
   const auto match = odana::server::DetectToolCallLoop(*messages, *calls);
@@ -428,8 +439,8 @@ double odana_mask_tool_outputs(const char* messages_json, int32_t mask_up_to,
                                int32_t min_chars, uint8_t* out,
                                double capacity) {
   std::string err;
-  auto messages = odana::server::json::Parse(
-      messages_json ? messages_json : "[]", &err);
+  auto messages =
+      odana::server::json::Parse(messages_json ? messages_json : "[]", &err);
   if (!messages) {
     g_chat_error = err;
     return -1.0;
@@ -448,8 +459,8 @@ ODANA_EXPORT(odana_nudge_repeated_tool)
 int32_t odana_nudge_repeated_tool(const char* messages_json, uint8_t* out,
                                   double capacity) {
   std::string err;
-  auto messages = odana::server::json::Parse(
-      messages_json ? messages_json : "[]", &err);
+  auto messages =
+      odana::server::json::Parse(messages_json ? messages_json : "[]", &err);
   if (!messages) return -1;
   if (!odana::server::AnnotateRepeatedTailToolResult(*messages)) return 0;
   const std::string dumped = odana::server::json::Dump(*messages);

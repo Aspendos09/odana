@@ -63,7 +63,7 @@ const native_shared_flags: []const []const u8 = &.{
     "-Wall",
     "-Wextra",
     "-Werror",
-    "-O2",
+    "-O3",
     "-fvisibility=hidden",
 };
 
@@ -112,6 +112,45 @@ const core_sources: []const []const u8 = &.{
 
 // The server executable's own files (the shared server pieces are in
 // engine_sources for the C API).
+const arm64_kernel_flags: []const []const u8 = &.{
+    "-std=c++20",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-fvisibility=hidden",
+};
+
+fn buildArm64KernelLib(b: *std.Build, arch: std.Target.Cpu.Arch) ?*std.Build.Step.Compile {
+    if (arch != .aarch64) return null;
+    const arm64_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .linux,
+        .abi = .gnu,
+        .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a76 },
+        .cpu_features_add = std.Target.aarch64.featureSet(&.{ .dotprod, .fullfp16 }),
+    });
+    const mod = b.createModule(.{
+        .target = arm64_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+        .pic = true,
+    });
+    mod.addIncludePath(b.path("core"));
+    mod.addIncludePath(b.path("native"));
+    mod.addCSourceFiles(.{
+        .files = &.{"native/cpu/cpu_kernels_arm64.cpp"},
+        .flags = arm64_kernel_flags,
+    });
+    return b.addLibrary(.{
+        .name = "odana_arm64_kernels",
+        .linkage = .static,
+        .root_module = mod,
+    });
+}
+
 const server_sources: []const []const u8 = &.{
     "native/server/http.cpp",
     "native/server/chat_api.cpp",
@@ -120,6 +159,11 @@ const server_sources: []const []const u8 = &.{
 };
 
 const engine_sources: []const []const u8 = &.{
+    "native/cpu/cpu_fast_backend.cpp",
+    "native/cpu/cpu_pmu.cpp",
+    "native/cpu/cpu_pool.cpp",
+    "native/cpu/cpu_roofline.cpp",
+    "native/cpu/cpu_select.cpp",
     "native/engine/c_api.cpp",
     "native/engine/engine.cpp",
     "native/engine/image_file.cpp",
@@ -527,7 +571,12 @@ pub fn build(b: *std.Build) void {
         "linux-arch",
         "CPU architecture of the Linux native/vulkan builds (default x86_64)",
     ) orelse .x86_64;
-    const linux_target = b.resolveTargetQuery(.{
+    const linux_target = b.resolveTargetQuery(if (linux_arch == .aarch64) .{
+        .cpu_arch = linux_arch,
+        .os_tag = .linux,
+        .abi = .gnu,
+        .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a76 },
+    } else .{
         .cpu_arch = linux_arch,
         .os_tag = .linux,
         .abi = .gnu,
@@ -556,21 +605,14 @@ pub fn build(b: *std.Build) void {
         "Auto-prune stale .zig-cache entries during build (default true)",
     ) orelse true;
 
-    const prune_cmd = b.addSystemCommand(&.{
-        "python3",
-        b.pathFromRoot("tools/prune_zig_cache.py"),
-        "--cache-dir",
-        b.pathFromRoot(".zig-cache"),
-    });
+    const prune_cmd = b.addSystemCommand(&.{"python3"});
+    prune_cmd.addFileArg(b.path("tools/prune_zig_cache.py"));
+    prune_cmd.addArgs(&.{ "--cache-dir", ".zig-cache" });
     prune_cmd.has_side_effects = true;
 
-    const prune_force_cmd = b.addSystemCommand(&.{
-        "python3",
-        b.pathFromRoot("tools/prune_zig_cache.py"),
-        "--cache-dir",
-        b.pathFromRoot(".zig-cache"),
-        "--force",
-    });
+    const prune_force_cmd = b.addSystemCommand(&.{"python3"});
+    prune_force_cmd.addFileArg(b.path("tools/prune_zig_cache.py"));
+    prune_force_cmd.addArgs(&.{ "--cache-dir", ".zig-cache", "--force" });
     prune_force_cmd.has_side_effects = true;
     const prune_step = b.step("prune-cache", "Prune stale .zig-cache entries immediately");
     prune_step.dependOn(&prune_force_cmd.step);
@@ -602,6 +644,8 @@ pub fn build(b: *std.Build) void {
     });
     installFlat(b, core_step, core_so, "libodana_core.so");
 
+    const arm64_kernels_lib = buildArm64KernelLib(b, linux_arch);
+
     // ---- native (CPU) ------------------------------------------------------
     const native_step = b.step("native", "Build native CPU engine (libodana.so + odana)");
     const native_lib_mod = b.createModule(.{
@@ -614,6 +658,7 @@ pub fn build(b: *std.Build) void {
     native_lib_mod.addIncludePath(b.path("native"));
     native_lib_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_shared_flags });
     native_lib_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_shared_flags });
+    if (arm64_kernels_lib) |klib| native_lib_mod.linkLibrary(klib);
     const native_so = b.addLibrary(.{
         .name = "odana",
         .linkage = .dynamic,
@@ -631,6 +676,7 @@ pub fn build(b: *std.Build) void {
     native_cli_mod.addIncludePath(b.path("native"));
     native_cli_mod.addCSourceFiles(.{ .files = core_sources, .flags = common_cpp_flags });
     native_cli_mod.addCSourceFiles(.{ .files = engine_sources, .flags = common_cpp_flags });
+    if (arm64_kernels_lib) |klib| native_cli_mod.linkLibrary(klib);
     native_cli_mod.addCSourceFiles(.{ .files = &.{"native/cli.cpp"}, .flags = common_cpp_flags });
     const native_cli = b.addExecutable(.{
         .name = "odana",
@@ -649,6 +695,7 @@ pub fn build(b: *std.Build) void {
     native_server_mod.addIncludePath(b.path("native"));
     native_server_mod.addCSourceFiles(.{ .files = core_sources, .flags = common_cpp_flags });
     native_server_mod.addCSourceFiles(.{ .files = engine_sources, .flags = common_cpp_flags });
+    if (arm64_kernels_lib) |klib| native_server_mod.linkLibrary(klib);
     native_server_mod.addCSourceFiles(.{ .files = server_sources, .flags = common_cpp_flags });
     const native_server = b.addExecutable(.{
         .name = "odana_server",
@@ -683,6 +730,7 @@ pub fn build(b: *std.Build) void {
     if (vk_inc_opt) |inc| vk_lib_mod.addIncludePath(.{ .cwd_relative = inc });
     vk_lib_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
     vk_lib_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_vk_flags });
+    if (arm64_kernels_lib) |klib| vk_lib_mod.linkLibrary(klib);
     vk_lib_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = native_vk_flags });
     vk_lib_mod.linkSystemLibrary("dl", .{});
     const vk_so = b.addLibrary(.{
@@ -704,6 +752,7 @@ pub fn build(b: *std.Build) void {
     if (vk_inc_opt) |inc| vk_cli_mod.addIncludePath(.{ .cwd_relative = inc });
     vk_cli_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
     vk_cli_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_vk_flags });
+    if (arm64_kernels_lib) |klib| vk_cli_mod.linkLibrary(klib);
     vk_cli_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = native_vk_flags });
     vk_cli_mod.addCSourceFiles(.{ .files = &.{"native/cli.cpp"}, .flags = native_vk_flags });
     vk_cli_mod.linkSystemLibrary("dl", .{});
@@ -747,6 +796,7 @@ pub fn build(b: *std.Build) void {
     if (vk_inc_opt) |inc| vk_eval_mod.addIncludePath(.{ .cwd_relative = inc });
     vk_eval_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_vk_flags });
     vk_eval_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_vk_flags });
+    if (arm64_kernels_lib) |klib| vk_eval_mod.linkLibrary(klib);
     vk_eval_mod.addCSourceFiles(.{ .files = vk_backend_sources, .flags = native_vk_flags });
     vk_eval_mod.addCSourceFiles(.{ .files = &.{"native/eval.cpp"}, .flags = native_vk_flags });
     vk_eval_mod.linkSystemLibrary("dl", .{});
