@@ -1,12 +1,16 @@
-// Device ceilings for the Vulkan backend (ARCHITECTURE 5.3.3): times
-// streaming reads, FP32 / FP16 / mixed FMA chains and DP4A with tiny
-// kernels (roof_*.comp) and reports them as CSV (RooflineCsv).
+// Device ceilings for the Vulkan backend (ARCHITECTURE 5.3.3, 16.4): times
+// streaming reads (one large read and a size curve, each run on a region not
+// read before), FP32 / FP16 / mixed FMA chains and DP4A with tiny kernels
+// (roof_*.comp) and reports them as CSV (RooflineCsv); compares the kernel
+// profile against them (RoofTimeUs, LostCsv, PrintLost).
 //
 // Input: an initialized VkBackend. Output: CSV rows kernel,unit,work,us,
-// rate,ok. Leaves to others: the kernel profile it reuses (vk_backend.cpp).
+// rate,ok; the lost-time CSV (profile columns + roof_us,lost_us,efficiency).
+// Leaves to others: the kernel profile it reuses (vk_backend.cpp).
 //
 // Extending: a new ceiling is one roof_*.comp shader, its pipeline here, and
-// one more row in RooflineCsv.
+// one more row in RooflineCsv; a compute ceiling with unit flop or op also
+// raises the peak RoofTimeUs uses.
 
 #include "vulkan/vk_backend.h"
 
@@ -32,6 +36,7 @@ namespace {
 
 struct RoofReadPC {
   uint32_t count4;
+  uint32_t first4 = 0;
 };
 struct RoofFmaPC {
   uint32_t iters;
@@ -64,22 +69,46 @@ struct RoofSizes {
   VkDeviceSize read_bytes;
 };
 constexpr RoofSizes kRoofGpu{4096, 32768, 1024, VkDeviceSize(512) << 20};
-constexpr RoofSizes kRoofCpu{8, 64, 8, VkDeviceSize(4) << 20};
+// CPU read buffer: 8 MiB holds six 1 MiB runs, three curve sizes.
+constexpr RoofSizes kRoofCpu{8, 64, 8, VkDeviceSize(8) << 20};
 // Dispatch chain: one roof_read workgroup reading kTinyReadVec4 vec4 (4 KB,
 // cache resident) per dispatch, the cost of the dispatch itself; decode runs
 // ~1800 such small dispatches per Inkling token (RESEARCH 21).
 constexpr uint32_t kChainGpu = 1000;
 constexpr uint32_t kChainCpu = 10;
 constexpr uint32_t kTinyReadVec4 = kRoofThreads;
+// Size-aware read curve (ARCHITECTURE 16.4): read sizes from the smallest
+// matvec (a 64 KiB expert slice) up by factors of four to the largest below
+// the full read buffer; each timed run reads its own region, so small reads
+// come from memory, not cache, like a decode step's weights.
+constexpr VkDeviceSize kCurveFirstBytes = VkDeviceSize(64) << 10;
+constexpr VkDeviceSize kCurveFactor = 4;
+constexpr size_t kBytesPerVec4 = 4 * sizeof(float);
+
+/// Read sizes of the curve for a read buffer of `buffer_bytes`: from
+/// kCurveFirstBytes by kCurveFactor while repeats + 1 runs of that size fit
+/// side by side in the buffer.
+constexpr std::vector<VkDeviceSize> CurveSizes(VkDeviceSize buffer_bytes,
+                                               int runs) {
+  std::vector<VkDeviceSize> sizes;
+  for (VkDeviceSize s = kCurveFirstBytes; s * VkDeviceSize(runs) <= buffer_bytes;
+       s *= kCurveFactor) {
+    sizes.push_back(s);
+  }
+  return sizes;
+}
+static_assert(CurveSizes(VkDeviceSize(8) << 20, 6).size() == 3);  // 64K .. 1M
+static_assert(CurveSizes(VkDeviceSize(512) << 20, 6).size() == 6);  // .. 64M
 
 }  // namespace
 
-double VkBackend::TimeRoofKernel(const char* name, const VkPipelineObj& p,
-                                 std::span<const VkBuffer> bufs,
-                                 std::span<const std::byte> push,
-                                 uint32_t groups) {
+double VkBackend::TimeRoofKernel(
+    const char* name, const VkPipelineObj& p, std::span<const VkBuffer> bufs,
+    std::span<const std::byte> push, uint32_t groups,
+    const std::vector<std::vector<std::byte>>* run_pushes) {
   double best = std::numeric_limits<double>::infinity();
   for (int r = 0; r <= kRoofRepeats; ++r) {
+    if (run_pushes) push = (*run_pushes)[size_t(r)];
     ResetProfile();
     BeginCmd();
     const VkDescriptorSet set = BindBuffers(p, bufs);
@@ -165,8 +194,14 @@ std::string VkBackend::RooflineCsv() {
   };
 
   std::string csv = "kernel,unit,work,us,rate,ok\n";
+  roof_peak_ops_per_us_ = 0;
   const auto add_row = [&](const char* kernel, const char* unit, double work,
                            double us, bool ok) {
+    const bool compute =
+        std::strcmp(unit, "flop") == 0 || std::strcmp(unit, "op") == 0;
+    if (compute && ok && us > 0) {
+      roof_peak_ops_per_us_ = std::max(roof_peak_ops_per_us_, work / us);
+    }
     std::array<char, 256> line{};
     std::snprintf(line.data(), line.size(), "%s,%s,%.0f,%.3f,%.6g,%d\n", kernel,
                   unit, work, us, work / us / 1e3, ok ? 1 : 0);
@@ -195,6 +230,34 @@ std::string VkBackend::RooflineCsv() {
     for (float x : partial) sum += x;
     add_row("roof_read", "byte", double(sz.read_bytes), us,
             sum == double(sz.read_bytes / sizeof(float)));
+
+    // Size-aware read curve: run r of a size reads region r, never read
+    // before in this curve (the fill above left at most the buffer's tail in
+    // cache; region 0 starts at its head).
+    roof_read_curve_.clear();
+    for (const VkDeviceSize size : CurveSizes(sz.read_bytes, kRoofRepeats + 1)) {
+      const uint32_t count4 = uint32_t(size / kBytesPerVec4);
+      std::vector<std::vector<std::byte>> pushes;
+      for (int r = 0; r <= kRoofRepeats; ++r) {
+        const RoofReadPC run{count4, uint32_t(r) * count4};
+        const auto* b = reinterpret_cast<const std::byte*>(&run);
+        pushes.emplace_back(b, b + sizeof(run));
+      }
+      const double size_us = TimeRoofKernel("roof_read_size", *p_read, bufs,
+                                            pushes[0], sz.read_groups, &pushes);
+      const std::vector<float> part = out_floats(read_threads);
+      double total = 0;
+      for (float x : part) total += x;
+      add_row("roof_read_size", "byte", double(size), size_us,
+              total == double(size / sizeof(float)));
+      roof_read_curve_.emplace_back(double(size), size_us);
+    }
+    roof_read_curve_.emplace_back(double(sz.read_bytes), us);
+    // A larger read never takes less time: keep the curve monotone.
+    for (size_t i = 1; i < roof_read_curve_.size(); ++i) {
+      roof_read_curve_[i].second =
+          std::max(roof_read_curve_[i].second, roof_read_curve_[i - 1].second);
+    }
 
     // Dispatch cost: chains of one-workgroup reads of the first 4 KB.
     const uint32_t chain = is_cpu_device_ ? kChainCpu : kChainGpu;
@@ -262,6 +325,122 @@ std::string VkBackend::RooflineCsv() {
   EnableProfiling(was_profiling);
   roofline_csv_ = csv;
   return csv;
+}
+
+// ---- Lost-time report (ARCHITECTURE 16.4) -----------------------------------
+
+double VkBackend::RoofTimeUs(double bytes, double flops) const {
+  double read_us = 0;
+  const auto& c = roof_read_curve_;
+  if (!c.empty() && bytes > 0) {
+    if (bytes <= c.front().first) {
+      read_us = c.front().second;  // fixed cost dominates small reads
+    } else if (bytes >= c.back().first) {
+      read_us = bytes * c.back().second / c.back().first;
+    } else {
+      size_t i = 1;
+      while (c[i].first < bytes) ++i;
+      const double t = (bytes - c[i - 1].first) / (c[i].first - c[i - 1].first);
+      read_us = c[i - 1].second + t * (c[i].second - c[i - 1].second);
+    }
+  } else if (!c.empty()) {
+    read_us = c.front().second;  // no stamped bytes: at least one dispatch
+  }
+  const double compute_us =
+      roof_peak_ops_per_us_ > 0 ? flops / roof_peak_ops_per_us_ : 0;
+  return std::max(read_us, compute_us);
+}
+
+namespace {
+
+/// One LostCsv row: a profile key's totals with its ceiling time.
+struct LostRow {
+  std::string kernel;
+  const char* kind;
+  int64_t rows, cols, n;
+  uint64_t calls;
+  double us, flops, bytes, roof_us;
+};
+
+}  // namespace
+
+std::string VkBackend::LostCsv() {
+  // RooflineCsv runs its own kernels under the profiler: keep this profile.
+  const auto saved = profile_;
+  const double saved_wall = profile_wall_us_;
+  if (roof_read_curve_.empty()) (void)RooflineCsv();
+  profile_ = saved;
+  profile_wall_us_ = saved_wall;
+
+  std::vector<LostRow> rows;
+  for (const auto& [key, t] : profile_) {
+    const auto& [kernel, kind, r, c, n] = key;
+    if (t.calls == 0) continue;
+    const double per_call = RoofTimeUs(t.bytes / double(t.calls),
+                                       t.flops / double(t.calls));
+    rows.push_back({kernel, KindName(int(kind)), r, c, n, t.calls, t.us,
+                    t.flops, t.bytes, per_call * double(t.calls)});
+  }
+  std::sort(rows.begin(), rows.end(), [](const LostRow& a, const LostRow& b) {
+    return a.us - a.roof_us > b.us - b.roof_us;
+  });
+  std::string csv =
+      "kernel,kind,rows,cols,n,calls,us,flops,bytes,roof_us,lost_us,"
+      "efficiency\n";
+  std::array<char, 320> line{};
+  for (const LostRow& row : rows) {
+    std::snprintf(line.data(), line.size(),
+                  "%s,%s,%lld,%lld,%lld,%llu,%.3f,%.0f,%.0f,%.3f,%.3f,%.6g\n",
+                  row.kernel.c_str(), row.kind, (long long)row.rows,
+                  (long long)row.cols, (long long)row.n,
+                  (unsigned long long)row.calls, row.us, row.flops, row.bytes,
+                  row.roof_us, row.us - row.roof_us,
+                  row.us > 0 ? row.roof_us / row.us : 0.0);
+    csv += line.data();
+  }
+  return csv;
+}
+
+void VkBackend::PrintLost(int steps) {
+  if (!profiling_ || steps <= 0 || profile_.empty()) return;
+  const std::string csv = LostCsv();
+  // Parse back the rows LostCsv wrote (one format, one place).
+  double total_us = 0, total_roof = 0;
+  std::fprintf(stderr,
+               "\n[lost time per step against the size-aware ceiling "
+               "(avg of %d, isolated kernel times)]\n"
+               "%-22s %-9s %7s %6s %5s %6s %9s %9s %9s %6s\n",
+               steps, "kernel", "kind", "rows", "cols", "n", "calls", "us/step",
+               "roof", "lost", "eff");
+  size_t start = csv.find('\n') + 1;
+  while (start < csv.size()) {
+    const size_t end = csv.find('\n', start);
+    const std::string line = csv.substr(start, end - start);
+    start = end + 1;
+    std::array<char, 64> kernel{}, kind{};
+    long long r = 0, c = 0, n = 0;
+    unsigned long long calls = 0;
+    double us = 0, flops = 0, bytes = 0, roof = 0, lost = 0, eff = 0;
+    if (std::sscanf(line.c_str(),
+                    "%63[^,],%63[^,],%lld,%lld,%lld,%llu,%lf,%lf,%lf,%lf,%lf,%lf",
+                    kernel.data(), kind.data(), &r, &c, &n, &calls, &us, &flops,
+                    &bytes, &roof, &lost, &eff) != 12) {
+      continue;
+    }
+    total_us += us;
+    total_roof += roof;
+    std::fprintf(stderr,
+                 "%-22s %-9s %7lld %6lld %5lld %6.1f %9.1f %9.1f %9.1f %5.0f%%\n",
+                 kernel.data(), kind.data(), r, c, n, double(calls) / steps,
+                 us / steps, roof / steps, lost / steps, 100.0 * eff);
+  }
+  std::fprintf(stderr,
+               "kernels %.3f ms, ceiling %.3f ms (%.0f%%), GPU span %.3f ms "
+               "per step\n",
+               total_us / (1000.0 * steps), total_roof / (1000.0 * steps),
+               total_us > 0 ? 100.0 * total_roof / total_us : 0.0,
+               profile_wall_us_ / (1000.0 * steps));
+  std::fflush(stderr);
 }
 
 }  // namespace odana::vulkan

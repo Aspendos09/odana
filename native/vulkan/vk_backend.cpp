@@ -1031,18 +1031,14 @@ void VkBackend::EnableProfiling(bool enable) {
   ResetProfile();
 }
 
-void VkBackend::ResetProfile() { profile_.clear(); }
+void VkBackend::ResetProfile() {
+  profile_.clear();
+  profile_wall_us_ = 0;
+}
 
 namespace {
 
 constexpr double kBytesPerFloat = 4;
-
-/// Name of a ProfileKind for reports.
-const char* KindName(int kind) {
-  static constexpr std::array<const char*, 4> kNames = {"matmul", "attention",
-                                                        "norm", "other"};
-  return kNames[size_t(kind)];
-}
 
 }  // namespace
 
@@ -1151,8 +1147,13 @@ std::string VkBackend::ProfileCsv() const {
 void VkBackend::StampBegin(const Stamp& stamp) {
   if (!profiling_ || stamp_ops_ >= stamp_kinds_.size()) return;
   stamp_kinds_[stamp_ops_] = stamp;
-  fns_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool_,
-                           stamp_ops_ * 2);
+  // Isolated kernel times (ARCHITECTURE 16.4): a TOP_OF_PIPE begin stamp is
+  // written before the previous dispatch finishes, charging a small kernel
+  // its predecessor's time (2026-12-17: a 64-row matvec showed 97 us).
+  // A barrier, then a begin stamp written after all earlier work completed.
+  EmitBarrier();
+  fns_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                           query_pool_, stamp_ops_ * 2);
 }
 
 void VkBackend::StampEnd() {
@@ -1331,6 +1332,14 @@ void VkBackend::Flush() {
             ts.data(), sizeof(uint64_t),
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
       const double ns_to_us = double(timestamp_period_ns_) * 1e-3;
+      // The step's GPU span: first begin to last end (one command buffer
+      // per flush while profiling).
+      uint64_t first = ts[0], last = ts[1];
+      for (uint32_t i = 0; i < stamp_ops_; ++i) {
+        first = std::min(first, ts[i * 2]);
+        last = std::max(last, ts[i * 2 + 1]);
+      }
+      profile_wall_us_ += double(last - first) * ns_to_us;
       for (uint32_t i = 0; i < stamp_ops_; ++i) {
         const Stamp& st = stamp_kinds_[i];
         const uint64_t dt =

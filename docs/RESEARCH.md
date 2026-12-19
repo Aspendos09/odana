@@ -2081,6 +2081,18 @@ tam metin okunmadı.
 | Sürekli performans regresyon tespiti | Daly vd., ICPE 2020 (MongoDB, E-Divisive değişim noktası); https://arxiv.org/abs/2003.00584 [D] | Eşik tabanlı uyarı yetmedi; CI'da değişim noktası tespiti yanlış pozitifi çok düşürdü | Bir modeldeki ayar başka modeli bozabilir; şu an elle fark ediliyor |
 | İşlem × arka uç kapsam matrisi | llama.cpp `test-backend-ops` (test / perf / grad modları), `docs/ops.md` (`test-backend-ops support --output csv`) [D, ayna kopyalardan] | Her işlem/şekil için arka uç desteği ve hız ayrı ölçülür, tablo üretilir | `--plan` + kapsam testi fikrinin endüstri örneği |
 
+**İlk uygulama: kayıp ms raporu (ARCHITECTURE 16.4, 2026-12-19) [D] (bu makinede ölçüm).**
+- **Boyuta göre okuma tavanı** (RX 6700 XT, her tur daha önce okunmamış bölge, yalıtılmış tek dispatch): 64 KiB
+  **9,5**, 256 KiB 34,3, 1 MiB 106, 4 MiB 146, 16 MiB 302, 64 MiB 348, 512 MiB 379 GB/s. Eski "decode tavanı ~200
+  tok/s" hesabı yalnız son değeri kullanıyordu; uzman dilimleri (≈ 0,3 MB) 34–106 GB/s bölgesinde.
+- **Eski profil yanıltıyordu:** `TOP_OF_PIPE` başlangıç damgası yüzünden 64×2048 Q8_0 matvec çağrı başına 97 µs
+  görünüyordu; yalıtılmış ölçümde **7,7 µs**. `moe_route_softmax`'ın 45 µs'si ise gerçek.
+- **Qwen4 8K decode, kayba göre ilk sıralar** (adım başına µs; verim = aynı baytın yalıtılmış tavanı / süre):
+  `moe_down` 3274 (%25), `moe_proj_up` / `gate` 2731 / 2711 (%27), GDN giriş izdüşümü `linear_q4k_dp4a`
+  12288×2048 3624 (%48), **`moe_route_softmax` 1810 (%9)**, `hc_norm` 1248 (%27), `attention_dec_kv8` 349 (%12).
+  Dense matvec'ler %58–90. Sonuç: önce MoE uzman çekirdekleri ve yönlendirme softmax'ı (tek iş grubunda 256 uzman için
+  sıralama döngüsü), sonra `hc_norm`.
+
 **Ortak sonuç:** literatür sorunu tek bir şeyle değil dört katmanla çözüyor: (1) **ölçülebilir hedef** (işlem başına
 performans modeli), (2) **görünür kararlar** (hangi yol seçildi, neden düşüldü), (3) **problem başına saklanan ampirik
 arama** (ATLAS/FFTW/MIOpen), (4) **algoritma ile zamanlamanın ayrılması** (Halide/BLIS), artı (5) **çok iş yüküne karşı

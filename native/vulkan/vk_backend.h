@@ -223,8 +223,25 @@ class VkBackend final : public backend::Backend {
   /// kernel,kind,rows,cols,n,calls,us,flops,bytes (us, flops, bytes summed
   /// over calls; kind is matmul, attention, norm or other).
   [[nodiscard]] std::string ProfileCsv() const;
+  /// GPU span of the profiled work in microseconds: per submitted command
+  /// buffer, last end stamp minus first begin stamp, summed. With the
+  /// isolated profile (a barrier before every begin stamp, ARCHITECTURE
+  /// 16.4) the kernel times add up to at most this.
+  [[nodiscard]] double profile_wall_us() const { return profile_wall_us_; }
+  /// The profile against this device's ceilings (ARCHITECTURE 16.4) as CSV:
+  /// the ProfileCsv columns plus roof_us (calls x the time the per-call bytes
+  /// take at the size-aware read ceiling, or the per-call FLOPs at the best
+  /// compute peak, whichever is longer), lost_us = us - roof_us and
+  /// efficiency = roof_us / us; rows sorted by lost_us, largest first.
+  /// Measures the ceilings first if needed, keeping the profile.
+  [[nodiscard]] std::string LostCsv();
+  /// The LostCsv rows as a table on stderr, times divided by `steps`, with
+  /// the step's total and ceiling time.
+  void PrintLost(int steps);
   /// Measured ceilings of this device (ARCHITECTURE 5.3.3) as CSV with a
   /// header line: kernel,unit,work,us,rate,ok. Rows: roof_read (byte),
+  /// roof_read_size (byte, one row per size of the size-aware read curve,
+  /// each run on a region not read before),
   /// roof_fp32 (flop), roof_fp16 (flop, only with FP16), roof_mix (flop: FP16
   /// products summed in FP32, only with FP16), roof_int8 (op, only
   /// with DP4A); us is the fastest of 5 runs, rate = work / us / 1e3 (G/s),
@@ -652,9 +669,18 @@ class VkBackend final : public backend::Backend {
                            std::span<const VkBuffer> bufs,
                            std::span<const std::byte> push, uint32_t count,
                            bool barriers);
-  double TimeRoofKernel(const char* name, const VkPipelineObj& p,
-                        std::span<const VkBuffer> bufs,
-                        std::span<const std::byte> push, uint32_t groups);
+  /// `run_pushes`, when given, holds one push constant block per run (warm-up
+  /// first), e.g. a different read offset per run.
+  double TimeRoofKernel(
+      const char* name, const VkPipelineObj& p, std::span<const VkBuffer> bufs,
+      std::span<const std::byte> push, uint32_t groups,
+      const std::vector<std::vector<std::byte>>* run_pushes = nullptr);
+  /// Ceiling time in microseconds of one dispatch that reads `bytes` and
+  /// computes `flops` (ARCHITECTURE 16.4): the longer of the read time from
+  /// the measured size curve (linear between measured sizes, the smallest
+  /// size's time below it, the largest size's rate above it) and flops at
+  /// the best measured compute peak.
+  [[nodiscard]] double RoofTimeUs(double bytes, double flops) const;
   /// Prints the driver's statistics (registers, LDS, occupancy) of a pipeline
   /// to stderr (VK_KHR_pipeline_executable_properties).
   void PrintPipelineStats(const char* name, VkPipeline pipeline) const;
@@ -774,6 +800,11 @@ class VkBackend final : public backend::Backend {
   uint32_t min_subgroup_size_ = 0;
   bool is_cpu_device_ = false;  // Lavapipe or another CPU implementation
   std::string roofline_csv_;    // RooflineCsv() cache
+  // Size-aware read curve (bytes, us), ascending bytes, us non-decreasing
+  // (RooflineCsv), and the best compute peak in operations per microsecond.
+  std::vector<std::pair<double, double>> roof_read_curve_;
+  double roof_peak_ops_per_us_ = 0;
+  double profile_wall_us_ = 0;  // profile_wall_us()
   uint32_t max_subgroup_size_ = 0;
   // Device profile and tuning (ARCHITECTURE 5.3.11): set in CreateDevice.
   DeviceFacts facts_{};

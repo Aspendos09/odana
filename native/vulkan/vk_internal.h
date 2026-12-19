@@ -138,6 +138,13 @@ constexpr uint32_t kMaxWorkgroupsX = 65535;
 // form; above ~1K rows that form already fills the RX 6700 XT's 40 CUs.
 constexpr int64_t kSplitKMaxRows = 1024;
 
+/// Name of a ProfileKind (by its integer value) for profile reports.
+constexpr const char* KindName(int kind) {
+  constexpr std::array<const char*, 4> kNames = {"matmul", "attention", "norm",
+                                                 "other"};
+  return kNames[size_t(kind)];
+}
+
 struct RmsNormPC {
   uint32_t x_first;
   uint32_t cols;

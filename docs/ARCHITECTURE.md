@@ -2953,6 +2953,24 @@ flowchart LR
   (sahibin hedefi: ölçülmüş tavanın %80'i) ya da RESEARCH'te gerekçeli bir istisna.
 - **Elle çekirdek işi yalnız sıralamanın başındaki anahtara** yapılır. Hedefi ve sonucu RESEARCH'e, o anahtarın
   boyuta göre tavanının yüzdesi olarak yazılır.
+- **Uygulandı (aşama 1, 2026-12-19):**
+  - `roof_read.comp` `first4` ofseti alır. `RooflineCsv` 64 KiB'den 4'er katla, okuma tamponunun ~1/6'sına kadar
+    `roof_read_size` satırları üretir; her tur daha önce okunmamış bir bölgeyi okur (önbellekten değil bellekten).
+    Eğri `roof_read_curve_`'a monoton olarak yazılır. En iyi hesap tepesi `roof_peak_ops_per_us_`'tır.
+  - `StampBegin` profil açıkken `EmitBarrier()` + `BOTTOM_OF_PIPE` başlangıç damgası yazar. `Flush` adım başına GPU
+    süresini (`profile_wall_us_`) toplar.
+  - `VkBackend::RoofTimeUs(bayt, flop)`: eğride doğrusal ara değer (en küçük boyutun altında o boyutun süresi, en
+    büyüğün üstünde onun hızı) ile hesap tepesinin büyüğü.
+  - `LostCsv()` / `PrintLost()`: profil anahtarı başına `roof_us`, `lost_us`, `efficiency`, kayba göre sıralı;
+    tavanı gerekirse ölçer, profili korur.
+  - Dışa açılanlar: C API `odana_lost_report`, `odana_profile_wall_us`; CLI `--profile` profil tablosunun ardından
+    kayıp tablosunu basar.
+  - Test: `test_vulkan_lost_report_ranks_kernels_against_size_aware_ceiling`, roofline testinde ≥ 3 boyut.
+  - Anahtar bugün profil anahtarıdır (çekirdek, tür, satır, sütun, n); `OpKey`'e aşama 2'de geçilir.
+- **Okuma sınırı (yanlış yorumlamayın):** yalıtılmış modda her çekirdekten sonra GPU boşalır. Toplamlar normal
+  çalışmadan büyüktür (Qwen4 8K decode: çekirdekler 26,7 ms, normal adım ~12 ms) ve tavan da aynı yalıtılmış koşulda
+  ölçülür. **Verim ve sıralama elmayla elmadır; "tavan ms" toplamı uçtan uca bir tavan değildir.** Uçtan uca hedef
+  için ardışık çalışmadaki örtüşme ayrıca ölçülmelidir (açık iş).
 
 ### 16.5 Perf DB: problem başına ampirik ayar (E3)
 
@@ -2971,8 +2989,8 @@ flowchart LR
   `odana_vk MODEL --tune`, `--plan` listesindeki tüm anahtarları arar ve çıkar.
 - **Arama:** uygun varyantlar × specialization ızgarası, anahtarın şekliyle sentetik veride; ısınma + en az 5
   tekrar, en kısası alınır. Bütçe anahtar başına ≤ 2 s; `--tune` toplamı raporlar. **Doğruluk kapısı:** aday önce aynı
-  girdide `exact` yola karşı çekirdek denetiminden geçer (`odana_kernel_check` toleransları); geçemeyen aday hiç
-  zamanlanmaz. Bir kez yazılan seçim sabittir; böylece `--fast` aynı GPU'da koşudan koşuya deterministik kalır.
+  girdide **GPU'daki** `exact` yola karşı denetlenir (`odana_kernel_check` toleransları; gerçek boyutta CPU referansı
+  hesaplanmaz, bkz. 16.10); geçemeyen aday hiç zamanlanmaz. Bir kez yazılan seçim sabittir; böylece `--fast` aynı GPU'da koşudan koşuya deterministik kalır.
 - `ODANA_VK_TUNE` (5.3.11) cihaz geneli varsayılanları ezmeye devam eder; anahtar düzeyinde Perf DB onun üstündedir.
 
 ### 16.6 Politikalar model özelliklerinden (E5)
@@ -3027,3 +3045,19 @@ flowchart TD
 
 Her aşama ayrı commit'tir ve RX 6700 XT'de hız değişmemelidir: aşama 1–4 davranışı değiştirmez, perf matrisiyle
 doğrulanır.
+
+### 16.10 CPU bütçesi: gerçek boyutta iş CPU'da yapılmaz
+
+Modeller büyüdükçe (Qwen4 35B, 1M bağlam) CPU'da tam boyutlu her iş dakikalar, saatler sürer (8.0.1'deki karar).
+Bu çerçevenin hiçbir parçası CPU'da gerçek boyutta hesap yapmaz:
+- **`--plan`:** yalnız GGUF başlığı; kayıt arka ucu veri taşımaz, hesap yapmaz. Hedef: büyük modelde bile < 1 s.
+- **Perf DB araması / doğruluk kapısı:** aday da referans da GPU'da (`exact` FP32 yol). CPU yalnız iki çıktıyı
+  karşılaştırır (bir kez okuma, doğrusal). Anahtar başına süre bütçesi ≤ 2 s.
+- **Tavan ölçümü ve kayıp raporu:** ölçüm GPU'da; CPU tarafı anahtar sayısı kadar satırlık aritmetik.
+- **Testler:** CPU ve Lavapipe yolları yalnız küçük test modelleri ve küçük şekillerle (en küçük kanıtlayıcı küme).
+  Gerçek boyut doğrulaması GPU'da `exact`'e karşı ya da KL ile yapılır.
+- **Host tarafı model işi** (Qwen4 PLE tablosu gibi) token başına sınırlı ve profillenir. Token başına CPU süresi
+  büyürse kayıp raporunda ayrı satır olarak görünmelidir (açık iş: host zamanlaması `ODANA_VK_HOST_TIMING` rapora
+  bağlanacak).
+- **Kural:** CPU'da çalışan yeni bir adım, en büyük desteklenen modelde süresi ölçülmeden (ya da sınırı kanıtlanmadan)
+  eklenmez.

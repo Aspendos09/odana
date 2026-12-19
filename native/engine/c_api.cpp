@@ -24,7 +24,9 @@
 //   last step odana_profile_enable(on)                 Vulkan per-kernel GPU
 //   profile on/off odana_profile_report(out, cap)           -> bytes of the
 //   profile CSV odana_roofline_report(out, cap)          -> bytes of the device
-//   ceilings CSV odana_chat_render(request_json, out, cap) -> bytes of the
+//   ceilings CSV odana_lost_report(out, cap) -> bytes of the profile against
+//   the ceilings CSV odana_profile_wall_us() -> GPU span of the profile, us
+//   odana_chat_render(request_json, out, cap) -> bytes of the
 //   Qwen3.5 prompt
 //                                               (server/chat_template), -1 on
 //                                               error (odana_chat_error)
@@ -202,6 +204,19 @@ ODANA_EXPORT(odana_profile_enable) void odana_profile_enable(int32_t on) {
 ODANA_EXPORT(odana_profile_report)
 double odana_profile_report(uint8_t* out, double capacity) {
   return !g_model ? 0 : Copy(g_model->ProfileCsv(), out, capacity);
+}
+
+/// The profile against the device's size-aware ceilings as CSV
+/// (Engine::LostCsv, ARCHITECTURE 16.4); copies it into out when capacity
+/// allows and returns its size in bytes.
+ODANA_EXPORT(odana_lost_report)
+double odana_lost_report(uint8_t* out, double capacity) {
+  return !g_model ? 0 : Copy(g_model->LostCsv(), out, capacity);
+}
+
+/// GPU span of the profiled work in microseconds (Engine::ProfileWallUs).
+ODANA_EXPORT(odana_profile_wall_us) double odana_profile_wall_us() {
+  return !g_model ? 0 : g_model->ProfileWallUs();
 }
 
 /// The Vulkan device's measured ceilings as CSV (Engine::RooflineCsv,

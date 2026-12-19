@@ -86,12 +86,32 @@ class Engine {
     if (vk_backend_) vk_backend_->ResetProfile();
 #endif
   }
-  void PrintProfile(int steps) const {
+  /// Prints the per-kernel profile, then the lost-time table against the
+  /// size-aware ceiling (VkBackend::PrintLost, ARCHITECTURE 16.4).
+  void PrintProfile(int steps) {
 #ifdef ODANA_WITH_VULKAN
-    if (vk_backend_) vk_backend_->PrintProfile(steps);
+    if (vk_backend_) {
+      vk_backend_->PrintProfile(steps);
+      vk_backend_->PrintLost(steps);
+    }
 #else
     (void)steps;
 #endif
+  }
+  /// The profile against the device's ceilings as CSV (VkBackend::LostCsv);
+  /// empty on the CPU backend.
+  [[nodiscard]] std::string LostCsv() {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) return vk_backend_->LostCsv();
+#endif
+    return "";
+  }
+  /// GPU span of the profiled work, microseconds (VkBackend::profile_wall_us).
+  [[nodiscard]] double ProfileWallUs() const {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) return vk_backend_->profile_wall_us();
+#endif
+    return 0;
   }
   /// The backend's per-kernel profile as CSV (VkBackend::ProfileCsv); empty
   /// on the CPU backend, which has no profiler.

@@ -272,6 +272,52 @@ def test_vulkan_profile_reports_every_kernel_with_its_work(
     assert all(row["bytes"] > 0 for row in matmul)
 
 
+LOST_COLUMNS = PROFILE_COLUMNS + ["roof_us", "lost_us", "efficiency"]
+
+
+def test_vulkan_lost_report_ranks_kernels_against_size_aware_ceiling(
+    vk_build, model_path, monkeypatch
+):
+    """odana_lost_report (ARCHITECTURE 16.4): the profile of one Forward per
+    (kernel, shape), each row with its ceiling time from the size-aware read
+    curve and the compute peak (roof_us > 0), lost_us = us - roof_us,
+    efficiency = roof_us / us, sorted by lost_us, largest first. The profile
+    is isolated: kernel times add up to at most the GPU span of the step
+    (odana_profile_wall_us), i.e. no kernel is charged its predecessor's
+    time."""
+    monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
+    lib = _load_lib(vk_build["lib"])
+    lib.odana_profile_enable.argtypes = [ctypes.c_int32]
+    lib.odana_profile_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_profile_report.restype = ctypes.c_double
+    lib.odana_lost_report.argtypes = [ctypes.c_void_p, ctypes.c_double]
+    lib.odana_lost_report.restype = ctypes.c_double
+    lib.odana_profile_wall_us.restype = ctypes.c_double
+    assert lib.odana_model_load_vulkan(str(model_path).encode()) == 0, _error_text(lib)
+    lib.odana_profile_enable(1)
+    ids = (ctypes.c_int32 * len(PROFILE_PROMPT))(*PROFILE_PROMPT)
+    assert lib.odana_model_forward(ids, len(PROFILE_PROMPT), 0) >= 0
+
+    need = int(lib.odana_lost_report(None, 0))
+    buf = ctypes.create_string_buffer(need)
+    assert int(lib.odana_lost_report(buf, need)) == need
+    lines = buf.raw[:need].decode().strip().splitlines()
+    assert lines[0].split(",") == LOST_COLUMNS
+    rows = [dict(zip(LOST_COLUMNS, line.split(","))) for line in lines[1:]]
+    assert rows
+    for row in rows:
+        us, roof, lost = float(row["us"]), float(row["roof_us"]), float(row["lost_us"])
+        assert roof > 0, row
+        assert lost == pytest.approx(us - roof, abs=2e-3), row
+        assert float(row["efficiency"]) == pytest.approx(roof / us, rel=1e-3), row
+    losts = [float(row["lost_us"]) for row in rows]
+    assert losts == sorted(losts, reverse=True)
+    # The report does not consume the profile: the plain report still has it.
+    assert {row["kernel"] for row in _profile_rows(lib)} == {row["kernel"] for row in rows}
+    wall = float(lib.odana_profile_wall_us())
+    assert sum(float(row["us"]) for row in rows) <= wall * (1 + 1e-6) + 1e-3, wall
+
+
 FP16_GEMM_TOLERANCE = 2e-2  # FP16 weights/inputs, FP32 sums per 32-value tile
 
 
@@ -366,10 +412,14 @@ ROOFLINE_COLUMNS = ["kernel", "unit", "work", "us", "rate", "ok"]
 # roof_dispatch / roof_dispatch_free: a chain of tiny roof_read dispatches with
 # and without a compute barrier between them (work = dispatches; us / work =
 # GPU time per dispatch, ARCHITECTURE 5.3.3, RESEARCH 21).
+# roof_read_size: the read ceiling at several sizes (work = bytes), each run on
+# a region not read before (ARCHITECTURE 16.4); small reads are far below the
+# large-buffer ceiling.
 ROOFLINE_KERNELS = {
-    "roof_read", "roof_fp32", "roof_fp16", "roof_mix", "roof_int8",
+    "roof_read", "roof_read_size", "roof_fp32", "roof_fp16", "roof_mix", "roof_int8",
     "roof_dispatch", "roof_dispatch_free",
 }
+MIN_READ_SIZES = 3
 
 
 def test_vulkan_roofline_reports_checked_ceilings(vk_build, model_path, monkeypatch):
@@ -398,6 +448,8 @@ def test_vulkan_roofline_reports_checked_ceilings(vk_build, model_path, monkeypa
         assert row["ok"] == "1", row
         assert work > 0 and us > 0, row
         assert rate == pytest.approx(work / us / 1e3, rel=1e-3), row
+    sizes = [float(row["work"]) for row in rows if row["kernel"] == "roof_read_size"]
+    assert len(set(sizes)) == len(sizes) >= MIN_READ_SIZES, sizes
 
 
 # Positions past the old kMaxContext = 2048 (ARCHITECTURE 5.3.4): a long prompt
