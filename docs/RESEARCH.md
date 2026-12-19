@@ -2098,3 +2098,26 @@ performans modeli), (2) **görünür kararlar** (hangi yol seçildi, neden düş
 arama** (ATLAS/FFTW/MIOpen), (4) **algoritma ile zamanlamanın ayrılması** (Halide/BLIS), artı (5) **çok iş yüküne karşı
 sürekli regresyon kontrolü**. Hiçbiri gerçekten yeni bir algoritmayı (QSA gibi) bedavaya getirmiyor; Ansor bile arama
 uzayının elle tasarlanmasını gerektiriyor.
+
+## 38. Loyal "Pack of Pups": Qwen4-35B-A3B'nin üçlü (ternary) sürümü (2026-12-19)
+
+Kaynak: https://loyal.ai/packofpups (17 Aralık 2026; otomatik okuyucuya 403, tarayıcıda okundu) ve
+https://huggingface.co/LoyalAI/Pack-of-Pups. Sayılar yayıncının [U] (bizde ölçülmedi).
+- **Ne:** Qwen4-35B-A3B'den türetilmiş, Apache-2.0. Uzmanlar (32,2 milyar ağırlık) −1/0/+1, 8,71 GB; dikkat ve
+  paylaşılan katmanlar "çoğu 8 bit", 2,92 GB; "Engram" 4,42 GB, üçlü. Toplam 16,05 GB (BF16: 111,04 GB). Görüntü kısmı yok.
+  **Engram = bizim PLE tablosu** (`per_layer_token_embd`, 128 × 160 M ≈ 20,5 milyar satır, son tokenlerle arama; bizim
+  UD-IQ2_XXS dosyasında IQ4_NL ~10 GB, ARCHITECTURE 4.10). [D: boyut eşleşmesi]
+- **Kalite (ilk checkpoint, BF16 Qwen4'e göre "korunan"):** τ²-bench 78,8 / 79,9 (%99), τ³ 71,9 / 77,8 (%92), BFCL v4
+  67,2 / 70,4 (%96), IFEval 80,0 / 87,1 (%92), IFBench 41,0 / 53,0 (%77), MuSR %95, MBPP+ 65,3 / 70,9 (%92); ortalama
+  %92 (matematik dışarıda). Sonraki "factuality" revizyonunda 22 dikkat izdüşümü değişti, skorlar yeniden koşulmadı.
+- **Hız (M5 Max):** GPU'da hepsi bellekte (15,7 GB) pp ~1000 token 1310, decode 108 tok/s; Engram SSD'de (12,4 GB)
+  860 / 71. CPU'da uzmanlar SSD'den akıtılarak 3,4 GB bellekle 21 / 14; uzman önbelleğiyle (~%60 isabet) 3,9 GB, 20 / 18.
+- **Biçim:** kendi paketlenmiş üçlü biçimi; resmi yol `unpack.py` ile BF16'ya açıp (≈112 GB ek disk) vLLM. GGUF yok
+  (HF'de 1 türev quant listeleniyor, bakılmadı). odana için: ya biçim okuyucu ya GGUF'a üçlü tiple dönüştürücü; üçlü
+  çekirdek Bonsai hedefiyle ortak (ARCHITECTURE 2.2, H3).
+- **Bizim için anlamı:** (1) Disk/RAM: 23,4 GB'lık UD-IQ2_XXS yerine 16 GB; PLE tablosu ~10 → 4,4 GB host RAM.
+  (2) VRAM: uzman + gövde ~11,6 GB, bizim dosyada ~11–12 GB; 12 GB kartta kazanç küçük (birkaç uzman bloğu daha).
+  (3) Hız: üçlü çözme ızgara tablosu istemez (IQ2'nin dolaylı okumaları yok); en kötü kalemimiz MoE uzman matvec'i
+  (%25–27 verim, bölüm 37) için daha basit bir mikro-çekirdek. Ölçülmeden kazanç iddia edilmez. (4) Kalite: bizim
+  UD-IQ2_XXS'in BF16'ya göre benchmark kaybı bilinmiyor; karşılaştırma için aynı testler gerekir. (5) SSD'den uzman
+  akıtma + uzman önbelleği Raspberry Pi 5 hedefi için ilgili.
