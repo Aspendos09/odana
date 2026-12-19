@@ -442,6 +442,31 @@ pub fn build(b: *std.Build) void {
         "Directory containing vulkan/ and vk_video/ headers",
     );
 
+    const prune_cache = b.option(
+        bool,
+        "prune-cache",
+        "Auto-prune stale .zig-cache entries during build (default true)",
+    ) orelse true;
+
+    const prune_cmd = b.addSystemCommand(&.{
+        "python3",
+        b.pathFromRoot("tools/prune_zig_cache.py"),
+        "--cache-dir",
+        b.pathFromRoot(".zig-cache"),
+    });
+    prune_cmd.has_side_effects = true;
+
+    const prune_force_cmd = b.addSystemCommand(&.{
+        "python3",
+        b.pathFromRoot("tools/prune_zig_cache.py"),
+        "--cache-dir",
+        b.pathFromRoot(".zig-cache"),
+        "--force",
+    });
+    prune_force_cmd.has_side_effects = true;
+    const prune_step = b.step("prune-cache", "Prune stale .zig-cache entries immediately");
+    prune_step.dependOn(&prune_force_cmd.step);
+
     // ---- kernels -----------------------------------------------------------
     const kernels_step = b.step("kernels", "Build Q4 WASM SIMD128 and relaxed-SIMD kernels");
     const q4_simd = addWasmModule(b, "q4_simd", &.{"kernels/q4.cpp"}, wasm_cpp_flags, false);
@@ -707,6 +732,15 @@ pub fn build(b: *std.Build) void {
     });
     win_server.win32_manifest = b.path("native/windows/odana.manifest");
     installFlat(b, vulkan_win_step, win_server, "odana_server.exe");
+
+    if (prune_cache) {
+        kernels_step.dependOn(&prune_cmd.step);
+        core_step.dependOn(&prune_cmd.step);
+        native_step.dependOn(&prune_cmd.step);
+        web_step.dependOn(&prune_cmd.step);
+        vulkan_step.dependOn(&prune_cmd.step);
+        vulkan_win_step.dependOn(&prune_cmd.step);
+    }
 
     // Default `zig build`: kernels + core + native + web
     const all = b.getInstallStep();
