@@ -14,8 +14,9 @@ Bu doküman motorun tasarım kararlarının dayandığı dış bilgiyi ve ölç�
 | [models_vision_qwen4.md](research/models_vision_qwen4.md) | §24, §25, §26, §29, §36, §38 | Güncel açık modeller, görüntü/ses kodlayıcıları, Qwen3.5 GPU görüntü doğrulaması, kodlama model seçimi, Qwen4-35B ve Loyal Pack of Pups. |
 | [benchmarks_and_methodology.md](research/benchmarks_and_methodology.md) | §22, §30, §33, §37 | Toplu `odana` vs `llama.cpp` karşılaştırmaları, sunucu logit okuma darboğazı ve model bağımsız optimizasyon çerçevesi literatürü. |
 | [rpi5.md](research/rpi5.md) | §12, §39–§42 | Pi 5 donanım bilgileri, profilleme, CPU `--fast` arka ucu, uç nokta optimizasyon/model araştırmaları, Pack of Pups analizi ve Faz 1–4 sonuçları (`llama.cpp`'yi geçme, uzun bağlam, `Qwen3.5-2B`/`0.8B`). |
+| [reasoning_context.md](research/reasoning_context.md) | §43 | Düşünürken not alma, ham düşünmeyi KV'den çıkarma: literatür ve plan. |
 
-## Bölüm dizini (§1–§42)
+## Bölüm dizini (§1–§43)
 
 | § | Başlık | Dosya |
 |---:|---|---|
@@ -60,3 +61,4 @@ Bu doküman motorun tasarım kararlarının dayandığı dış bilgiyi ve ölç�
 | 40 | Pi 5 (Cortex-A76) için uç nokta ARM64 optimizasyon araştırması (2026-12-19) | [rpi5.md](research/rpi5.md) |
 | 41 | Od Ana Pi 5 zarfına göre güncel model araştırması ve Loyal AI Pack of Pups analizi (2026-12-19) | [rpi5.md](research/rpi5.md) |
 | 42 | Uygulanan optimizasyonlar (Faz 1–4): `pp532` ve uzun bağlamda `llama.cpp`'yi geçme (2026-12-19) [D] | [rpi5.md](research/rpi5.md) |
+| 43 | Yüksek düşünme bağlamı doldurmasın: literatür ve odana planı (2026-12-22) | [reasoning_context.md](research/reasoning_context.md) |
