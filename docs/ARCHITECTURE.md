@@ -1576,6 +1576,40 @@ notu. Her önlem tek tek ve önce/sonra olarak ölçülür.
    yerleşimi + bölünmüş GGUF, gerçek UD-IQ2_XXS ilk tokenler llama.cpp (`E:\local-llm\bin`, `qwen4exp` destekli)
    ile; (f) IQ1_M + UD-IQ1_S; (g) seçim yolu (uzun bağlam); (h) hız: `llama-bench` ile aynı dosya.
 
+### 4.12 Düşünürken not alma: KV'den aralık silme ve ölçüm oturumu (2026-12-22, Aşama 0)
+
+Amaç ve literatür: RESEARCH 43. Model düşünürken not yazar, ham düşünme bağlamdan çıkar, düşünme notla sürer. Düşünme
+uzunluğuna sınır konmaz. Bu bölüm yalnız **ölçüm** aşamasını tanımlar; sunucu davranışı değişmez.
+
+**Aralık silme (`engine::DropPositions(first, count, end, earlier)`, `native/engine/drop_positions.h`).** `[first, first + count)`
+konumları unutulur, sonrakiler `count` kadar öne kayar; notun KV'si, ham blok görülürken hesaplandığı hâliyle kalır
+(RESEARCH 43.3, B yolu).
+- *Global dikkat:* kuyruk satırları `SaveKvRows` / `RestoreKvRows` ile `first`'e taşınır. Inkling'de RoPE yok; göreli
+  bias yeni uzaklıktan, `τ` yeni konumdan hesaplanır.
+- *Kayan pencere:* katman kendi son penceresini görmeye devam eder. Halkada konum `p`, `p % satır` satırındadır; konumlar
+  kayınca halka `count` satır döndürülür: `Model::ShiftState(state, count)`, `SaveState` kopyası üzerinde, yalnız ana
+  bellekte. Pencere içinde kalan ham blok kuyruğu görünür kalır (yeni token'larla kendiliğinden çıkar). `earlier`
+  (`first` anında alınmış `SaveState`) verilirse `Model::SpliceState` o kuyruğun yerine `first`'ten önceki satırları koyar.
+- *Konvolüsyon durumları* değişmez: son token'lar aynıdır.
+- `ShiftState` vermeyen model (ör. RoPE'lu Qwen3.5) açıkça reddeder, hiçbir şey değişmez.
+
+**Ölçüm oturumu (`odana_eval MODEL --session`, `native/eval_session.h`).** Satır başına bir JSON istek, bir JSON
+yanıt (stdin / stdout): `tokenize`, `decode`, `render`, `feed`, `generate`, `save`, `restore`, `drop`, `logits`. `save`
+durumu, KV satırlarını ve logit'leri birlikte tutar; böylece bütün kollar **aynı** kesme noktasından başlar. Deney mantığı
+Python'dadır (`tools/thinking_notes/`), motor kolları bilmez.
+
+```mermaid
+flowchart LR
+  P["istem + ham düşünme<br/>(kesme noktası)"] --> S["save"]
+  N --> F["noted: ham düşünme + not, hiçbir şey silinmez"]
+  S --> N["not yazılır<br/>(ham blok görünürken)"]
+  N --> A["recompute: düşünme başına dön,<br/>notu yeniden işle"]
+  N --> B["keep-kv: drop(ham blok)"]
+  N --> C["splice: drop + pencereyi<br/>düşünme başındaki yedekle birleştir"]
+  S --> T["tail: başa dön, son m token"]
+  S --> D["none: başa dön, not yok"]
+```
+
 ## 5. Arka uçlar
 
 ### 5.1 CPU (tarayıcıda çok çalışanlı)

@@ -1,0 +1,323 @@
+// odana_eval --session: drives one sequence from another process, for
+// experiments that branch, edit and compare contexts (ARCHITECTURE 4.12).
+//
+// Input: one JSON object per line on stdin, {"op": ..., fields}. Output: one
+// JSON object per line on stdout; {"error": reason} when refused, and then
+// the sequence is as before. The first line describes the session: backend,
+// eos, max_context. Requests:
+//   tokenize {text} -> {ids}            decode {ids} -> {text}
+//   render {request} -> {text}          the Inkling prompt of a chat request
+//   feed {ids, restart} -> {position, ms}
+//   generate {max_tokens, temperature, seed, stop_ids, break_after}
+//       -> {ids, text, finish, stop_id, position, ms}
+//   save {slot} / restore {slot} / forget {slot} -> {position}
+//   drop {first, count, window_from} -> {position, ms}
+//       window_from: "" or a slot saved at `first` (DropPositions' earlier)
+//   logits {path} -> {position}         float32 row of the last token
+// Every token in a generate reply has been fed; a stop id has not.
+//
+// Leaves to others: what to feed and compare (tools/thinking_notes), chat
+// parsing, HTTP (native/server).
+//
+// Extending: a new request is one method and one line in Handle.
+
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <iostream>
+#include <map>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "engine/drop_positions.h"
+#include "engine/engine.h"
+#include "server/chat_template.h"
+#include "server/json.h"
+#include "server/sampler.h"
+
+namespace odana::eval {
+
+class Session {
+ public:
+  explicit Session(engine::Engine& engine) : engine_(engine) {}
+
+  /// Answers requests until stdin ends; the process exit code.
+  int Run() {
+    Value hello = Object();
+    Put(hello, "backend", Text(engine_.backend_info()));
+    Put(hello, "eos", Number(engine_.tokenizer().eos()));
+    Put(hello, "max_context", Number(engine_.max_context()));
+    Send(hello);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      std::string error;
+      Value reply = Object();
+      if (const auto request = server::json::Parse(line, &error)) {
+        error = Handle(*request, reply);
+      }
+      if (!error.empty()) {
+        reply = Object();
+        Put(reply, "error", Text(error));
+      }
+      Send(reply);
+    }
+    return 0;
+  }
+
+ private:
+  using Value = server::json::Value;
+  using Kind = server::json::Kind;
+  using Clock = std::chrono::steady_clock;
+
+  /// Everything a branch needs to continue exactly where it was saved.
+  struct Snapshot {
+    int32_t position = 0;
+    int32_t greedy = -1;
+    std::vector<float> logits;
+    std::vector<uint8_t> state;
+    std::vector<uint8_t> kv;  // full-attention rows [0, position)
+    std::vector<int32_t> generated;
+  };
+
+  static Value Object() {
+    Value v;
+    v.kind = Kind::kObject;
+    return v;
+  }
+  static Value Text(std::string text) {
+    Value v;
+    v.kind = Kind::kString;
+    v.text = std::move(text);
+    return v;
+  }
+  static Value Number(int64_t n) {
+    Value v;
+    v.kind = Kind::kNumber;
+    v.is_integer = true;
+    v.integer = n;
+    v.number = double(n);
+    v.text = std::to_string(n);
+    return v;
+  }
+  static Value Ids(const std::vector<int32_t>& ids) {
+    Value v;
+    v.kind = Kind::kArray;
+    for (const int32_t id : ids) v.items.push_back(Number(id));
+    return v;
+  }
+  static void Put(Value& object, const char* key, Value value) {
+    object.members.emplace_back(key, std::move(value));
+  }
+  static void Send(const Value& reply) {
+    const std::string text = server::json::Dump(reply) + "\n";
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    std::fflush(stdout);
+  }
+  static double NumberOf(const Value& request, const char* key, double none) {
+    const Value* v = request.Find(key);
+    return v && v->kind == Kind::kNumber ? v->number : none;
+  }
+  static std::string TextOf(const Value& request, const char* key) {
+    const Value* v = request.Find(key);
+    return v && v->IsString() ? v->text : std::string();
+  }
+  static std::vector<int32_t> IdsOf(const Value& request, const char* key) {
+    std::vector<int32_t> ids;
+    if (const Value* v = request.Find(key); v && v->IsArray()) {
+      for (const Value& item : v->items) ids.push_back(int32_t(item.number));
+    }
+    return ids;
+  }
+  static int64_t MsSince(Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() -
+                                                                 start)
+        .count();
+  }
+
+  /// Runs one request, filling reply; the reason when refused, else "".
+  std::string Handle(const Value& request, Value& reply) {
+    const std::string op = TextOf(request, "op");
+    if (op == "tokenize") {
+      Put(reply, "ids",
+          Ids(engine_.tokenizer().Encode(TextOf(request, "text"))));
+      return "";
+    }
+    if (op == "decode") {
+      Put(reply, "text", Text(Decode(IdsOf(request, "ids"))));
+      return "";
+    }
+    if (op == "render") return Render(request, reply);
+    if (op == "generate") return Generate(request, reply);
+    std::string error = "unknown op: " + op;
+    const Clock::time_point start = Clock::now();
+    if (op == "feed") error = Feed(request);
+    if (op == "save") error = Save(TextOf(request, "slot"));
+    if (op == "restore") error = Restore(TextOf(request, "slot"));
+    if (op == "forget") {
+      error = slots_.erase(TextOf(request, "slot")) ? "" : "no such slot";
+    }
+    if (op == "drop") error = Drop(request);
+    if (op == "logits") error = WriteLogits(TextOf(request, "path"));
+    if (!error.empty()) return error;
+    Put(reply, "position", Number(position_));
+    Put(reply, "ms", Number(MsSince(start)));
+    return "";
+  }
+
+  std::string Decode(const std::vector<int32_t>& ids) const {
+    std::string text;
+    for (const int32_t id : ids) text += engine_.tokenizer().Decode(id);
+    return text;
+  }
+
+  static std::string Render(const Value& request, Value& reply) {
+    const Value* chat = request.Find("request");
+    if (!chat) return "render needs a request";
+    std::string error;
+    auto prompt = server::RenderInkling2(*chat, &error);
+    if (!prompt) return error.empty() ? "render failed" : error;
+    Put(reply, "text", Text(*std::move(prompt)));
+    return "";
+  }
+
+  std::string Feed(const Value& request) {
+    const std::vector<int32_t> ids = IdsOf(request, "ids");
+    const Value* restart = request.Find("restart");
+    const int32_t at = restart && restart->boolean ? 0 : position_;
+    const auto valid = [&](int32_t id) {
+      return id >= 0 && id < engine_.vocab();
+    };
+    if (ids.empty() || !std::ranges::all_of(ids, valid)) return "bad ids";
+    if (int64_t(at) + int64_t(ids.size()) > engine_.max_context()) {
+      return "context full";
+    }
+    if (at == 0) generated_.clear();
+    return Advance(ids, at) ? "" : "forward failed";
+  }
+
+  /// Feeds ids at position `at` and keeps the resulting logits.
+  bool Advance(std::span<const int32_t> ids, int32_t at) {
+    greedy_ = engine_.Forward(ids, at);
+    if (greedy_ < 0) return false;
+    position_ = at + int32_t(ids.size());
+    const auto row = engine_.Logits();
+    logits_.assign(row.begin(), row.end());
+    return true;
+  }
+
+  std::string Generate(const Value& request, Value& reply) {
+    if (position_ == 0) return "nothing fed yet";
+    const Clock::time_point start = Clock::now();
+    const int64_t max_tokens = int64_t(NumberOf(request, "max_tokens", 1));
+    const int64_t break_after = int64_t(NumberOf(request, "break_after", 0));
+    const std::vector<int32_t> stop_ids = IdsOf(request, "stop_ids");
+    server::SamplingParams params;
+    params.temperature = float(NumberOf(request, "temperature", 1));
+    server::Sampler sampler(uint64_t(NumberOf(request, "seed", 0)));
+
+    std::vector<int32_t> ids;
+    std::string finish = "max";
+    int32_t stop_id = -1;
+    while (int64_t(ids.size()) < max_tokens) {
+      if (position_ >= engine_.max_context()) {
+        finish = "context";
+        break;
+      }
+      const int32_t token =
+          params.temperature <= 0 ? greedy_ : sampler.Sample(logits_, params);
+      if (std::ranges::find(stop_ids, token) != stop_ids.end()) {
+        finish = "stop";
+        stop_id = token;
+        break;
+      }
+      if (!Advance({&token, 1}, position_)) return "forward failed";
+      ids.push_back(token);
+      generated_.push_back(token);
+      if (server::DetectRepetitionLoop(generated_).period > 0) {
+        finish = "loop";
+        break;
+      }
+      if (break_after > 0 && int64_t(ids.size()) >= break_after &&
+          engine_.tokenizer().Decode(token).find("\n\n") !=
+              std::string::npos) {
+        finish = "break";
+        break;
+      }
+    }
+    Put(reply, "ids", Ids(ids));
+    Put(reply, "text", Text(Decode(ids)));
+    Put(reply, "finish", Text(finish));
+    Put(reply, "stop_id", Number(stop_id));
+    Put(reply, "position", Number(position_));
+    Put(reply, "ms", Number(MsSince(start)));
+    return "";
+  }
+
+  std::string Save(const std::string& slot) {
+    Snapshot s{position_, greedy_, logits_, {}, {}, generated_};
+    s.state.resize(size_t(engine_.StateBytes()));
+    s.kv.resize(size_t(position_ * engine_.KvRowBytes()));
+    if (!engine_.SaveState(s.state) ||
+        !engine_.SaveKvRows(0, position_, s.kv)) {
+      return "save failed";
+    }
+    slots_[slot] = std::move(s);
+    return "";
+  }
+
+  std::string Restore(const std::string& slot) {
+    const auto it = slots_.find(slot);
+    if (it == slots_.end()) return "no such slot";
+    const Snapshot& s = it->second;
+    if (!engine_.RestoreKvRows(0, s.position, s.kv) ||
+        !engine_.RestoreState(s.state, s.position)) {
+      return "restore failed";
+    }
+    position_ = s.position;
+    greedy_ = s.greedy;
+    logits_ = s.logits;
+    generated_ = s.generated;
+    return "";
+  }
+
+  std::string Drop(const Value& request) {
+    const int32_t count = int32_t(NumberOf(request, "count", 0));
+    const int32_t first = int32_t(NumberOf(request, "first", -1));
+    std::span<const uint8_t> earlier;
+    if (const std::string slot = TextOf(request, "window_from");
+        !slot.empty()) {
+      const auto it = slots_.find(slot);
+      if (it == slots_.end() || it->second.position != first) {
+        return "window_from is not a slot saved at first";
+      }
+      earlier = it->second.state;
+    }
+    if (!engine::DropPositions(engine_, first, count, position_, earlier)) {
+      return "drop refused";
+    }
+    position_ -= count;
+    return "";
+  }
+
+  std::string WriteLogits(const std::string& path) const {
+    FILE* out = std::fopen(path.c_str(), "wb");
+    if (out == nullptr) return "cannot write " + path;
+    const size_t written =
+        std::fwrite(logits_.data(), sizeof(float), logits_.size(), out);
+    return std::fclose(out) == 0 && written == logits_.size() ? ""
+                                                              : "write failed";
+  }
+
+  engine::Engine& engine_;
+  int32_t position_ = 0;            // tokens the sequence holds
+  int32_t greedy_ = -1;             // argmax after the last token
+  std::vector<float> logits_;       // row after the last token
+  std::vector<int32_t> generated_;  // for loop detection
+  std::map<std::string, Snapshot> slots_;
+};
+
+}  // namespace odana::eval

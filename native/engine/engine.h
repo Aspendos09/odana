@@ -197,6 +197,17 @@ class Engine {
                                   int32_t position) {
     return model_->RestoreState({src.data(), src.size()}, position);
   }
+  /// Model::ShiftState (ARCHITECTURE 4.12).
+  [[nodiscard]] bool ShiftState(std::span<uint8_t> state, int64_t count) const {
+    return model_->ShiftState({state.data(), state.size()}, count);
+  }
+  /// Model::SpliceState (ARCHITECTURE 4.12).
+  [[nodiscard]] bool SpliceState(std::span<uint8_t> state,
+                                 std::span<const uint8_t> earlier,
+                                 int64_t first, int64_t end) const {
+    return model_->SpliceState({state.data(), state.size()},
+                               {earlier.data(), earlier.size()}, first, end);
+  }
   /// Model::KvRowBytes / SaveKvRows / RestoreKvRows (ARCHITECTURE 4.7.2).
   [[nodiscard]] int64_t KvRowBytes() const { return model_->KvRowBytes(); }
   [[nodiscard]] bool SaveKvRows(int64_t first, int64_t count,

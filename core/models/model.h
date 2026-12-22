@@ -64,6 +64,29 @@ class Model {
     (void)position;
     return src.empty();
   }
+  /// Rewrites a SaveState snapshot in place so that every position p becomes
+  /// p - count (count >= 0): what DropPositions needs after rows moved back
+  /// (ARCHITECTURE 4.12). Host only. False (snapshot untouched) when the
+  /// model's caches depend on absolute positions, e.g. RoPE keys.
+  [[nodiscard]] virtual bool ShiftState(Span<uint8_t> state,
+                                        int64_t count) const {
+    (void)state;
+    (void)count;
+    return false;
+  }
+  /// Replaces positions before `first` in the sliding caches of a snapshot
+  /// whose sequence has `end` tokens with those of `earlier`, a snapshot taken
+  /// when the sequence had exactly `first` tokens. Host only; false (snapshot
+  /// untouched) when unsupported.
+  [[nodiscard]] virtual bool SpliceState(Span<uint8_t> state,
+                                         Span<const uint8_t> earlier,
+                                         int64_t first, int64_t end) const {
+    (void)state;
+    (void)earlier;
+    (void)first;
+    (void)end;
+    return false;
+  }
   /// Bytes one position takes across the full-attention KV caches (those
   /// StateBytes leaves out); 0 when the model has none.
   [[nodiscard]] virtual int64_t KvRowBytes() const { return 0; }

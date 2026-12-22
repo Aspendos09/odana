@@ -85,6 +85,11 @@ class Inkling2 final : public Model {
   [[nodiscard]] bool SaveState(Span<uint8_t> dst) override;
   [[nodiscard]] bool RestoreState(Span<const uint8_t> src,
                                   int32_t position) override;
+  [[nodiscard]] bool ShiftState(Span<uint8_t> state,
+                                int64_t count) const override;
+  [[nodiscard]] bool SpliceState(Span<uint8_t> state,
+                                 Span<const uint8_t> earlier, int64_t first,
+                                 int64_t end) const override;
   [[nodiscard]] int64_t KvRowBytes() const override;
   [[nodiscard]] bool SaveKvRows(int64_t first, int64_t count,
                                 Span<uint8_t> dst) override;
@@ -133,6 +138,10 @@ class Inkling2 final : public Model {
 
   [[nodiscard]] InitStatus FindWeights(const gguf::File& file);
   [[nodiscard]] InitStatus AllocateTensors(Allocator& allocator);
+  /// Calls fn(offset, rows, row bytes) for every sliding cache in a SaveState
+  /// snapshot; false when state_bytes is not StateBytes().
+  template <class Fn>
+  bool VisitRings(uint64_t state_bytes, Fn&& fn) const;
   template <class Fn>
   bool VisitStateTensors(Fn&& fn) const;
   void ResetStates();

@@ -24,6 +24,21 @@
 
 namespace odana::models {
 
+/// Rotates bytes left by `by` (0 <= by <= size) in place: byte i becomes the
+/// old byte (i + by) % size. Three reversals, so it needs no scratch memory.
+constexpr void RotateLeft(Span<uint8_t> bytes, uint64_t by) {
+  const auto reverse = [&](uint64_t from, uint64_t to) {
+    while (from + 1 < to) {
+      const uint8_t kept = bytes[from];
+      bytes[from++] = bytes[--to];
+      bytes[to] = kept;
+    }
+  };
+  reverse(0, by);
+  reverse(by, bytes.size);
+  reverse(0, bytes.size);
+}
+
 /// Raw bytes of one row of cache t.
 inline int64_t KvTensorRowBytes(const backend::Backend& b, backend::Tensor t) {
   return t.rows > 0 ? b.TensorBytes(t) / t.rows : 0;

@@ -48,6 +48,8 @@ class Oracle:
     def __init__(self, weights: dict[str, np.ndarray]):
         self.w = weights
         self.selection_margin = np.inf
+        self.drop: tuple[int, int, int] | None = None  # set by forward
+        self.splice = False  # a drop also clears the range from sliding windows
 
     def get(self, name: str) -> np.ndarray:
         return self.w[name].astype(np.float64)
@@ -99,6 +101,20 @@ class Oracle:
         n = np.linalg.norm(x, axis=-1, keepdims=True)
         return threshold * x / np.maximum(n, threshold)
 
+    def keys_seen_by(self, t: int, sliding: bool) -> tuple[np.ndarray, np.ndarray]:
+        """(position, present) of keys 0..t as query t sees them. With a drop
+        (ARCHITECTURE 4.12) queries from `at` on see later keys moved back by
+        count; full attention forgets the dropped range, while a sliding layer
+        keeps its last window as it was (positions below 0 do not exist),
+        or forgets the range too with `splice`."""
+        index = np.arange(t + 1)
+        if self.drop is None or t < self.drop[0]:
+            return index, np.ones(t + 1, dtype=bool)
+        _, first, count = self.drop
+        if sliding and not self.splice:
+            return index - count, index >= count
+        return np.where(index < first, index, index - count), (index < first) | (index >= first + count)
+
     def attention(self, i: int, inputs, positions):
         p, sliding = f"blk.{i}.", m.SLIDING[i]
         t_len = len(positions)
@@ -128,8 +144,9 @@ class Oracle:
         group = m.HEADS // m.KV_HEADS
         out = np.zeros((t_len, m.HEADS, m.HEAD_DIM))
         for t in range(t_len):
-            d = positions[t] - positions[: t + 1]
-            keep = d < m.WINDOW if sliding else np.ones_like(d, dtype=bool)
+            key_positions, present = self.keys_seen_by(t, sliding)
+            d = positions[t] - key_positions
+            keep = present & (d < m.WINDOW if sliding else np.ones_like(d, dtype=bool))
             idx = np.where((d >= 0) & (d < extent), d, extent)
             for h in range(m.HEADS):
                 kv = h // group
@@ -196,9 +213,14 @@ class Oracle:
         moe = self.moe(i, x)
         return ffn_inp + self.convolve(moe, self.get(p + "ffn_post_conv.weight"), None)
 
-    def forward(self, tokens: list[int]) -> np.ndarray:
-        """Logits [len(tokens), VOCAB_UNPADDED] after each position."""
+    def forward(self, tokens: list[int], drop: tuple[int, int, int] | None = None) -> np.ndarray:
+        """Logits [len(tokens), VOCAB_UNPADDED] after each position. drop =
+        (at, first, count): after the first `at` tokens, positions
+        [first, first + count) are forgotten and later ones move back."""
+        self.drop = drop
         positions = np.arange(len(tokens))
+        if drop is not None:
+            positions[drop[0] :] -= drop[2]
         cur = norm(self.get("token_embd.weight")[tokens], self.get("token_embd_norm.weight"))
         blocks: list[np.ndarray] = []
         for i in range(m.LOOP_START):

@@ -1,0 +1,117 @@
+"""odana_eval --session and DropPositions equal the float64 Inkling oracle
+(ARCHITECTURE 4.12).
+
+What it checks, on the tiny model of tests/tiny_inkling.py:
+  - feeding tokens, dropping a position range and feeding on gives the logits
+    of an oracle whose full-attention layers forgot that range (moved
+    positions, relative bias and tau included) and whose sliding layers kept
+    their window, or (splice) forgot the range as well. Two batch sizes: the
+    ring has window + batch rows, so ODANA_MAX_BATCH=4 makes it wrap and forces
+    a real rotation;
+  - a refused drop changes nothing;
+  - save / restore brings back the exact state after a drop and more tokens;
+  - generate is greedy at temperature 0 and stops at a stop id or max.
+
+Where it runs: like tests/test_vk_inkling.py (real GPU by default, Lavapipe
+with ODANA_TEST_DEVICE=lavapipe).
+
+Extending: a model that gains Model::ShiftState needs its own oracle case.
+"""
+
+import os
+
+import numpy as np
+import pytest
+
+from tests import inkling_reference as ref
+from tests import tiny_inkling as m
+from tests.test_vk_inkling import MIN_MARGIN, TOLERANCE, evaluator, model  # noqa: F401
+from tools.thinking_notes.session import Session, SessionError
+
+TOKENS = [int(t) for t in np.random.default_rng(7).integers(0, m.VOCAB_UNPADDED, 20)]
+CUT = 13  # tokens fed before the drop: past the window, the extent and a 10-row ring
+# The tail kept after the drop (2 tokens) is shorter than the window (6), so the
+# next queries still look at what precedes it: that is where splice matters.
+FIRST, COUNT = 6, 5
+
+
+@pytest.fixture(params=[None, "4"], ids=["one-chunk", "chunks-of-4"])
+def session(request, evaluator, model):  # noqa: F811
+    command, convert, env = evaluator
+    env = dict(env)
+    if request.param is not None:
+        env["ODANA_MAX_BATCH"] = request.param
+        env["WSLENV"] = os.environ.get("WSLENV", "") + ":ODANA_MAX_BATCH"
+    with Session([*command, convert(model.path), "--session", "--vulkan"], env=env, convert=convert) as s:
+        yield s
+
+
+def _feed_rows(session, tokens, tmp_path) -> np.ndarray:
+    """Logits after each token, fed one at a time."""
+    rows = []
+    for token in tokens:
+        session.feed([token])
+        rows.append(session.logits(tmp_path / "row.bin"))
+    return np.stack(rows)
+
+
+def _error(got: np.ndarray, expected: np.ndarray) -> float:
+    return float(np.abs(got - expected).max() / np.abs(expected).max())
+
+
+@pytest.mark.parametrize("splice", [False, True], ids=["keep-window", "splice"])
+def test_drop_matches_oracle(session, model, tmp_path, splice):  # noqa: F811
+    session.feed(TOKENS[:FIRST])
+    session.save("first")
+    session.feed(TOKENS[FIRST:CUT])
+    assert session.drop(FIRST, COUNT, "first" if splice else "") == CUT - COUNT
+    got = _feed_rows(session, TOKENS[CUT:], tmp_path)
+
+    oracle = ref.Oracle(model.weights)
+    oracle.splice = splice
+    expected = oracle.forward(TOKENS, drop=(CUT, FIRST, COUNT))[CUT:]
+    assert oracle.selection_margin > MIN_MARGIN
+    undropped = oracle.forward(TOKENS)[CUT:]
+    assert _error(undropped, expected) > 100 * TOLERANCE, "the drop must matter for this test to mean anything"
+    oracle.splice = not splice
+    other = oracle.forward(TOKENS, drop=(CUT, FIRST, COUNT))[CUT:]
+    assert _error(other, expected) > 100 * TOLERANCE, "keeping and splicing the window must differ here"
+    assert _error(got, expected) < TOLERANCE
+
+
+def test_refused_drop_changes_nothing(session, model, tmp_path):  # noqa: F811
+    session.feed(TOKENS[:CUT])
+    for first, count in [(-1, 2), (3, 0), (CUT - 2, 3)]:
+        with pytest.raises(SessionError):
+            session.drop(first, count)
+    got = _feed_rows(session, TOKENS[CUT:], tmp_path)
+    assert _error(got, ref.Oracle(model.weights).forward(TOKENS)[CUT:]) < TOLERANCE
+
+
+def test_restore_after_drop_is_exact(session, tmp_path):
+    session.feed(TOKENS[:CUT])
+    session.save("cut")
+    before = session.logits(tmp_path / "row.bin")
+    first = _feed_rows(session, TOKENS[CUT:], tmp_path)
+    session.restore("cut")
+    session.drop(FIRST, COUNT)
+    session.feed(TOKENS[CUT:])
+    assert session.restore("cut") == CUT
+    np.testing.assert_array_equal(session.logits(tmp_path / "row.bin"), before)
+    np.testing.assert_array_equal(_feed_rows(session, TOKENS[CUT:], tmp_path), first)
+
+
+def test_generate_is_greedy_and_stops(session, model):  # noqa: F811
+    session.feed(TOKENS[:CUT])
+    session.save("cut")
+    reply = session.generate(max_tokens=4, temperature=0)
+    ids = reply["ids"]
+    assert reply["finish"] == "max" and len(ids) == 4
+    expected = ref.Oracle(model.weights).forward(TOKENS[:CUT] + ids)[CUT - 1 : -1].argmax(axis=1)
+    assert ids == list(expected)
+
+    session.restore("cut")
+    stopped = session.generate(max_tokens=4, temperature=0, stop_ids=[ids[2]])
+    cut = ids.index(ids[2])  # the stop id may also occur earlier
+    assert stopped["finish"] == "stop" and stopped["stop_id"] == ids[2]
+    assert stopped["ids"] == ids[:cut] and stopped["position"] == CUT + cut

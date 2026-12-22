@@ -33,6 +33,15 @@ sapılan yerleri ele, notların üzerinden devam et. Model toplamda istediği ka
 | **TIM / TIMRUN** (2507.16784) | Düşünme bir alt görev ağacı; biten alt görevin ayrıntısı KV'den atılır, sonraki token'lar yeniden kodlanır | SFT + RL | KV'nin %52–64'ü budandı; altı testte doğruluk −0,8 … +6,7 puan [D] |
 | **LightThinker++** (2604.03679) | `commit` / `fold` / `expand`: not al, katla, gerekirse geri aç | SFT | Tepe token −%45, doğruluk +%2,42 (bütçe ayarı) [D] |
 
+**Aynı fikrin ajan ve uzun belge kolu** (hepsi eğitimli; hazır modele kanıt değil, tasarım fikri):
+- **Context-Folding** (2510.11967): model alt göreve dallanır, bitince dalı özetle katlar; etkin bağlam 10× küçük, RL ile
+  (FoldGRPO) öğretilmiş [D].
+- **ReSum** (2509.13313): dönem dönem özetleyip özetten sürer. Eğitimsiz çalıştığını, ama hazır ajanların sıkıştırılmış
+  bağlam üzerinden akıl yürütmeye doğal olarak yatkın olmadığını söylüyor [D]. Not şablonu ve nottan sonraki geçiş
+  cümlesi bu yüzden ölçülecek değişkenlerdir.
+- **MemAgent** (2507.02259): notları biriktirmez, sabit boyutlu tek notun **üzerine yazar**; 8K pencere, 32K ile eğitilip
+  3,5M token'lık soruda kayıp < %5, RL ile [D].
+
 **Nerede bozuluyor.** Delethink, çok durum taşıyan işte geriliyor: 7×7 bulmaca tam düşünmeyle benzer, 14×14 kötü [U].
 Çok dosyalı kod incelemesi buna benzer, yani bizim için zor sınıf bu. Olmo-3'te kayan pencereli katmanlar Memento'nun
 KV kazancını azaltmış (temelin 0,69–0,93 katı) [U]; Inkling'de de katmanların çoğu kayan pencereli.
@@ -60,6 +69,20 @@ KV kazancını azaltmış (temelin 0,69–0,93 katı) [U]; Inkling'de de katmanl
 başarıma yakın (AIME24, Llama-8B) [D]. Ancak yalnız matematikte ölçülmüş ve son sorguların dikkat ağırlıklarını istiyor;
 birleşik dikkat çekirdeklerimiz bunları dışarı vermiyor. Not yolunun yedeği, ilk seçenek değil.
 
+Bu hattaki diğer işler:
+- **SkipKV** (2512.07993, eğitimsiz): token düzeyinde budama anlamı parçalıyor, model aynı yeri yeniden doğruluyor ve
+  çıktı **budamasız hâlden uzun** oluyor; R-KV'de bütün bütçelerde görülmüş [D]. SkipKV bunun yerine benzer cümleleri
+  bütün olarak atıyor ve modeli bir yönlendirme vektörüyle kısaltıyor [D]. Bizim için ders: tepe bağlam tek başına başarı
+  ölçüsü değildir, toplam token ve yeniden türetme de ölçülmeli.
+- **ThinKV** (2510.01290): düşünce türüne göre quantize etme + atma. Uzamayı yalnız quantize etmeye bağlıyor, atmanın
+  uzatmadığını söylüyor [D]: SkipKV ile çelişiyor, kendi modelimizde ölçmeden genelleme yok.
+- **TAM** (2608.12331): çıkmaz dallar düşünme ilerledikçe önemsizleşiyor [D]; ama önemsiz sayılıp atılan bir bölümün geri
+  dönüşte yeniden gerekebildiği de yazıyor [U]. Ham bloğu ana bellekte tutma kararını (Aşama 2) destekliyor.
+- **RoCoKV** (2611.25433): sıkıştırma gücünü modelin kendine güvenine göre ayarlıyor [D]. **KVzip** (2505.23416):
+  sorudan bağımsız atma, KV 3–4× küçük [D].
+- *Geri dönüş ve durma:* geri dönerek arama her işte yararlı değil (2504.07052) [D]. **OS-Pruner** (2607.11089) düşünmeyi
+  %20–60 kısaltıyor [D]; hedefimiz kısaltmak olmadığı için kullanılmayacak.
+
 ### 43.3 Inkling ve odana'da ne mümkün
 
 Kodumuzdan (`core/models/inkling2.*`, §13) [D]:
@@ -85,13 +108,45 @@ A'nın süresi küçük: 500 token'lık not ~600–770 t/s ile ~0,7–0,8 s, 400
 **Aşama 0: Ölçüm düzeneği (önce bu).** Gerçek Inkling düşünme izleri kaydedilir, aynı yerden beş kolla sürdürülür:
 (1) tam düşünme, (2) A, (3) B, (4) son m token (Delethink), (5) not olmadan silme. Görevler: HumanEval+'ta 6144'te kesilen
 27 örnek (§31), 8 ekili hatalı dosya (medium ve high), birkaç dosyayı akılda tutmayı isteyen bir görev. Toplam düşünmeye
-sınır konmaz. Ölçülen: doğruluk, tepe bağlam, toplam token, süre, silinen bir şeyi yeniden türetme oranı. Örnekleme
-rastgele olduğu için her görev birden çok tohumla koşulur. B, sunucuya girmeden önce burada dikkat maskesiyle sınanabilir.
+sınır konmaz. Ölçülen: doğruluk, tepe bağlam, toplam token, süre, silinen bir şeyi yeniden türetme oranı, katlamadan
+sonra **erken bitirme** ve **döngüye girme** oranı. Örnekleme rastgele olduğu için her görev birden çok tohumla koşulur.
+B gerçek KV kaydırmasıyla ölçülür (ARCHITECTURE 4.12) ve iki kola ayrılır:
+- `keep-kv`: kayan pencereler olduğu gibi kalır, ham bloğun son token'ları bir süre daha görünür (not + kısa kuyruk);
+- `splice`: kayan pencereler düşünme başındaki yedekle birleştirilir, ham bloktan geriye yalnız not kalır.
+
+İki ayrı durumda ölçülür: (a) normal akışın ortasında, (b) **döngüden ya da çıkmazdan sonra**. Beklenti (ölçülmedi):
+pencerede kalan kuyruk (a)'da sürekliliğe yarar, (b)'de modeli aynı çıkmaza geri çekebilir. Bugünkü `experiment.py` yalnız
+(a)'yı yapıyor, döngüye giren düşünmeyi atlıyor.
+
+**Aşama 0, ilk ölçüm (2026-12-22) [D].** Inkling 2 Mini UD-Q2_K_XL, RX 6700 XT, `--fast`, KV Q8, effort high, 8 ekili
+hatalı dosya, dosya başına tek tohum. Düşünme ~2048 token'da kesildi, not yazdırıldı, sonra ham düşünme + notla üretilen
+128 token bütün kollara zorla verildi. KL, bu referansa göre (nat, 8 dosyanın ortalaması):
+
+| Kol | KL ort. (en az … en çok) | top-1 uyumu | bağlam | geçiş süresi |
+|---|---|---|---|---|
+| `noted` (referans) | 0 | 1,00 | 8698 | |
+| `keep-kv` | 0,032 (0,002 … 0,080) | 0,93 | 6587 | 0,42 s |
+| `splice` | 0,034 (0,002 … 0,086) | 0,93 | 6587 | 0,46 s |
+| `recompute` | 0,045 (0,006 … 0,112) | 0,92 | 6587 | 2,23 s |
+| `tail` (son 1024) | 0,457 (0,158 … 0,885) | 0,83 | 6566 | 2,01 s |
+| `none` | 0,676 (0,315 … 1,063) | 0,81 | 5542 | 0,07 s |
+
+- Notun KV'sini tutmak, notu yeniden işlemekten 8 dosyanın 8'inde daha yakın ve geçişi ~5× hızlı. Fark küçük;
+  Memento'daki büyük kayıp burada görünmüyor. Doğruluğa etkisi bilinmiyor.
+- `keep-kv` ile `splice` 4 dosyada aynı: not 1024 token'ı geçince kayan pencerede ham blok zaten kalmıyor. Farklı olan 4
+  dosyanın 3'ünde `keep-kv` daha yakın; bu kadar az örnekle ayrım yapılamaz.
+- **Bu ölçüm neyi göstermez:** KL benzerliktir, doğruluk değil. Referans metin notu görerek üretildi, `tail` ve `none` notu
+  hiç görmedi; onların yüksek KL'si kısmen bundandır, "Delethink kötü" demek değildir. Kesme noktası tek ve kısa.
+- **Not fazla uzun:** 406–1602 token (cümleler dahil), ham bloğun %19–78'i. İki dosyada 1500 sınırında yarım kaldı ve
+  model ardından notu baştan yazmaya başladı. Model, "sorunsuz" satırları da tek tek döküyor. Kazanç için not kısalmalı
+  ya da parça büyümeli.
 
 **Aşama 1: Not alma.**
 - *Ne zaman:* yalnız modele bırakılmaz. Çalışılan parça belli bir boyutu geçince ilk paragraf sonunda, ya da döngü
   uyarısında. Boyut `Tuning` verisidir; ilk denemeler 4K, 8K, 16K (Delethink 16K'yı güvenli, 8K'yı zayıf buldu).
 - *Nasıl:* düşünmenin içine birinci ağızdan bir geçiş cümlesi eklenir, model notu ham blok hâlâ görünürken yazar.
+- *Biriken not mu, tek not mu:* ikinci deney. 3–4 katlamadan sonra eski notlar birbiriyle çelişebilir; notları
+  biriktirmek (Memento) ile tek notu yeniden yazmak (MemAgent) karşılaştırılır.
 - *Notun alanları:* hedef; kesinleşenler (dosya:satır, sayı, isim aynen); **denendi ve neden olmadı**; açık sorular;
   sıradaki adım.
 
@@ -140,6 +195,12 @@ Bunlar düşünmeyi kısaltır; hedef bu değil. Yalnız son çare olarak not ed
 - LightThinker++: https://arxiv.org/abs/2604.03679 · R-KV: https://arxiv.org/abs/2505.24133
 - NoGo: https://arxiv.org/abs/2612.10089 · Circular Reasoning: https://arxiv.org/abs/2601.05693
 - VISTA: https://arxiv.org/abs/2606.30005 · CTXAgent: https://arxiv.org/abs/2610.34425
+- Context-Folding: https://arxiv.org/abs/2510.11967 · ReSum: https://arxiv.org/abs/2509.13313 ·
+  MemAgent: https://arxiv.org/abs/2507.02259
+- SkipKV: https://arxiv.org/abs/2512.07993 · ThinKV: https://arxiv.org/abs/2510.01290 ·
+  TAM: https://arxiv.org/abs/2608.12331 · RoCoKV: https://arxiv.org/abs/2611.25433 ·
+  KVzip: https://arxiv.org/abs/2505.23416
+- To Backtrack or Not to Backtrack: https://arxiv.org/abs/2504.07052 · OS-Pruner: https://arxiv.org/abs/2607.11089
 - Eski düşünmeyi unutmak: https://arxiv.org/abs/2609.29875 · Araç çağrısı ve düşünme geçmişi:
   https://arxiv.org/abs/2606.00135 (yalnız arama özetinden)
 - s1: https://arxiv.org/abs/2501.19393 · DEER: https://arxiv.org/abs/2504.15895 · Quantize modellerde uzun düşünme:

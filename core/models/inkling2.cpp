@@ -377,6 +377,43 @@ bool Inkling2::RestoreState(Span<const uint8_t> src, int32_t position) {
   return true;
 }
 
+template <class Fn>
+bool Inkling2::VisitRings(uint64_t state_bytes, Fn&& fn) const {
+  if (state_bytes != uint64_t(StateBytes())) return false;
+  uint64_t off = 0;
+  // VisitStateTensors' order; only sliding caches have more than conv - 1 rows
+  // (window + batch), convolution states exactly conv - 1.
+  return VisitStateTensors([&](backend::Tensor t) {
+    if (t.rows != config_.conv - 1) {
+      fn(off, uint64_t(t.rows), uint64_t(KvTensorRowBytes(*backend_, t)));
+    }
+    off += uint64_t(backend_->TensorBytes(t));
+    return true;
+  });
+}
+
+bool Inkling2::ShiftState(Span<uint8_t> state, int64_t count) const {
+  // Position p sits in ring row p % rows, so p - count is `count` rows back.
+  // Convolution states hold the last tokens' rows, whatever their position.
+  return count >= 0 &&
+         VisitRings(state.size, [&](uint64_t off, uint64_t rows, uint64_t row) {
+           RotateLeft(state.Sub(off, rows * row), uint64_t(count) % rows * row);
+         });
+}
+
+bool Inkling2::SpliceState(Span<uint8_t> state, Span<const uint8_t> earlier,
+                           int64_t first, int64_t end) const {
+  if (first < 0 || end < first || earlier.size != state.size) return false;
+  return VisitRings(
+      state.size, [&](uint64_t off, uint64_t rows, uint64_t row) {
+        const uint64_t oldest = uint64_t(end) > rows ? uint64_t(end) - rows : 0;
+        for (uint64_t p = oldest; p < uint64_t(first); ++p) {
+          const uint64_t at = off + p % rows * row;
+          for (uint64_t i = 0; i < row; ++i) state[at + i] = earlier[at + i];
+        }
+      });
+}
+
 void Inkling2::PushBlock(int64_t n) {
   backend_->CopyRows(x_, n, {stack_, blocks_ * max_batch_});
   ++blocks_;

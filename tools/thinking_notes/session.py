@@ -1,0 +1,107 @@
+"""Client of `odana_eval MODEL --session` (native/eval_session.h, ARCHITECTURE
+4.12): one JSON request per line on stdin, one JSON reply per line on stdout.
+
+Inputs: the command line, extra environment variables, and a converter from
+local paths to paths the process can open (WSL -> Windows for a .exe).
+Outputs: plain Python values; a refused request raises SessionError and leaves
+the model's state unchanged.
+Leaves to others: what to feed, drop and compare (experiment.py).
+
+Extending: a new operation is one method that calls `_call`.
+"""
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+
+class SessionError(RuntimeError):
+    """The session refused a request or ended."""
+
+
+class Session:
+    def __init__(self, command: list[str], env: dict[str, str] | None = None, convert=str):
+        self._convert = convert
+        self._process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8", env={**os.environ, **(env or {})},
+        )
+        self.info = self._read()  # backend, eos, max_context
+
+    def __enter__(self) -> "Session":
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Ends the process (end of input); kills it if it does not leave."""
+        self._process.stdin.close()
+        try:
+            self._process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait()
+        self._process.stdout.close()
+
+    def _read(self) -> dict:
+        # The engine may print its own lines; replies start with '{'.
+        for line in self._process.stdout:
+            if line.startswith("{"):
+                reply = json.loads(line)
+                if "error" in reply:
+                    raise SessionError(reply["error"])
+                return reply
+        raise SessionError(f"session ended (exit code {self._process.wait()})")
+
+    def _call(self, op: str, **fields) -> dict:
+        self._process.stdin.write(json.dumps({"op": op, **fields}) + "\n")
+        self._process.stdin.flush()
+        return self._read()
+
+    def tokenize(self, text: str) -> list[int]:
+        return self._call("tokenize", text=text)["ids"]
+
+    def decode(self, ids: list[int]) -> str:
+        return self._call("decode", ids=ids)["text"]
+
+    def render(self, request: dict) -> str:
+        """The Inkling prompt text of an OpenAI chat request."""
+        return self._call("render", request=request)["text"]
+
+    def feed(self, ids: list[int], restart: bool = False) -> dict:
+        """Appends ids (restart: at position 0); {"position", "ms"}."""
+        return self._call("feed", ids=ids, restart=restart)
+
+    def generate(self, max_tokens: int, temperature: float = 1.0, seed: int = 0,
+                 stop_ids: list[int] = (), break_after: int = 0) -> dict:
+        """Samples and feeds tokens. {"ids", "text", "finish", "stop_id",
+        "position", "ms"}; finish is stop (a stop id, not fed), break (first
+        paragraph end after break_after tokens, 0 = off), loop, context or
+        max."""
+        return self._call("generate", max_tokens=max_tokens, temperature=temperature, seed=seed,
+                          stop_ids=list(stop_ids), break_after=break_after)
+
+    def save(self, slot: str) -> int:
+        return self._call("save", slot=slot)["position"]
+
+    def restore(self, slot: str) -> int:
+        return self._call("restore", slot=slot)["position"]
+
+    def forget(self, slot: str) -> None:
+        """Frees a saved slot's host memory."""
+        self._call("forget", slot=slot)
+
+    def drop(self, first: int, count: int, window_from: str = "") -> int:
+        """Forgets positions [first, first + count); the new end position.
+        window_from: a slot saved at `first`; sliding layers then see its
+        window instead of the dropped range's last tokens."""
+        return self._call("drop", first=first, count=count, window_from=window_from)["position"]
+
+    def logits(self, path: Path) -> np.ndarray:
+        """The last token's logits (float32), passed through a file."""
+        self._call("logits", path=self._convert(path))
+        return np.fromfile(path, dtype="<f4")

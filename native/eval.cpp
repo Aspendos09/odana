@@ -11,6 +11,8 @@
 // --chain: chained decode (ARCHITECTURE 5.3.10): the host queues step i + 1
 // before it waits for step i; OUT.bin then holds only the prompt's row, and
 // "host waits: W overlapped: O" counts the decode's host waits.
+//        odana_eval MODEL.gguf --session [--vulkan] [--fast]
+// --session: JSON requests on stdin, replies on stdout (eval_session.h).
 // ODANA_MAX_CONTEXT and ODANA_MAX_BATCH apply as in the engine.
 // Leaves to others: the expected values (the Python tests).
 //
@@ -23,6 +25,7 @@
 #include <vector>
 
 #include "engine/engine.h"
+#include "eval_session.h"
 
 namespace {
 
@@ -79,7 +82,8 @@ int RunChained(odana::engine::Engine& engine, int32_t first, int32_t position,
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 5) {
+  const bool session = argc >= 3 && std::strcmp(argv[2], "--session") == 0;
+  if (argc < 5 && !session) {
     std::fprintf(stderr,
                  "usage: %s MODEL.gguf IDS STEPS OUT.bin [--vulkan] [--fast] "
                  "[--chain]\n",
@@ -87,7 +91,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   bool use_vulkan = false, fast = false, chain = false;
-  for (int i = 5; i < argc; ++i) {
+  for (int i = session ? 3 : 5; i < argc; ++i) {
     chain = chain || std::strcmp(argv[i], "--chain") == 0;
     use_vulkan = use_vulkan || std::strcmp(argv[i], "--vulkan") == 0;
     fast = fast || std::strcmp(argv[i], "--fast") == 0;
@@ -97,6 +101,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "load failed: %s\n", err.c_str());
     return 1;
   }
+  if (session) return odana::eval::Session(engine).Run();
   const std::vector<int32_t> ids = ParseIds(argv[2]);
   const int steps = std::atoi(argv[3]);
   FILE* out = std::fopen(argv[4], "wb");
