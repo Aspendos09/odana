@@ -5,12 +5,18 @@ in mid-flight, shadow rows behind a note; contexts and costs only, no model.
 Extending: a new arm gets a test of the context it leaves behind.
 """
 
+import sys
+import time
+from argparse import Namespace
+
 import numpy as np
+import pytest
 
 from tests.test_thinking_notes_drive import SAY, TASK, Model, _pad, short_headers  # noqa: F401 (fixture)
 from tests.test_thinking_notes_replay import Scripted
 from tools.thinking_notes import branches, drive, notes, tasks, variants
 from tools.thinking_notes import experiment as ex
+from tools.thinking_notes.session import Session, SessionError
 
 
 def test_forced_closing_asks_for_the_answer_at_the_budget():
@@ -122,3 +128,46 @@ def test_long_registers_need_a_long_thought():
     assert task.total == len(task.values) == tasks.LONG_ITEMS and task.answer_max > tasks.make("registers-71").answer_max
     assert len(task.judge("\n".join(f"{n} = {v}" for n, v in task.values.items()))) == tasks.LONG_ITEMS
     assert np.unique([len(x) > 20 for x in task.prompt.split("\n") if x.startswith("R1")][1:]).tolist() == [True]
+
+
+SILENT = "import sys, time; print('{\"max_context\": 9}', flush=True); sys.stdin.readline(); time.sleep(60)"
+
+
+def test_a_silent_engine_is_ended_after_the_patience():
+    began = time.monotonic()
+    with Session([sys.executable, "-c", SILENT], patience=0.5) as s, pytest.raises(SessionError, match="no reply"):
+        s.save("x")
+    assert time.monotonic() - began < 20
+
+
+def test_a_run_past_its_time_ends_and_keeps_its_row():
+    s = Model("aaaaaaa\n\n" * 50, asleep=["N"] * 50)
+    row = drive.solve(s, TASK, drive.parse_policy("sleep:append:keep-kv:6"), limit=500, seconds=0)
+    assert (row["finish"], row["solved"]) == ("time", [])
+
+
+def test_a_hang_costs_one_run_and_a_new_session():
+    opened = []
+
+    class Dead(Model):
+        def generate(self, *_, **__):
+            raise SessionError("no reply")
+
+    def fresh():
+        opened.append(Dead() if not opened else Model("b|" + _pad(SAY) + "yes#"))
+        return opened[-1]
+
+    engine = drive.Engine(fresh)
+    first = engine.solve(TASK, None, "full", 0, limit=500)
+    second = engine.solve(TASK, None, "full", 1, limit=500)
+    assert (first["finish"], first["solved"], first["total"], first["policy"]) == ("hang", [], 1, "full")
+    assert second["solved"] == ["x"] and len(opened) == 2
+    assert "ended 1/2" in drive.table([first, second])
+
+
+def test_benchmark_questions_are_chosen_by_name_and_count():
+    pytest.importorskip("tools.thinking_notes.benchmarks.loader")
+    chosen = drive.chosen_tasks(Namespace(generate=[], key=None, humaneval=[], bench=["aime24:3"]))
+    assert [t.name.split("-")[0] for t in chosen] == ["aime24"] * 3
+    right = chosen[0].values["answer"]
+    assert chosen[0].judge(f"\\boxed{{{right}}}") == ["correct"] and chosen[0].judge(f"\\boxed{{{right + 1}}}") == []

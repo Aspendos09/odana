@@ -164,7 +164,7 @@ def test_policies_share_the_first_part():
 
 def test_an_unknown_file_is_refused(tmp_path):
     (tmp_path / "key.json").write_text('[{"file": "a.py", "line": 1, "names": "x"}]', encoding="utf-8")
-    args = Namespace(generate=[], key=tmp_path / "key.json", tasks=tmp_path, files=["b.py"], humaneval=[])
+    args = Namespace(generate=[], key=tmp_path / "key.json", tasks=tmp_path, files=["b.py"], humaneval=[], bench=[])
     with pytest.raises(SystemExit, match="b.py"):
         drive.chosen_tasks(args)
 

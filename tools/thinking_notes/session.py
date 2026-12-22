@@ -13,6 +13,7 @@ Extending: a new operation is one method that calls `_call`.
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -23,8 +24,11 @@ class SessionError(RuntimeError):
 
 
 class Session:
-    def __init__(self, command: list[str], env: dict[str, str] | None = None, convert=str):
-        self._convert = convert
+    def __init__(self, command: list[str], env: dict[str, str] | None = None, convert=str,
+                 patience: float | None = None):
+        """patience: seconds to wait for one reply before the process is killed
+        (None: for ever). Loading the model counts as a reply."""
+        self._convert, self._patience, self._late = convert, patience, False
         self._process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             text=True, encoding="utf-8", env={**os.environ, **(env or {})},
@@ -39,7 +43,10 @@ class Session:
 
     def close(self) -> None:
         """Ends the process (end of input); kills it if it does not leave."""
-        self._process.stdin.close()
+        try:
+            self._process.stdin.close()
+        except OSError:
+            pass  # the process is gone and a request was still unsent
         try:
             self._process.wait(timeout=60)
         except subprocess.TimeoutExpired:
@@ -48,6 +55,20 @@ class Session:
         self._process.stdout.close()
 
     def _read(self) -> dict:
+        if self._patience is None:
+            return self._reply()
+        timer = threading.Timer(self._patience, self._give_up)
+        timer.start()
+        try:
+            return self._reply()
+        finally:
+            timer.cancel()
+
+    def _give_up(self) -> None:
+        self._late = True
+        self._process.kill()
+
+    def _reply(self) -> dict:
         # The engine may print its own lines; replies start with '{'.
         for line in self._process.stdout:
             if line.startswith("{"):
@@ -55,6 +76,8 @@ class Session:
                 if "error" in reply:
                     raise SessionError(reply["error"])
                 return reply
+        if self._late:
+            raise SessionError(f"no reply within {self._patience} s")
         raise SessionError(f"session ended (exit code {self._process.wait()})")
 
     def _call(self, op: str, **fields) -> dict:

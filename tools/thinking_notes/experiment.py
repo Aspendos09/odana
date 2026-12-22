@@ -217,12 +217,15 @@ def windows_path(path: Path | str) -> str:
     return subprocess.run(["wslpath", "-w", str(path)], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def open_session(evaluator: Path, model: Path, context: int, kv_q8: bool = True) -> Session:
+PATIENCE = 1200.0  # seconds for one reply; 32 000 tokens take about 550 s
+
+
+def open_session(evaluator: Path, model: Path, context: int, kv_q8: bool = True, patience: float = PATIENCE) -> Session:
     """odana_eval --session on the GPU with room for `context` tokens; KV rows
     in Q8 blocks or, for experiments that compute with them, plain FP16."""
     convert = windows_path if evaluator.suffix == ".exe" else str
     env = {"ODANA_MAX_CONTEXT": str(context), "ODANA_KV_Q8": str(int(kv_q8)), "WSLENV": "ODANA_MAX_CONTEXT:ODANA_KV_Q8"}
-    return Session([str(evaluator), convert(model), "--session", "--vulkan", "--fast"], env, convert)
+    return Session([str(evaluator), convert(model), "--session", "--vulkan", "--fast"], env, convert, patience)
 
 
 def main() -> None:

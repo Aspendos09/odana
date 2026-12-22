@@ -16,7 +16,11 @@ For each task and policy:
 A task's library and archived notes are fed into the thinking when a name comes
 up (recall.py), unless --no-recall.
 
-Inputs: generated tasks by name, planted bugs (--key, --tasks), HumanEval+
+A run that takes longer than --seconds ends as "time"; an engine that stops
+answering is killed, the run is written as "hang" and the next one gets a new
+engine, so one question never blocks a night's queue.
+
+Inputs: generated tasks by name, public questions (--bench), planted bugs (--key, --tasks), HumanEval+
 (--humaneval). Output: one JSON line per task, policy and seed; lines already
 in --out are skipped.
 Figures: items solved in the visible answer, why the run ended, tokens (thought
@@ -30,13 +34,16 @@ Extending: a new way of accumulating notes is a branch in Folder.fold.
 import argparse
 import json
 import re
+import subprocess
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from tools.thinking_notes import experiment as ex
 from tools.thinking_notes import notes, replay, tasks, variants
 from tools.thinking_notes.recall import Recall
+from tools.thinking_notes.session import SessionError
 
 HEADER_TOKENS = 2  # Inkling: <|message_model|> and the content type
 STEP = 8  # tokens between two looks for names to recall
@@ -175,7 +182,7 @@ class Folder:
 
 def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: str = "high", seed: int = 0, temperature: float = 1.0,
           recall: bool = True, step: int = STEP,
-          shared: dict | None = None, first: int = 0, opening: str = "") -> dict:
+          shared: dict | None = None, first: int = 0, opening: str = "", seconds: float = float("inf")) -> dict:
     """One run to the end of the reply or `limit` generated tokens. shared: a
     dict kept by the caller for one task and seed: the first part of the
     thinking is the same for every policy, so it is generated once (slot
@@ -217,6 +224,9 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
         room = limit - total
         if room <= 0:
             finish = "max"
+            break
+        if time.monotonic() - start > seconds:
+            finish = "time"
             break
         looking = thinking and any(r.entries for r in sources)
         chunk = policy.chunk if folding else first if turn == 0 else 0
@@ -273,10 +283,10 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             recalled += 1
             recalled_tokens += len(ids)
             peak = max(peak, reply["position"] + len(ids))
-    seconds = time.monotonic() - start
+    took = time.monotonic() - start
     parts.append(session.decode(part))
     row = {"task": task.name, "policy": policy.name if policy else "full", "seed": seed, "solved": task.judge(answer), "total": task.total,
-           "finish": finish, "tokens": total, "seconds": round(seconds, 1), "peak": peak, "folds": len(sizes), "loops": loops,
+           "finish": finish, "tokens": total, "seconds": round(took, 1), "peak": peak, "folds": len(sizes), "loops": loops,
            "sizes": sizes, "answer": answer, "parts": parts, "notes": folder.written if folder else [], "recalled": recalled, "recalled_tokens": recalled_tokens}
     if folder:
         row |= {"asleep_tokens": folder.asleep_tokens, "asleep_peak": folder.asleep_peak, "again": worked_again(parts, folder.written)}
@@ -293,6 +303,40 @@ def worked_again(parts: list[str], written: list[str]) -> list[str]:
             if m[1] in held and m[2].count("=") >= 3:
                 out.append(m[1])
     return sorted(set(out), key=lambda x: (x[0], int(x[1:])))
+
+
+class Engine:
+    """A session that is replaced when it dies. open: () -> session."""
+
+    def __init__(self, open_new):
+        self.open, self.session = open_new, open_new()
+
+    def solve(self, task: tasks.Task, policy: Policy | None, name: str, seed: int, shared: dict | None = None, **options) -> dict:
+        """solve() as a row called `name`; a dead session gives the row "hang"."""
+        began = time.monotonic()
+        try:
+            return solve(self.session, task, policy, seed=seed, shared=shared, **options) | {"policy": name}
+        except SessionError as error:
+            print(f"  {task.name} {name}: {error}; new session", flush=True)
+            self.close()
+            self.session = self.open()
+            if shared is not None:
+                shared.clear()  # its slot died with the session
+            return {"task": task.name, "policy": name, "seed": seed, "solved": [], "total": task.total, "finish": "hang", "tokens": 0,
+                    "seconds": round(time.monotonic() - began, 1), "peak": 0, "folds": 0, "loops": 0, "sizes": [], "answer": "", "parts": [],
+                    "notes": [], "error": str(error)}
+
+    def close(self) -> None:
+        if close := getattr(self.session, "close", None):
+            close()
+
+
+def end_leftovers(evaluator: Path) -> None:
+    """Killing a Windows program from WSL ends only its relay; this ends the
+    program itself, so that its GPU memory is free. Matches the full path."""
+    if evaluator.suffix == ".exe":
+        path = ex.windows_path(evaluator)
+        subprocess.run(["powershell.exe", "-NoProfile", "-Command", f"Get-Process | Where-Object Path -eq '{path}' | Stop-Process -Force"], check=False)
 
 
 def table(rows: list[dict]) -> str:
@@ -316,8 +360,8 @@ def parse_policy(text: str) -> Policy | None:
     """"full", close:TOKENS or STYLE:MODE:ARM:CHUNK."""
     if text == "full":
         return None
-    if closing := re.fullmatch(r"close:(\d+)", text):
-        return Policy("close", "", "", int(closing[1]))
+    if forced := re.fullmatch(r"close:(\d+)", text):
+        return Policy("close", "", "", int(forced[1]))
     style, mode, arm, chunk = text.split(":")
     if (style not in notes.TEMPLATES and style not in notes.STYLES) or not re.fullmatch(r"append|overwrite|table|pbwm|archive[1-9]", mode) or arm not in ("keep-kv", "splice", "tonic"):
         raise argparse.ArgumentTypeError(f"unknown policy {text}")
@@ -341,6 +385,7 @@ def add_task_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--key", type=Path)
     ap.add_argument("--files", nargs="*", help="only these files of the key")
     ap.add_argument("--humaneval", nargs="*", default=[], help='task numbers, or "all"')
+    ap.add_argument("--bench", nargs="*", default=[], help="NAME or NAME:COUNT of benchmarks/data, e.g. aime24:15")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--limit", type=int, default=12000, help="generated tokens; a guard, reaching it is reported")
     ap.add_argument("--effort", default="high")
@@ -350,6 +395,13 @@ def add_task_arguments(ap: argparse.ArgumentParser) -> None:
 
 def chosen_tasks(args) -> list[tasks.Task]:
     todo = [tasks.make(name) for name in args.generate]
+    for name in args.bench:
+        from tools.thinking_notes.benchmarks import loader  # only needed here
+
+        name, _, count = name.partition(":")
+        load = {"aime24": loader.load_aime, "aime25": loader.load_aime, "math500": loader.load_math, "mmlu_pro_stem": loader.load_mcq}[name]
+        prefix = {} if name == "math500" else {"prefix": name}
+        todo += load(loader.DEFAULT_DATA_DIR / f"{name}.jsonl", limit=int(count or 0), **prefix)
     if args.key:
         bugs = json.loads(args.key.read_text(encoding="utf-8"))
         if unknown := set(args.files or ()) - {b["file"] for b in bugs}:
@@ -366,6 +418,7 @@ def main() -> None:
     ap.add_argument("--policies", nargs="+", type=parse_policy, required=True, help="full and / or STYLE:MODE:ARM:CHUNK")
     ap.add_argument("--no-recall", action="store_true", help='nothing is fed into the thinking; policy names end in "-bare"')
     ap.add_argument("--seeds", type=int, nargs="+", default=[0])
+    ap.add_argument("--seconds", type=float, default=1200, help="wall time of one run, and of one reply of the engine")
     ap.add_argument("--enough", type=int, nargs=2, metavar=("RUNS", "TOKENS"), help="stop once RUNS runs of TOKENS or more tokens are there")
     args = ap.parse_args()
     first = next((p.chunk for p in args.policies if p), 0)
@@ -373,7 +426,12 @@ def main() -> None:
     bare = "-bare" if args.no_recall else ""
     rows = read_rows(args.out)
     done = {(r["task"], r["policy"], r["seed"]) for r in rows}
-    with ex.open_session(args.eval, args.model, args.context) as session:
+
+    def fresh():
+        end_leftovers(args.eval)
+        return ex.open_session(args.eval, args.model, args.context, patience=args.seconds)
+
+    with closing(Engine(fresh)) as engine:
         for seed in args.seeds:
             for task in chosen_tasks(args):
                 if args.enough and sum(r["tokens"] >= args.enough[1] for r in rows) >= args.enough[0]:
@@ -382,8 +440,8 @@ def main() -> None:
                 for policy in args.policies:
                     if (task.name, (policy.name if policy else "full") + bare, seed) in done:
                         continue
-                    row = solve(session, task, policy, args.limit, args.effort, seed, args.temperature, not args.no_recall, shared=shared, first=first)
-                    row["policy"] += bare
+                    row = engine.solve(task, policy, (policy.name if policy else "full") + bare, seed, shared, limit=args.limit, effort=args.effort,
+                                       temperature=args.temperature, recall=not args.no_recall, first=first, seconds=args.seconds)
                     append_row(args.out, row)
                     rows.append(row)
                     print(f"  {row['task']} {row['policy']} solved {len(tasks.right(row['solved']))}/{row['total']} {row['finish']} tokens {row['tokens']}"
