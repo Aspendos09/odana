@@ -37,6 +37,7 @@ from tools.thinking_notes import choose, notes, tasks
 
 STYLES = {**notes.STYLES, "auto": choose.auto}
 
+ARMS = ("none", "tail", "keep-kv", "splice", "recompute")  # besides full, the reference
 ASK_NOW = f"\n\n{ex.END_MESSAGE}<|message_model|>{ex.TEXT_OPEN}"
 
 
@@ -101,7 +102,8 @@ def run_task(session, task: tasks.Task, thinking: str, args, scratch: Path, styl
     session.feed(head, restart=True)
     session.save("start")
     session.save("raw")
-    record("none", "", 0, head)
+    if "none" in args.arms:
+        record("none", "", 0, head)
     done = 0
     for cut in cuts(session, ids, args.cuts):
         session.restore("raw")
@@ -109,8 +111,9 @@ def run_task(session, task: tasks.Task, thinking: str, args, scratch: Path, styl
         session.save("raw")
         done, raw = cut, ids[:cut]
         record("full", "", cut, head + raw)
-        ex.enter_arm(session, "tail", ex.Branch(len(head), raw, []), args.tail)
-        record("tail", "", cut, head + raw[-args.tail :])
+        if "tail" in args.arms:
+            ex.enter_arm(session, "tail", ex.Branch(len(head), raw, []), args.tail)
+            record("tail", "", cut, head + raw[-args.tail :])
         for style in args.styles:
             session.restore("raw")
             note = styles[style](session, cut, notes.Cut(task.prompt, session.decode(raw), scratch, args.note_temperature))
@@ -120,7 +123,7 @@ def run_task(session, task: tasks.Task, thinking: str, args, scratch: Path, styl
             if args.probe:
                 probe = session.generate(args.probe, seed=cut)["ids"]
                 reference = ex.forced_logits_from(session, "noted", probe, scratch)
-            for arm in ("keep-kv", "splice", "recompute"):
+            for arm in [a for a in ("keep-kv", "splice", "recompute") if a in args.arms]:
                 ex.enter_arm(session, arm, branch, args.tail)
                 if args.probe:
                     session.save("arm")
@@ -203,6 +206,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--files", nargs="*")
     ap.add_argument("--styles", nargs="+", choices=list(STYLES), default=["free", "scaffold"])
+    ap.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
     ap.add_argument("--cuts", type=int, nargs="+", default=[2048, 4096, 8192])
     ap.add_argument("--answers", type=int, default=2, help="answers per context")
     ap.add_argument("--tail", type=int, default=1024)

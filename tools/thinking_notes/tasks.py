@@ -4,6 +4,7 @@ differ in what a context must still hold (ARCHITECTURE 4.12, "Görev türleri"):
   registers    ITEMS independent chains of small integer steps. The answer
                needs worked-out intermediate results, so a context that lost
                them cannot answer at once; every item is judged on its own;
+  long         registers with LONG_ITEMS items: four and more folds in one run;
   chain        one long run of steps: only the last step reached and its value
                are needed to go on;
   audit        ENTRIES sums, WRONG of them false: only those few are needed,
@@ -36,6 +37,7 @@ from tools.thinking_notes import experiment as ex
 from tools.thinking_notes import score
 
 ITEMS, STEPS = 40, 9
+LONG_ITEMS = 100
 REGISTERS = """Work out the final value of each register below, in order, R1 first. Every register is independent.
 Answer with one line per register and nothing else, no working:
 R1 = <value>
@@ -75,6 +77,11 @@ class Task:
     visible: Callable[[str], bool | None] | None = None
 
 
+def right(solved: list[str]) -> list[str]:
+    """The items that are correct, without claims and false alarms."""
+    return [x for x in solved if not x.startswith(("said ", "false "))]
+
+
 def _steps(rng: random.Random, count: int) -> tuple[int, list[str], list[int]]:
     """A start value, the text of each step and the value after it."""
     start = x = rng.randint(11, 99)
@@ -104,9 +111,9 @@ def _chain(rng: random.Random) -> tuple[str, int]:
     return "; ".join([f"start with {start}", *text]) + ".", values[-1]
 
 
-def registers(seed: int) -> Task:
+def registers(seed: int, items: int = ITEMS, kind: str = "registers") -> Task:
     rng = random.Random(seed)
-    chains = {f"R{i}": _chain(rng) for i in range(1, ITEMS + 1)}
+    chains = {f"R{i}": _chain(rng) for i in range(1, items + 1)}
     values = {name: value for name, (_, value) in chains.items()}
 
     def judge(answer: str) -> list[str]:
@@ -114,19 +121,27 @@ def registers(seed: int) -> Task:
         return [name for name, value in values.items() if said.get(name) == str(value)]
 
     prompt = REGISTERS.format(items="\n".join(f"{name}: {text}" for name, (text, _) in chains.items()))
-    return Task(f"registers-{seed}", prompt, ITEMS, 12 * ITEMS, judge, values)
+    return Task(f"{kind}-{seed}", prompt, items, 12 * items, judge, values)
+
+
+def long(seed: int) -> Task:
+    return registers(seed, LONG_ITEMS, "long")
 
 
 def chain(seed: int) -> Task:
-    """Solved items: every step up to the last one named, if its value is right."""
+    """Solved items: every step up to the last one named, if its value is right;
+    and the claim itself, because one early slip makes everything after it
+    wrong while a note may still have kept it faithfully."""
     start, text, after = _steps(random.Random(seed), CHAIN_STEPS)
     values = {f"S{i}": value for i, value in enumerate(after, 1)}
 
     def judge(answer: str) -> list[str]:
-        said = re.findall(r"S(\d+)\W+(\d+)", answer)
-        if not said or values.get(f"S{int(said[-1][0])}") != int(said[-1][1]):
+        claims = re.findall(r"S(\d+)\W+(\d+)", answer)
+        if not claims:
             return []
-        return [f"S{i}" for i in range(1, int(said[-1][0]) + 1)]
+        step, value = map(int, claims[-1])
+        reached = range(1, step + 1) if values.get(f"S{step}") == value else ()
+        return [f"S{i}" for i in reached] + [f"said S{step} = {value}"]
 
     prompt = CHAIN.format(start=start, items="\n".join(f"S{i}: {step}" for i, step in enumerate(text, 1)))
     return Task(f"chain-{seed}", prompt, CHAIN_STEPS, 60, judge, values)
@@ -316,7 +331,7 @@ def humaneval(numbers: list[int] | None = None) -> list[Task]:
                  visible=lambda answer, n=n: passes_examples(problems[n]["prompt"], answer)) for n in names]
 
 
-KINDS = {"registers": registers, "chain": chain, "audit": audit, "linked": linked, "modules": modules, "package": package}
+KINDS = {"registers": registers, "long": long, "chain": chain, "audit": audit, "linked": linked, "modules": modules, "package": package}
 
 
 def make(name: str) -> Task:

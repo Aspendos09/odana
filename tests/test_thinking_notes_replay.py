@@ -96,7 +96,7 @@ def test_kept_counts_only_what_full_knew_at_that_cut():
 def test_replay_forces_an_answer_from_every_context(tmp_path):
     thinking = "x" * 5 + "\n\n" + "y" * 5
     s = Scripted([("LINE 9: a", "stop")] * 9)
-    args = Namespace(effort="high", cuts=[4], tail=3, answers=1, styles=["fixed"], probe=0, note_temperature=0, go_on=0)
+    args = Namespace(effort="high", cuts=[4], tail=3, answers=1, styles=["fixed"], probe=0, note_temperature=0, go_on=0, arms=list(replay.ARMS))
     style = {"fixed": lambda session, seed, at: notes.fed(session, "NOTE")}
     task = tasks.planted_bug({"file": "a.py", "line": 9, "names": "zzz"}, "")
     rows = replay.run_task(s, task, thinking, args, tmp_path / "row.bin", style)
@@ -126,3 +126,12 @@ def test_going_on_thinks_until_the_final_answer():
     assert (endless["solved"], endless["finish"]) == ([], "max")  # said in the thinking only: no answer
     assert s.calls[0]["max_tokens"] == 500 and s.calls[0]["stop_ids"] == s.tokenize(ex.END_REPLY)
     assert s.decode(s.context).startswith("CONTEXTLINE 9")
+
+
+def test_only_the_asked_arms_are_run(tmp_path):
+    s = Scripted([("LINE 9: a", "stop")] * 2)
+    args = Namespace(effort="high", cuts=[4], tail=3, answers=1, styles=["fixed"], probe=0, note_temperature=0, go_on=0, arms=["keep-kv"])
+    style = {"fixed": lambda session, seed, at: notes.fed(session, "NOTE")}
+    task = tasks.planted_bug({"file": "a.py", "line": 9, "names": "zzz"}, "")
+    rows = replay.run_task(s, task, "xxxxx\n\nyyyyy", args, tmp_path / "row.bin", style)
+    assert [r["arm"] for r in rows] == ["full", "keep-kv"]  # full is the reference of every figure

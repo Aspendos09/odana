@@ -4,6 +4,8 @@ context, never fold the visible answer and count what they cost; no model.
 Extending: a new way of accumulating notes is a case of test_folder_contexts.
 """
 
+from argparse import Namespace
+
 import pytest
 
 from tests.test_thinking_notes import FakeSession
@@ -144,3 +146,30 @@ def test_recomputed_results_are_counted():
 def test_templates_name_their_fields():
     assert "EXPECTED" in notes.TEMPLATES["sleep-hunt"] and "Rejected" in notes.TEMPLATES["sleep-hunt"]
     assert all("{prompt}" in t and "{raw}" in t for t in notes.TEMPLATES.values())
+
+
+def test_policies_share_the_first_part():
+    """The same seed thinks the same first part, so it is generated once; its
+    time is still charged to every policy."""
+    s = Model("aaaaaaa\n\nbbb|" + _pad(SAY) + "yes#" + "ccc|" + _pad(SAY) + "no#", asleep=["NOTE"])
+    shared = {}
+    policy = drive.Policy("sleep", "append", "keep-kv", chunk=6)
+    folded = drive.solve(s, TASK, policy, limit=500, shared=shared)
+    shared["seconds"] = 100.0
+    full = drive.solve(s, TASK, None, limit=500, shared=shared, first=6)
+    assert folded["folds"] == 1 and folded["solved"] == ["x"]
+    assert full["parts"] == ["aaaaaaa\n\nccc|" + _pad(SAY) + "no"] and full["seconds"] >= 100
+    assert full["tokens"] == len(full["parts"][0]) and "NOTE" not in s.decode(s.context)
+
+
+def test_an_unknown_file_is_refused(tmp_path):
+    (tmp_path / "key.json").write_text('[{"file": "a.py", "line": 1, "names": "x"}]', encoding="utf-8")
+    args = Namespace(generate=[], key=tmp_path / "key.json", tasks=tmp_path, files=["b.py"], humaneval=[])
+    with pytest.raises(SystemExit, match="b.py"):
+        drive.chosen_tasks(args)
+
+
+def test_a_style_keeps_its_own_closing_words_in_whole_runs():
+    s = Model("aaaaaaa\n\nb|" + _pad(SAY) + "yes#", asleep=["NOTE"])
+    drive.solve(s, TASK, drive.Policy("sleep-status", "append", "keep-kv", chunk=6), limit=500)
+    assert notes.STATUS_CLOSE in s.decode(s.context)

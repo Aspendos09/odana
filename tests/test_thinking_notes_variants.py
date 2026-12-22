@@ -38,6 +38,33 @@ def test_note_temperature_reaches_every_line():
         assert {c["temperature"] for c in s.calls} == {expected}
 
 
+def test_status_styles_say_what_is_checked_and_how_it_ends():
+    replies = [(" R1 = 5 (once)\n", "break"), ("\n", "break"), (" to check R1.\n", "break")]
+    _, text = _write("scaffold-status", replies)
+    assert "R1 = 5 (once)" in text and "My next action is to check R1." in text and text.endswith(notes.STATUS_CLOSE)
+    s, text = _write("sleep-status", [("R1 = 5 (checked)", "stop")], notes.Cut("TASK", "LOG"))
+    assert text.endswith(notes.STATUS_CLOSE) and "(once)" in s.requests[-1]["messages"][0]["content"]
+
+
+def test_final_scaffold_differs_only_in_its_last_words():
+    replies = [(" R1 = 5\n", "break"), ("\n", "break"), (" a\n", "break"), (" b\n", "break")]
+    _, plain = _write("scaffold", replies)
+    _, final = _write("scaffold-final", replies)
+    assert final == plain.removesuffix(notes.SCAFFOLD_CLOSE) + notes.FINAL_CLOSE
+
+
+def test_method_note_keeps_how_the_work_is_done():
+    replies = [(" ", "max"), ("halve if even, else add\n", "break"), (" ", "max"), ("R1: 5+6=11, odd, +2=13\n", "break"),
+               (" R1 = 13\n", "break"), ("\n", "break"), (" ", "max"), ("R2\n", "break")]
+    s, text = _write("scaffold-method", replies)
+    order = [text.index(x) for x in ("halve if even", "5+6=11", "R1 = 13", "R2\n")]
+    assert order == sorted(order) and [c["max_tokens"] for c in s.calls][:4] == [1, notes.METHOD_TOKENS] * 2
+    # At temperature 0 the model left these fields empty: their first token may not end the line.
+    newline = s.tokenize("\n")[0]
+    assert [newline in c["ban_ids"] for c in s.calls] == [True, False, True, False, False, False, True, False]
+    assert s.context == s.tokenize("RAW") + s.tokenize(text)
+
+
 def test_styles_with_slots_never_exceed_four():
     s, text = _write("slots", [(" a", "max")] * 4)
     assert len(s.calls) == 4 and text.count("SLOT_") == 4

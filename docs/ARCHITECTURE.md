@@ -1685,6 +1685,23 @@ flowchart LR
   B1 & B2 & B3 --> V["görünür örnekler"] --> C2["geçen ilk dal"]
 ```
 
+**Ek kollar (`docs/research/reasoning_context_experiments.md`, E1–E6).** Hepsi aynı araçlara veri olarak eklenir:
+
+| Kol | Yer | Ne yapar |
+|---|---|---|
+| `close:N` | `drive.py` | N token'da düşünme kapatılır, cevap istenir (katlamanın yenmesi gereken basit çözüm) |
+| `tonic` | `drive.py` | `splice`; döngüde başladığı yere geri sarılır, nota "bu yol döngüydü" yazılır, 128 token 1,05 sıcaklıkla üretilir |
+| `pbwm` | `drive.py` | 4 kısa yuva; model her yuva için KEEP, MERGE ya da OVERWRITE der, yuvaları çalıştırıcı tutar |
+| `sleep-method` | `notes.py` | uyku notu kuralı ve bir çözülmüş örneği de yazar; `table` ile birlikte tabloya `how` ve `example` girer |
+| `--midflight` | `branches.py` | dallar yarıda kesilir, uyku isteği ortak durumu yazar, tek düşünme oradan sürer |
+| `shadow` | `variants.py` | notun önünde 64 ya da 128 kümelenmiş KV satırı kalır |
+
+```mermaid
+flowchart LR
+  P["istem (bir kez)"] --> D1["dal 1, 2K"] & D2["dal 2, 2K"] & D3["dal 3, 2K"]
+  D1 & D2 & D3 --> M["uyku: ortak durum<br/>(en çok 200 kelime)"] --> T["tek düşünme, ~5K<br/>(istem + ortak durum)"] --> C["cevap"]
+```
+
 ```mermaid
 flowchart LR
   P["istem + ham düşünme<br/>(kesme noktası)"] --> S["save"]

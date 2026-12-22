@@ -13,6 +13,8 @@ at once and writes replay.py's row format, so replay.table reads all of them:
   chain   several folds in one thinking: notes pile up (append), one note is
           rewritten (overwrite), the runtime keeps a table and the model writes
           changes (table);
+  shadow  a note with 64 or 128 pooled rows of the thinking in front of it: do
+          they make up for what the note's text left out;
   second  the note is written by another model that reads the thinking.
 
 Inputs: as replay.py; second also --writer (a ChatML GGUF). Output: JSON lines
@@ -47,6 +49,8 @@ PROBE = 32  # forced tokens behind the KL of `slots`
 ANCHOR_BUDGETS = (150, 540)  # tokens: as the idea says; as large as a scaffolded note
 SLOT_GROUPS = {
     **{f"layer {n}": [i for i, layer in enumerate(SLOT_LAYERS) if layer == n] for n in (5, 11, 17, 23)},
+    "layers 5+11": [0, 1, 4, 6],
+    "layers 17+23": [2, 3, 5, 7],
     "pass 1": [1, 2],
     "pass 2": [4, 5],
     "pass 3": [6, 7],
@@ -191,11 +195,15 @@ def fold_rows(raw: np.ndarray, count: int, rows: int, how: str) -> np.ndarray:
 # --- Several folds (3.6, 4.1, MemAgent) ---
 
 
+PROSE = ("how", "example")  # entries of notes.SLEEP_DIFF_METHOD
+
+
 def patch(table: dict[str, str], line: str) -> None:
     """Applies one '+name = value', '-name' or '=next: ...' line; ignores
     anything else."""
-    if m := re.match(r"\+\s*([^=:]+?)\s*[=:]\s*([^(]+)", line):
-        table[m[1]] = m[2].strip()
+    if m := re.match(r"\+\s*([^=:]+?)\s*[=:]\s*(.+)", line):
+        # A remark in brackets is no part of a value, but may be one of a rule.
+        table[m[1]] = m[2].strip() if m[1] in PROSE else m[2].split("(")[0].strip()
     elif m := re.match(r"=\s*next\s*:\s*(.+)", line):
         table["next"] = m[1].strip()
     elif m := re.match(r"-\s*(.+)", line):
@@ -366,6 +374,51 @@ def run_chain(session, task: tasks.Task, thinking: str, args, scratch: Path) -> 
     return record.rows
 
 
+SHADOW_ROWS = (64, 128)
+
+
+def enter_shadow(session, base: str, branch: ex.Branch, rows, count: int, scratch: Path) -> None:
+    """Prompt, `count` pooled rows, note. The note's own rows are those written
+    with the raw thinking in view (splice) or written behind the pooled rows
+    (recompute). Sliding layers see the first `count` raw tokens, not the tail,
+    so what the answer gains comes from the pooled rows."""
+    session.restore("start")
+    session.feed(branch.raw[:count])
+    session.save("short")
+    if base == "splice":
+        session.restore("noted")
+        session.drop(branch.start + count, len(branch.raw) - count, "short")
+    session.write_kv(scratch, branch.start, rows)
+    if base == "recompute":
+        session.feed(branch.note)
+
+
+def run_shadow(session, task: tasks.Task, thinking: str, args, scratch: Path) -> list[dict]:
+    """With --style slots the text is known to miss most results (16 of 97)."""
+    record = Recorder(session, task, args)
+    for cut, head, raw in _at_cuts(session, task, thinking, args):
+        record("full", cut)
+        session.restore("raw")
+        rows = session.read_kv(scratch, head, len(raw))
+        note = notes.STYLES[args.style](session, cut, notes.Cut(task.prompt, session.decode(raw), temperature=0))
+        session.save("noted")
+        branch = ex.Branch(head, raw, note.ids)
+        for arm in ("keep-kv", "splice", "recompute"):
+            ex.enter_arm(session, arm, branch, 0)
+            record(arm, cut, len(note.ids), args.style)
+        for count in SHADOW_ROWS:
+            for how in ("pool", "stride"):
+                small = fold_rows(rows, len(raw), count, how)
+                for base in ("splice", "recompute"):
+                    enter_shadow(session, base, branch, small, count, scratch)
+                    record(f"{base}+{how}-{count}", cut, len(note.ids) + count, args.style)
+            # Counted clusters need every row, so the windows keep the raw tail: compare with keep-kv.
+            session.restore("noted")
+            session.write_kv(scratch, head, fold_rows(rows, len(raw), count, "weighted"))
+            record(f"keep-kv+weighted-{count}", cut, len(note.ids) + count, args.style)
+    return record.rows
+
+
 def write_second(args, texts: dict[str, tuple[str, dict[int, str]]]) -> dict[str, dict[int, str]]:
     """The notes args.writer makes of {task: (prompt, {cut: raw thinking})}."""
     out: dict[str, dict[int, str]] = {}
@@ -394,7 +447,7 @@ def run_second(session, task: tasks.Task, thinking: str, args, scratch: Path) ->
     return record.rows
 
 
-EXPERIMENTS = {"kv": run_kv, "slots": run_slots, "chain": run_chain, "second": run_second}
+EXPERIMENTS = {"kv": run_kv, "slots": run_slots, "chain": run_chain, "second": run_second, "shadow": run_shadow}
 
 
 def _cut_texts(args, todo: list[tasks.Task], known: dict[str, str]) -> dict[str, tuple[str, dict[int, str]]]:
@@ -413,12 +466,13 @@ def main() -> None:
     ap.add_argument("--eval", type=Path, required=True)
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--writer", type=Path, help="second: the model that writes the notes")
-    ap.add_argument("--registers", type=int, nargs="+", required=True)
+    ap.add_argument("--registers", type=int, nargs="*", default=[])
+    ap.add_argument("--generate", nargs="*", default=[], help="other generated tasks by name, e.g. audit-31")
     ap.add_argument("--record", type=Path, required=True, help="recorded thinking; missing ones are generated and added")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--cuts", type=int, nargs="+", default=[1500, 3500])
     ap.add_argument("--rows", type=int, default=256, help="kv: rows left by pool and stride")
-    ap.add_argument("--style", choices=list(notes.STYLES), default="slots", help="slots: the note whose rows are swapped")
+    ap.add_argument("--style", choices=list(notes.STYLES), default="slots", help="slots, shadow: the note whose rows are swapped")
     ap.add_argument("--answers", type=int, default=1)
     ap.add_argument("--effort", default="high")
     ap.add_argument("--context", type=int, default=16384)
@@ -426,12 +480,12 @@ def main() -> None:
 
     known = replay.read_thinking([args.record])
     rows = [json.loads(x) for x in args.out.read_text(encoding="utf-8").splitlines()] if args.out.exists() else []
-    todo = [t for t in map(tasks.registers, args.registers) if t.name not in {r["task"] for r in rows}]
+    todo = [t for t in [*map(tasks.registers, args.registers), *map(tasks.make, args.generate)] if t.name not in {r["task"] for r in rows}]
     if args.experiment == "second":
         args.notes = write_second(args, _cut_texts(args, todo, known))
     run = EXPERIMENTS[args.experiment]
-    # `kv` computes with the rows' numbers, so it needs plain FP16 rows.
-    session = ex.open_session(args.eval, args.model, args.context, kv_q8=args.experiment != "kv")
+    # These compute with the rows' numbers, so they need plain FP16 rows.
+    session = ex.open_session(args.eval, args.model, args.context, kv_q8=args.experiment not in ("kv", "shadow"))
     with tempfile.TemporaryDirectory(dir=args.eval.parent) as folder, session:
         for task in todo:
             new = run(session, task, replay.thinking_for(session, task, known, args), args, Path(folder) / "row.bin")

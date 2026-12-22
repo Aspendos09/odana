@@ -54,9 +54,12 @@ def test_a_bug_counts_as_one_item():
 def test_chain_counts_the_steps_a_right_value_proves():
     task = tasks.chain(3)
     assert task.total == tasks.CHAIN_STEPS and f"S{tasks.CHAIN_STEPS}:" in task.prompt
-    assert task.judge(f"S5 = {task.values['S5']}") == ["S1", "S2", "S3", "S4", "S5"]
-    assert task.judge(f"S5 = {task.values['S5'] + 1}") == []
-    assert task.judge(f"S4 = {task.values['S4']}\nS5 = {task.values['S5'] + 1}") == []  # the last claim counts
+    right, wrong = task.values["S5"], task.values["S5"] + 1
+    assert task.judge(f"S5 = {right}") == ["S1", "S2", "S3", "S4", "S5", f"said S5 = {right}"]
+    # A slip in the thinking is no loss of the note: what was said is an item.
+    assert task.judge(f"S5 = {wrong}") == [f"said S5 = {wrong}"]
+    assert tasks.right(task.judge(f"S5 = {wrong}")) == []
+    assert task.judge(f"S4 = {task.values['S4']}\nS5 = {wrong}") == [f"said S5 = {wrong}"]  # the last claim counts
 
 
 def test_audit_has_few_wrong_entries_and_names_false_alarms():
