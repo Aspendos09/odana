@@ -3,8 +3,9 @@ what does a model lose when its raw thinking is replaced by its own note?
 
 For each task: feed the prompt, let the model think for about CHUNK tokens (to
 a paragraph end), let it write a note while it still sees the raw thinking,
-then continue from the same point in six ways (ARMS):
+then continue from the same point in seven ways (ARMS):
   noted      raw thinking + note, nothing dropped: the reference
+  full       raw thinking only, the note never asked for
   keep-kv    raw thinking dropped from the KV cache, note keys/values kept
              (sliding layers still see the raw thinking's last tokens)
   splice     keep-kv, with the sliding layers' window rebuilt without them
@@ -17,15 +18,17 @@ Two measurements:
     distributions. Cheap and needs no scoring, but says how different an arm
     is, not whether it is worse. tail and none never saw the note, so their KL
     also contains the note itself;
-  - answers (--answer-tokens > 0): each arm thinks on to its final answer, at
-    several seeds; a planted bug counts as found when the answer names its line.
+  - answers (--answer-tokens > 0): each arm thinks on to its final answer; a
+    planted bug counts as found when the answer names its line. What forgetting
+    costs also shows as extra tokens, so read both. Several --seeds, each with
+    its own thinking and note: one note's luck must not decide.
     The token limit only guards against endless runs: a run that reaches it is
     reported as unfinished, not as wrong.
 
 Inputs: an odana_eval command, a GGUF model, a directory of files with planted
 bugs and its key (JSON list of {"file", "line"}). Output: one JSON line per
 task and arm in OUT, with the note and answers; tasks already in OUT are
-skipped.
+skipped (per seed).
 
 Extending: a new arm is a branch in enter_arm and an entry in ARMS; other tasks
 only need a prompt and a scoring function.
@@ -44,7 +47,7 @@ import numpy as np
 
 from tools.thinking_notes.session import Session
 
-ARMS = ("noted", "keep-kv", "splice", "recompute", "tail", "none")
+ARMS = ("noted", "full", "keep-kv", "splice", "recompute", "tail", "none")
 
 THINK_OPEN = "<|message_model|><|content_thinking|>"
 END_MESSAGE = "<|end_message|>"
@@ -88,10 +91,10 @@ class Branch:
 
 
 def enter_arm(session, arm: str, branch: Branch, tail: int) -> int:
-    """Puts the session into the arm's context (slots "start" and "noted" are
-    saved); returns its length in tokens."""
-    if arm == "noted":
-        return session.restore("noted")
+    """Puts the session into the arm's context (slots "start", "raw" and "noted"
+    are saved); returns its length in tokens."""
+    if arm in ("noted", "full"):
+        return session.restore("noted" if arm == "noted" else "raw")
     if arm in ("keep-kv", "splice"):
         session.restore("noted")
         return session.drop(branch.start, len(branch.raw), "start" if arm == "splice" else "")
@@ -111,6 +114,11 @@ def forced_logits(session, probe: list[int], scratch: Path) -> np.ndarray:
             session.feed([probe[i - 1]])
         rows.append(session.logits(scratch))
     return np.stack(rows)
+
+
+def forced_logits_from(session, slot: str, probe: list[int], scratch: Path) -> np.ndarray:
+    session.restore(slot)
+    return forced_logits(session, probe, scratch)
 
 
 def _log_softmax(rows: np.ndarray) -> np.ndarray:
@@ -137,7 +145,8 @@ def found_line(answer: str, line: int) -> bool:
 
 
 def cut_and_note(session, prompt: str, effort: str, chunk: int, seed: int) -> Branch | None:
-    """Thinks ~chunk tokens and writes the note; saves "start" and "noted".
+    """Thinks ~chunk tokens and writes the note; saves "start", "raw" and
+    "noted".
     None when the thinking ended (or looped) before the cut."""
     request = {"messages": [{"role": "user", "content": prompt}], "reasoning_effort": effort}
     end_message = session.tokenize(END_MESSAGE)
@@ -147,6 +156,7 @@ def cut_and_note(session, prompt: str, effort: str, chunk: int, seed: int) -> Br
     raw = session.generate(chunk + CHUNK_SLACK, seed=seed, stop_ids=end_message, break_after=chunk)
     if raw["finish"] not in ("break", "max"):
         return None
+    session.save("raw")
     cue = session.tokenize(NOTE_CUE)
     session.feed(cue)
     note = session.generate(NOTE_MAX, seed=seed, stop_ids=end_message, break_after=NOTE_MIN)
@@ -156,35 +166,43 @@ def cut_and_note(session, prompt: str, effort: str, chunk: int, seed: int) -> Br
     return Branch(len(head), raw["ids"], cue + note["ids"] + close, note["finish"])
 
 
-def run_task(session, prompt: str, line: int, args, scratch: Path) -> list[dict]:
-    """All arms of one task; one result row per arm."""
-    branch = cut_and_note(session, prompt, args.effort, args.chunk, args.seed)
+def names_line(text: str, line: int) -> bool:
+    """Whether free text mentions the line number (within LINE_SLACK)."""
+    return any(abs(int(n) - line) <= LINE_SLACK for n in re.findall(r"\b\d+\b", text))
+
+
+def run_task(session, prompt: str, line: int, args, seed: int, scratch: Path) -> list[dict]:
+    """The chosen arms of one task at one seed; one result row per arm."""
+    branch = cut_and_note(session, prompt, args.effort, args.chunk, seed)
     if branch is None:
         return [{"arm": None, "reason": "thinking ended before the cut"}]
-    session.restore("noted")
     end = session.tokenize(END_REPLY)
-    probe = session.generate(args.probe, seed=args.seed + 1, stop_ids=end)["ids"]
-    note_text = session.decode(branch.note)
-    reference, rows = None, []
-    for arm in ARMS:
+    note_text, raw_text = session.decode(branch.note), session.decode(branch.raw)
+    reference, probe, rows = None, [], []
+    if args.probe:
+        session.restore("noted")
+        probe = session.generate(args.probe, seed=seed + 1, stop_ids=end)["ids"]
+        reference = forced_logits_from(session, "noted", probe, scratch)
+    for arm in args.arms:
         start = time.monotonic()
         size = enter_arm(session, arm, branch, args.tail)
         entered = time.monotonic() - start
         session.save("arm")
-        logits = forced_logits(session, probe, scratch)
-        reference = logits if reference is None else reference
         row = {"arm": arm, "context": size, "raw": len(branch.raw), "note": len(branch.note),
-               "enter_s": round(entered, 2), **divergence(reference, logits), "answers": []}
-        for seed in range(args.answer_seeds if args.answer_tokens else 0):
+               "enter_s": round(entered, 2), "raw_names": names_line(raw_text, line),
+               "note_names": names_line(note_text, line), "answers": []}
+        if probe:
+            row |= divergence(reference, forced_logits_from(session, "arm", probe, scratch))
+        for i in range(args.answer_seeds if args.answer_tokens else 0):
             session.restore("arm")
-            reply = session.generate(args.answer_tokens, seed=1000 + seed, stop_ids=end)
+            reply = session.generate(args.answer_tokens, seed=1000 * (seed + 1) + i, stop_ids=end)
             answer = final_text(reply["text"])
             row["answers"].append({
                 "finish": reply["finish"], "tokens": len(reply["ids"]), "peak": reply["position"],
-                "found": found_line(answer, line), "answer": answer, "s": round(reply["ms"] / 1000, 1)})
-        if arm == "noted":
-            row["note_text"], row["note_finish"] = note_text, branch.note_finish
-            row["probe_text"] = session.decode(probe)
+                "found": found_line(answer, line), "answer": answer, "text": reply["text"], "s": round(reply["ms"] / 1000, 1)})
+        if not rows:  # once per task: the shared texts
+            row |= {"raw_text": raw_text, "note_text": note_text, "note_finish": branch.note_finish,
+                    "probe_text": session.decode(probe)}
         rows.append(row)
     session.forget("arm")
     return rows
@@ -199,6 +217,13 @@ def windows_path(path: Path | str) -> str:
     return subprocess.run(["wslpath", "-w", str(path)], capture_output=True, text=True, check=True).stdout.strip()
 
 
+def open_session(evaluator: Path, model: Path, context: int) -> Session:
+    """odana_eval --session on the GPU with room for `context` tokens."""
+    convert = windows_path if evaluator.suffix == ".exe" else str
+    env = {"ODANA_MAX_CONTEXT": str(context), "ODANA_KV_Q8": "1", "WSLENV": "ODANA_MAX_CONTEXT:ODANA_KV_Q8"}
+    return Session([str(evaluator), convert(model), "--session", "--vulkan", "--fast"], env, convert)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--eval", type=Path, required=True, help="odana_eval or odana_eval.exe")
@@ -211,38 +236,36 @@ def main() -> None:
     ap.add_argument("--context", type=int, default=32768, help="KV rows to allocate")
     ap.add_argument("--chunk", type=int, default=4096, help="thinking tokens before the note")
     ap.add_argument("--tail", type=int, default=1024, help="raw tokens the tail arm keeps")
-    ap.add_argument("--probe", type=int, default=128, help="forced tokens for the KL")
+    ap.add_argument("--probe", type=int, default=128, help="forced tokens for the KL; 0 = no KL")
     ap.add_argument("--answer-tokens", type=int, default=0, help="guard per answer; 0 = no answers")
-    ap.add_argument("--answer-seeds", type=int, default=3)
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--answer-seeds", type=int, default=1, help="answers per arm from one note")
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0], help="each has its own thinking and note")
+    ap.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
     args = ap.parse_args()
 
-    windows = args.eval.suffix == ".exe"
-    convert = windows_path if windows else str
-    env = {"ODANA_MAX_CONTEXT": str(args.context), "ODANA_KV_Q8": "1",
-           "WSLENV": "ODANA_MAX_CONTEXT:ODANA_KV_Q8"}
     done = set()
     if args.out.exists():
-        done = {json.loads(x)["file"] for x in args.out.read_text(encoding="utf-8").splitlines()}
-    tasks = [t for t in json.loads(args.key.read_text(encoding="utf-8"))
-             if t["file"] not in done and (not args.files or t["file"] in args.files)]
-    command = [str(args.eval), convert(args.model), "--session", "--vulkan", "--fast"]
+        rows = map(json.loads, args.out.read_text(encoding="utf-8").splitlines())
+        done = {(row["file"], row["seed"]) for row in rows}
+    tasks = [(seed, t) for seed in args.seeds for t in json.loads(args.key.read_text(encoding="utf-8"))
+             if (t["file"], seed) not in done and (not args.files or t["file"] in args.files)]
     # The exe cannot write to /tmp of WSL reliably fast; next to it is a drive.
-    with tempfile.TemporaryDirectory(dir=args.eval.parent) as folder, Session(command, env, convert) as session:
+    with tempfile.TemporaryDirectory(dir=args.eval.parent) as folder, open_session(args.eval, args.model, args.context) as session:
         print("backend:", session.info["backend"], flush=True)
-        for task in tasks:
+        for seed, task in tasks:
             prompt = TASK.format(name=task["file"], body=numbered(args.tasks / task["file"]))
-            rows = run_task(session, prompt, task["line"], args, Path(folder) / "row.bin")
+            rows = run_task(session, prompt, task["line"], args, seed, Path(folder) / "row.bin")
             with args.out.open("a", encoding="utf-8") as out:
                 for row in rows:
-                    out.write(json.dumps({"file": task["file"], **row}, ensure_ascii=False) + "\n")
+                    out.write(json.dumps({"file": task["file"], "seed": seed, **row}, ensure_ascii=False) + "\n")
             for row in rows:
                 if row["arm"] is None:
-                    print(f"{task['file']:28s} {row['reason']}", flush=True)
+                    print(f"{seed} {task['file']:28s} {row['reason']}", flush=True)
                     continue
-                found = sum(a["found"] for a in row["answers"])
-                print(f"{task['file']:28s} {row['arm']:10s} note={row['note']:4d} ctx={row['context']:6d} enter={row['enter_s']:5.2f}s "
-                      f"kl={row['kl']:.4f} top1={row['top1']:.2f} found={found}/{len(row['answers'])}", flush=True)
+                kl = f" kl={row['kl']:.4f} top1={row['top1']:.2f}" if "kl" in row else ""
+                answers = "".join(f" {'FOUND' if a['found'] else 'missed'}/{a['finish']}/{a['tokens']}" for a in row["answers"])
+                print(f"{seed} {task['file']:28s} {row['arm']:10s} note={row['note']:4d} ctx={row['context']:6d} "
+                      f"enter={row['enter_s']:5.2f}s{kl}{answers}", flush=True)
 
 
 if __name__ == "__main__":

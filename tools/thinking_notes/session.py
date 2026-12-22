@@ -77,13 +77,15 @@ class Session:
         return self._call("feed", ids=ids, restart=restart)
 
     def generate(self, max_tokens: int, temperature: float = 1.0, seed: int = 0,
-                 stop_ids: list[int] = (), break_after: int = 0) -> dict:
+                 stop_ids: list[int] = (), break_after: int = 0, break_on: str = "\n\n",
+                 ban_ids: list[int] = ()) -> dict:
         """Samples and feeds tokens. {"ids", "text", "finish", "stop_id",
         "position", "ms"}; finish is stop (a stop id, not fed), break (first
-        paragraph end after break_after tokens, 0 = off), loop, context or
-        max."""
+        token with break_on in its text once break_after tokens exist, 0 =
+        off), loop, context or max. ban_ids are never chosen."""
         return self._call("generate", max_tokens=max_tokens, temperature=temperature, seed=seed,
-                          stop_ids=list(stop_ids), break_after=break_after)
+                          stop_ids=list(stop_ids), break_after=break_after, break_on=break_on,
+                          ban_ids=list(ban_ids))
 
     def save(self, slot: str) -> int:
         return self._call("save", slot=slot)["position"]

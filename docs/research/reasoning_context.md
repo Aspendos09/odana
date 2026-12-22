@@ -141,6 +141,39 @@ hatalı dosya, dosya başına tek tohum. Düşünme ~2048 token'da kesildi, not 
   model ardından notu baştan yazmaya başladı. Model, "sorunsuz" satırları da tek tek döküyor. Kazanç için not kısalmalı
   ya da parça büyümeli.
 
+**Aşama 0, hızlı ölçüm (2026-12-22) [D].** Aynı model ve ayarlar. Uzun cevap ölçümü 3 dosyada durduruldu (dosya başına
+8–18 dakika) ve şunları gösterdi:
+- *Not kusurluydu:* ilk istemle yazılan 8 notun 4'ü iki alandan sonra ilk boş satırda bitti, 2'si 1500 token sınırına
+  takıldı, yalnız 2'si son alana ulaştı. Yukarıdaki KL tablosu bu yarım notlarla ölçüldü.
+- *Ekili hatalar notu ölçemez:* Inkling hiç düşünmeden, 4 cevabın 4'ünde 8 hatanın 5'ini buluyor (birinde 2/4, ikisinde
+  0/4).
+- *Satır numarası puan için güvenilmez:* model doğru hatayı yanlış satırla yazabiliyor (121 yerine 148).
+
+Bunun yerine: 40 bağımsız hesap zinciri (`tasks.registers`), düşünme ~1500 ve ~3500 token'da kesilip cevap hemen
+istendi (`replay.py`). 4 görev × 2 kesim, bağlam başına tek cevap. *Korunan* = `full`'ün o anda doğru bildiği sonuçlardan
+kalan; *tam* = hiçbirini kaybetmeyen kesim sayısı.
+
+| Bağlam | korunan | tam | not (token, ort.) |
+|---|---|---|---|
+| `none` | 2/97 | | |
+| `tail` (1024) | 46/97 | 0/8 | |
+| serbest not, `keep-kv` | 78/97 | 6/8 | 838 |
+| serbest not, `recompute` | 77/97 | 6/8 | 838 |
+| iskeletli not, `keep-kv` | 80/97 | 6/8 | 538 |
+| iskeletli not, `recompute` | 49/97 | 4/8 | 538 |
+
+- Sonuçlar tek tek bağımsız değil: model bir cevapta ya notu kullanıyor ya hepsini tahmin ediyor. Gerçek örnek sayısı 97
+  değil **8 kesim**; %80 ile %82 arasında fark yok demektir.
+- **Son token'ları tutmak yetmiyor**: `tail` hiçbir kesimde her şeyi koruyamadı. Çok durum taşıyan işte not gerekli.
+- **Notun özgün KV'si önemli görünüyor**: iskeletli notta metin birebir aynıyken `recompute` 2 kesimde listedeki değerleri
+  kullanmayıp 40 cevabı da uydurdu, `keep-kv` o kesimlerde hepsini korudu. Serbest notta bu fark yok.
+- **Kalan kayıp notun kendisinden**: `keep-kv`'nin başarısız olduğu 4 durumun 4'ünde model sonuçları nota yazmamış
+  ("R2–R12 düşünmede yazılı" deyip geçmek, yalnız birkaçını yazmak, notta her şeyi baştan hesaplayıp sınıra takılmak).
+  Sıradaki iş bu: notu denetleyip yeniden yazdırmak.
+- *KL kapısı:* iskeletli notta başarısız iki kesimin KL'si en yüksek ikisi (0,346 ve 0,152; başarılılar 0,028–0,130).
+  Serbest notta ilişki ters (başarısızlar 0,059 ve 0,033; başarılılar 0,047–0,578). Tek başına karar verici değil.
+- *Satır sınırı zararlı:* iskelet önce en çok 8 satırdı; 15 sonuçtan tam 8'i kaldı. Sınır artık yalnız emniyet (64).
+
 **Aşama 1: Not alma.**
 - *Ne zaman:* yalnız modele bırakılmaz. Çalışılan parça belli bir boyutu geçince ilk paragraf sonunda, ya da döngü
   uyarısında. Boyut `Tuning` verisidir; ilk denemeler 4K, 8K, 16K (Delethink 16K'yı güvenli, 8K'yı zayıf buldu).

@@ -115,3 +115,29 @@ def test_generate_is_greedy_and_stops(session, model):  # noqa: F811
     cut = ids.index(ids[2])  # the stop id may also occur earlier
     assert stopped["finish"] == "stop" and stopped["stop_id"] == ids[2]
     assert stopped["ids"] == ids[:cut] and stopped["position"] == CUT + cut
+
+
+def test_banned_ids_are_never_chosen(session, tmp_path):
+    session.feed(TOKENS[:CUT])
+    session.save("cut")
+    order = np.argsort(-session.logits(tmp_path / "row.bin"))
+    best, second = int(order[0]), int(order[1])
+    assert session.generate(max_tokens=1, temperature=0)["ids"] == [best]
+    session.restore("cut")
+    assert session.generate(max_tokens=1, temperature=0, ban_ids=[best])["ids"] == [second]
+    session.restore("cut")
+    sampled = {session.generate(max_tokens=1, seed=s, ban_ids=[best])["ids"][0] for s in range(8) if session.restore("cut")}
+    assert best not in sampled
+    session.restore("cut")  # the ban leaves the saved logits as they were
+    assert session.generate(max_tokens=1, temperature=0)["ids"] == [best]
+
+
+def test_generate_breaks_on_the_given_text(session):
+    session.feed(TOKENS[:CUT])
+    session.save("cut")
+    ids = session.generate(max_tokens=4, temperature=0)["ids"]
+    text = session.decode([ids[1]])
+    assert text
+    session.restore("cut")
+    reply = session.generate(max_tokens=4, temperature=0, break_after=2, break_on=text)
+    assert (reply["finish"], reply["ids"]) == ("break", ids[:2])

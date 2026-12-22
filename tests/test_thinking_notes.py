@@ -7,6 +7,8 @@ exactly which tokens every arm sees; no model and no GPU.
 Extending: a new arm gets one entry in EXPECTED.
 """
 
+from argparse import Namespace
+
 import numpy as np
 import pytest
 
@@ -15,6 +17,7 @@ from tools.thinking_notes import experiment as ex
 PROMPT, RAW, NOTE, PROBE = [1, 2, 3], [10, 11, 12, 13], [20, 21], [30, 31]
 TAIL = 2
 EXPECTED = {
+    "full": PROMPT + RAW,
     "noted": PROMPT + RAW + NOTE,
     "keep-kv": PROMPT + NOTE,
     "splice": PROMPT + NOTE,
@@ -56,6 +59,7 @@ def branched():
     s.feed(PROMPT, restart=True)
     s.save("start")
     s.feed(RAW)
+    s.save("raw")
     s.feed(NOTE)
     s.save("noted")
     return s
@@ -86,7 +90,13 @@ class ScriptedSession(FakeSession):
     def generate(self, max_tokens, **_):
         text, finish = next(self.replies)
         self.feed(self.tokenize(text))
-        return {"ids": self.tokenize(text), "text": text, "finish": finish}
+        return {"ids": self.tokenize(text), "text": text, "finish": finish, "position": len(self.context), "ms": 0}
+
+    def decode(self, ids):
+        return "".join(map(chr, ids))
+
+    def forget(self, slot):
+        del self.slots[slot]
 
 
 @pytest.mark.parametrize("finish", ["break", "max"])
@@ -97,12 +107,27 @@ def test_note_is_closed_before_the_arms_start(finish):
     text = "".join(map(chr, branch.note))
     assert text == ex.NOTE_CUE + "facts" + ex.NOTE_CLOSE
     assert branch.note_finish == finish
+    assert s.slots["raw"] == s.slots["start"] + branch.raw
     assert s.slots["noted"] == s.slots["start"] + branch.raw + branch.note
 
 
 def test_no_branch_when_the_thinking_ended_first():
     s = ScriptedSession([("raw", "stop")])
     assert ex.cut_and_note(s, "task", "high", chunk=3, seed=0) is None
+
+
+def test_answers_are_scored_per_arm(tmp_path):
+    """Without a probe there is no KL; a run cut by the guard is unfinished,
+    and the row tells whether the planted line was already known at the cut."""
+    good = f"{ex.END_MESSAGE}<|message_model|>{ex.TEXT_OPEN}LINE 9: x"
+    s = ScriptedSession([("so line 9 is odd", "break"), ("facts", "break"), (good, "stop"), ("LINE 9 maybe", "max")])
+    args = Namespace(effort="high", chunk=3, tail=TAIL, probe=0, answer_tokens=50, answer_seeds=1, arms=["full", "none"])
+    full, none = ex.run_task(s, "task", 9, args, 0, tmp_path / "row.bin")
+    assert (full["arm"], none["arm"]) == ("full", "none") and "kl" not in full
+    assert full["raw_names"] and not full["note_names"]
+    assert full["answers"][0]["found"] and full["answers"][0]["finish"] == "stop"
+    assert not none["answers"][0]["found"] and none["answers"][0]["finish"] == "max"
+    assert none["answers"][0]["tokens"] == len("LINE 9 maybe")
 
 
 def test_every_arm_is_tested():

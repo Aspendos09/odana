@@ -1598,6 +1598,16 @@ yanıt (stdin / stdout): `tokenize`, `decode`, `render`, `feed`, `generate`, `sa
 durumu, KV satırlarını ve logit'leri birlikte tutar; böylece bütün kollar **aynı** kesme noktasından başlar. Deney mantığı
 Python'dadır (`tools/thinking_notes/`), motor kolları bilmez.
 
+**Hızlı ölçüm (`tools/thinking_notes/replay.py`).** Kolların düşünmeyi sonuna dek sürdürmesi cevap başına 12 000 token'a
+varıyor. Bu yüzden önce daha dar soru ölçülür: *kesme anında bilinenler bağlamda kaldı mı?* Düşünme bir kez kaydedilir,
+sonra ~2K / 4K / 8K token'daki paragraf sonlarında yeniden oynatılır (prefill, üretimden ~10× hızlı). Her kolda düşünme
+hemen kapatılıp cevap istenir (birkaç yüz token). `full` kolunun bildiğini not kolu da söylüyorsa not yeterlidir. Uzun
+devam yalnız bu elemeyi geçen biçim için ölçülür; araç çağırma ya da bitirememe gibi arızalar ancak orada görülür.
+- *İskeletli not:* başlıkları çalışma zamanı besler (`Findings`, `Ruled out`, `Next`), model yalnız satırları yazar;
+  sınır satır başınadır. Bitince `raw` yedeğine dönülür ve not tek parça işlenir; atılan satırların izi kalmaz.
+- `generate` için `break_on` (hangi metinde durulacağı) ve `ban_ids` (hiç seçilmeyecek token'lar: not yazarken mesaj
+  sonu, araç tanımlanmamış istekte araç çağrısı).
+
 ```mermaid
 flowchart LR
   P["istem + ham düşünme<br/>(kesme noktası)"] --> S["save"]
