@@ -6,11 +6,15 @@ paragraph ends after each --cuts target. At every cut the thinking is closed at
 once and the answer asked for, from these contexts:
   full       all thinking so far: what the model knew
   tail       its last --tail tokens
-  <style>    each note of notes.py, as keep-kv and as recompute
+  <style>    each note of notes.py, as keep-kv, splice and recompute. Up to
+             1024 raw tokens stay visible to keep-kv's sliding layers; only
+             splice against recompute shows the worth of the note's own KV
   none       the prompt alone (once per task): must be near zero, or the task
              can be answered without the thinking and proves nothing
 The figure is "kept": of the items every `full` answer at a cut gets right, the
 share an arm still gets right there.
+--go-on instead lets every context think on to its own answer (the final exam
+of a note: does the model continue, or start over, or stop early?).
 A few hundred tokens per answer instead of up to 12 000. It does not show what
 goes wrong later (endless thinking, invented tool calls): a style that passes
 here still needs experiment.py.
@@ -29,7 +33,9 @@ import tempfile
 from pathlib import Path
 
 from tools.thinking_notes import experiment as ex
-from tools.thinking_notes import notes, tasks
+from tools.thinking_notes import choose, notes, tasks
+
+STYLES = {**notes.STYLES, "auto": choose.auto}
 
 ASK_NOW = f"\n\n{ex.END_MESSAGE}<|message_model|>{ex.TEXT_OPEN}"
 
@@ -54,8 +60,11 @@ def recorded_thinking(row: dict) -> str | None:
     return row["raw_text"] + row["answers"][0]["text"].split(ex.END_MESSAGE)[0]
 
 
-def answers(session, slot: str, count: int, task: tasks.Task) -> list[dict]:
-    """Closes the thinking of the slot's context and collects answers."""
+def answers(session, slot: str, count: int, task: tasks.Task, go_on: int = 0) -> list[dict]:
+    """Closes the thinking of the slot's context and collects answers; go_on:
+    leaves it open and lets the model finish within that many tokens."""
+    if go_on:
+        return [_finished(session, slot, 1000 + i, task, go_on) for i in range(count)]
     stop = session.tokenize(ex.END_MESSAGE) + session.tokenize(ex.END_REPLY)
     out = []
     for i in range(count):
@@ -67,7 +76,16 @@ def answers(session, slot: str, count: int, task: tasks.Task) -> list[dict]:
     return out
 
 
-def run_task(session, task: tasks.Task, thinking: str, args, scratch: Path, styles=notes.STYLES) -> list[dict]:
+def _finished(session, slot: str, seed: int, task: tasks.Task, limit: int) -> dict:
+    """One continuation to the end of the reply; an answer counts only when it
+    is visible text, not when the thinking mentions it."""
+    session.restore(slot)
+    reply = session.generate(limit, seed=seed, stop_ids=session.tokenize(ex.END_REPLY), ban_ids=session.tokenize(notes.TOOL_CALL))
+    text = ex.final_text(reply["text"])
+    return {"solved": task.judge(text), "finish": reply["finish"], "tokens": len(reply["ids"]), "answer": text, "text": reply["text"]}
+
+
+def run_task(session, task: tasks.Task, thinking: str, args, scratch: Path, styles=STYLES) -> list[dict]:
     """Every context of one task at every cut."""
     request = {"messages": [{"role": "user", "content": task.prompt}], "reasoning_effort": args.effort}
     head = session.tokenize(session.render(request) + ex.THINK_OPEN)
@@ -77,8 +95,8 @@ def run_task(session, task: tasks.Task, thinking: str, args, scratch: Path, styl
     def record(arm: str, style: str, cut: int, context: list[int], note: notes.Note | None = None, **more) -> None:
         session.save("arm")
         rows.append({"task": task.name, "cut": cut, "arm": arm, "style": style, "context": len(context),
-                     "note": len(note.ids) if note else 0, "note_cut": note.cut if note else 0, **more,
-                     "answers": answers(session, "arm", args.answers, task), "seen": session.decode(context)})
+                     "note": len(note.ids) if note else 0, "note_cut": note.cut if note else 0, "how": note.how if note else "", **more,
+                     "answers": answers(session, "arm", args.answers, task, args.go_on), "seen": session.decode(context)})
 
     session.feed(head, restart=True)
     session.save("start")
@@ -95,14 +113,14 @@ def run_task(session, task: tasks.Task, thinking: str, args, scratch: Path, styl
         record("tail", "", cut, head + raw[-args.tail :])
         for style in args.styles:
             session.restore("raw")
-            note = styles[style](session, cut)
+            note = styles[style](session, cut, notes.Cut(task.prompt, session.decode(raw), scratch, args.note_temperature))
             session.save("noted")
             branch = ex.Branch(len(head), raw, note.ids)
             kl = {}
             if args.probe:
                 probe = session.generate(args.probe, seed=cut)["ids"]
                 reference = ex.forced_logits_from(session, "noted", probe, scratch)
-            for arm in ("keep-kv", "recompute"):
+            for arm in ("keep-kv", "splice", "recompute"):
                 ex.enter_arm(session, arm, branch, args.tail)
                 if args.probe:
                     session.save("arm")
@@ -119,6 +137,25 @@ def think(session, prompt: str, effort: str, tokens: int, seed: int) -> str:
     session.feed(session.tokenize(session.render(request) + ex.THINK_OPEN), restart=True)
     reply = session.generate(tokens, seed=seed, stop_ids=session.tokenize(ex.END_MESSAGE), ban_ids=session.tokenize(notes.TOOL_CALL))
     return reply["text"]
+
+
+def read_thinking(paths: list[Path]) -> dict[str, str]:
+    """The recorded thinking of each task; the first file that has it wins."""
+    known: dict[str, str] = {}
+    for path in paths:
+        for row in map(json.loads, path.read_text(encoding="utf-8").splitlines() if path.exists() else []):
+            if (text := recorded_thinking(row)) is not None:
+                known.setdefault(row.get("task") or row["file"], text)
+    return known
+
+
+def thinking_for(session, task: tasks.Task, known: dict[str, str], args) -> str:
+    """The task's thinking; generated and appended to args.record if missing."""
+    if task.name not in known:
+        known[task.name] = think(session, task.prompt, args.effort, max(args.cuts) + ex.CHUNK_SLACK, seed=0)
+        with args.record.open("a", encoding="utf-8") as out:
+            out.write(json.dumps({"task": task.name, "thinking": known[task.name]}, ensure_ascii=False) + "\n")
+    return known[task.name]
 
 
 def _name(row: dict) -> str:
@@ -158,28 +195,27 @@ def main() -> None:
     ap.add_argument("--eval", type=Path, required=True)
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--registers", type=int, nargs="*", default=[], help="seeds of generated register tasks")
+    ap.add_argument("--generate", nargs="*", default=[], help="generated tasks by name, e.g. chain-31 audit-31")
     ap.add_argument("--tasks", type=Path, help="directory of the files with planted bugs")
     ap.add_argument("--key", type=Path)
     ap.add_argument("--thinking", type=Path, nargs="*", default=[])
     ap.add_argument("--record", type=Path, required=True, help="generated thinking is appended here (and read)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--files", nargs="*")
-    ap.add_argument("--styles", nargs="+", choices=list(notes.STYLES), default=list(notes.STYLES))
+    ap.add_argument("--styles", nargs="+", choices=list(STYLES), default=["free", "scaffold"])
     ap.add_argument("--cuts", type=int, nargs="+", default=[2048, 4096, 8192])
     ap.add_argument("--answers", type=int, default=2, help="answers per context")
     ap.add_argument("--tail", type=int, default=1024)
     ap.add_argument("--probe", type=int, default=32, help="tokens with per-token KL; 0 = none")
+    ap.add_argument("--note-temperature", type=float, default=1.0, help="of lines written inside the thinking")
+    ap.add_argument("--go-on", type=int, default=0, help="tokens to finish thinking and answer; 0 = answer at once")
     ap.add_argument("--effort", default="high")
     ap.add_argument("--context", type=int, default=32768)
     args = ap.parse_args()
 
-    known = {}
-    for path in [*args.thinking, args.record]:
-        for row in map(json.loads, path.read_text(encoding="utf-8").splitlines() if path.exists() else []):
-            if (text := recorded_thinking(row)) is not None:
-                known.setdefault(row.get("task") or row["file"], text)
+    known = read_thinking([*args.thinking, args.record])
     rows = [json.loads(x) for x in args.out.read_text(encoding="utf-8").splitlines()] if args.out.exists() else []
-    todo = [tasks.registers(seed) for seed in args.registers]
+    todo = [tasks.registers(seed) for seed in args.registers] + [tasks.make(name) for name in args.generate]
     if args.key:
         bugs = json.loads(args.key.read_text(encoding="utf-8"))
         todo += [tasks.planted_bug(b, ex.numbered(args.tasks / b["file"])) for b in bugs if not args.files or b["file"] in args.files]
@@ -188,11 +224,7 @@ def main() -> None:
         for task in todo:
             if task.name in done:
                 continue
-            if task.name not in known:
-                known[task.name] = think(session, task.prompt, args.effort, max(args.cuts) + ex.CHUNK_SLACK, seed=0)
-                with args.record.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps({"task": task.name, "thinking": known[task.name]}, ensure_ascii=False) + "\n")
-            new = run_task(session, task, known[task.name], args, Path(folder) / "row.bin")
+            new = run_task(session, task, thinking_for(session, task, known, args), args, Path(folder) / "row.bin")
             with args.out.open("a", encoding="utf-8") as out:
                 out.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in new)
             rows += new

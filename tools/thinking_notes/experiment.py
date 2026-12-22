@@ -121,7 +121,7 @@ def forced_logits_from(session, slot: str, probe: list[int], scratch: Path) -> n
     return forced_logits(session, probe, scratch)
 
 
-def _log_softmax(rows: np.ndarray) -> np.ndarray:
+def log_softmax(rows: np.ndarray) -> np.ndarray:
     rows = rows.astype(np.float64)
     rows = rows - rows.max(axis=-1, keepdims=True)
     return rows - np.log(np.exp(rows).sum(axis=-1, keepdims=True))
@@ -129,7 +129,7 @@ def _log_softmax(rows: np.ndarray) -> np.ndarray:
 
 def divergence(reference: np.ndarray, other: np.ndarray) -> dict:
     """Mean KL(reference || other) in nats and top-1 agreement over rows."""
-    p, q = _log_softmax(reference), _log_softmax(other)
+    p, q = log_softmax(reference), log_softmax(other)
     kl = (np.exp(p) * (p - q)).sum(axis=-1)
     return {"kl": float(kl.mean()), "top1": float((p.argmax(-1) == q.argmax(-1)).mean())}
 
@@ -217,10 +217,11 @@ def windows_path(path: Path | str) -> str:
     return subprocess.run(["wslpath", "-w", str(path)], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def open_session(evaluator: Path, model: Path, context: int) -> Session:
-    """odana_eval --session on the GPU with room for `context` tokens."""
+def open_session(evaluator: Path, model: Path, context: int, kv_q8: bool = True) -> Session:
+    """odana_eval --session on the GPU with room for `context` tokens; KV rows
+    in Q8 blocks or, for experiments that compute with them, plain FP16."""
     convert = windows_path if evaluator.suffix == ".exe" else str
-    env = {"ODANA_MAX_CONTEXT": str(context), "ODANA_KV_Q8": "1", "WSLENV": "ODANA_MAX_CONTEXT:ODANA_KV_Q8"}
+    env = {"ODANA_MAX_CONTEXT": str(context), "ODANA_KV_Q8": str(int(kv_q8)), "WSLENV": "ODANA_MAX_CONTEXT:ODANA_KV_Q8"}
     return Session([str(evaluator), convert(model), "--session", "--vulkan", "--fast"], env, convert)
 
 

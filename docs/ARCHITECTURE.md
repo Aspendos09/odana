@@ -1608,6 +1608,83 @@ devam yalnız bu elemeyi geçen biçim için ölçülür; araç çağırma ya da
 - `generate` için `break_on` (hangi metinde durulacağı) ve `ban_ids` (hiç seçilmeyecek token'lar: not yazarken mesaj
   sonu, araç tanımlanmamış istekte araç çağrısı).
 
+**Fikir ölçümleri (`tools/thinking_notes/variants.py`, RESEARCH 43.7).** `reasoning_context_ideas.md`'deki fikirler aynı
+kesim noktalarında, aynı "hemen cevapla" sorusuyla ölçülür. Üç deney:
+- `kv`: notsuz ve KV düzeyindeki yollar. `windows` (ham blok silinir, not yok: kayan pencerelerin tek başına taşıdığı,
+  bütün `keep-kv` kollarının tabanı), `anchors` (entropisi sıçrayıp düşen cümlelerin özgün KV'si kalır), `pool` (ham
+  satırlar yuva ve kafa başına k-means ile azaltılır), `stride` (aynı sayıda satır, kümelemesiz: `pool`'un kontrolü).
+- `slots`: `recompute` bağlamında notun KV satırları, seçilen global yuvalarda `keep-kv`'ninkiyle değiştirilir. Metin ve
+  konumlar aynı kalır, bu yüzden fark yalnız o yuvaların taşıdığı bilgidir.
+- `chain`: üst üste katlama. `append` (notlar birikir), `overwrite` (tek not yeniden yazılır), `table` (model yalnız
+  değişikliği yazar, tabloyu çalışma zamanı tutar ve yeniden işletir).
+
+Oturum bunun için iki işlem kazanır: `read_kv` / `write_kv {path, first, count}`, global KV satırlarının ham baytları
+(`SaveKvRows` düzeni: yuva başına anahtar, sonra değer; her tensörün satırları ardışık). `pool` satırların sayısal
+değerini istediği için `ODANA_KV_Q8=0` (FP16) ile koşar. Satır içeriğini değiştirmek yalnız ölçüm içindir; sunucu yolu
+bunu kullanmaz.
+
+**Görev türleri ve yöntem seçimi (`tasks.py`, `choose.py`).** Tek görev türü tek yöntemi kayırır. Üç tür üretilir, üçünün
+de cevabı düşünmeden bilinemez:
+- `registers`: çok sayıda bağımsız sonuç; hepsi gerekli.
+- `chain`: tek uzun işlem zinciri; yalnız son adım ve değeri gerekli.
+- `audit`: çoğu doğru kayıtlar; yalnız hatalılar ve nereye kadar bakıldığı gerekli.
+
+Yöntemi model adı ya da istem kelimeleri değil, katlama anındaki durum seçer: ham düşünme görünürken "kaybetmemem gereken
+şey" sorusu üç şıkla sorulur ve yalnız A / B / C harflerinin olasılığı okunur (üretim yok; şık sırası döndürülerek harf
+yanlılığı giderilir). Tür → not biçimi eşlemesi ölçümden gelen veridir (`BEST`). En olası tür `SURE`'un altındaysa
+varsayılan biçim kullanılır; seçim ve olasılığı her satıra yazılır, sessiz geçiş yoktur.
+
+```mermaid
+flowchart LR
+  R["ham düşünme<br/>(kesme noktası)"] --> Q["üç şıklı soru,<br/>3 sıralama, yalnız logit"]
+  Q -->|"olasılık >= SURE"| T["BEST[tür]"]
+  Q -->|"kararsız"| D["varsayılan biçim (kayda yazılır)"]
+  T --> N["not"]
+  D --> N
+```
+
+**Tam devam sınavı (`drive.py`).** Hızlı ölçüm yalnız hatırlamayı ölçer. Burada model görevi baştan sona çözer, katlama
+ürünün yapacağı yerde ve sayıda olur:
+1. Düşünme `chunk` token'ı geçince ilk paragraf sonunda katlanır. Görünür cevap asla katlanmaz.
+2. *Uyku notu:* ham parça ve görev, düşünme kapalı ve sıcaklık 0 olan ayrı bir istekte aynı modele okutulur
+   (`notes.asleep`). Not, ham parça hâlâ KV'deyken bağlama işlenir; sonra ham parça silinir (`keep-kv` / `splice`).
+3. *Biriktirme (`Folder`):* `append` (notlar birikir), `overwrite` (eski not + yeni parçadan tek not), `table` (model
+   yalnız değişiklik satırı yazar, tabloyu çalışma zamanı tutar ve tamamını yeniden işler).
+4. *Döngü:* `DetectRepetitionLoop` düşünmede tetiklenirse cevap kesilmez; o parça `splice` ile katlanır. En çok
+   `MAX_LOOPS` kez.
+
+Şablon görev sınıfına göredir: çok sonuçlu işte sonuç listesi, tek hedefli işte `EXPECTED -> SAW`, elenen varsayım ve
+nedeni, sıradaki adım. Ölçülen: doğruluk, bitirme nedeni, toplam token (uyku dahil), duvar saati, tepe bağlam (uyku isteği
+ayrı yazılır), katlama ve döngü sayısı, nota geçmiş bir sonucun yeniden hesaplanma oranı.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Dusunme
+  Dusunme --> Katlama: chunk doldu, paragraf sonu
+  Dusunme --> Katlama: döngü (splice)
+  Katlama --> Dusunme: not + (keep-kv ya da splice)
+  Dusunme --> Cevap: mesaj sonu
+  Cevap --> [*]: yanıt sonu
+  Dusunme --> [*]: emniyet sınırı (bitmedi sayılır)
+```
+
+**Geri çağırma (`recall.py`, C hattı).** Düşünmede adı geçen ama bağlamda metni olmayan şey, kısa blok olarak düşünmenin
+içine beslenir ve o parçayla birlikte katlanıp gider. İki kaynak, tek düzenek: *tanımlar* (başka dosyadaki fonksiyon,
+`[REF yol:Lx-Ly]`) ve *arşiv* (`archive:K` kipi: bağlamda son K not kalır, eskiler satır satır arşive geçer, etiketi
+anılınca `[NOTE]` olarak döner). Arama tam ad eşleşmesidir; üretim `STEP` token'da bir durup yeni metne bakar.
+
+**Paralel dallar (`branches.py`, B hattı).** İstem bir kez işlenir; aynı yedekten `count` kısa dal, farklı tohum ve
+bakış açısı cümlesiyle düşünür. Sonra iki seçim ölçülür: *hakem* (aynı model, düşünme kapalı, dalların kayıtlarını ve
+görevi okuyup son cevabı yazar) ve *doğrulayıcı* (yalnız istemdeki görünür örnekler çalıştırılır, geçen ilk dal alınır).
+Gizli testle seçim yapılmaz; "dallardan herhangi biri doğru mu" yalnız tavan olarak yazılır.
+
+```mermaid
+flowchart LR
+  P["istem (bir kez)"] --> B1["dal 1"] & B2["dal 2"] & B3["dal 3"]
+  B1 & B2 & B3 --> H["hakem: uyku isteği"] --> C1["cevap"]
+  B1 & B2 & B3 --> V["görünür örnekler"] --> C2["geçen ilk dal"]
+```
+
 ```mermaid
 flowchart LR
   P["istem + ham düşünme<br/>(kesme noktası)"] --> S["save"]

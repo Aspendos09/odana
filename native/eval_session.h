@@ -15,6 +15,9 @@
 //   drop {first, count, window_from} -> {position, ms}
 //       window_from: "" or a slot saved at `first` (DropPositions' earlier)
 //   logits {path} -> {position}         float32 row of the last token
+//   read_kv {path, first, count} / write_kv {path, first} -> {position, ms}
+//       raw full-attention rows (Model::SaveKvRows layout) to / from a file;
+//       write_kv takes the count from the file's size
 // Every token in a generate reply has been fed; a stop id has not.
 //
 // Leaves to others: what to feed and compare (tools/thinking_notes), chat
@@ -28,7 +31,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <span>
@@ -164,6 +169,8 @@ class Session {
     }
     if (op == "drop") error = Drop(request);
     if (op == "logits") error = WriteLogits(TextOf(request, "path"));
+    if (op == "read_kv") error = ReadKv(request);
+    if (op == "write_kv") error = WriteKv(request);
     if (!error.empty()) return error;
     Put(reply, "position", Number(position_));
     Put(reply, "ms", Number(MsSince(start)));
@@ -327,12 +334,50 @@ class Session {
   }
 
   std::string WriteLogits(const std::string& path) const {
+    return WriteFile(path, {reinterpret_cast<const uint8_t*>(logits_.data()),
+                            logits_.size() * sizeof(float)});
+  }
+
+  /// Replaces the file at `path` with bytes; the reason on failure, else "".
+  static std::string WriteFile(const std::string& path,
+                               std::span<const uint8_t> bytes) {
     FILE* out = std::fopen(path.c_str(), "wb");
     if (out == nullptr) return "cannot write " + path;
-    const size_t written =
-        std::fwrite(logits_.data(), sizeof(float), logits_.size(), out);
-    return std::fclose(out) == 0 && written == logits_.size() ? ""
-                                                              : "write failed";
+    const size_t written = std::fwrite(bytes.data(), 1, bytes.size(), out);
+    return std::fclose(out) == 0 && written == bytes.size() ? ""
+                                                            : "write failed";
+  }
+
+  /// Whether [first, first + count) are positions the sequence holds.
+  bool Holds(int64_t first, int64_t count) const {
+    return first >= 0 && count > 0 && first + count <= position_;
+  }
+
+  std::string ReadKv(const Value& request) {
+    const int64_t first = int64_t(NumberOf(request, "first", -1));
+    const int64_t count = int64_t(NumberOf(request, "count", 0));
+    if (!Holds(first, count)) return "no such rows";
+    std::vector<uint8_t> rows(size_t(count * engine_.KvRowBytes()));
+    if (rows.empty()) return "this model has no full-attention rows";
+    if (!engine_.SaveKvRows(first, count, rows)) return "read_kv failed";
+    return WriteFile(TextOf(request, "path"), rows);
+  }
+
+  /// Overwrites rows in place: an experiment's edit, nothing checks that the
+  /// new contents belong to the tokens at those positions.
+  std::string WriteKv(const Value& request) {
+    const std::string path = TextOf(request, "path");
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return "cannot read " + path;
+    const std::vector<char> raw{std::istreambuf_iterator<char>(in), {}};
+    const std::span<const uint8_t> rows{
+        reinterpret_cast<const uint8_t*>(raw.data()), raw.size()};
+    const int64_t row = engine_.KvRowBytes();
+    if (row == 0 || int64_t(rows.size()) % row != 0) return "bad row bytes";
+    const int64_t first = int64_t(NumberOf(request, "first", -1));
+    const int64_t count = int64_t(rows.size()) / row;
+    if (!Holds(first, count)) return "no such rows";
+    return engine_.RestoreKvRows(first, count, rows) ? "" : "write_kv failed";
   }
 
   engine::Engine& engine_;

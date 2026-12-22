@@ -107,3 +107,14 @@ class Session:
         """The last token's logits (float32), passed through a file."""
         self._call("logits", path=self._convert(path))
         return np.fromfile(path, dtype="<f4")
+
+    def read_kv(self, path: Path, first: int, count: int) -> np.ndarray:
+        """Raw bytes of the full-attention rows [first, first + count), passed
+        through a file: per slot keys then values, each count rows."""
+        self._call("read_kv", path=self._convert(path), first=first, count=count)
+        return np.fromfile(path, dtype=np.uint8)
+
+    def write_kv(self, path: Path, first: int, rows: np.ndarray) -> None:
+        """Overwrites the rows from `first` on; bytes as read_kv gives them."""
+        rows.tofile(path)
+        self._call("write_kv", path=self._convert(path), first=first)

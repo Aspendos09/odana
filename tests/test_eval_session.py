@@ -141,3 +141,32 @@ def test_generate_breaks_on_the_given_text(session):
     session.restore("cut")
     reply = session.generate(max_tokens=4, temperature=0, break_after=2, break_on=text)
     assert (reply["finish"], reply["ids"]) == ("break", ids[:2])
+
+
+def test_kv_rows_can_be_read_and_replaced(session, tmp_path):
+    """Written rows are what the next token attends to; the original bytes
+    bring back the exact logits; rows past the end are refused."""
+    session.feed(TOKENS[:CUT])
+    session.save("cut")
+    rows = session.read_kv(tmp_path / "kv.bin", FIRST, COUNT)
+    assert rows.size > 0 and rows.size % COUNT == 0
+    session.feed([TOKENS[CUT]])
+    expected = session.logits(tmp_path / "row.bin")
+
+    session.restore("cut")
+    session.write_kv(tmp_path / "kv.bin", FIRST, np.zeros_like(rows))
+    assert not session.read_kv(tmp_path / "kv.bin", FIRST, COUNT).any()
+    session.feed([TOKENS[CUT]])
+    assert _error(session.logits(tmp_path / "row.bin"), expected) > 100 * TOLERANCE
+
+    session.restore("cut")
+    session.write_kv(tmp_path / "kv.bin", FIRST, rows)
+    session.feed([TOKENS[CUT]])
+    np.testing.assert_array_equal(session.logits(tmp_path / "row.bin"), expected)
+
+    session.restore("cut")  # CUT rows again
+    for first, count in [(-1, 2), (CUT - 1, 2), (0, 0)]:
+        with pytest.raises(SessionError):
+            session.read_kv(tmp_path / "kv.bin", first, count)
+    with pytest.raises(SessionError):
+        session.write_kv(tmp_path / "kv.bin", CUT, rows)

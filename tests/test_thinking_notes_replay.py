@@ -17,7 +17,7 @@ class Scripted(FakeSession):
 
     def __init__(self, replies=()):
         super().__init__()
-        self.replies, self.calls = iter(replies), []
+        self.replies, self.calls, self.requests = iter(replies), [], []
 
     def tokenize(self, text):
         return [ord(c) for c in text]
@@ -26,6 +26,7 @@ class Scripted(FakeSession):
         return "".join(map(chr, ids))
 
     def render(self, request):
+        self.requests.append(request)
         return "P"
 
     def generate(self, max_tokens, **options):
@@ -95,8 +96,8 @@ def test_kept_counts_only_what_full_knew_at_that_cut():
 def test_replay_forces_an_answer_from_every_context(tmp_path):
     thinking = "x" * 5 + "\n\n" + "y" * 5
     s = Scripted([("LINE 9: a", "stop")] * 9)
-    args = Namespace(effort="high", cuts=[4], tail=3, answers=1, styles=["fixed"], probe=0)
-    style = {"fixed": lambda session, seed: notes.fed(session, "NOTE")}
+    args = Namespace(effort="high", cuts=[4], tail=3, answers=1, styles=["fixed"], probe=0, note_temperature=0, go_on=0)
+    style = {"fixed": lambda session, seed, at: notes.fed(session, "NOTE")}
     task = tasks.planted_bug({"file": "a.py", "line": 9, "names": "zzz"}, "")
     rows = replay.run_task(s, task, thinking, args, tmp_path / "row.bin", style)
     head = "P" + ex.THINK_OPEN
@@ -106,7 +107,22 @@ def test_replay_forces_an_answer_from_every_context(tmp_path):
         ("full", ""): head + "xxxxx\n\n",
         ("tail", ""): head + "x\n\n",
         ("keep-kv", "fixed"): head + "NOTE",
+        ("splice", "fixed"): head + "NOTE",
         ("recompute", "fixed"): head + "NOTE",
     }
     assert all(r["answers"][0]["solved"] == ["bug"] and r["task"] == "a.py" for r in rows)
     assert all(c["stop_ids"][: len(ex.END_MESSAGE)] == s.tokenize(ex.END_MESSAGE) for c in s.calls)
+
+
+def test_going_on_thinks_until_the_final_answer():
+    """No forced end: the thinking continues and only the visible text counts."""
+    task = tasks.planted_bug({"file": "a.py", "line": 9, "names": "zzz"}, "")
+    reply = f"LINE 3: no{ex.END_MESSAGE}<|message_model|>{ex.TEXT_OPEN}LINE 9: a"
+    s = Scripted([(reply, "stop"), ("LINE 9: a", "max")])
+    s.feed(s.tokenize("CONTEXT"), restart=True)
+    s.save("arm")
+    done, endless = replay.answers(s, "arm", 2, task, go_on=500)
+    assert (done["solved"], done["finish"], done["answer"]) == (["bug"], "stop", "LINE 9: a")
+    assert (endless["solved"], endless["finish"]) == ([], "max")  # said in the thinking only: no answer
+    assert s.calls[0]["max_tokens"] == 500 and s.calls[0]["stop_ids"] == s.tokenize(ex.END_REPLY)
+    assert s.decode(s.context).startswith("CONTEXTLINE 9")
