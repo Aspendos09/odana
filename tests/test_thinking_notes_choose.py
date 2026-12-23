@@ -62,3 +62,9 @@ def test_auto_uses_the_kinds_style_or_the_default(tmp_path):
 def test_every_kind_has_a_known_style():
     assert set(choose.BEST) == set(choose.KINDS)
     assert {*choose.BEST.values(), choose.DEFAULT} <= set(notes.STYLES)
+
+
+def test_many_results_keep_the_rule_that_makes_them():
+    """In whole runs the plain scaffold never finished registers-41 and the one
+    with the rule and a worked example did (RESEARCH 43.7)."""
+    assert choose.BEST["registers"] == "scaffold-method"

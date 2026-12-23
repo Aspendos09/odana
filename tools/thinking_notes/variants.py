@@ -15,7 +15,9 @@ at once and writes replay.py's row format, so replay.table reads all of them:
           changes (table);
   shadow  a note with 64 or 128 pooled rows of the thinking in front of it: do
           they make up for what the note's text left out;
-  second  the note is written by another model that reads the thinking.
+  second  the note is written by another model that reads the thinking;
+  label   the texts of a second run (--texts), fed again without the thinking
+          and with a line that says what they are: is a bare list read at all?
 
 Inputs: as replay.py; second also --writer (a ChatML GGUF). Output: JSON lines
 in --out; tasks already there are skipped.
@@ -46,6 +48,14 @@ CACHES = 2 * len(SLOT_LAYERS)  # keys, then values of each slot
 FALL = 3  # tokens after a peak over which the entropy must have fallen
 KMEANS_STEPS = 10
 PROBE = 32  # forced tokens behind the KL of `slots`
+# What stands before and after the same text. "neutral" is the control: another
+# sentence that says nothing about the values.
+LABELS = {
+    "bare": ("", ""),
+    "neutral": ("I keep my notes short and write them on one line.\n", ""),
+    "label": ("Results so far, each worked out from the task and final. I copy these values as they are:\n", ""),
+    "after": ("", "\nThe values above are the results I have worked out so far. I copy them as they are."),
+}
 ANCHOR_BUDGETS = (150, 540)  # tokens: as the idea says; as large as a scaffolded note
 SLOT_GROUPS = {
     **{f"layer {n}": [i for i, layer in enumerate(SLOT_LAYERS) if layer == n] for n in (5, 11, 17, 23)},
@@ -447,7 +457,28 @@ def run_second(session, task: tasks.Task, thinking: str, args, scratch: Path) ->
     return record.rows
 
 
-EXPERIMENTS = {"kv": run_kv, "slots": run_slots, "chain": run_chain, "second": run_second, "shadow": run_shadow}
+def read_texts(path: Path) -> dict[str, dict[int, str]]:
+    """{task: {cut: note text}} of a `second` run's rows."""
+    out: dict[str, dict[int, str]] = {}
+    for row in map(json.loads, path.read_text(encoding="utf-8").splitlines()):
+        if "text" in row:
+            out.setdefault(row["task"], {})[row["cut"]] = row["text"]
+    return out
+
+
+def run_label(session, task: tasks.Task, thinking: str, args, scratch: Path) -> list[dict]:
+    """args.notes[task][cut] as the only trace of the thinking, under every label."""
+    record = Recorder(session, task, args)
+    for cut, _, _ in _at_cuts(session, task, thinking, args):
+        text = args.notes[task.name][cut].strip()
+        for name, (before, after) in LABELS.items():
+            session.restore("start")
+            note = notes.given(before + text + after)(session, 0)
+            record(f"recompute/{name}", cut, len(note.ids), "second", held=len(task.judge(text)))
+    return record.rows
+
+
+EXPERIMENTS = {"kv": run_kv, "slots": run_slots, "chain": run_chain, "second": run_second, "shadow": run_shadow, "label": run_label}
 
 
 def _cut_texts(args, todo: list[tasks.Task], known: dict[str, str]) -> dict[str, tuple[str, dict[int, str]]]:
@@ -466,6 +497,7 @@ def main() -> None:
     ap.add_argument("--eval", type=Path, required=True)
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--writer", type=Path, help="second: the model that writes the notes")
+    ap.add_argument("--texts", type=Path, help="label: the rows of a second run")
     ap.add_argument("--registers", type=int, nargs="*", default=[])
     ap.add_argument("--generate", nargs="*", default=[], help="other generated tasks by name, e.g. audit-31")
     ap.add_argument("--record", type=Path, required=True, help="recorded thinking; missing ones are generated and added")
@@ -483,6 +515,8 @@ def main() -> None:
     todo = [t for t in [*map(tasks.registers, args.registers), *map(tasks.make, args.generate)] if t.name not in {r["task"] for r in rows}]
     if args.experiment == "second":
         args.notes = write_second(args, _cut_texts(args, todo, known))
+    if args.experiment == "label":
+        args.notes = read_texts(args.texts)
     run = EXPERIMENTS[args.experiment]
     # These compute with the rows' numbers, so they need plain FP16 rows.
     session = ex.open_session(args.eval, args.model, args.context, kv_q8=args.experiment not in ("kv", "shadow"))

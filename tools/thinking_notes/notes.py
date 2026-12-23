@@ -32,8 +32,10 @@ RULED_OUT = "Tried or checked, leads nowhere (names only, one line):"
 NEXT = "Still to do (names only, one line):"
 SCAFFOLD_CLOSE = "End of notes. I go on from here.\n\n"
 # A guard, not a target: with 8 lines the note of a 16-result task kept exactly
-# 8 results (2026-12-22). What is worth a line is the model's decision.
-MAX_FINDINGS = 64
+# 8 results (2026-12-22), and with 64 every fold of a 100-result run stopped at
+# the 64th and the model never got past it (2026-12-23). What is worth a line is
+# the model's decision; reaching the guard is reported in Note.cut.
+MAX_FINDINGS = 256
 FINDING_TOKENS, RULED_OUT_TOKENS, NEXT_TOKENS = 90, 120, 60  # limits per line
 
 

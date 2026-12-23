@@ -1,0 +1,364 @@
+# Deney günlüğü: uzun düşünmede bağlam yönetimi
+
+Çalışma kaydı. Her ölçümden sonra güncellenir; yeni bir teste başlamadan önce buradan okunur. Kesin değerlendirme
+[reasoning_context.md](reasoning_context.md) 43.7'ye, plan [reasoning_context_experiments.md](reasoning_context_experiments.md)
+ve [reasoning_context_ideas.md](reasoning_context_ideas.md) içinde. Ham satırlar: `E:\odana_tmp\think\*.jsonl`.
+
+## 0. Çalışma kuralları (gece 2026-12-23)
+
+- Kuyruk: `night.sh`, günlüğü `E:\odana_tmp\think\night.log`. Her adımın süre kutusu var, 06.30'dan sonra ölçüm yok.
+- 07.18'e yedek kapatma kurulu (`shutdown /a` iptal eder). Rapor ve commit 07.10'a kadar biter.
+- Push yok. Model indirme yok. Kullanıcının commit'lenmemiş dosyalarına ve `benchmarks/` klasörüne dokunulmaz.
+- Model: Inkling 2 Mini `Q2_K_XL`, aksi yazılmadıkça. Notlar sıcaklık 0; tam koşuda düşünme sıcaklık 1, HumanEval+ 0.
+- Geçiş koşulu (Hat A): doğruluk `full`'a göre en çok 2 puan düşük, tepe bağlam en az 2,5 kat küçük, süre `full`'dan kötü değil.
+
+## 1. Biten testler
+
+### 1.1 Hatırlama (katlamadan hemen sonra cevap)
+
+Registers: 4 görev, 8 kesim, bilinen 97 sonuç.
+
+| Biçim | Sıcaklık | keep-kv | splice | recompute | Not (token) |
+|---|---|---:|---:|---:|---:|
+| sleep | 0 | 97 | 97 | 91 | 248 |
+| scaffold | 0 | 97 | 97 | 97 | 339 |
+| slots | 0 | 92 | 92 | 16 | 225 |
+| surprise | 0 | 88 | – | – | 1428 |
+| wager | 0 | 39 | – | – | 60 |
+| backward | 0 | 6 | – | – | 241 |
+| questions-wide | 0 | 0 | – | – | 106 |
+| scaffold | 1 | 71 | – | 65 | 552 |
+| sponge | 1 | 2 | – | 0 | – |
+| tail (son 1024) | – | 46 | | | |
+
+Audit: 32 gerçek hata, keep-kv, sıcaklık 0. Yeni yanlış suçlama / not boyu: sleep-hunt 32, 1 / ~128; scaffold 32, 0 / ~837;
+sleep 32, 36 / ~310; surprise 18, 12; slots 14, 16; backward 9, 24; wager 1, 53; questions-wide 0, 23; notsuz 0, 43.
+
+**Okuma (5.3'te düzeltildi):** slots'ta 92'ye karşı 16'lık fark, metinde eksik bilgi demek değil. Değerlerin tamamını
+içeren çıplak bir liste de `recompute` altında okunmuyor. `splice` = `keep-kv` olduğu için kayan pencerenin ham kuyruğu da
+değil. Metni açıklamalı olan notta fark yok.
+
+### 1.2 Tam devam, `registers-41` (40 sonuç, sınır 12.000 token, n = 1)
+
+| Yöntem | Doğru | Bitti | Token | Süre (s) | Tepe |
+|---|---:|---|---:|---:|---:|
+| full | 40 | evet | 7172 | 126 | 10.170 |
+| **scaffold-method append keep-kv** | **40** | evet | 4585 | 114 | 5670 |
+| sleep append keep-kv | 35 | evet | 5653 | 129 | 5248 |
+| sleep append splice | 21 | evet | 4555 | 111 | 5267 |
+| sleep overwrite | 0 | hayır | 12.000 | 289 | 5541 |
+| sleep table (yalnız değişiklik) | 0 | hayır | 12.000 | 277 | 5318 |
+| scaffold | 0 | hayır | 12.000 | 245 | 6762 |
+| sleep-status / scaffold-status | 0 / 0 | hayır | 12.000 | 304 / 244 | ~6860 |
+| scaffold-final 2000 / 4000 | 0 / 0 | hayır | 12.000 | 245 / 221 | 7408 / 7653 |
+
+`registers-42`: full 0/40 ve scaffold-method 0/40, ikisi de 12.000'de bitmedi. Bu görev yöntemleri ayırmaz.
+
+**Okuma:** ilk katlamadan önceki sonuçların hepsi doğru, sonrakilerin üçte birine kadarı yanlış ve yöntemler arasında
+aynı yanlış değerler görülüyor. Sonuçları tutan not, kuralın nasıl okunduğunu tutmuyordu; model de her şeyi baştan
+kontrol ediyordu.
+
+## 2. Elenen ya da güvenilmez bulunan yollar
+
+- **Durum işareti (once/checked) ve "sonuçlar kesin" kapanışı:** tam devamda bitirmedi (1.2).
+- **3.4 dört soru, 4.3 geriye oynatma, 2.6 tek hipotez, 2.2 sünger:** hatırlamada kaldı (1.1).
+- **1.2 KL kapısı:** ayırt etmiyor; kusursuz uyku notu 0,57'ye çıkıyor, kötü iskelet 0,08–0,24.
+- **1.4 yeni kelime oranı:** takılmış koşuyu bitmişten ayırmıyor.
+- **3.5, 4.5, 4.6 (geri çağırmasız):** 67 sonuçtan yalnız 5'i sonradan anılıyor; gereken bilgiyi atarlardı.
+- **3.3 oylama:** kayıplar atlama türünde, oy çoğunluğu daha fazlasını siler.
+
+## 3. Geçersiz sayılan ölçümler (kullanılmaz)
+
+- `HEAD_DIM = 64` ile yapılan kv koşusu.
+- Metin alanları boş kalan ilk `scaffold-method` koşusu (27/40); `a1_kinds_empty_method.jsonl`'de ayrı duruyor.
+- `long-71` `scaffold-method` ilk koşusu (`e2_long.jsonl`, 0/100): araç notu 64 satırda kesiyordu (5.11).
+- Sıcaklık 1 notlarıyla sıcaklık 0 uyku notunun doğrudan kıyası.
+
+## 4. Kuyruk ve durum
+
+| Adım | Plan | Durum |
+|---|---|---|
+| registers, audit | A1, E2 | bitti (5.1) |
+| hunt | A1, E2 | süre kutusu: 4 dosyanın 3'ü tam, `flight.py` 2 kol (5.2) |
+| slots, kv, shadow | A0, E5 | bitti; kv'de registers-14, shadow'da son kol eksik (5.3) |
+| second, e1-replay | A0, E1 | bitti (5.3) |
+| chain | A0, E2 (4 katlama) | süre kutusu: 21 tam, 22 yalnız append (5.4) |
+| humaneval-full / fold | A1, E2, tonic | 164 sorudan ilk 76'sı; 5 değil 2 uzun soru bulundu (5.5) |
+| label | 5.3'ün hipotezi: çıplak liste neden okunmuyor | bitti (5.6) |
+| b1, b1-humaneval | B1 | bitti (5.5, 5.7) |
+| e4, e4-humaneval | E4 | bitti (5.5, 5.7) |
+| c2, c2-bare, c1 | C1, C2, E6 | C2 bitti; c1 süre kutusu: linked-52'nin arşiv kolu eksik (5.8) |
+| e3-IQ2, IQ3 hız kapısı | E3 | süre kutusu: IQ2'de 5 görev tam, `flight.py` yok; IQ3'te yalnız `full`, 3 görev (5.9) |
+| e2-long, pbwm | A2, E2 | long: `full` ve bir kol, sınır düzeltilip tekrarlandı (5.11); pbwm: 4 dosyadan 2'si (5.12) |
+| chooser | otomatik seçim | süre kutusu: 5 görevden 4'ü (5.10) |
+| aime | Kapı 1, vakit kalırsa | 15 sorudan 1'i; `long` tekrarı için durduruldu, ölçüm sayılmaz (5.13) |
+| b2-low | B2 | bitti, 40 soru (5.13) |
+
+Süre yüzünden kısalanlar: görev sayıları (çoğu 1–4), tohum sayısı 1. HumanEval+ 27 soru yerine ilk 5 uzun soru.
+E3'te Q8/Q6 yok; üst sınır `Q2_K_XL`, `IQ3_XXS` yalnız 40 token/s'yi geçerse.
+
+Saat 03.27'de sıra yeniden düzenlendi (`night2.sh`, `night2.log`): b1, label, e4, c2, c1, E3, seçici, e2-long, pbwm,
+b2-low; AIME yalnız vakit kalırsa.
+
+## 5. Gece sonuçları
+
+(adımlar bittikçe eklenir)
+
+### 5.1 Tam devam: registers ve audit (00.22–00.50)
+
+"Toplam token" düşünme + notlar + uykudur. 1.2'deki tablo notun içinde yazılan token'ları saymıyordu; bu tablo geçerlidir.
+
+| Görev | Yöntem | Doğru | Yanlış alarm | Bitiş | Toplam token | Süre (s) | Tepe | Katlama/döngü | Yeniden hesap |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|
+| registers-41 | full | 40/40 | 0 | stop | 7172 | 126 | 10170 | 0/0 | 0 |
+| registers-41 | scaffold keep-kv 2000 | 0/40 | 0 | max | 14045 | 245 | 6762 | 5/0 | 39 |
+| registers-41 | sleep keep-kv 2000 | 35/40 | 0 | stop | 6147 | 129 | 5248 | 2/0 | 0 |
+| registers-41 | sleep splice 2000 | 21/40 | 0 | stop | 5113 | 111 | 5267 | 2/0 | 0 |
+| registers-41 | sleep overwrite keep-kv 2000 | 0/40 | 0 | max | 13745 | 289 | 5541 | 5/0 | 40 |
+| registers-41 | sleep-status keep-kv 2000 | 0/40 | 0 | max | 14141 | 304 | 6858 | 5/0 | 35 |
+| registers-41 | scaffold-status keep-kv 2000 | 0/40 | 0 | max | 14195 | 244 | 6856 | 5/0 | 29 |
+| registers-41 | scaffold-final keep-kv 2000 | 0/40 | 0 | max | 14235 | 245 | 7408 | 5/0 | 24 |
+| registers-41 | scaffold-final keep-kv 4000 | 0/40 | 0 | max | 12841 | 221 | 7653 | 2/0 | 40 |
+| registers-41 | scaffold-method keep-kv 2000 | 40/40 | 0 | stop | 5908 | 114 | 5670 | 2/0 | 0 |
+| registers-41 | sleep table keep-kv 2000 | 0/40 | 0 | max | 12563 | 277 | 5318 | 5/0 | 34 |
+| registers-42 | full | 0/40 | 0 | max | 12000 | 217 | 14999 | 0/0 | 0 |
+| registers-42 | scaffold-method keep-kv 2000 | 0/40 | 0 | max | 15268 | 275 | 8092 | 5/0 | 40 |
+| registers-41 | sleep-method keep-kv 2000 | 39/40 | 0 | stop | 7852 | 176 | 5872 | 3/0 | 0 |
+| registers-42 | sleep-method keep-kv 2000 | 22/40 | 0 | stop | 5700 | 120 | 5327 | 2/0 | 0 |
+| registers-43 | full | 40/40 | 0 | stop | 8624 | 147 | 11622 | 0/0 | 0 |
+| registers-43 | scaffold-method keep-kv 2000 | 40/40 | 0 | stop | 5813 | 101 | 5836 | 2/0 | 0 |
+| registers-43 | sleep-method keep-kv 2000 | 0/40 | 0 | max | 14818 | 311 | 7875 | 5/0 | 30 |
+| audit-41 | full | 18/18 | 0 | stop | 4408 | 75 | 6164 | 0/0 | 0 |
+| audit-41 | scaffold-method keep-kv 2000 | 18/18 | 0 | stop | 7398 | 130 | 6279 | 2/0 | 18 |
+| audit-41 | sleep-hunt keep-kv 2000 | 0/18 | 0 | max | 12455 | 248 | 4853 | 5/0 | 9 |
+| audit-41 | sleep-method keep-kv 2000 | 18/18 | 0 | stop | 10771 | 217 | 5417 | 4/0 | 25 |
+| audit-42 | full | 18/18 | 0 | stop | 5566 | 94 | 7316 | 0/0 | 0 |
+| audit-42 | scaffold-method keep-kv 2000 | 18/18 | 0 | stop | 9075 | 152 | 4881 | 3/0 | 10 |
+| audit-42 | sleep-hunt keep-kv 2000 | 18/18 | 0 | stop | 7842 | 155 | 4447 | 3/0 | 9 |
+| audit-42 | sleep-method keep-kv 2000 | 17/18 | 0 | stop | 7051 | 135 | 4483 | 2/0 | 9 |
+
+İstem dışı tepe (planın ölçüsü; istem registers'ta ~3000, audit'te ~1756 token), `full` → `scaffold-method`:
+registers-41 7172 → 2672 (2,7 kat), registers-43 8624 → 2838 (3,0 kat), audit-41 4408 → 4523 (kazanç yok, bir not 2248
+token), audit-42 5566 → 3125 (1,8 kat).
+
+**Okuma:** `scaffold-method`, `full`'un bitirdiği 4 görevin 4'ünde tam puan aldı. Registers'ta tepe koşulu (2,5 kat) ve
+süre koşulu sağlandı (126→114 s, 147→101 s). Audit'te sağlanmadı: süre uzadı (75→130, 94→152 s), notu temiz kayıtları da
+listeleyip şişti. `sleep-hunt` audit'te taramanın nerede kaldığını tutmadığı için bir görevde bitiremedi. `sleep-method`
+dengesiz (39, 22, 0 / 40; 18, 17 / 18).
+
+### 5.2 Hata avı: gerçek dosyada tek hata (00.50–01.32)
+
+| Görev | Yöntem | Doğru | Yanlış alarm | Bitiş | Toplam token | Süre (s) | Tepe | Katlama/döngü | Yeniden hesap |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|
+| analysis/gnss.py | full | 0/1 | 0 | max | 12000 | 218 | 20121 | 0/0 | 0 |
+| analysis/gnss.py | sleep-hunt keep-kv 3000 | 0/1 | 0 | max | 13517 | 313 | 12515 | 3/0 | 0 |
+| analysis/gnss.py | sleep-hunt splice 3000 | 0/1 | 0 | max | 13737 | 316 | 12903 | 3/0 | 0 |
+| analysis/gnss.py | scaffold-method keep-kv 3000 | 0/1 | 0 | max | 13284 | 240 | 12226 | 3/0 | 0 |
+| analysis/gnss.py | close 3000 | 0/1 | 0 | max | 12000 | 218 | 20125 | 0/0 | 0 |
+| detectors/sensor_health.py | full | 0/1 | 0 | max | 12000 | 213 | 17927 | 0/0 | 0 |
+| detectors/sensor_health.py | sleep-hunt keep-kv 3000 | 1/1 | 0 | stop | 7014 | 164 | 9434 | 2/0 | 0 |
+| detectors/sensor_health.py | sleep-hunt splice 3000 | 1/1 | 0 | stop | 8005 | 182 | 9434 | 2/0 | 0 |
+| detectors/sensor_health.py | scaffold-method keep-kv 3000 | 1/1 | 0 | stop | 7263 | 132 | 9309 | 2/0 | 0 |
+| detectors/sensor_health.py | close 3000 | 1/1 | 0 | stop | 3077 | 62 | 9007 | 0/0 | 0 |
+| detectors/rtl_margin.py | full | 0/1 | 0 | max | 12000 | 209 | 16415 | 0/0 | 0 |
+| detectors/rtl_margin.py | sleep-hunt keep-kv 3000 | 1/1 | 0 | stop | 5037 | 106 | 7424 | 1/0 | 0 |
+| detectors/rtl_margin.py | sleep-hunt splice 3000 | 1/1 | 0 | stop | 4993 | 106 | 7424 | 1/0 | 0 |
+| detectors/rtl_margin.py | scaffold-method keep-kv 3000 | 1/1 | 0 | stop | 12965 | 224 | 8299 | 3/0 | 0 |
+| detectors/rtl_margin.py | close 3000 | 1/1 | 0 | stop | 3070 | 59 | 7488 | 0/0 | 0 |
+| flight.py | full | 0/1 | 0 | max | 12000 | 219 | 20607 | 0/0 | 0 |
+| flight.py | sleep-hunt keep-kv 3000 | 0/1 | 0 | max | 14019 | 326 | 13617 | 3/0 | 0 |
+
+**Okuma:** en zor sınıfta tablo tersine döndü. `full` 4 dosyanın hiçbirini 12.000 token'da bitiremedi. Katlayan üç kol
+ikisini (`sensor_health`, `rtl_margin`) buldu; `flight.py`'de yalnız `sleep-hunt` denendi, o da bulamadı.
+**`close:3000` de aynı ikisini buldu, üstelik çok daha kısa sürede** (62 ve 59 s; katlayanlar 106–224 s). `gnss.py`'de ise kapatmadan sonra görünür
+cevapta düşünmeye devam etti. Yani zorla kapatma, doğru cevap zaten 3000 token'da biliniyorsa işe yarıyor: model bulduğunu
+söylemek yerine yeniden kontrol ediyor. Bu, katlamanın kazancının ne kadarının not, ne kadarının "dur ve toparla" olduğu
+sorusunu açık bırakıyor. Dosya başına tek koşu.
+
+### 5.3 A0/E1/E5: KV bilgisi nerede (01.32–02.13)
+
+Bilinen sonuçlardan tutulan, registers, kesim ~3500 (66 sonuç):
+
+| Kol | Tutulan |
+|---|---:|
+| slots keep-kv / splice / recompute | 61 / 61 / 16 |
+| recompute + tek yuva grubu (katman 5, 11, 17, 23; 5+11; 17+23; geçiş 1, 2, 3) | 0–18, görevden göreve tutarsız |
+| recompute + 8 yuvanın hepsi | 0 |
+| keep-kv + 8 yuva recompute'tan | 61 |
+| notsuz: pencere, anchors 150/540, pool-256, weighted-256, stride-256 (3 görev, 47 sonuç) | en çok 5 |
+| recompute + 128 kümelenmiş satır / 128 aralıklı satır | 44 / 61 |
+
+- **E5 geçmedi:** ağırlıklı 256 küme 47 sonuçtan 5'ini tutuyor (hedef %85); bilgi belirli tam dikkat yuvalarında değil.
+  Sekiz yuvayı takas etmek ne geri getiriyor ne bozuyor; fark kalan (kayan pencereli) katmanların not satırlarında.
+- **E1 replay geçti:** `scaffold-method` 97/97, `keep-kv` = `splice` = `recompute`. `sleep-method` 85–87/97, kayıp tek görevde.
+- **E1 ikinci model (Qwen3.5-4B yazıyor), 102 sonuç:** keep-kv 97 (%95, hedef %93: geçti), splice 90 (%88), recompute 19.
+- **Beklenmeyen:** ikinci modelin not metni 101 sonucun hepsini içerdiği hâlde `recompute` 19'unu kullandı, gerisini
+  uydurdu. Metin çoğunlukla çıplak `R1=52, R2=58, …`. Tek okunan (19/19) not, "The log successfully computed R1 through
+  R30" diye devam eden. **Hipotez:** eksik olan değer değil, "bunlar bulunmuş sonuçtur" bilgisi. `label` deneyi sınayacak.
+
+### 5.4 Dört katlama, 8000 token (02.13–02.24)
+
+| Görev | full | append | overwrite | table |
+|---|---:|---:|---:|---:|
+| registers-21 | 40 | 40 (not başına 322–353) | 0 (1979–2644) | 40 (261) |
+| registers-22 | 40 | 13 | – | – |
+
+Tek örnek; `table` umut verici ama tam devamda bitirememişti (1.2). `overwrite` ikinci kez kaldı.
+
+### 5.5 HumanEval+ (02.24–03.26), sıcaklık 0
+
+`full`: 76 sorunun 72'si doğru. Yalnız iki soru 6144 token'ı geçti (32 ve 46); bu model kod sorularında bağlamı nadiren
+dolduruyor. Dört yanlışın ikisi (31 ve 40) kısa düşünmede gerçek tekrar döngüsü ("19*? 19*? …"), biri (32) sınıra çarptı,
+biri (11) yanlış cevap.
+
+| Görev | Yöntem | Doğru | Bitiş | Toplam token | Süre (s) | Tepe |
+|---|---|---:|---|---:|---:|---:|
+| 32 | full | 0/2 | max | 12000 | 195 | 12336 |
+| 32 | sleep-hunt splice 3000 | 0/2 | max | 13428 | 242 | 4513 |
+| 32 | sleep-hunt tonic 3000 (döngü çıkmadı, splice ile aynı) | 0/2 | max | 13428 | 242 | 4513 |
+| 32 | scaffold-method keep-kv 3000 | 0/2 | döngü | 13518 | 218 | 4108 |
+| 32 | close 6144 | 0/2 | stop | 7037 | 114 | 7376 |
+| 32 | midflight 3x2000+5500 | 0/2 | max | 11500 | 207 | 6927 |
+| 32 | 3x4000 + birleştirici | 0/2 | stop | 12000 | 285 | 13369 |
+| 46 | full | 2/2 | stop | 8816 | 142 | 9042 |
+| 46 | sleep-hunt splice 3000 (tonic aynı) | 2/2 | stop | 5075 | 90 | 3669 |
+| 46 | scaffold-method keep-kv 3000 | 2/2 | stop | 5380 | 86 | 3669 |
+| 46 | close 6144 | 2/2 | stop | 6917 | 112 | 7147 |
+| 46 | midflight 3x2000+5500 | 2/2 | stop | 6357 | 117 | 4601 |
+| 46 | 3x4000 + birleştirici | 0/2 (dalların üçü de 2/2) | max | 5901 | 150 | 7783 |
+
+**Okuma:** 46'da katlama doğruluğu korudu, tepeyi 2,5 kat, süreyi %37–39 düşürdü; ama üç dalın ikisi yalnız 872 ve 1029 token'da doğru
+cevabı buldu, yani uzunluk zorluktan değil gereksiz yeniden kontrolden geliyor. 32'yi hiçbir yöntem çözmedi. Birleştirici
+(B1) üç doğru cevabı cevap yazmak yerine günlükleri kopyalayarak kaybetti. Tonik kol sınanamadı: ayrılan iki soruda
+`full` döngüye girmedi. İki soruyla doğruluk kıyası yapılamaz.
+
+### 5.6 Etiket: çıplak liste neden okunmuyor (03.47–03.50)
+
+İkinci modelin aynı not metni, düşünme silinmiş olarak (`recompute`), 8 kesim, metinde bulunan 97 doğru sonuç:
+
+| Metnin çevresi | Doğru |
+|---|---:|
+| çıplak | 23 |
+| önünde ilgisiz bir cümle (denetim) | 8 |
+| **önünde "Results so far, each worked out … and final. I copy these values as they are:"** | **64** |
+| ardında aynı anlamda bir cümle | 22 |
+
+**Okuma:** hipotez kısmen doğrulandı. Aynı değerler, önlerinde ne olduklarını söyleyen bir satır varsa 23 yerine 64 kez
+kullanılıyor; ilgisiz cümle bunu yapmıyor, sonradan söylemek de yetmiyor. Ama 8 kesimin 3'ünde (registers-12'nin iki kesimi,
+registers-13'ün 3555'i) etiket de yetmedi. `scaffold`'un başlıklı, satır satır listesi aynı koşulda 97/97: **not biçimi, içeriği kadar
+önemli.** `keep-kv`'nin üstünlüğü bu bağın KV'de kalmasıyla uyumlu.
+
+### 5.7 B1 ve E4 (03.27–04.08), sıcaklık 1, görev başına tek koşu
+
+| Görev | full 12K | B1: 3×4K + birleştirici (dallar) | E4: 3×2K, birleştir, +5,5K | en iyi tek düşünme |
+|---|---|---|---|---|
+| audit-41 | 18/18, 75 s | 18/18, 224 s (18, 18, 18) | 18/18, 214 s | full |
+| gnss.py | 0/1, 218 s | 0/1, 280 s (0, 0, 0) | 0/1, 257 s | – |
+| sensor_health.py | 0/1, 213 s | 1/1, 253 s (1, 1, 1) | 1/1, 211 s | close:3000, 62 s |
+| rtl_margin.py | 0/1, 209 s | 1/1, 243 s (1, 1, 0) | 1/1, 193 s | close:3000, 59 s |
+| flight.py | 0/1, 219 s | 0/1, 280 s (0, 0, 0) | 0/1, 266 s | – |
+
+**Okuma:** B1 ve E4 aynı üç görevi çözdü. `full`'u iki hatayla geçiyorlar, ama katlayan kolları ve `close:3000`'i geçmiyorlar;
+E4'ün "+5 puan" koşulu sağlanmadı. Birleştirici hiçbir dalın bulmadığını bulmadı; HumanEval/46'da var olan doğruyu da
+kaybetti. Dallar sırayla koştuğu için süre kazancı yok; paralel koşu ölçülmedi. `gnss.py` ve `flight.py`'deki hataları bu
+gece denenen hiçbir kol bulamadı.
+
+### 5.8 Geri çağırma: C2 / E6b ve C1 / E6a (04.08–04.27), sıcaklık 1, tek koşu
+
+C2: yapay paket; `main.py` prompt'ta, 16 işlev tanımı başka dosyalarda. Düşünmede adı geçen tanım `[REF]` ile veriliyor.
+
+| Görev | `[REF]` açık | kapalı |
+|---|---|---|
+| modules-51 | 5/5, 1869 token, 37 s | 0/5 |
+| modules-52 | 5/5, 1718 token, 34 s | 0/5 |
+| modules-53 | 0/5, sınıra çarptı (12000 token, 205 s) | 0/5 |
+
+**Okuma:** düzenek çalışıyor: 15 yanlış yorumun 10'u, geri çağırmasız 0. Ama kıyas kolay: tanımlar olmadan görev zaten
+çözülemez. Her koşuda 16 tanımın hepsi geldi (1280 token), yani seçicilik görülmedi ve E6'nın "1K'dan az ek bağlam" şartı
+aşıldı. Tüm tanımları baştan prompt'a koymakla kıyas ve gerçek proje **ölçülmedi**.
+
+C1: `linked` (son 12 sonuç öncekilere bağlı), 2000 token'da bir katlama. `archive1`: bağlamda yalnız son not, eskiler geri çağrılır.
+
+| Görev | full | sleep, bütün notlar kalır | sleep + arşiv |
+|---|---|---|---|
+| linked-51 | 9/12, 89 s, tepe 8212 | 11/12, 215 s, tepe 6334 | 2/12, 213 s, tepe 5918 (33 geri çağırma, 477 token) |
+| linked-52 | 4/12, 96 s, tepe 8627 | 0/12, bitmedi, 274 s | süre bitti |
+
+**Okuma:** arşiv tepeyi yalnız 416 satır azalttı ve doğruluğu 11'den 2'ye düşürdü; bu biçimiyle elendi (tek görev).
+Notların hepsi kalsa da katlama burada `full`'dan 2,4–2,9 kat yavaş ve 13–15 sonucu yeniden hesaplıyor.
+
+### 5.9 E3: düşük bitli model (04.27–05.24), sıcaklık 1, tek koşu, sınır 12000
+
+| Görev | `Q2_K_XL` full (5.1, 5.2) | IQ3 full | IQ2 full | IQ2 close:6000 | IQ2 uyku keep-kv | IQ2 uyku splice |
+|---|---|---|---|---|---|---|
+| registers-41 | 40/40 | 39/40, 162 s | 40/40, 121 s | 40/40, 97 s | 0/40, bitmedi | 22/40, 206 s |
+| audit-41 | 18/18 | 18/18, 126 s | 18/18, 61 s | 18/18, 61 s (kapatma gerekmedi) | 18/18, 106 s | 18/18, 106 s |
+| gnss.py | bitmedi | bitmedi | bitmedi | bitmedi | yanlış cevap, 160 s | bitmedi |
+| sensor_health.py | bitmedi | – | bitmedi | **1/1, 99 s** | 1/1, 214 s | bitmedi |
+| rtl_margin.py | bitmedi | – | bitmedi | **1/1, 95 s** | 1/1, 158 s | bitmedi |
+| tam çözülen / bitmeyen | 2 / 3 | – | 2 / 3 | **4 / 1** | 3 / 1 | 1 / 3 |
+
+IQ3 hız kapısı: 53,5 token/s, geçti (bir katmanın uzmanları ana bellekte).
+
+**Okuma:** E3'ün varsaydığı nicemleme kaybı bu beş görevde görünmedi: IQ2, `Q2_K_XL` ile aynı görevleri çözüyor ve aynılarında
+bitmiyor. Yani "kaybın yarısını geri kazanma" koşulu hesaplanamaz. Q8/Q6 üst sınırı da yok. Bitmeyen düşünme için en iyi
+çare katlama değil **zorla kapatma**: iki hatayı kurtardı, hiçbir şeyi bozmadı, uykudan 1,7–2,2 kat hızlı. Uyku
+(keep-kv) aynı iki hatayı buldu ama registers'ı kaybetti; splice zararlı çıktı. Literatürdeki "kapatma kaybın yalnız
+%20'sini kurtarır" sonucu burada tekrarlanmadı (görev sayısı çok az).
+
+### 5.10 Otomatik yöntem seçimi (05.24–05.34), not sıcaklığı 0
+
+| Görev | Seçilen tür (olasılık) | Doğru tür mü |
+|---|---|---|
+| registers-61 | registers (0,87; 0,88) | evet |
+| registers-62 | registers (0,89; 0,87) | evet |
+| chain-61 | chain (0,87) | evet |
+| audit-61 | registers (0,77) | **hayır** |
+
+Görülmemiş tohumlarda 4 görevin 3'ü. audit-61'deki yanlış seçim zarar vermedi: `scaffold` 5/5, `sleep-hunt` 4/5 ve en az 2 yanlış alarm.
+chain-61'de `full` doğru, not alan kolların hepsi yanlış (0/1). Ölçümde `registers` için yazılı biçim `scaffold` idi;
+tablo sonra `scaffold-method` yapıldı.
+
+### 5.11 100 sonuçlu uzun görev: `long-71` (05.34–05.56 ve tekrar), sınır 32000 token
+
+İlk koşuda `scaffold-method` 0/100 aldı. **Sebep araç:** not en çok 64 sonuç satırı yazabiliyordu; 2.–7. notların hepsi
+tam 64 satır. R65'ten sonrası hiçbir nota girmedi, model her katlamadan sonra oradan yeniden başladı. Emniyet sınırı 256
+yapıldı (önce kalan test) ve koşu tekrarlandı. Bu gecenin diğer `scaffold-method` koşularında en uzun liste 48 satır,
+onlar etkilenmedi. Düz `scaffold` ve `scaffold-final 2000`'in registers-41'deki yalnız ilk notu 64'e dayanmıştı.
+
+| Yöntem | Doğru | Bitiş | Toplam token | Süre (s) | Tepe |
+|---|---:|---|---:|---:|---:|
+| full | 99/100 | stop | 29615 | 488 | 36993 |
+| scaffold-method 4000, 64 satır sınırıyla (geçersiz) | 0/100 | max | 37621 | 603 | 16700 |
+| **scaffold-method 4000, 256 satır** | **13/100** | stop (eksik cevap) | 15863 | 261 | 13077 |
+| sleep-method table 4000 | 0/100 | max | 33989 | 684 | 12283 |
+
+**Okuma:** sınır düzelince de yöntem kaldı. Not kopyalaması kusursuz (düşünmedeki değerden sapan satır yok). Bozulan,
+**katlamadan sonraki yeni hesap**: ilk katlamadan önce 45 sonucun 41'i doğru, sonraki 44'ün yalnız 16'sı. Yanlışlar elle
+değil programla sınandı: `scaffold-method`'un üç parçasındaki 35 yanlışın **35'i de aynı tek hata**, "çiftse yarıla, tekse K ekle"
+adımında K'yi çift sayıya da eklemek. Kural notta doğru yazıyor; notun tek örneği olan R1'de iki kalan da tek, yani çift
+dalı hiç gösterilmiyor. Model sonra bir tutarsızlık görünce kesinleşmiş sonuçları baştan denetlemeye başladı, üçüncü notu
+bitirince de listeyi cevap sanıp eksik cevapla durdu.
+
+**Hipotez (sınanmadı):** örnek her dalı göstermeli ya da notla birlikte son çözülmüş birkaç parça ham olarak kalmalı.
+
+### 5.12 4 yuvalı kapılı not, hata avında (05.56–06.06)
+
+`sleep-hunt` + `pbwm` (en çok 4 yuva), 3000 token'da bir: `gnss.py` 0/1 (262 s), `sensor_health.py` 0/1 (245 s); ikisi de sınırda
+kaldı. Yuva kapısı olmayan `sleep-hunt` `sensor_health.py`'yi 164 s'de bulmuştu. Öteki iki dosya ölçülmedi. **Elendi.**
+
+### 5.13 B2: önce kısa, bitmezse uzun (06.07–06.13); AIME
+
+HumanEval+ ilk 40 soru, sıcaklık 0. Önce `effort low`, 2000 token; bitmezse `high`, 12000. Birleşim iki ölçümden hesaplandı,
+ayrıca koşulmadı.
+
+| Yol | Doğru | Toplam token | Süre (s) |
+|---|---:|---:|---:|
+| hep yüksek | 37/40 | 66618 | 1082 |
+| hep düşük, 2000 | 37/40 | 22146 | 345 |
+| **önce düşük, bitmezse yüksek** (2 soru yükseldi: 10, 32) | **38/40** | 35964 | 569 |
+
+**Okuma:** doğruluk kaybı görünmüyor, token %46, süre %47 az. Düşük çaba 11 ve 31'i kazandı, 39'u kaybetti; bu fark
+gürültü sayılır. Sorular kolay, zor görevde ölçülmedi.
+
+AIME: yalnız ilk soru koştu, iki kol da doğru ve katlama olmadan (1484 token). Yöntem kıyası yok.

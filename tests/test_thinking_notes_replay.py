@@ -67,7 +67,7 @@ def test_scaffold_without_findings_and_with_too_many():
     lines = [(" 0\n", "break")] + [(f"- {i}\n", "break") for i in range(1, notes.MAX_FINDINGS)]
     s, note = _noted([*lines, (" a\n", "break"), (" b\n", "break")])
     assert len(s.calls) == notes.MAX_FINDINGS + 2
-    assert notes.MAX_FINDINGS >= tasks.ITEMS and note.cut == 1  # a guard: long lists fit, reaching it is reported
+    assert notes.MAX_FINDINGS >= 2 * tasks.LONG_ITEMS and note.cut == 1  # a guard: long lists fit, reaching it is reported
 
 
 def test_cuts_are_paragraph_ends_after_each_target():

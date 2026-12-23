@@ -1695,6 +1695,7 @@ flowchart LR
 | `sleep-method` | `notes.py` | uyku notu kuralı ve bir çözülmüş örneği de yazar; `table` ile birlikte tabloya `how` ve `example` girer |
 | `--midflight` | `branches.py` | dallar yarıda kesilir, uyku isteği ortak durumu yazar, tek düşünme oradan sürer |
 | `shadow` | `variants.py` | notun önünde 64 ya da 128 kümelenmiş KV satırı kalır |
+| `label` | `variants.py` | aynı not metni tek başına, "bunlar bulunmuş sonuçlar" etiketiyle ve ilgisiz bir cümleyle yeniden işlenir |
 
 ```mermaid
 flowchart LR

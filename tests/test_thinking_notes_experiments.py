@@ -171,3 +171,20 @@ def test_benchmark_questions_are_chosen_by_name_and_count():
     assert [t.name.split("-")[0] for t in chosen] == ["aime24"] * 3
     right = chosen[0].values["answer"]
     assert chosen[0].judge(f"\\boxed{{{right}}}") == ["correct"] and chosen[0].judge(f"\\boxed{{{right + 1}}}") == []
+
+
+def test_the_label_experiment_feeds_the_same_text_with_and_without_a_label():
+    s = Scripted([("no", "stop")] * len(variants.LABELS))
+    args = Namespace(cuts=[4], answers=1, effort="high", notes={"t": {4: "x=1, y=2."}})
+    seen = []
+    s.save = lambda slot, save=s.save: (seen.append(s.decode(s.context)) if slot == "arm" else None, save(slot))[1]
+    rows = variants.run_label(s, TASK, "ra\n\nrawraw", args, None)
+    assert [r["arm"] for r in rows] == [f"recompute/{name}" for name in variants.LABELS]
+    assert all("x=1, y=2." in c and "raw" not in c for c in seen)
+    assert [variants.LABELS["label"][0] in c for c in seen] == [name == "label" for name in variants.LABELS]
+
+
+def test_label_reads_the_texts_of_second(tmp_path):
+    path = tmp_path / "second.jsonl"
+    path.write_text('{"task": "t", "cut": 4, "arm": "full"}\n{"task": "t", "cut": 4, "arm": "recompute", "text": "x=1"}\n', encoding="utf-8")
+    assert variants.read_texts(path) == {"t": {4: "x=1"}}

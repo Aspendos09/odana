@@ -32,9 +32,11 @@ LETTERS = "ABC"
 QUESTION = "\n\nWhat must I not lose from the thinking above?\n{options}\nMy answer: ("
 SURE = 0.5  # share of the best kind below which DEFAULT is used
 DEFAULT = "scaffold"
-# Measured 2026-12-22 on seeds 11-14 and 31-33 (RESEARCH 43.7). chain did not
-# separate the styles, so it takes the default.
-BEST = {"registers": "scaffold", "chain": DEFAULT, "audit": "sleep-hunt"}
+# Measured 2026-12-22/23 (RESEARCH 43.7): recall right after a fold on seeds
+# 11-14 and 31-33, whole runs on 41-43. Plain scaffold recalls as much as
+# scaffold-method but did not finish the whole run. chain did not separate the
+# styles, so it takes the default.
+BEST = {"registers": "scaffold-method", "chain": DEFAULT, "audit": "sleep-hunt"}
 
 
 def kind_of(session, scratch: Path) -> tuple[str, float]:

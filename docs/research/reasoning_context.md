@@ -165,14 +165,16 @@ kalan; *tam* = hiçbirini kaybetmeyen kesim sayısı.
 - Sonuçlar tek tek bağımsız değil: model bir cevapta ya notu kullanıyor ya hepsini tahmin ediyor. Gerçek örnek sayısı 97
   değil **8 kesim**; %80 ile %82 arasında fark yok demektir.
 - **Son token'ları tutmak yetmiyor**: `tail` hiçbir kesimde her şeyi koruyamadı. Çok durum taşıyan işte not gerekli.
-- **Notun özgün KV'si önemli görünüyor**: iskeletli notta metin birebir aynıyken `recompute` 2 kesimde listedeki değerleri
+- **Düzeltme (43.7):** bu tablodaki 80/97 ve 49/97, sıcaklık 1 notlarının sonucudur; aynı iskelet sıcaklık 0'da üç kolda da
+  97/97. Aşağıdaki maddenin "özgün KV önemli" yorumu geri alındı: eksik kalan, değerlerin bulunmuş sonuç olduğu bilgisi.
+- *(geri alındı)* Notun özgün KV'si önemli görünüyor: iskeletli notta metin birebir aynıyken `recompute` 2 kesimde listedeki değerleri
   kullanmayıp 40 cevabı da uydurdu, `keep-kv` o kesimlerde hepsini korudu. Serbest notta bu fark yok.
 - **Kalan kayıp notun kendisinden**: `keep-kv`'nin başarısız olduğu 4 durumun 4'ünde model sonuçları nota yazmamış
   ("R2–R12 düşünmede yazılı" deyip geçmek, yalnız birkaçını yazmak, notta her şeyi baştan hesaplayıp sınıra takılmak).
   Sıradaki iş bu: notu denetleyip yeniden yazdırmak.
 - *KL kapısı:* iskeletli notta başarısız iki kesimin KL'si en yüksek ikisi (0,346 ve 0,152; başarılılar 0,028–0,130).
-  Serbest notta ilişki ters (başarısızlar 0,059 ve 0,033; başarılılar 0,047–0,578). Tek başına karar verici değil.
-- *Satır sınırı zararlı:* iskelet önce en çok 8 satırdı; 15 sonuçtan tam 8'i kaldı. Sınır artık yalnız emniyet (64).
+  Serbest notta ilişki ters (başarısızlar 0,059 ve 0,033; başarılılar 0,047–0,578). Tek başına karar verici değil; sonraki ölçümde de ayırt etmedi, elendi (43.7).
+- *Satır sınırı zararlı:* iskelet önce en çok 8 satırdı; 15 sonuçtan tam 8'i kaldı. Sınır artık yalnız emniyet (önce 64; 100 sonuçlu görevde o da kesti, şimdi 256; 43.7).
 
 **Aşama 1: Not alma.**
 - *Ne zaman:* yalnız modele bırakılmaz. Çalışılan parça belli bir boyutu geçince ilk paragraf sonunda, ya da döngü
@@ -240,3 +242,87 @@ Bunlar düşünmeyi kısaltır; hedef bu değil. Yalnız son çare olarak not ed
   https://arxiv.org/abs/2606.00206 · TACT: https://arxiv.org/abs/2605.05980
 - Inkling 2 Mini kartı (uzun düşünme döngüsü uyarısı): https://huggingface.co/thinkingmachines/Inkling-2-Mini ·
   Swift: https://huggingface.co/ukisai/Swift-Inkling-2-Mini
+
+### 43.7 Ölçüm sonuçları (2026-12-22/23)
+
+Ham tablolar ve koşu koşulları: [reasoning_context_log.md](reasoning_context_log.md). Model Inkling 2 Mini `Q2_K_XL`,
+RX 6700 XT, aksi yazılmadıkça sıcaklık 1. **Görev başına çoğunlukla tek koşu var**: tek görevlik farklar kanıt değil,
+sonraki ölçümün nereye bakacağını gösterir [D].
+
+**Karar.** Henüz çözülmedi, **sunucuya eklenmedi.** Not alıp hamı silmek 40 sonuçluk iki görevde Hat A koşulunu geçti,
+ama bağlamı gerçekten dolduran 100 sonuçluk görevde doğruluğu çökertti: `full` 99/100, not alan 13/100. Sebep bulundu: not
+değerleri kusursuz taşıyor, model katlamadan sonra **kuralı yanlış uyguluyor** (aşağıda).
+
+| Görev türü | En iyi yol | `full`'a göre |
+|---|---|---|
+| Çok sonuç biriktiren iş (registers-41, 43) | `scaffold-method`, `keep-kv` | 40/40 ikisinde; istem dışı tepe 2,7–3,0 kat küçük, süre %10–31 kısa: **geçti** |
+| Bağlamı dolduran iş (`long-71`, 100 sonuç) | `full` | not alan 13/100, `full` 99/100; tepe 2,8 kat küçük: **kaldı** |
+| Uzun listede istisna arama (audit-41, 42) | `full` | not alan 18/18 ama 1,6–1,7 kat yavaş, tepe 0–1,8 kat küçük: **kaldı** |
+| Gerçek dosyada tek hata (4 dosya) | `close:3000` | `full` 0/4 ve hepsi sınırda; not alan ve zorla kapatan aynı 2 hatayı buldu, kapatan ~60 s, not alan 106–224 s |
+| Kod yazma, HumanEval+ (76 soru) | `full` | 72/76 doğru; yalnız 2 soru 6144 token'ı geçiyor, not almaya nadiren gerek var |
+
+**Bulgular.**
+- *Not biçimi içeriği kadar önemli.* Aynı 97 değer çıplak listeyle 23, önünde "bunlar bulunmuş sonuçlar" satırı varken 64
+  kez kullanıldı; ilgisiz satırla 8. `scaffold`'un satır satır listesi 97/97.
+- *Not yalnız sonucu değil kuralı da taşımalı.* Kuralı ve çözülmüş bir örneği olmayan `scaffold` hatırlamada 97/97, tam
+  koşuda 0/40: model her şeyi baştan kontrol edip sınırda kaldı.
+- *Asıl engel: katlamadan sonraki yeni iş bozuluyor.* `long-71`'de ilk katlamadan önceki 45 sonucun 41'i, sonraki 44'ün 16'sı
+  doğru. 35 yanlışın 35'i de tek bir yanlış okumayla açıklanıyor: "çiftse yarıla, tekse K ekle"de K'yi çiftte de eklemek.
+  Kural notta doğru yazıyor, ama örnek yalnız tek dalı gösteriyor. Ham düşünme, sonuçlardan başka **nasıl yapıldığının
+  örneklerini** de taşıyor; not bunu yeterince taşımıyor.
+- *Uzunluk çoğu zaman zorluktan değil.* `close:3000` sonucu ve HumanEval/46 (dalların ikisi ~1000 token'da doğru, `full`
+  8816) modelin cevabı bildiği hâlde yeniden kontrol ettiğini gösteriyor. `gnss.py`'de kapatma işe yaramadı: model
+  düşünmeye cevapta devam etti. Zorla kapatma kullanıcının istediği yol değil; burada denetim koludur ve not almanın
+  hata avındaki kazancının ne kadarının "dur ve toparla"dan geldiği ayrılmadı.
+- *Kayan pencereyi temizlemek* (`splice`) hatırlamada zararsız, tam koşuda birkaç kez daha kötü (registers-41: 35'e karşı 21).
+
+**A / B / C hatları ve E1–E6.**
+
+| Deney | Sonuç | Karar |
+|---|---|---|
+| A0, E5: bilgi KV'nin neresinde | hiçbir tam dikkat yuvası tek başına taşımıyor; ağırlıklı 256 küme 5/47 (hedef %85) | **kaldı** |
+| E1: uyku notu, ikinci model | `scaffold-method` 97/97; Qwen3.5-4B yazınca `keep-kv` %95 (hedef 93), `splice` %88 | `keep-kv` geçti, ikinci modelde `splice` kaldı |
+| A1, E2: tam koşu | üstteki tablo | registers geçti, audit kaldı |
+| A2: durum farkı, çok katlama | 4 katlamada `table` 40/40, not 261 token'da sabit; tam koşuda registers-41 bitmedi. **7 katlamalı `long-71`'de 0/100**, `full` 99/100 | **kaldı** |
+| B1: 3×4K + birleştirici | beş görevin üçü, `full` birini çözdü; hiçbir dalın bulmadığını bulmadı, HumanEval/46'da üç doğruyu kaybetti | elendi |
+| B2: önce kısa, gerekirse uzun | HumanEval+ ilk 40 soru: 38/40, hep yüksek 37/40; token %46, süre %47 az (iki ölçümden hesaplandı) | umut verici; yalnız kolay sorularda görüldü |
+| E4: ortada birleştirme | B1 ile aynı üç görev, 193–266 s | **kaldı** (+5 puan yok) |
+| C1, E6a: arşivden geri çağırma | tek görevde 11/12 yerine 2/12, tepe yalnız 416 satır az | elendi |
+| C2, E6b: `[REF]` ile tanım getirme | 15 yanlışın 10'u, tanımsız 0; 1280 ek token, 16 tanımın hepsi geldi | düzenek çalışıyor; <1K şartı aşıldı, tanımları baştan vermekle kıyas yok |
+| E3: düşük bitli model | IQ2, `Q2_K_XL` ile aynı 2 görevi çözüyor, aynı 3'ünde bitmiyor; `close:6000` 4/5, uyku `keep-kv` 3/5, `splice` 1/5 (+ bir yarım: 22/40) | kayıp görünmediği için koşul hesaplanamaz; Q8/Q6 üst sınırı yok |
+| Otomatik yöntem seçimi | görülmemiş 4 görevin 3'ünde doğru tür (audit-61'i registers sandı) | çalışıyor, audit ile registers karışabiliyor |
+| AIME 2024 | 15 sorudan 1'i koştu, katlama olmadı | ölçülmedi |
+
+**22 fikrin sonucu.** Inkling 2 Mini `Q2_K_XL`, tek GPU. "Hatırlama": katlamadan hemen sonra 97 registers sonucundan
+tutulan (`keep-kv`, sıcaklık 0) ya da 32 audit bulgusundan tutulan. "Tam koşu": model kendisi bitirene kadar.
+
+| Fikir | Ölçülen | Karar |
+|---|---|---|
+| 1.1 iskeletli not | hatırlama 97/97, audit 32/32; düz hâliyle tam koşuda bitmiyor (0/40), **kural ve çözülmüş örnek alanlarıyla** (`scaffold-method`) 40 sonuçta 40/40, 100 sonuçta 13/100 | **en iyi not biçimi, ama yetmiyor** |
+| 1.2 KL kapısı | kusursuz uyku notu 0,57'ye çıkıyor, kötü not 0,08–0,24 | elendi: ayırt etmiyor |
+| 1.3 çapa cümleleri | notsuz, kendi KV'siyle 47 sonuçtan 0 (150 token) ve 2 (540 token); rastgele cümle 6 | elendi |
+| 1.4 yeni kelime tetikleyicisi, 8 yuva ablasyonu | tetikleyici takılanı bitenden ayırmıyor; hiçbir yuva grubu bilgiyi tek başına taşımıyor | elendi / cevaplandı |
+| 2.1 KV kümeleme | ağırlıklı 256 küme 47 sonuçtan 5 (hedef %85) | elendi |
+| 2.2 sünger token | 2/97 (sıcaklık 1) | elendi |
+| 2.3 MoE uzman radarı | yönlendirici okuması araçta yok | **ölçülmedi** |
+| 2.4 ikinci model yazsın | 102 sonuçtan keep-kv 97, splice 90, recompute 19 | umut verici; CPU'da paralel hızı ölçülmedi |
+| 2.5 çıkmaza negatif logit | denenecek kadar doğal döngü çıkmadı | **ölçülmedi** |
+| 2.6 tek hipotezi çürüt | hatırlama 39/97, audit 1/32 | elendi |
+| 3.1 sürpriz sismografı | 1.3 ile aynı seçici | elendi |
+| 3.2 uyku notu | hatırlama 97/97 (248 token); tam koşuda dengesiz: 35/40, `splice` ile 21/40 | hata avında tutuldu (`sleep-hunt`) |
+| 3.3 3×80 oylama | kayıplar atlama türünde, oylama daha çok siler | elendi (akıl yürütmeyle, koşulmadı) |
+| 3.4 sorguya çek | 0/97, audit 0/32 | elendi |
+| 3.5 gelecekten mektup, 4.5 etiketleme, 4.6 sönüm | 67 sonuçtan yalnız 5'i sonradan anılıyor; anılmayanı atmak gerekeni atar | geri çağırmasız elendi |
+| 3.6 durum farkı (`table`) | dört katlamada 40/40, not 261 token'da sabit; tam koşuda registers-41 0/40, `long-71` 0/100 | tam koşuda kaldı |
+| 4.1 4 yuva | hatırlama 92/97, audit 14/32 | hata avında kapılı hâli (`pbwm`) 2 dosyada 0/2, ikisi de sınırda; elendi |
+| 4.2 yalnız sürpriz | hatırlama 88/97, audit 18/32 ve 12 yanlış alarm | elendi; `sleep-hunt` aynı fikri daha iyi yapıyor |
+| 4.3 geriye oynatma | hatırlama 6/97, audit 9/32 | elendi |
+| 4.4 tonik sıfırlama | seçilen iki HumanEval+ sorusunda döngü çıkmadı | **sınanamadı** |
+
+**Ölçülmeyenler:** 2.3 (uzman radarı), 2.5 (negatif logit), 4.4 (tonik; döngü gerekti), dalların paralel koşma süresi, ikinci
+modelin CPU'da hızı, Q8/Q6 üst sınırı, gerçek projede `[REF]`, AIME, `flight.py`'nin çoğu kolu, `package` görevi.
+
+**Sıradaki iş.** (1) Katlamadan sonraki yeni işi korumak: notun örneği her dalı göstersin; olmazsa son birkaç çözülmüş parça
+ham kalsın. `long` görevinde, en az 5 tohum; tek tohumla karar verilmez. (2) Audit ve hata avı için temiz kayıtları
+listelemeyen ama nerede kaldığını tutan not. (3) Not almanın kazancını "dur ve toparla"dan ayıran kol. (4) B2'yi zor
+sorularda ölçmek. (1) geçmeden `native/server/chat_api.cpp`'ye dokunulmaz.
