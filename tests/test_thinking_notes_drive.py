@@ -290,7 +290,7 @@ def test_refs_offer_the_definitions_of_other_files(tmp_path):
 
 def test_the_cursor_comes_before_the_anomalies():
     text = notes.TEMPLATES["sleep-cursor"]
-    assert text.index("Position") < text.index("Anomalies") and "fine" in text
+    assert text.index("Cursor: checked_up_to = X, next = Y") < text.index("Anomalies") and "fine" in text
     assert drive.parse_policy("sleep-cursor:append:splice:3000")
 
 
@@ -322,3 +322,13 @@ def test_check_stops_only_when_the_trial_answer_is_sure(tmp_path):
     # The first trial left no trace; the second ended the thinking.
     assert s.decode(s.context).count(replay.ASK_NOW.replace(ex.END_MESSAGE, "|")) == 1
     assert row["asleep_tokens"] == 2 * len("yes")
+
+
+def test_a_contrast_names_its_rows():
+    assert drive.parse_contrast("logits:0.5") == ("logits", 0.5)
+    assert drive.row_name(None, bare=False, contrast=("logits", 0.5)) == "full+logits-0.5"
+    close = drive.parse_policy("close:3000")
+    assert drive.row_name(close, bare=True, contrast=None) == "close:3000-bare"
+    for wrong in ("logits", "off:1", "hidden:x", "hidden:-1"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            drive.parse_contrast(wrong)

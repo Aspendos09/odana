@@ -459,6 +459,18 @@ def parse_policy(text: str) -> Policy | None:
     return Policy(style, mode, arm, int(chunk))
 
 
+def parse_contrast(text: str) -> tuple[str, float]:
+    """"MODE:OMEGA", LoopCD for a model with a loop (Session.contrast)."""
+    if not (found := re.fullmatch(r"(hidden|logits):(\d+(?:\.\d+)?)", text)):
+        raise argparse.ArgumentTypeError(f"{text}: want hidden:OMEGA or logits:OMEGA")
+    return found[1], float(found[2])
+
+
+def row_name(policy: Policy | None, bare: bool, contrast: tuple[str, float] | None) -> str:
+    """The policy as rows call it: options that change a run are part of it."""
+    return (policy.name if policy else "full") + "-bare" * bare + ("+{}-{:g}".format(*contrast) if contrast else "")
+
+
 def read_rows(path: Path) -> list[dict]:
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
@@ -512,19 +524,22 @@ def main() -> None:
     add_task_arguments(ap)
     ap.add_argument("--policies", nargs="+", type=parse_policy, required=True, help="full and / or STYLE:MODE:ARM:CHUNK")
     ap.add_argument("--no-recall", action="store_true", help='nothing is fed into the thinking; policy names end in "-bare"')
+    ap.add_argument("--contrast", type=parse_contrast, metavar="MODE:OMEGA", help='LoopCD in every generated token; policy names end in "+MODE-OMEGA"')
     ap.add_argument("--seeds", type=int, nargs="+", default=[0])
     ap.add_argument("--seconds", type=float, default=1200, help="wall time of one run, and of one reply of the engine")
     ap.add_argument("--enough", type=int, nargs=2, metavar=("RUNS", "TOKENS"), help="stop once RUNS runs of TOKENS or more tokens are there")
     args = ap.parse_args()
     first = next((p.chunk for p in args.policies if p), 0)
 
-    bare = "-bare" if args.no_recall else ""
     rows = read_rows(args.out)
     done = {(r["task"], r["policy"], r["seed"]) for r in rows}
 
     def fresh():
         end_leftovers(args.eval)
-        return ex.open_session(args.eval, args.model, args.context, patience=args.seconds)
+        session = ex.open_session(args.eval, args.model, args.context, patience=args.seconds)
+        if args.contrast:
+            session.contrast(*args.contrast)
+        return session
 
     with closing(Engine(fresh)) as engine:
         for seed in args.seeds:
@@ -533,9 +548,10 @@ def main() -> None:
                     break
                 shared: dict = {}
                 for policy in args.policies:
-                    if (task.name, (policy.name if policy else "full") + bare, seed) in done:
+                    name = row_name(policy, args.no_recall, args.contrast)
+                    if (task.name, name, seed) in done:
                         continue
-                    row = engine.solve(task, policy, (policy.name if policy else "full") + bare, seed, shared, limit=args.limit, effort=args.effort,
+                    row = engine.solve(task, policy, name, seed, shared, limit=args.limit, effort=args.effort,
                                        temperature=args.temperature, recall=not args.no_recall, first=first, seconds=args.seconds,
                                        scratch=args.eval.parent / "check.bin")
                     append_row(args.out, row)

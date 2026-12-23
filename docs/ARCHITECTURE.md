@@ -1685,6 +1685,18 @@ flowchart LR
   B1 & B2 & B3 --> V["görünür örnekler"] --> C2["geçen ilk dal"]
 ```
 
+**Döngü geçişlerini karşılaştıran kod çözme (LoopCD, arXiv 2610.02185; yalnız ölçüm).** Döngülü modelin ilk geçişinin
+çıktısı `h_1`, son geçişininki `h_R`. `Model::SetLoopContrast(kip, ω)`; döngüsü olmayan model reddeder, sunucu kullanmaz.
+- `hidden`: `h' = h_R + ω (h_R − h_1)`, sonra çıkış katmanları ve baş bir kez koşar. Inkling'de `h`, akış satırı ile döngünün
+  yığına koyduğu blokların tamamıdır (çıkış katmanları ikisini de okur). İşlem `Backend::Axpby`, ana belleğe gidiş yok.
+  Çıkış katmanlarının KV'si ve konvolüsyon durumları `h'`den oluşur.
+- `logits`: `z' = z_R + ω_a (z_R − z_1)`, `ω_a = ω [1 − (p₁ − p₂)]`; `p₁`, `p₂` `softmax(z_R)`'nin en büyük iki değeri. `z_1` için
+  çıkış katmanları **1. geçişten hemen sonra**, 2. geçişten önce koşar: o konumun KV satırlarını gerçek geçiş zaten yeniden
+  yazar, yalnız konvolüsyon durumları ve akış satırı yedeklenip geri konur. Geçmiş token'ların KV'si gerçek akışındır.
+  Bedel her token'da bir çıkış + baş koşusu; `p₁ − p₂` ancak sonda belli olduğu için bu sırayla atlanamaz.
+- Yalnız tek token'lık `Forward`'da (üretim) çalışır; istem işlerken kapalıdır. Açıkken zincirli adım (`ChainStep`) kapalıdır.
+- Oturumda `contrast {mode, omega}`; `drive.py`'de `--contrast KİP:ω`, satır adına `+KİP-ω` eklenir.
+
 **Ek kollar (`docs/research/reasoning_context_experiments.md`, E1–E6).** Hepsi aynı araçlara veri olarak eklenir:
 
 | Kol | Yer | Ne yapar |
@@ -1696,11 +1708,11 @@ flowchart LR
 | `--midflight` | `branches.py` | dallar yarıda kesilir, uyku isteği ortak durumu yazar, tek düşünme oradan sürer |
 | `shadow` | `variants.py` | notun önünde 64 ya da 128 kümelenmiş KV satırı kalır |
 | `label` | `variants.py` | aynı not metni tek başına, "bunlar bulunmuş sonuçlar" etiketiyle ve ilgisiz bir cümleyle yeniden işlenir |
-| `scaffold-cases` | `notes.py` | `scaffold-method`, ama tek örnek yerine kuralın her koşulunu iki yönüyle de gösteren en çok 4 çözülmüş parça |
+| `scaffold-cases` | `notes.py` | `scaffold-method`, ama tek örnek yerine kuralın her koşulunu iki yönüyle de gösteren en çok 2 çözülmüş parça |
 | `tailN` | `drive.py` | `keep-kv`, ama son N ham token da kalır; bir sonraki katlamada yenisiyle değişir (nasıl yapıldığının örnekleri) |
 | `pause:N` | `drive.py` | N token'da bir "dur ve toparla" cümlesi, hiçbir şey silinmez: not almanın kazancını durmanın kazancından ayırır |
 | `allergy` | `drive.py` | `tonic` gibi geri sarar, ısıtmak yerine döngüdeki token'lara 128 token boyunca sönen logit cezası verir (2.5) |
-| `sleep-cursor` | `notes.py` | `sleep-hunt`, önce "nereye kadar bakıldı, nereden sürecek" alanı; temiz kayıtlar listelenmez |
+| `sleep-cursor` | `notes.py` | `sleep-hunt`, önce tek satır `Cursor: checked_up_to = X, next = Y`; temiz kayıtlar listelenmez |
 | `check:N` | `drive.py` | N token'da bir deneme cevabı yazılır; token başına ortalama en yüksek olasılık `SURE`'u geçerse cevap verilir, geçmezse deneme silinir ve düşünme sürer (DEER'in ölçütü) |
 | `oracle-N` | `variants.py` | notsuz; sonuçların kendisini taşıyan cümlelerin KV'si kalır. Cümle seçen her yöntemin (1.3, 2.3, 3.1) tavanı |
 | `--refs` | `drive.py` | ekili hatalı dosyada düşünürken projenin öteki dosyalarındaki tanımlar `[REF]` ile gelir (E6b, gerçek proje) |

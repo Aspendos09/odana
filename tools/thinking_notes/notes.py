@@ -216,7 +216,7 @@ def scaffold_method(session, seed: int, at: Cut | None = None) -> Note:
 # With one example the model lost the branch the example did not show: 35 of 35
 # wrong values of a 100-result run (2026-12-23).
 CASES = "Finished pieces, one or two that between them show every condition of the rule both true and false, every step written out:"
-MAX_CASES = 4  # a guard, not a target
+MAX_CASES = 2  # enough for a rule with one condition; more only lengthens every note
 
 
 def scaffold_cases(session, seed: int, at: Cut | None = None) -> Note:
@@ -241,7 +241,7 @@ SLEEP_HUNT = (  # 4.2 and NoGo's reasons, for tasks with one goal and many dead 
 # sleep-hunt forgot how far a long list had been read and started over; a note
 # that lists what is fine grows with the list. One line keeps the place.
 SLEEP_CURSOR = SLEEP_HUNT.replace("Three fields", "Four fields").replace("Anomalies (", (
-    "Position (one line: checked up to and including X, go on at Y; do not list what was fine):\nAnomalies ("))
+    "Cursor: checked_up_to = X, next = Y (one line, the last entry looked at and the one to go on with; do not list what was fine):\nAnomalies ("))
 SLEEP_DIFF = (  # 3.6 written asleep; the runtime keeps the table
     "Below are a task, a table of what is settled, and a new part of somebody's working log. Write only the changes the new "
     "part makes to the table, one per line and nothing else:\n"

@@ -175,11 +175,12 @@ def test_row_layout_matches_the_engine():
 
 def test_cases_note_shows_more_than_one_worked_piece():
     """One example showed one branch of the rule only (RESEARCH 43.7)."""
-    replies = [(" ", "max"), ("halve if even, else add\n", "break"), (" R1: 13 odd\n", "break"), ("- R2: 8 even\n", "break"), ("\n", "break"),
+    replies = [(" ", "max"), ("halve if even, else add\n", "break"), (" R1: 13 odd\n", "break"), ("- R2: 8 even\n", "break"),
                (" R1 = 13\n", "break"), ("\n", "break"), (" ", "max"), ("R3\n", "break")]
     _, text = _write("scaffold-cases", replies)
     order = [text.index(x) for x in ("halve if even", notes.CASES, "13 odd", "8 even", "R1 = 13", "R3\n")]
     assert order == sorted(order) and text.endswith(notes.FINAL_CLOSE)
+    assert notes.MAX_CASES == 2  # what two pieces cannot show is left to the written rule
 
 
 def test_oracle_keeps_the_sentences_that_state_results():

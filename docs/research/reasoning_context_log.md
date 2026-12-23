@@ -451,3 +451,29 @@ yön gösterir, ispat değildir. Ailelerin birden çok özelliği aynı anda de�
 **Araç denemesi (gerçek model, Qwen3.5-4B, registers-41, 1600 token sınırı):** `refeed` ve `close` uçtan uca çalıştı. Bilerek çok
 erken (500 token) istenen not, daha hiçbir sonuç hesaplanmamışken `R1 = 10, R2 = 12, …` diye 40 değer uydurdu, sonraki parça da
 benzer uydurma bir dizi yazdı. Not yazan model, bulunmamış sonucu bulunmuş gibi yazabiliyor; ailelerde ayrıca bakılacak.
+
+## 9. Sahibin dört deneyi (2026-12-23 gecesi)
+
+Kaynak: `deep_forensic_and_mechanistic_study.md`, `field_and_interdisciplinary_findings.md`, `loopcd_inkling_design.md`. Koşullar sonuçlardan
+**önce** yazıldı. Model Inkling 2 Mini `Q2_K_XL`, exe `odana_eval4.exe`, kuyruk `four.sh`, günlük `four.log`.
+
+| Deney | Kollar ve veri | Geçme koşulu | Baştan bilinen sınır |
+|---|---|---|---|
+| 1. dal kapsayan örnek | `scaffold-cases` (en çok 2 örnek), `scaffold-method`, `full`; `long-71`, tohum 0–4 | ortalama ≥95/100; ayrıca örnekler gerçekten iki dalı da göstermiş mi | tek görev; örneği model seçiyor, kapsama garanti değil |
+| 2. imleç ve güven yoklaması | `sleep-cursor` (`Cursor: checked_up_to = X, next = Y`), `check:3000`; audit-41/42/43, 4 hatalı dosya | audit 18/18 ve süre `full`'dan kötü değil; `sensor_health` ve `rtl_margin` bulunur, `gnss`/`flight`'ta yanlış cevapla erken çıkılmaz | dosya başına tek koşu |
+| 3. olay güdümlü katlama | `scaffold-cases:append:splice:8000` (döngüde ya da 8000'de), `full`, `check:3000`; AIME 2024, 30 soru | doğruluk −2 puan içinde, süre en çok %5 uzun, istem dışı tepe ≤ ~8800 | 30 soruda 1 soru 3,3 puan: −2 puan ancak "hiç soru kaybı yok" demek |
+| 4. LoopCD | `hidden:0.25`, `logits:0.5`; HumanEval+ 31, 40 (4 tohum), 4 hatalı dosya, AIME, HumanEval+ 0–75 | döngü azalır, kolay sorularda kayıp yok, uçtan uca süre bozulmaz | yalnız döngülü modellere uyar; makalede Inkling yok, ω ≈ 0,6 üstünde çöküş bildirilmiş [U] |
+
+**Belgelerdeki iddiaların denetimi:** `sensor_health`'te hatanın düşünmenin ilk cümlesinde bulunduğu ham kayıtta doğru. AIME 64'te 110 sayısı
+gerçekten erken geçiyor (karakter 2980).
+
+**4. deneyin ilk denemesi (sıcaklık 0, tohum 0):** iki kip de küçük modelde float64 referansla eşit (28 test).
+
+| HumanEval+ | full | `logits:0.5` | `hidden:0.25` |
+|---|---|---|---|
+| 31 | 0/2, döngü | 2/2, 45 s | 2/2, 34 s |
+| 40 | 0/2, döngü, 40 s | 2/2, 54 s | 2/2, 18 s |
+| token/s | 64 | 44 | 64 |
+
+`logits` hızının %31 düşmesi, tasarım notundaki %3–4 tahmininden çok uzak: notun kapısı `p₁ − p₂` bilinmeden 1. geçişin çıkışını atlamayı
+varsayıyor; prototip bunu her token'da koşuyor. Sıcaklık 0'da herhangi bir küçük değişiklik de döngüyü bozabilir; dört tohumlu denetim bunun için.

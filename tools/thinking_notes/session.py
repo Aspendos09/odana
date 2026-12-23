@@ -127,6 +127,11 @@ class Session:
         window instead of the dropped range's last tokens."""
         return self._call("drop", first=first, count=count, window_from=window_from)["position"]
 
+    def contrast(self, mode: str, omega: float = 0.0) -> None:
+        """Contrasts loop passes from the next generated token on (LoopCD):
+        mode "hidden", "logits" or "off". Refused by a model without a loop."""
+        self._call("contrast", mode=mode, omega=omega)
+
     def logits(self, path: Path) -> np.ndarray:
         """The last token's logits (float32), passed through a file."""
         self._call("logits", path=self._convert(path))
