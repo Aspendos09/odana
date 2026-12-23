@@ -407,3 +407,18 @@ yazılan çekinceler: (1) "13/100'ün sebebi tek örnek" hipotezdir; ham düşü
 simülasyonundaki sıfır kayıp kurgu gereğidir. (3) Olay güdümlü simülasyon doğruluğu ölçmez; uzun işte bozulmayı erteleyebilir.
 (4) 419 s tahmini, güvenin `gnss.py`'yi ayıracağını varsayar; `check` güveni kaydeder, eşik sonra bu kayıtla sınanır.
 ReFold (2610.07863) doğrulanmadı.
+
+## 7. Topluluk taraması (2026-12-23, 21.20)
+
+Reddit ve Hacker News okunamadı (erişim kapalı). Okunanlar GitHub, Hugging Face ve Google forumu; sayılar sahiplerinindir [U].
+
+| Kaynak | Ne yapmış | Sonuç | Bize etkisi |
+|---|---|---|---|
+| [AntiLoop LoRA](https://huggingface.co/Chris0105/Inkling-2-Mini-AntiLoop-LoRA) | Inkling 2 Mini'nin yalnız 120 dikkat matrisine 35 MB'lık LoRA; uzman ağırlıkları aynı | HumanEval'de döngü %18,3 → 0; AIME'de sınıra çarpma %10 → %4,6; AIME doğruluğu 87,9 → 94,2 | Döngünün ağırlıkta çözümü. Uzun ama döngüsüz düşünmeyi kısalttığı yazmıyor. Ortalama değişim %0,17; Q2 sıkıştırmasında etkisi kalır mı bilinmiyor |
+| [llama.cpp 25961](https://github.com/ggml-org/llama.cpp/pull/25961) | Baştan bütçe duyurusu, bütçenin bir oranında yumuşak uyarı, sonda kesme | Bir kullanıcının ölçümü, Gemma4-26B, 20 soru: yalnız bütçe 4 doğru, duyuru ile 2, duyuru + uyarı ile 0. Model uyarıyı geçip sürdürüyor | "Bütçen şu kadar" demek hazır modelde işe yaramıyor. `pause:N` buna yakın; aynı sonuç beklenir |
+| Aynı sayfada bir yorum | Bağlam dolmadan "durumumu kaydediyorum" deyip yeni oturumdan sürmek | yalnız öneri, ölçüm yok | Bizim katlamamızın aynısı |
+| [Gemma 4 forumu](https://discuss.ai.google.dev/t/gemma4-how-to-prevent-looping-output-in-thinking/173205) | `--repeat-penalty 1.08 --repeat-last-n 4096` | üç kişide döngü bitmiş, bir kişide yetmemiş; ölçüm yok | `allergy` için ucuz karşılaştırma kolu. Bizde yok; kod yazarken doğruluğa zararı ölçülmeli |
+| [HybridThinker](https://arxiv.org/abs/2606.03768) (yalnız özet okundu) | Sıkıştırılmış belleğin yanında bazı ham adımları geçici tutmak; eğitim gerekir | sıkıştırılmamışla eşit, önceki sıkıştırmalardan +5,8 puan | `tail700` ile aynı fikir; bizimki eğitimsiz |
+
+**Okuma:** bu taramada hazır modelde, eğitimsiz, not alıp kaldığı yerden süren ve ölçülmüş bir çalışma çıkmadı. Topluluk
+ya kesiyor ya döngüyü cezalandırıyor ya da ağırlığı eğitiyor. Tarama dar: birkaç arama ve beş sayfa.
