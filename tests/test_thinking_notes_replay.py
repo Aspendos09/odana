@@ -19,11 +19,19 @@ class Scripted(FakeSession):
         super().__init__()
         self.replies, self.calls, self.requests = iter(replies), [], []
 
+    # Chat markers are one token each, as in a real vocabulary.
+    MARKERS = {ex.END_MESSAGE: "\ue000", ex.END_REPLY: "\ue001", notes.TOOL_CALL: "\ue002"}
+
     def tokenize(self, text):
+        for marker, one in self.MARKERS.items():
+            text = text.replace(marker, one)
         return [ord(c) for c in text]
 
     def decode(self, ids):
-        return "".join(map(chr, ids))
+        text = "".join(map(chr, ids))
+        for marker, one in self.MARKERS.items():
+            text = text.replace(one, marker)
+        return text
 
     def render(self, request):
         self.requests.append(request)
@@ -111,7 +119,7 @@ def test_replay_forces_an_answer_from_every_context(tmp_path):
         ("recompute", "fixed"): head + "NOTE",
     }
     assert all(r["answers"][0]["solved"] == ["bug"] and r["task"] == "a.py" for r in rows)
-    assert all(c["stop_ids"][: len(ex.END_MESSAGE)] == s.tokenize(ex.END_MESSAGE) for c in s.calls)
+    assert all(c["stop_ids"][:1] == s.tokenize(ex.END_MESSAGE) for c in s.calls)
 
 
 def test_going_on_thinks_until_the_final_answer():

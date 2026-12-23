@@ -1704,6 +1704,8 @@ flowchart LR
 | `check:N` | `drive.py` | N token'da bir deneme cevabı yazılır; token başına ortalama en yüksek olasılık `SURE`'u geçerse cevap verilir, geçmezse deneme silinir ve düşünme sürer (DEER'in ölçütü) |
 | `oracle-N` | `variants.py` | notsuz; sonuçların kendisini taşıyan cümlelerin KV'si kalır. Cümle seçen her yöntemin (1.3, 2.3, 3.1) tavanı |
 | `--refs` | `drive.py` | ekili hatalı dosyada düşünürken projenin öteki dosyalarındaki tanımlar `[REF]` ile gelir (E6b, gerçek proje) |
+| `refeed` | `drive.py` | her modelde çalışan katlama: present kısmın başındaki yedeğe dönülür, not metni yeniden okutulur. Konum kaydırma ve pencere birleştirme istemez (RoPE, özyinelemeli durum, kayan pencere fark etmez) |
+| lehçe | `dialect.py` | düşünmenin nasıl açılıp kapandığı: Inkling mesajları, `<think>` etiketleri (Qwen, Bonsai), Gemma kanalları. Model adına göre değil, sözlükte tek token olan işarete göre seçilir |
 
 ```mermaid
 flowchart LR

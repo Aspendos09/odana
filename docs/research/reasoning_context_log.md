@@ -422,3 +422,32 @@ Reddit ve Hacker News okunamadı (erişim kapalı). Okunanlar GitHub, Hugging Fa
 
 **Okuma:** bu taramada hazır modelde, eğitimsiz, not alıp kaldığı yerden süren ve ölçülmüş bir çalışma çıkmadı. Topluluk
 ya kesiyor ya döngüyü cezalandırıyor ya da ağırlığı eğitiyor. Tarama dar: birkaç arama ve beş sayfa.
+
+## 8. Aileler: yöntem modelden bağımsız mı (plan, 2026-12-23)
+
+**Hedef (sahibi):** tek modele değil her modele, olmazsa bir aileye uyan yöntem. Bugüne kadarki tam koşuların hepsi Inkling 2 Mini
+ile yapıldı; aşağıdaki "her model" satırları bu yüzden yalnız **çalıştırılabilirlik** söyler, işe yaradığını değil.
+
+| Yöntem | Neye dayanıyor | Kimde çalıştırılabilir |
+|---|---|---|
+| uyku notu, `close`, `pause`, `check`, döngüde not | yalnız metin | her model |
+| `refeed` (başa dön, notu yeniden okut) | durum yedeği | her model |
+| `keep-kv`, `splice`, `tailN`, `tonic`, `allergy` | konum kaydırma (`ShiftState`) | bugün yalnız Inkling; RoPE'de anahtarları döndürmek gerekir, özyinelemeli durumdan (Qwen3.5, Bonsai, Qwen4) aralık silinemez |
+| AntiLoop LoRA | o modelin ağırlıkları | yalnız Inkling 2 Mini (indirildi, SHA-256 doğru; uygulayacak araç yok) |
+
+| Aile | Eldeki model | Bu gece |
+|---|---|---|
+| yoğun, RoPE, kayan pencere | Gemma 4 12B | evet |
+| yoğun, 4 katmanın 3'ü özyinelemeli | Qwen3.5-9B, Bonsai 2.5 27B (üçlü ağırlık) | evet |
+| döngülü MoE, RoPE'siz | Inkling 2 Mini | evet |
+| MoE, 4 katmanın 3'ü özyinelemeli | Qwen4-35B-A3B | hayır: 23 GB, karta sığmıyor |
+| döngülü yoğun | yok | hayır: model indirmek gerekir |
+
+**Sorular ve koşullar.** (1) Inkling'de `refeed`, `keep-kv`'nin 2000'lik sonuçlarına (registers-41/43 40/40, audit-41 18/18) eşitse KV
+hilesine gerek yok, yöntem taşınabilir. (2) Her ailede `refeed`, `full`'dan en çok 2 puan geride ve istem hariç tepe en az 2,5 kat küçük mü.
+(3) `close` aynı işi görüyorsa kazanç nottan değil durmaktandır. Model başına 3 üretilmiş görev ve 4 hatalı dosya, tek tohum:
+yön gösterir, ispat değildir. Ailelerin birden çok özelliği aynı anda değişiyor (konum, uzmanlar, sıkıştırma), fark tek nedene bağlanamaz.
+
+**Araç denemesi (gerçek model, Qwen3.5-4B, registers-41, 1600 token sınırı):** `refeed` ve `close` uçtan uca çalıştı. Bilerek çok
+erken (500 token) istenen not, daha hiçbir sonuç hesaplanmamışken `R1 = 10, R2 = 12, …` diye 40 değer uydurdu, sonraki parça da
+benzer uydurma bir dizi yazdı. Not yazan model, bulunmamış sonucu bulunmuş gibi yazabiliyor; ailelerde ayrıca bakılacak.

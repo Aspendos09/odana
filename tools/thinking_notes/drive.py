@@ -14,7 +14,8 @@ For each task and policy:
             it began, named in the note, and left with a few warmer tokens;
             tailN: keep-kv, and the newest N raw tokens stay until the next
             fold; allergy: tonic with a fading penalty on the loop's tokens
-            instead of the warmth;
+            instead of the warmth; refeed: back to where the part began and the
+            note's text fed again, which every model can do (nothing is shifted);
   pause:N   nothing is dropped, only a sentence to take stock is added;
   check:N   a trial answer every N tokens ends the thinking once it is sure;
   close:N   the thinking is closed after N tokens and the answer asked for.
@@ -48,7 +49,7 @@ from pathlib import Path
 import numpy as np
 
 from tools.thinking_notes import experiment as ex
-from tools.thinking_notes import notes, replay, tasks, variants
+from tools.thinking_notes import dialect, notes, tasks, variants
 from tools.thinking_notes.recall import Recall
 from tools.thinking_notes.session import SessionError
 
@@ -188,6 +189,14 @@ class Folder:
             note.ids += notes.fed(session, LOOPED.format(last=session.decode(circle).strip())).ids
         if self.policy.mode in ("table", "pbwm") or self.policy.style not in notes.TEMPLATES:
             self.written.append(session.decode(note.ids))
+        if self.policy.arm == "refeed":
+            grows = self.policy.mode == "append"
+            session.restore("part" if grows else "start")
+            session.feed(note.ids)
+            self.held = self.held * grows + len(note.ids)
+            self.recall.forget()
+            session.save("part")
+            return len(note.ids)
         splice = looped or self.policy.arm == "splice" or tonic
         if self.policy.mode == "append" or self.policy.mode.startswith("archive"):
             tail = 0 if looped else min(self.policy.tail, len(part))
@@ -211,11 +220,11 @@ class Folder:
         return len(note.ids)
 
 
-def trial(session, scratch: Path, stop: list[int]) -> tuple[float, str]:
+def trial(session, scratch: Path, ask: str, stop: list[int]) -> tuple[float, str]:
     """The answer the model would give now, greedily, and how sure it is: the
     mean probability of its tokens. The session is back where it was after."""
     session.save("check")
-    session.feed(session.tokenize(replay.ASK_NOW))
+    session.feed(session.tokenize(ask))
     sure, ids = [], []
     while len(ids) < TRIAL_TOKENS:
         row = ex.log_softmax(session.logits(scratch)[None])[0]
@@ -240,10 +249,10 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
     once, to have that part in common with policies of this chunk. opening: text
     the thinking starts from; it is never folded and not counted as tokens.
     scratch: a file for one row of logits (check)."""
-    end_message, end_reply = session.tokenize(ex.END_MESSAGE)[0], session.tokenize(ex.END_REPLY)[0]
-    ban = session.tokenize(notes.TOOL_CALL)
-    request = {"messages": [{"role": "user", "content": task.prompt}], "reasoning_effort": effort}
-    head = session.tokenize(session.render(request) + ex.THINK_OPEN) + session.tokenize(opening)
+    speech = dialect.of(session)
+    end_thought, end_reply = speech.stops(session)
+    ban = speech.banned(session)
+    head = session.tokenize(speech.thinking(session, task.prompt, effort)) + session.tokenize(opening)
     start = time.monotonic()
     session.feed(head, restart=True)
     folder = Folder(session, len(head), task.prompt, policy) if policy else None
@@ -259,11 +268,11 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
     def fold(looped: bool = False) -> None:
         nonlocal said, thinking, hot
         if policy.style == "check":
-            sure, text = trial(session, scratch, [end_message, end_reply])
+            sure, text = trial(session, scratch, speech.answer_open, [end_thought, end_reply])
             checks.append((total, round(sure, 4), text))
             folder.asleep_tokens += len(session.tokenize(text))
         if policy.style == "close" or policy.style == "check" and (looped or checks[-1][1] >= SURE):
-            ids = session.tokenize(replay.ASK_NOW)
+            ids = session.tokenize(speech.answer_open)
             session.feed(ids)
             part.extend(ids)
             thinking = False
@@ -311,7 +320,7 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             start -= shared["seconds"]
         else:
             began = time.monotonic()
-            reply = session.generate(**asked, **drawn, seed=seed * 1000 + turn, stop_ids=[end_message, end_reply], ban_ids=ban)
+            reply = session.generate(**asked, **drawn, seed=seed * 1000 + turn, stop_ids=[end_thought, end_reply], ban_ids=ban)
             if turn == 0 and shared is not None and not looking:
                 shared |= {"asked": asked, "reply": reply, "seconds": time.monotonic() - began}
                 session.save("shared")
@@ -324,10 +333,15 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             said += reply["text"]
         else:
             answer += reply["text"]
-        if reply["finish"] == "stop" and reply["stop_id"] == end_message:
-            session.feed([end_message])
+        if reply["finish"] == "stop" and reply["stop_id"] == end_thought:
+            session.feed([end_thought])
+            if not speech.headed:
+                part.append(end_thought)
+                total += 1
+                thinking = False
+                continue
             header = session.generate(HEADER_TOKENS, temperature=temperature, seed=seed, stop_ids=[end_reply], ban_ids=ban)
-            part += [end_message, *header["ids"]]
+            part += [end_thought, *header["ids"]]
             total += 1 + len(header["ids"])
             thinking = "content_thinking" in header["text"]
             if header["finish"] == "stop":
@@ -438,7 +452,9 @@ def parse_policy(text: str) -> Policy | None:
     style, mode, arm, chunk = text.split(":")
     if arm.startswith("tail") and mode != "append":
         raise argparse.ArgumentTypeError(f"{text}: a tail needs the mode append")
-    if (style not in notes.TEMPLATES and style not in notes.STYLES) or not re.fullmatch(r"append|overwrite|table|pbwm|archive[1-9]", mode) or not re.fullmatch(r"keep-kv|splice|tonic|allergy|tail[1-9]\d*", arm):
+    if arm == "refeed" and mode.startswith("archive"):
+        raise argparse.ArgumentTypeError(f"{text}: an archive drops old notes, refeed cannot")
+    if (style not in notes.TEMPLATES and style not in notes.STYLES) or not re.fullmatch(r"append|overwrite|table|pbwm|archive[1-9]", mode) or not re.fullmatch(r"keep-kv|splice|refeed|tonic|allergy|tail[1-9]\d*", arm):
         raise argparse.ArgumentTypeError(f"unknown policy {text}")
     return Policy(style, mode, arm, int(chunk))
 

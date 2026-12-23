@@ -92,7 +92,7 @@ class Session:
         return self._call("decode", ids=ids)["text"]
 
     def render(self, request: dict) -> str:
-        """The Inkling prompt text of an OpenAI chat request."""
+        """The Inkling prompt text of an OpenAI chat request (other families: dialect.py)."""
         return self._call("render", request=request)["text"]
 
     def feed(self, ids: list[int], restart: bool = False) -> dict:

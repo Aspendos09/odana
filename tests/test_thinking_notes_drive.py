@@ -4,6 +4,7 @@ context, never fold the visible answer and count what they cost; no model.
 Extending: a new way of accumulating notes is a case of test_folder_contexts.
 """
 
+import argparse
 from argparse import Namespace
 
 import numpy as np
@@ -105,6 +106,62 @@ def test_a_loop_is_folded_with_a_clean_window_and_only_so_often():
     assert (row["finish"], row["loops"], row["folds"]) == ("loop", drive.MAX_LOOPS + 1, drive.MAX_LOOPS)
     assert all(window for _, _, window in s.drops)  # splice
     assert drive.solve(Model("zzz@"), TASK, None, limit=500)["finish"] == "loop"
+
+
+def test_refeed_needs_no_shift_of_positions():
+    s = Model("aaaaaaa\n\nbbbbbbb\n\nccc|" + _pad(SAY) + "yes#", asleep=["NOTE1", "NOTE2"])
+    row = drive.solve(s, TASK, drive.parse_policy("sleep:append:refeed:6"), limit=500)
+    context = s.decode(s.context)
+    assert row["folds"] == 2 and row["solved"] == ["x"] and s.drops == []
+    assert "aaaaaaa" not in context and "bbbbbbb" not in context
+    assert context.index("NOTE1") < context.index("NOTE2") < context.index("ccc")
+
+
+def test_refeed_replaces_the_old_note_in_overwrite():
+    s = Model("aaaaaaa\n\nbbbbbbb\n\nccc|" + _pad(SAY) + "yes#", asleep=["NOTE1", "NOTE2"])
+    drive.solve(s, TASK, drive.parse_policy("sleep:overwrite:refeed:6"), limit=500)
+    context = s.decode(s.context)
+    assert s.drops == [] and "NOTE1" not in context and "NOTE2" in context
+
+
+def test_refeed_refuses_what_only_dropping_can_do():
+    with pytest.raises(argparse.ArgumentTypeError):
+        drive.parse_policy("sleep:archive2:refeed:6")
+
+
+class Tagged(Model):
+    """A model of the <think> family: "|" is </think>, "#" is <|im_end|>."""
+
+    def tokenize(self, text):
+        return [ord(c) for c in text.replace("</think>", "|").replace("<|im_end|>", "#").replace("<think>", "~")]
+
+    def render(self, request):
+        raise AssertionError("the engine renders Inkling chats only")
+
+    def feed(self, ids, restart=False):
+        super().feed(ids, restart)
+        if restart:
+            self.sleeping = self.decode(ids).endswith("~\n\n|\n\n")
+
+
+def test_a_think_tag_model_folds_and_answers():
+    s = Tagged("aaaaaaa\n\nbbb|\n\nyes#", asleep=["NOTE1"])
+    row = drive.solve(s, TASK, drive.parse_policy("sleep:append:refeed:6"), limit=500)
+    context = s.decode(s.context)
+    assert (row["solved"], row["finish"], row["folds"]) == (["x"], "stop", 1)
+    assert context.startswith("<|im_start|>user\nTASK#\n<|im_start|>assistant\n~\n") and "NOTE1" in context
+    assert "aaaaaaa" not in context
+
+
+def test_close_ends_the_thinking_of_a_think_tag_model():
+    s = Tagged("aaaaaaa\n\nyes#")
+    row = drive.solve(s, TASK, drive.parse_policy("close:6"), limit=500)
+    assert row["solved"] == ["x"] and s.decode(s.context).endswith("aaaaaaa\n\n\n|\n\nyes")
+
+
+def test_a_dialect_without_efforts_refuses_them():
+    with pytest.raises(ValueError):
+        drive.solve(Tagged("a|yes#"), TASK, None, limit=50, effort="low")
 
 
 def test_the_limit_counts_all_thinking_and_ends_the_run():

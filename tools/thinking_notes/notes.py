@@ -19,6 +19,7 @@ Extending: a new style is a function and an entry in STYLES.
 from dataclasses import dataclass
 from pathlib import Path
 
+from tools.thinking_notes import dialect
 from tools.thinking_notes import experiment as ex
 
 TOOL_CALL = "<|content_invoke_tool_json|>"  # never valid here: no tools are offered
@@ -72,7 +73,7 @@ def free(session, seed: int, at: Cut | None = None) -> Note:
     """The first experiment's note."""
     cue, close = session.tokenize(ex.NOTE_CUE), session.tokenize(ex.NOTE_CLOSE)
     session.feed(cue)
-    note = session.generate(ex.NOTE_MAX, seed=seed, stop_ids=session.tokenize(ex.END_MESSAGE), break_after=ex.NOTE_MIN)
+    note = session.generate(ex.NOTE_MAX, seed=seed, stop_ids=dialect.of(session).stops(session)[:1], break_after=ex.NOTE_MIN)
     session.feed(close)
     return Note(cue + note["ids"] + close, int(note["finish"] == "max"))
 
@@ -87,7 +88,8 @@ def fields(session, seed: int, cue: str, parts: list[tuple], close: str = SCAFFO
     parts: (header, tokens per line, most lines); a header with several lines
     ends in "\\n-", and its list ends at the first line without a dash. A fourth
     element, True, forbids leaving a single line empty."""
-    ban = session.tokenize(ex.END_MESSAGE) + session.tokenize(TOOL_CALL)
+    speech = dialect.of(session)
+    ban = speech.stops(session)[:1] + speech.banned(session)
     temperature = at.temperature if at else 1.0
     cut = 0
 
@@ -309,10 +311,9 @@ def asleep(session, template: str, prompt: str, raw: str, limit: int = SLEEP_TOK
     """The same model, asked without thinking, reads a log (3.2). Leaves the
     session at slot "raw". {"text", "finish", "tokens", "peak" (its context)}"""
     content = TEMPLATES[template].format(prompt=prompt, raw=raw)
-    request = {"messages": [{"role": "user", "content": content}], "reasoning_effort": "none"}
-    session.feed(session.tokenize(session.render(request) + "<|message_model|>" + ex.TEXT_OPEN), restart=True)
-    stop = session.tokenize(ex.END_MESSAGE) + session.tokenize(ex.END_REPLY)
-    reply = session.generate(limit, temperature=0, stop_ids=stop, ban_ids=session.tokenize(TOOL_CALL))
+    speech = dialect.of(session)
+    session.feed(session.tokenize(speech.plain(session, content)), restart=True)
+    reply = session.generate(limit, temperature=0, stop_ids=speech.stops(session), ban_ids=speech.banned(session))
     session.restore("raw")
     return {"text": reply["text"], "finish": reply["finish"], "tokens": len(reply["ids"]), "peak": reply["position"]}
 
