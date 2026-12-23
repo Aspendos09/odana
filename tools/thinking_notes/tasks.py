@@ -24,6 +24,7 @@ Extending: a task is a prompt, its number of items and judge(answer) -> names
 of the solved items. Measure the arm "none" first: it must be near zero.
 """
 
+import ast
 import doctest
 import random
 import re
@@ -32,6 +33,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from tools.thinking_notes import experiment as ex
 from tools.thinking_notes import score
@@ -338,6 +340,33 @@ def make(name: str) -> Task:
     """The generated task called "<kind>-<seed>"."""
     kind, seed = name.rsplit("-", 1)
     return KINDS[kind](int(seed))
+
+
+LIBRARY_LINES = 40  # longer definitions would cost more context than they save
+
+
+def project_library(root: Path, but: str) -> dict[str, tuple[str, str]]:
+    """Functions and classes of a project's Python files except `but`, for
+    recall.py: name -> (place, source). Names defined twice are left out, as the
+    thinking does not say which one it means, and so are long bodies, files that
+    do not parse, and names that are plain words ("read", "level"): they come up
+    in every sentence."""
+    found: dict[str, tuple[str, str]] = {}
+    twice = set()
+    for path in sorted(root.rglob("*.py")):
+        source, place = path.read_text(encoding="utf-8", errors="replace"), path.relative_to(root).as_posix()
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        lines = source.split("\n")
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if node.name in found or place == but:
+                twice.add(node.name)
+            found[node.name] = f"{place}:L{node.lineno}-L{node.end_lineno}", "\n".join(lines[node.lineno - 1 : node.end_lineno])
+    return {k: v for k, v in found.items() if k not in twice and ("_" in k or not k.islower()) and v[1].count("\n") < LIBRARY_LINES}
 
 
 def planted_bug(bug: dict, body: str) -> Task:

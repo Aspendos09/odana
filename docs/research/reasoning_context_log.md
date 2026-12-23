@@ -386,3 +386,24 @@ AIME 2024, sıcaklık 1, sınır 16000, 4000'de bir katlama (süre bitince 6. so
 | 65 | doğru, 153 s | – |
 
 **Okuma:** doğruluk eşit (3/5), tepe 1,1–3,0 kat küçük, toplam süre %26 uzun. Bitmeyeni bitirmedi.
+
+## 6. İkinci gece: plan (hazırlandı 2026-12-23, henüz koşmadı)
+
+Kuyruk `night3.sh` (scratchpad), exe `odana_eval3.exe`. Sıra, belirleyiciliğe göre:
+
+| Adım | Soru | Kollar | Geçme koşulu |
+|---|---|---|---|
+| event-humaneval | yalnız döngüde ya da 8000 token'da katlamak yetiyor mu | `sleep-hunt` `splice` 8000, `full`; HumanEval+ 76–163 | döngülerin en az yarısı kurtulur, `full`'un çözdüğü hiçbir soru kaybolmaz |
+| allergy | döngüde logit cezası `splice`'tan iyi mi (2.5) | 31, 40 | 2/2 ve daha kısa |
+| long | kural kayması örnekten mi | `scaffold-method`, `scaffold-cases`, `tail700`, `full`; `long-72`–`76` | `full`'un −2 puanı |
+| audit | nerede kaldığını tutan not | `sleep-cursor` 2000 | 18/18, süre `full`'dan kötü değil |
+| bugs | durmak mı, not mu | `check`, `pause`, `close`, `sleep-cursor`, `scaffold-method` | `pause` = not alan ise kazanç durmaktan |
+| aime, aime-low | olay güdümlü katlama ve B2, zor soruda | `full`, `splice` 8000, `check:4000`; düşük çaba | doğruluk eşit, süre en çok %5 uzun |
+| refs, package | gerçek projede `[REF]`; tanımlar baştan verilse | `--refs`; `package` | `[REF]`'siz aynı kola göre artış |
+| oracle | cümle seçerek KV saklamanın tavanı (1.3, 2.3, 3.1) | `oracle-540`, `oracle-1500` | tavan da düşükse 2.3 yapılmadan kapanır |
+
+Sahibin getirdiği dört öneri (dal kapsayan örnek, imleç, olay güdümlü katlama, güven eşikli çıkış) bu kollarla sınanıyor. Baştan
+yazılan çekinceler: (1) "13/100'ün sebebi tek örnek" hipotezdir; ham düşünme görünürken de aynı hata üç kez yapıldı. (2) İmleç
+simülasyonundaki sıfır kayıp kurgu gereğidir. (3) Olay güdümlü simülasyon doğruluğu ölçmez; uzun işte bozulmayı erteleyebilir.
+(4) 419 s tahmini, güvenin `gnss.py`'yi ayıracağını varsayar; `check` güveni kaydeder, eşik sonra bu kayıtla sınanır.
+ReFold (2610.07863) doğrulanmadı.

@@ -171,3 +171,20 @@ def test_row_layout_matches_the_engine():
     full = [n for n in [*range(layers), *[n for _ in range(passes - 1) for n in loop]] if n % 6 == 5]
     assert full == variants.SLOT_LAYERS and 2 * len(full) == variants.CACHES
     assert variants.SLOT_GROUPS["layer 11"] == [1, 4, 6] and variants.SLOT_GROUPS["pass 3"] == [6, 7]
+
+
+def test_cases_note_shows_more_than_one_worked_piece():
+    """One example showed one branch of the rule only (RESEARCH 43.7)."""
+    replies = [(" ", "max"), ("halve if even, else add\n", "break"), (" R1: 13 odd\n", "break"), ("- R2: 8 even\n", "break"), ("\n", "break"),
+               (" R1 = 13\n", "break"), ("\n", "break"), (" ", "max"), ("R3\n", "break")]
+    _, text = _write("scaffold-cases", replies)
+    order = [text.index(x) for x in ("halve if even", notes.CASES, "13 odd", "8 even", "R1 = 13", "R3\n")]
+    assert order == sorted(order) and text.endswith(notes.FINAL_CLOSE)
+
+
+def test_oracle_keeps_the_sentences_that_state_results():
+    pieces = ["R1:", " 5+6=11", ".", " ", "Well", ".", " R1", " =", " 13", ".\n"]
+    spans = [(0, 3), (3, 6), (6, 10)]
+    judge = lambda text: ["R1"] if "R1 = 13" in text else []  # noqa: E731
+    assert variants.stating(pieces, spans, judge, 100) == [(6, 10)]
+    assert variants.stating(pieces, spans, judge, 3) == []

@@ -8,8 +8,8 @@
 //   tokenize {text} -> {ids}            decode {ids} -> {text}
 //   render {request} -> {text}          the Inkling prompt of a chat request
 //   feed {ids, restart} -> {position, ms}
-//   generate {max_tokens, temperature, seed, stop_ids, ban_ids, break_after,
-//             break_on}
+//   generate {max_tokens, temperature, seed, stop_ids, ban_ids, penalty,
+//             penalty_ids, break_after, break_on}
 //       -> {ids, text, finish, stop_id, position, ms}
 //   save {slot} / restore {slot} / forget {slot} -> {position}
 //   drop {first, count, window_from} -> {position, ms}
@@ -218,15 +218,18 @@ class Session {
     return true;
   }
 
-  /// The next token from the current logits; ban_ids are never chosen (the
-  /// kept logits stay as computed).
+  /// The next token from the current logits; ban_ids are never chosen and
+  /// `penalty` (logits) is taken off penalty_ids (the kept logits stay as
+  /// computed).
   int32_t Choose(server::Sampler& sampler, const server::SamplingParams& params,
-                 const std::vector<int32_t>& ban_ids) const {
+                 const std::vector<int32_t>& ban_ids,
+                 const std::vector<int32_t>& penalty_ids, float penalty) const {
     const bool greedy = params.temperature <= 0;
-    if (ban_ids.empty()) {
+    if (ban_ids.empty() && penalty_ids.empty()) {
       return greedy ? greedy_ : sampler.Sample(logits_, params);
     }
     std::vector<float> row = logits_;
+    for (const int32_t id : penalty_ids) row[size_t(id)] -= penalty;
     for (const int32_t id : ban_ids) {
       row[size_t(id)] = -std::numeric_limits<float>::infinity();
     }
@@ -241,9 +244,13 @@ class Session {
     const int64_t break_after = int64_t(NumberOf(request, "break_after", 0));
     const std::vector<int32_t> stop_ids = IdsOf(request, "stop_ids");
     const std::vector<int32_t> ban_ids = IdsOf(request, "ban_ids");
-    for (const int32_t id : ban_ids) {
-      if (id < 0 || size_t(id) >= logits_.size()) return "bad ban_ids";
-    }
+    const std::vector<int32_t> penalty_ids = IdsOf(request, "penalty_ids");
+    const float penalty = float(NumberOf(request, "penalty", 0));
+    const auto known = [this](int32_t id) {
+      return id >= 0 && size_t(id) < logits_.size();
+    };
+    if (!std::ranges::all_of(ban_ids, known)) return "bad ban_ids";
+    if (!std::ranges::all_of(penalty_ids, known)) return "bad penalty_ids";
     std::string break_on = TextOf(request, "break_on");
     if (break_on.empty()) break_on = "\n\n";
     server::SamplingParams params;
@@ -258,7 +265,7 @@ class Session {
         finish = "context";
         break;
       }
-      const int32_t token = Choose(sampler, params, ban_ids);
+      const int32_t token = Choose(sampler, params, ban_ids, penalty_ids, penalty);
       if (std::ranges::find(stop_ids, token) != stop_ids.end()) {
         finish = "stop";
         stop_id = token;

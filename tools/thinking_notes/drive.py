@@ -12,6 +12,11 @@ For each task and policy:
             archiveK or pbwm (Folder); ARM: keep-kv or splice
             (experiment.py), or tonic: splice, and a loop is cut back to where
             it began, named in the note, and left with a few warmer tokens;
+            tailN: keep-kv, and the newest N raw tokens stay until the next
+            fold; allergy: tonic with a fading penalty on the loop's tokens
+            instead of the warmth;
+  pause:N   nothing is dropped, only a sentence to take stock is added;
+  check:N   a trial answer every N tokens ends the thinking once it is sure;
   close:N   the thinking is closed after N tokens and the answer asked for.
 A task's library and archived notes are fed into the thinking when a name comes
 up (recall.py), unless --no-recall.
@@ -37,8 +42,10 @@ import re
 import subprocess
 import time
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+import numpy as np
 
 from tools.thinking_notes import experiment as ex
 from tools.thinking_notes import notes, replay, tasks, variants
@@ -55,6 +62,11 @@ LOOPED = "My last line of thought went round in circles and is ruled out: {last}
 LOOPED_TOKENS = 60  # of the repeated text, enough to recognise it
 GATE = re.compile(r"SLOT_(\d+)\W+(KEEP|MERGE|OVERWRITE)\b[^\w\n]*(.*)")
 SLOT_NOTE = "\n\nMy memory, {count} short lines:\n{slots}I go on from here.\n\n"
+PENALTIES = (8.0, 6.0, 4.0, 2.0)  # logits off the loop's tokens, each for a quarter of TONIC_TOKENS (2.5)
+PENALTY_IDS = 30  # of the loop's first tokens
+PAUSE = "\n\nI stop for a moment and take stock of what I know and what is still missing. I go on only with what is missing.\n\n"
+SURE = 0.95  # DEER (2504.15895): mean of the best token's probability over a trial answer
+TRIAL_TOKENS = 80
 TABLE = "TABLE SO FAR\n{notes}\nNEW PART OF THE LOG\n{raw}"
 
 
@@ -69,11 +81,21 @@ class Policy:
 
     @property
     def name(self) -> str:
-        return f"close:{self.chunk}" if self.closes else f"{self.style}:{self.mode}:{self.arm}:{self.chunk}"
+        return f"{self.style}:{self.mode}:{self.arm}:{self.chunk}" if self.folds else f"{self.style}:{self.chunk}"
 
     @property
-    def closes(self) -> bool:
-        return self.style == "close"
+    def folds(self) -> bool:
+        """False for the policies without notes: close, pause and check."""
+        return bool(self.mode)
+
+    @property
+    def rewinds(self) -> bool:
+        return self.arm in ("tonic", "allergy")
+
+    @property
+    def tail(self) -> int:
+        """Raw tokens that outlive a fold."""
+        return int(self.arm.removeprefix("tail")) if self.arm.startswith("tail") else 0
 
 
 def loop_start(ids: list[int]) -> tuple[int, int]:
@@ -109,6 +131,8 @@ class Folder:
     table: dict[str, str] = field(default_factory=dict)  # results, or the slots of pbwm
     recall: Recall = field(default_factory=Recall)
     sizes: list[int] = field(default_factory=list)  # tokens of the notes still in the context
+    tail: tuple[int, int] = (0, 0)  # the raw tokens kept by the last fold: offset behind the prompt, count
+    circle: list[int] = field(default_factory=list)  # what the last loop repeated
 
     def __post_init__(self) -> None:
         self.session.save("start")
@@ -149,7 +173,7 @@ class Folder:
     def fold(self, part: list[int], looped: bool = False) -> int:
         """Folds the present part (the last len(part) tokens of the context);
         returns the size of the note. looped: the part ends in a loop."""
-        session, tonic = self.session, self.policy.arm == "tonic"
+        session, tonic = self.session, self.policy.rewinds
         circle = part[-LOOPED_TOKENS:]
         if looped and tonic:
             sound, period = loop_start(part)
@@ -157,16 +181,23 @@ class Folder:
                 session.drop(self.head + self.held + sound, len(part) - sound)
                 part = part[:sound]
                 circle = part[-min(period, LOOPED_TOKENS) :]
+        self.circle = circle
         session.save("raw")
         note = self._write(session.decode(part))
         if looped and tonic:
             note.ids += notes.fed(session, LOOPED.format(last=session.decode(circle).strip())).ids
         if self.policy.mode in ("table", "pbwm") or self.policy.style not in notes.TEMPLATES:
             self.written.append(session.decode(note.ids))
-        splice = looped or self.policy.arm in ("splice", "tonic")
+        splice = looped or self.policy.arm == "splice" or tonic
         if self.policy.mode == "append" or self.policy.mode.startswith("archive"):
-            session.drop(self.head + self.held, len(part), "part" if splice else "")
-            self.held += len(note.ids)
+            tail = 0 if looped else min(self.policy.tail, len(part))
+            session.drop(self.head + self.held, len(part) - tail, "part" if splice else "")
+            old_at, old = self.tail
+            if old:
+                session.drop(self.head + old_at, old)
+                self.held -= old
+            self.tail = self.held, tail
+            self.held += tail + len(note.ids)
             self.sizes.append(len(note.ids))
             if self.policy.mode != "append" and len(self.sizes) > int(self.policy.mode.removeprefix("archive")):
                 self.recall.add_note(self.written[len(self.written) - len(self.sizes)])
@@ -180,15 +211,35 @@ class Folder:
         return len(note.ids)
 
 
+def trial(session, scratch: Path, stop: list[int]) -> tuple[float, str]:
+    """The answer the model would give now, greedily, and how sure it is: the
+    mean probability of its tokens. The session is back where it was after."""
+    session.save("check")
+    session.feed(session.tokenize(replay.ASK_NOW))
+    sure, ids = [], []
+    while len(ids) < TRIAL_TOKENS:
+        row = ex.log_softmax(session.logits(scratch)[None])[0]
+        best = int(row.argmax())
+        sure.append(float(np.exp(row[best])))
+        if best in stop:
+            break
+        session.feed([best])
+        ids.append(best)
+    text = session.decode(ids)
+    session.restore("check")
+    return sum(sure) / len(sure), text
+
+
 def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: str = "high", seed: int = 0, temperature: float = 1.0,
           recall: bool = True, step: int = STEP,
-          shared: dict | None = None, first: int = 0, opening: str = "", seconds: float = float("inf")) -> dict:
+          shared: dict | None = None, first: int = 0, opening: str = "", seconds: float = float("inf"), scratch: Path | None = None) -> dict:
     """One run to the end of the reply or `limit` generated tokens. shared: a
     dict kept by the caller for one task and seed: the first part of the
     thinking is the same for every policy, so it is generated once (slot
     "shared") and charged to each. first: where a run without folding pauses
     once, to have that part in common with policies of this chunk. opening: text
-    the thinking starts from; it is never folded and not counted as tokens."""
+    the thinking starts from; it is never folded and not counted as tokens.
+    scratch: a file for one row of logits (check)."""
     end_message, end_reply = session.tokenize(ex.END_MESSAGE)[0], session.tokenize(ex.END_REPLY)[0]
     ban = session.tokenize(notes.TOOL_CALL)
     request = {"messages": [{"role": "user", "content": task.prompt}], "reasoning_effort": effort}
@@ -200,19 +251,32 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
     library = Recall({k: v for k, v in task.library.items() if v[1] not in task.prompt})
     sources = [r for r in (library, folder and folder.recall) if r] if recall else []
     part, parts, sizes = [], [], []
+    checks = []  # (tokens so far, how sure, the trial answer)
     said, recalled, recalled_tokens = "", 0, 0  # said: the part without what was fed into it
     total = loops = turn = hot = 0  # hot: tokens still to be drawn warmer
     peak, answer, thinking, finish = len(head), "", True, ""
 
     def fold(looped: bool = False) -> None:
         nonlocal said, thinking, hot
-        if policy.closes:
+        if policy.style == "check":
+            sure, text = trial(session, scratch, [end_message, end_reply])
+            checks.append((total, round(sure, 4), text))
+            folder.asleep_tokens += len(session.tokenize(text))
+        if policy.style == "close" or policy.style == "check" and (looped or checks[-1][1] >= SURE):
             ids = session.tokenize(replay.ASK_NOW)
             session.feed(ids)
             part.extend(ids)
             thinking = False
             return
-        hot = TONIC_TOKENS if looped and policy.arm == "tonic" else 0
+        if not policy.folds:
+            parts.append(session.decode(part))
+            part.clear()
+            if policy.style == "pause":
+                ids = session.tokenize(PAUSE)
+                session.feed(ids)
+                sizes.append(len(ids))
+            return
+        hot = TONIC_TOKENS if looped and policy.rewinds else 0
         parts.append(session.decode(part))
         sizes.append(folder.fold(part, looped))
         part.clear()
@@ -231,8 +295,15 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
         looking = thinking and any(r.entries for r in sources)
         chunk = policy.chunk if folding else first if turn == 0 else 0
         most = min(room, max(1, chunk + ex.CHUNK_SLACK - len(part))) if chunk else room
-        if hot:
+        drawn: dict = {"temperature": temperature}
+        if hot and policy.arm == "allergy":
+            stage = TONIC_TOKENS // len(PENALTIES)
+            used = TONIC_TOKENS - hot
+            most = min(most, stage - used % stage)
+            drawn |= {"penalty": PENALTIES[used // stage], "penalty_ids": sorted(set(folder.circle[:PENALTY_IDS]))}
+        elif hot:
             most = min(most, hot)
+            drawn = {"temperature": TONIC_TEMPERATURE}
         asked = {"max_tokens": min(most, step) if looking else most, "break_after": max(1, chunk - len(part)) if chunk else 0}
         if turn == 0 and shared and shared["asked"] == asked:
             session.restore("shared")
@@ -240,7 +311,7 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             start -= shared["seconds"]
         else:
             began = time.monotonic()
-            reply = session.generate(**asked, temperature=TONIC_TEMPERATURE if hot else temperature, seed=seed * 1000 + turn, stop_ids=[end_message, end_reply], ban_ids=ban)
+            reply = session.generate(**asked, **drawn, seed=seed * 1000 + turn, stop_ids=[end_message, end_reply], ban_ids=ban)
             if turn == 0 and shared is not None and not looking:
                 shared |= {"asked": asked, "reply": reply, "seconds": time.monotonic() - began}
                 session.save("shared")
@@ -290,6 +361,8 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
            "sizes": sizes, "answer": answer, "parts": parts, "notes": folder.written if folder else [], "recalled": recalled, "recalled_tokens": recalled_tokens}
     if folder:
         row |= {"asleep_tokens": folder.asleep_tokens, "asleep_peak": folder.asleep_peak, "again": worked_again(parts, folder.written)}
+    if checks:
+        row["checks"] = checks
     return row
 
 
@@ -357,13 +430,15 @@ def table(rows: list[dict]) -> str:
 
 
 def parse_policy(text: str) -> Policy | None:
-    """"full", close:TOKENS or STYLE:MODE:ARM:CHUNK."""
+    """"full", close:TOKENS, pause:TOKENS, check:TOKENS or STYLE:MODE:ARM:CHUNK."""
     if text == "full":
         return None
-    if forced := re.fullmatch(r"close:(\d+)", text):
-        return Policy("close", "", "", int(forced[1]))
+    if plain := re.fullmatch(r"(close|pause|check):(\d+)", text):
+        return Policy(plain[1], "", "", int(plain[2]))
     style, mode, arm, chunk = text.split(":")
-    if (style not in notes.TEMPLATES and style not in notes.STYLES) or not re.fullmatch(r"append|overwrite|table|pbwm|archive[1-9]", mode) or arm not in ("keep-kv", "splice", "tonic"):
+    if arm.startswith("tail") and mode != "append":
+        raise argparse.ArgumentTypeError(f"{text}: a tail needs the mode append")
+    if (style not in notes.TEMPLATES and style not in notes.STYLES) or not re.fullmatch(r"append|overwrite|table|pbwm|archive[1-9]", mode) or not re.fullmatch(r"keep-kv|splice|tonic|allergy|tail[1-9]\d*", arm):
         raise argparse.ArgumentTypeError(f"unknown policy {text}")
     return Policy(style, mode, arm, int(chunk))
 
@@ -384,6 +459,7 @@ def add_task_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--tasks", type=Path, help="directory of the files with planted bugs")
     ap.add_argument("--key", type=Path)
     ap.add_argument("--files", nargs="*", help="only these files of the key")
+    ap.add_argument("--refs", action="store_true", help='planted bugs: definitions of the other files are fed when named; task names end in "+refs"')
     ap.add_argument("--humaneval", nargs="*", default=[], help='task numbers, or "all"')
     ap.add_argument("--bench", nargs="*", default=[], help="NAME or NAME:COUNT of benchmarks/data, e.g. aime24:15")
     ap.add_argument("--out", type=Path, required=True)
@@ -406,7 +482,10 @@ def chosen_tasks(args) -> list[tasks.Task]:
         bugs = json.loads(args.key.read_text(encoding="utf-8"))
         if unknown := set(args.files or ()) - {b["file"] for b in bugs}:
             raise SystemExit(f"not in {args.key}: {', '.join(sorted(unknown))}")
-        todo += [tasks.planted_bug(b, ex.numbered(args.tasks / b["file"])) for b in bugs if not args.files or b["file"] in args.files]
+        found = [tasks.planted_bug(b, ex.numbered(args.tasks / b["file"])) for b in bugs if not args.files or b["file"] in args.files]
+        if getattr(args, "refs", False):
+            found = [replace(t, name=t.name + "+refs", library=tasks.project_library(args.tasks, t.name)) for t in found]
+        todo += found
     if args.humaneval:
         todo += tasks.humaneval(None if args.humaneval == ["all"] else [int(n) for n in args.humaneval])
     return todo
@@ -441,7 +520,8 @@ def main() -> None:
                     if (task.name, (policy.name if policy else "full") + bare, seed) in done:
                         continue
                     row = engine.solve(task, policy, (policy.name if policy else "full") + bare, seed, shared, limit=args.limit, effort=args.effort,
-                                       temperature=args.temperature, recall=not args.no_recall, first=first, seconds=args.seconds)
+                                       temperature=args.temperature, recall=not args.no_recall, first=first, seconds=args.seconds,
+                                       scratch=args.eval.parent / "check.bin")
                     append_row(args.out, row)
                     rows.append(row)
                     print(f"  {row['task']} {row['policy']} solved {len(tasks.right(row['solved']))}/{row['total']} {row['finish']} tokens {row['tokens']}"

@@ -1696,6 +1696,14 @@ flowchart LR
 | `--midflight` | `branches.py` | dallar yarıda kesilir, uyku isteği ortak durumu yazar, tek düşünme oradan sürer |
 | `shadow` | `variants.py` | notun önünde 64 ya da 128 kümelenmiş KV satırı kalır |
 | `label` | `variants.py` | aynı not metni tek başına, "bunlar bulunmuş sonuçlar" etiketiyle ve ilgisiz bir cümleyle yeniden işlenir |
+| `scaffold-cases` | `notes.py` | `scaffold-method`, ama tek örnek yerine kuralın her koşulunu iki yönüyle de gösteren en çok 4 çözülmüş parça |
+| `tailN` | `drive.py` | `keep-kv`, ama son N ham token da kalır; bir sonraki katlamada yenisiyle değişir (nasıl yapıldığının örnekleri) |
+| `pause:N` | `drive.py` | N token'da bir "dur ve toparla" cümlesi, hiçbir şey silinmez: not almanın kazancını durmanın kazancından ayırır |
+| `allergy` | `drive.py` | `tonic` gibi geri sarar, ısıtmak yerine döngüdeki token'lara 128 token boyunca sönen logit cezası verir (2.5) |
+| `sleep-cursor` | `notes.py` | `sleep-hunt`, önce "nereye kadar bakıldı, nereden sürecek" alanı; temiz kayıtlar listelenmez |
+| `check:N` | `drive.py` | N token'da bir deneme cevabı yazılır; token başına ortalama en yüksek olasılık `SURE`'u geçerse cevap verilir, geçmezse deneme silinir ve düşünme sürer (DEER'in ölçütü) |
+| `oracle-N` | `variants.py` | notsuz; sonuçların kendisini taşıyan cümlelerin KV'si kalır. Cümle seçen her yöntemin (1.3, 2.3, 3.1) tavanı |
+| `--refs` | `drive.py` | ekili hatalı dosyada düşünürken projenin öteki dosyalarındaki tanımlar `[REF]` ile gelir (E6b, gerçek proje) |
 
 ```mermaid
 flowchart LR

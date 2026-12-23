@@ -6,10 +6,11 @@ Extending: a new way of accumulating notes is a case of test_folder_contexts.
 
 from argparse import Namespace
 
+import numpy as np
 import pytest
 
 from tests.test_thinking_notes import FakeSession
-from tools.thinking_notes import drive, notes, tasks
+from tools.thinking_notes import drive, notes, replay, tasks
 from tools.thinking_notes import experiment as ex
 
 EM, ER = ord("|"), ord("#")
@@ -173,3 +174,94 @@ def test_a_style_keeps_its_own_closing_words_in_whole_runs():
     s = Model("aaaaaaa\n\nb|" + _pad(SAY) + "yes#", asleep=["NOTE"])
     drive.solve(s, TASK, drive.Policy("sleep-status", "append", "keep-kv", chunk=6), limit=500)
     assert notes.STATUS_CLOSE in s.decode(s.context)
+
+
+def test_tail_keeps_the_newest_raw_tokens_until_the_next_fold():
+    s = Model(asleep=["ONE", "TWO"])
+    s.feed(s.tokenize("HEAD"), restart=True)
+    folder = drive.Folder(s, 4, "TASK", drive.parse_policy("sleep:append:tail2:9"))
+    contexts = []
+    for part in ("AA~1", "BB~2"):
+        s.feed(s.tokenize(part))
+        folder.fold(s.tokenize(part))
+        contexts.append(s.decode(s.context))
+        assert len(s.context) == 4 + folder.held
+    first, second = contexts
+    assert first.startswith("HEAD~1") and "AA" not in first and "ONE" in first
+    assert "~1" not in second and "BB" not in second
+    assert second.index("ONE") < second.index("~2") < second.index("TWO")
+    assert not any(window for _, _, window in s.drops)
+
+
+def test_a_loop_leaves_no_tail():
+    s = Model(asleep=["ONE"])
+    s.feed(s.tokenize("HEAD"), restart=True)
+    folder = drive.Folder(s, 4, "TASK", drive.parse_policy("sleep:append:tail2:9"))
+    s.feed(s.tokenize("zz"))
+    folder.fold(s.tokenize("zz"), looped=True)
+    assert "zz" not in s.decode(s.context) and s.drops[-1][2]
+
+
+def test_pause_only_adds_a_sentence():
+    s = Model("aaaaaaa\n\nbbb|" + _pad(SAY) + "yes#")
+    row = drive.solve(s, TASK, drive.parse_policy("pause:6"), limit=500)
+    context = s.decode(s.context)
+    assert row["policy"] == "pause:6" and row["solved"] == ["x"] and s.drops == []
+    assert "aaaaaaa\n\n" + drive.PAUSE + "bbb" in context and row["folds"] == 1
+
+
+def test_allergy_fades_a_penalty_on_the_looping_tokens():
+    s = Model("ok xyxyxy@" + "c" * 200 + "|" + _pad(SAY) + "yes#", asleep=["N"])
+    row = drive.solve(s, TASK, drive.parse_policy("sleep:append:allergy:5000"), limit=1000)
+    calls = [c for c in s.calls if c.get("penalty")]
+    assert row["solved"] == ["x"] and row["loops"] == 1
+    assert [c["penalty"] for c in calls] == list(drive.PENALTIES)
+    assert sum(c["max_tokens"] for c in calls) == drive.TONIC_TOKENS
+    assert all(set(c["penalty_ids"]) == {ord("x"), ord("y")} for c in calls)
+    assert all(c["temperature"] == 1.0 for c in calls)
+
+
+def test_refs_offer_the_definitions_of_other_files(tmp_path):
+    (tmp_path / "a.py").write_text("def here():\n    return 1\n")
+    (tmp_path / "b.py").write_text("X = 1\n\n\ndef other_one(x):\n    return x\n\n\ndef twice_it():\n    pass\n\n\ndef read():\n    pass\n")
+    (tmp_path / "c.py").write_text("def twice_it():\n    pass\n\n\ndef long_one():\n" + "    x = 1\n" * tasks.LIBRARY_LINES)
+    (tmp_path / "bad.py").write_text("def (")
+    library = tasks.project_library(tmp_path, "a.py")
+    # Its own names, names with two definitions, long bodies and plain words are left out.
+    assert library == {"other_one": ("b.py:L4-L5", "def other_one(x):\n    return x")}
+
+
+def test_the_cursor_comes_before_the_anomalies():
+    text = notes.TEMPLATES["sleep-cursor"]
+    assert text.index("Position") < text.index("Anomalies") and "fine" in text
+    assert drive.parse_policy("sleep-cursor:append:splice:3000")
+
+
+class Sure(Model):
+    """Trial answers are read token by token from the logits: "yes" and the end."""
+
+    def __init__(self, script, strengths):
+        super().__init__(script)
+        self.strengths = iter(strengths)
+
+    def restore(self, slot):
+        self.trial = None
+        return super().restore(slot)
+
+    def logits(self, path):
+        if getattr(self, "trial", None) is None:
+            self.trial, self.strength = iter("yes#"), next(self.strengths)
+        row = np.zeros(128, dtype=np.float32)
+        row[ord(next(self.trial))] = self.strength
+        return row
+
+
+def test_check_stops_only_when_the_trial_answer_is_sure(tmp_path):
+    s = Sure("aaaaaaa\n\nbbbbbbb\n\nyes#", [1.0, 50.0])
+    row = drive.solve(s, TASK, drive.parse_policy("check:6"), limit=500, scratch=tmp_path / "row.bin")
+    assert row["policy"] == "check:6" and row["solved"] == ["x"] and s.drops == []
+    (at, low, text), (later, high, _) = row["checks"]
+    assert low < 0.1 and high > drive.SURE and text == "yes" and at < later
+    # The first trial left no trace; the second ended the thinking.
+    assert s.decode(s.context).count(replay.ASK_NOW.replace(ex.END_MESSAGE, "|")) == 1
+    assert row["asleep_tokens"] == 2 * len("yes")

@@ -132,6 +132,20 @@ def test_banned_ids_are_never_chosen(session, tmp_path):
     assert session.generate(max_tokens=1, temperature=0)["ids"] == [best]
 
 
+def test_a_penalty_is_taken_off_the_logits(session, tmp_path):
+    session.feed(TOKENS[:CUT])
+    session.save("cut")
+    row = session.logits(tmp_path / "row.bin")
+    best, second = (int(i) for i in np.argsort(-row)[:2])
+    gap = float(row[best] - row[second])
+    for penalty, chosen in ((gap / 2, best), (gap * 2, second)):
+        session.restore("cut")
+        assert session.generate(max_tokens=1, temperature=0, penalty=penalty, penalty_ids=[best])["ids"] == [chosen]
+    session.restore("cut")
+    with pytest.raises(SessionError):
+        session.generate(max_tokens=1, penalty=1, penalty_ids=[-1])
+
+
 def test_generate_breaks_on_the_given_text(session):
     session.feed(TOKENS[:CUT])
     session.save("cut")

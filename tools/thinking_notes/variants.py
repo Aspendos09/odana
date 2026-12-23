@@ -18,6 +18,9 @@ at once and writes replay.py's row format, so replay.table reads all of them:
   second  the note is written by another model that reads the thinking;
   label   the texts of a second run (--texts), fed again without the thinking
           and with a line that says what they are: is a bare list read at all?
+  oracle  no note: the sentences that state the judge's right results keep their
+          own keys and values, chosen with the answers known: the ceiling of
+          every method that picks sentences.
 
 Inputs: as replay.py; second also --writer (a ChatML GGUF). Output: JSON lines
 in --out; tasks already there are skipped.
@@ -57,6 +60,7 @@ LABELS = {
     "after": ("", "\nThe values above are the results I have worked out so far. I copy them as they are."),
 }
 ANCHOR_BUDGETS = (150, 540)  # tokens: as the idea says; as large as a scaffolded note
+ORACLE_BUDGETS = (540, 1500)  # tokens: as large as a note; nearly every stating sentence
 SLOT_GROUPS = {
     **{f"layer {n}": [i for i, layer in enumerate(SLOT_LAYERS) if layer == n] for n in (5, 11, 17, 23)},
     "layers 5+11": [0, 1, 4, 6],
@@ -128,6 +132,18 @@ def anchors(entropy: np.ndarray, spans: list[tuple[int, int]], budget: int) -> l
     after = np.array([entropy[t + 1 : t + 1 + FALL].mean() if t + 1 < len(entropy) else entropy[t] for t in range(len(entropy))])
     score = entropy + (entropy - after)
     return fitting(sorted(spans, key=lambda s: -score[s[0] : s[1]].max()), budget)
+
+
+def stating(pieces: list[str], spans: list[tuple[int, int]], judge, budget: int) -> list[tuple[int, int]]:
+    """The first sentence that states each right result, as far as `budget`
+    tokens go: what the best possible choice of sentences would keep."""
+    seen, first = set(), []
+    for a, b in spans:
+        new = set(tasks.right(judge("".join(pieces[a:b])))) - seen
+        if new:
+            seen |= new
+            first.append((a, b))
+    return fitting(first, budget)
 
 
 def keep_only(session, first: int, count: int, spans: list[tuple[int, int]]) -> None:
@@ -333,6 +349,21 @@ def run_kv(session, task: tasks.Task, thinking: str, args, scratch: Path) -> lis
     return record.rows
 
 
+def run_oracle(session, task: tasks.Task, thinking: str, args, scratch: Path) -> list[dict]:
+    """The ceiling of every method that keeps chosen sentences without a note."""
+    record = Recorder(session, task, args)
+    for cut, head, raw in _at_cuts(session, task, thinking, args):
+        record("full", cut)
+        pieces = [session.decode([i]) for i in raw]
+        for budget in ORACLE_BUDGETS:
+            session.restore("raw")
+            kept = stating(pieces, sentences(pieces), task.judge, budget)
+            keep_only(session, head, len(raw), kept)
+            text = "".join("".join(pieces[a:b]) for a, b in kept)
+            record(f"oracle-{budget}", cut, sum(b - a for a, b in kept), held=len(tasks.right(task.judge(text))), text=text)
+    return record.rows
+
+
 def run_slots(session, task: tasks.Task, thinking: str, args, scratch: Path) -> list[dict]:
     record = Recorder(session, task, args)
     for cut, head, raw in _at_cuts(session, task, thinking, args):
@@ -478,7 +509,7 @@ def run_label(session, task: tasks.Task, thinking: str, args, scratch: Path) -> 
     return record.rows
 
 
-EXPERIMENTS = {"kv": run_kv, "slots": run_slots, "chain": run_chain, "second": run_second, "shadow": run_shadow, "label": run_label}
+EXPERIMENTS = {"kv": run_kv, "slots": run_slots, "chain": run_chain, "second": run_second, "shadow": run_shadow, "label": run_label, "oracle": run_oracle}
 
 
 def _cut_texts(args, todo: list[tasks.Task], known: dict[str, str]) -> dict[str, tuple[str, dict[int, str]]]:

@@ -211,6 +211,18 @@ def scaffold_method(session, seed: int, at: Cut | None = None) -> Note:
     return fields(session, seed, SCAFFOLD_CUE, parts, FINAL_CLOSE, at)
 
 
+# With one example the model lost the branch the example did not show: 35 of 35
+# wrong values of a 100-result run (2026-12-23).
+CASES = "Finished pieces, one or two that between them show every condition of the rule both true and false, every step written out:"
+MAX_CASES = 4  # a guard, not a target
+
+
+def scaffold_cases(session, seed: int, at: Cut | None = None) -> Note:
+    """scaffold_method whose worked pieces cover every case of the rule."""
+    parts = [(METHOD, METHOD_TOKENS, 1, True), (CASES + "\n-", METHOD_TOKENS, MAX_CASES), (FINDINGS, FINDING_TOKENS, MAX_FINDINGS), (NEXT, NEXT_TOKENS, 1, True)]
+    return fields(session, seed, SCAFFOLD_CUE, parts, FINAL_CLOSE, at)
+
+
 def scaffold_status(session, seed: int, at: Cut | None = None) -> Note:
     """scaffold that also says what is checked and what comes next."""
     parts = [(STATUS_FINDINGS, FINDING_TOKENS, MAX_FINDINGS), ("My next action is", NEXT_TOKENS, 1)]
@@ -224,6 +236,10 @@ SLEEP_HUNT = (  # 4.2 and NoGo's reasons, for tasks with one goal and many dead 
     "Anomalies (EXPECTED x -> SAW y, where):\nRejected (hypothesis | the reason it cannot be):\nNext step (one line):\n\n"
     "=== TASK\n{prompt}\n=== LOG\n{raw}\n=== END OF LOG"
 )
+# sleep-hunt forgot how far a long list had been read and started over; a note
+# that lists what is fine grows with the list. One line keeps the place.
+SLEEP_CURSOR = SLEEP_HUNT.replace("Three fields", "Four fields").replace("Anomalies (", (
+    "Position (one line: checked up to and including X, go on at Y; do not list what was fine):\nAnomalies ("))
 SLEEP_DIFF = (  # 3.6 written asleep; the runtime keeps the table
     "Below are a task, a table of what is settled, and a new part of somebody's working log. Write only the changes the new "
     "part makes to the table, one per line and nothing else:\n"
@@ -285,7 +301,7 @@ MERGE = (  # branches.midflight: a shared state, not an answer
     "step. Do not continue the work.\n\n=== TASK\n{prompt}\n=== LOGS\n{raw}\n=== END OF LOGS"
 )
 CLOSES = {"sleep-status": STATUS_CLOSE, "sleep-method": FINAL_CLOSE}  # templates that do not end with SCAFFOLD_CLOSE
-TEMPLATES = {"sleep-status": SLEEP_STATUS, "sleep": SLEEP, "sleep-hunt": SLEEP_HUNT, "sleep-diff": SLEEP_DIFF, "judge": JUDGE,
+TEMPLATES = {"sleep-status": SLEEP_STATUS, "sleep": SLEEP, "sleep-hunt": SLEEP_HUNT, "sleep-cursor": SLEEP_CURSOR, "sleep-diff": SLEEP_DIFF, "judge": JUDGE,
              "sleep-method": SLEEP_METHOD, "sleep-diff-method": SLEEP_DIFF_METHOD, "sleep-slots": SLEEP_SLOTS, "merge": MERGE}
 
 
@@ -316,7 +332,7 @@ def _sleeper(template: str):
 STYLES = {
     "free": free, "scaffold": scaffold, "questions": questions, "questions-wide": questions_wide, "slots": slots,
     "surprise": surprise, "backward": backward, "wager": wager, "sponge": sponge,
-    "sleep": _sleeper("sleep"), "sleep-hunt": _sleeper("sleep-hunt"),
+    "sleep": _sleeper("sleep"), "sleep-hunt": _sleeper("sleep-hunt"), "sleep-cursor": _sleeper("sleep-cursor"),
     "sleep-status": _sleeper("sleep-status"), "scaffold-status": scaffold_status, "scaffold-final": scaffold_final,
-    "scaffold-method": scaffold_method, "sleep-method": _sleeper("sleep-method"),
+    "scaffold-method": scaffold_method, "scaffold-cases": scaffold_cases, "sleep-method": _sleeper("sleep-method"),
 }
