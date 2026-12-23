@@ -91,7 +91,7 @@ kontrol ediyordu.
 | e3-IQ2, IQ3 hız kapısı | E3 | süre kutusu: IQ2'de 5 görev tam, `flight.py` yok; IQ3'te yalnız `full`, 3 görev (5.9) |
 | e2-long, pbwm | A2, E2 | long: `full` ve bir kol, sınır düzeltilip tekrarlandı (5.11); pbwm: 4 dosyadan 2'si (5.12) |
 | chooser | otomatik seçim | süre kutusu: 5 görevden 4'ü (5.10) |
-| aime | Kapı 1, vakit kalırsa | 15 sorudan 1'i; `long` tekrarı için durduruldu, ölçüm sayılmaz (5.13) |
+| aime | Kapı 1, vakit kalırsa | 15 sorudan 5'i iki kolla, 6. yalnız `full` (5.14) |
 | b2-low | B2 | bitti, 40 soru (5.13) |
 
 Süre yüzünden kısalanlar: görev sayıları (çoğu 1–4), tohum sayısı 1. HumanEval+ 27 soru yerine ilk 5 uzun soru.
@@ -361,4 +361,28 @@ ayrıca koşulmadı.
 **Okuma:** doğruluk kaybı görünmüyor, token %46, süre %47 az. Düşük çaba 11 ve 31'i kazandı, 39'u kaybetti; bu fark
 gürültü sayılır. Sorular kolay, zor görevde ölçülmedi.
 
-AIME: yalnız ilk soru koştu, iki kol da doğru ve katlama olmadan (1484 token). Yöntem kıyası yok.
+AIME: 5.14.
+
+### 5.14 Tonik (gerçek döngülerde) ve AIME (06.31–07.02)
+
+HumanEval+ 31 ve 40, sıcaklık 0: `full`'un döngüye girdiği iki soru. Katlayan kollarda döngü yerinde uyku notu alınıyor.
+
+| Soru | full | sleep-hunt splice | sleep-hunt tonic |
+|---|---|---|---|
+| 31 | 0/2, döngü | 2/2, 41 s | 2/2, 28 s |
+| 40 | 0/2, döngü | 2/2, 63 s | 2/2, 65 s |
+
+**Okuma:** kurtaran, döngüyü silip not alarak sürmek; tonik (128 token yüksek sıcaklık) doğrulukta bir şey eklemedi.
+
+AIME 2024, sıcaklık 1, sınır 16000, 4000'de bir katlama (süre bitince 6. sorunun ikinci kolu eksik kaldı):
+
+| Soru | full | scaffold-method |
+|---|---|---|
+| 60 | doğru, 23 s | doğru, 23 s (katlama yok) |
+| 61 | doğru, 110 s, tepe 7447 | doğru, 118 s, tepe 4213 |
+| 62 | bitmedi, 246 s, tepe 16129 | bitmedi, 256 s, tepe 5405 |
+| 63 | bitmedi, 246 s, tepe 16151 | bitmedi, 264 s, tepe 5720 |
+| 64 | doğru, 116 s, tepe 7750 | doğru, 276 s, tepe 7002 |
+| 65 | doğru, 153 s | – |
+
+**Okuma:** doğruluk eşit (3/5), tepe 1,1–3,0 kat küçük, toplam süre %26 uzun. Bitmeyeni bitirmedi.

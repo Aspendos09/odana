@@ -274,6 +274,8 @@ değerleri kusursuz taşıyor, model katlamadan sonra **kuralı yanlış uyguluy
   8816) modelin cevabı bildiği hâlde yeniden kontrol ettiğini gösteriyor. `gnss.py`'de kapatma işe yaramadı: model
   düşünmeye cevapta devam etti. Zorla kapatma kullanıcının istediği yol değil; burada denetim koludur ve not almanın
   hata avındaki kazancının ne kadarının "dur ve toparla"dan geldiği ayrılmadı.
+- *Döngüyü nota çevirmek işe yaradı.* `full`'un tekrar döngüsüne girdiği iki soruda, döngü yerinde not alıp ham kısmı
+  silen iki kol da ikisini doğru çözdü (28–65 s). Bu, Aşama 3'ün ilk kanıtı; iki soru, tek koşu.
 - *Kayan pencereyi temizlemek* (`splice`) hatırlamada zararsız, tam koşuda birkaç kez daha kötü (registers-41: 35'e karşı 21).
 
 **A / B / C hatları ve E1–E6.**
@@ -291,7 +293,7 @@ değerleri kusursuz taşıyor, model katlamadan sonra **kuralı yanlış uyguluy
 | C2, E6b: `[REF]` ile tanım getirme | 15 yanlışın 10'u, tanımsız 0; 1280 ek token, 16 tanımın hepsi geldi | düzenek çalışıyor; <1K şartı aşıldı, tanımları baştan vermekle kıyas yok |
 | E3: düşük bitli model | IQ2, `Q2_K_XL` ile aynı 2 görevi çözüyor, aynı 3'ünde bitmiyor; `close:6000` 4/5, uyku `keep-kv` 3/5, `splice` 1/5 (+ bir yarım: 22/40) | kayıp görünmediği için koşul hesaplanamaz; Q8/Q6 üst sınırı yok |
 | Otomatik yöntem seçimi | görülmemiş 4 görevin 3'ünde doğru tür (audit-61'i registers sandı) | çalışıyor, audit ile registers karışabiliyor |
-| AIME 2024 | 15 sorudan 1'i koştu, katlama olmadı | ölçülmedi |
+| AIME 2024, ilk 5 soru | `full` 3/5, `scaffold-method` 3/5 (aynı sorular); tepe 16151'e karşı 7002, süre 740'a karşı 936 s | doğruluk eşit, bağlam küçük, %26 yavaş; 5 soru az |
 
 **22 fikrin sonucu.** Inkling 2 Mini `Q2_K_XL`, tek GPU. "Hatırlama": katlamadan hemen sonra 97 registers sonucundan
 tutulan (`keep-kv`, sıcaklık 0) ya da 32 audit bulgusundan tutulan. "Tam koşu": model kendisi bitirene kadar.
@@ -317,12 +319,12 @@ tutulan (`keep-kv`, sıcaklık 0) ya da 32 audit bulgusundan tutulan. "Tam koşu
 | 4.1 4 yuva | hatırlama 92/97, audit 14/32 | hata avında kapılı hâli (`pbwm`) 2 dosyada 0/2, ikisi de sınırda; elendi |
 | 4.2 yalnız sürpriz | hatırlama 88/97, audit 18/32 ve 12 yanlış alarm | elendi; `sleep-hunt` aynı fikri daha iyi yapıyor |
 | 4.3 geriye oynatma | hatırlama 6/97, audit 9/32 | elendi |
-| 4.4 tonik sıfırlama | seçilen iki HumanEval+ sorusunda döngü çıkmadı | **sınanamadı** |
+| 4.4 tonik sıfırlama | `full`'un döngüye girdiği iki soruda (HumanEval/31, 40) `full` 0/2, döngüde not alıp temizleme (`splice`) 2/2, tonik 2/2 | **döngüde not almak işe yaradı**; sıcaklık artışı doğrulukta ek kazanç vermedi |
 
-**Ölçülmeyenler:** 2.3 (uzman radarı), 2.5 (negatif logit), 4.4 (tonik; döngü gerekti), dalların paralel koşma süresi, ikinci
-modelin CPU'da hızı, Q8/Q6 üst sınırı, gerçek projede `[REF]`, AIME, `flight.py`'nin çoğu kolu, `package` görevi.
+**Ölçülmeyenler:** 2.3 (uzman radarı), 2.5 (negatif logit), dalların paralel koşma süresi, ikinci
+modelin CPU'da hızı, Q8/Q6 üst sınırı, gerçek projede `[REF]`, AIME'nin 10 sorusu, HumanEval+'ın 88 sorusu, `flight.py`'nin çoğu kolu, `package` görevi.
 
 **Sıradaki iş.** (1) Katlamadan sonraki yeni işi korumak: notun örneği her dalı göstersin; olmazsa son birkaç çözülmüş parça
 ham kalsın. `long` görevinde, en az 5 tohum; tek tohumla karar verilmez. (2) Audit ve hata avı için temiz kayıtları
 listelemeyen ama nerede kaldığını tutan not. (3) Not almanın kazancını "dur ve toparla"dan ayıran kol. (4) B2'yi zor
-sorularda ölçmek. (1) geçmeden `native/server/chat_api.cpp`'ye dokunulmaz.
+sorularda ölçmek. (5) Döngüde not almayı daha çok döngülü soruda ölçmek: uzun görevden bağımsız, sunucuya en yakın aday. (1) geçmeden `native/server/chat_api.cpp`'ye dokunulmaz.
