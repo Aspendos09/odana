@@ -365,6 +365,37 @@ def test_probe_ends_the_thinking_once_two_short_answers_agree(tmp_path):
     assert row["answer"] == "{} because" and s.decode(s.context).count("{") == 1
 
 
+def test_thinking_that_does_not_settle_starts_again(tmp_path):
+    # Nothing agrees within 12 tokens, so the first thinking is thrown away.
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\nccccccc\n\nddddddd\n\n} so#", ["1}", "2}", "42}", "42}"])
+    row = drive.solve(s, SHORT, drive.parse_policy("probe:6:0.9:2:12"), limit=500, scratch=tmp_path / "row.bin")
+    assert (row["policy"], row["restarts"], row["answer"]) == ("probe:6:0.9:2:12", 1, "{} so")
+    context = s.decode(s.context)
+    assert "aaaaaaa" not in context and "bbbbbbb" not in context and "ccccccc\n\nddddddd\n\n" in context
+    assert "aaaaaaa" in "".join(row["parts"])  # thrown away, but counted and recorded
+    assert row["tokens"] == 4 * 9 + len("} so") and len({c["seed"] for c in s.calls}) == len(s.calls)
+
+
+def test_answers_of_two_attempts_are_not_compared(tmp_path):
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\nccccccc\n\nddddddd\n\neeeeeee\n\n} so#", ["1}", "42}", "42}", "1}", "1}"])
+    row = drive.solve(s, SHORT, drive.parse_policy("probe:6:0.9:2:15"), limit=50, scratch=tmp_path / "row.bin")
+    # The third answer equals the second, but that one belongs to the thinking
+    # thrown away. The last attempt goes on: too little is left for another.
+    assert row["restarts"] == 1 and len(row["checks"]) == 5 and row["finish"] == "stop"
+
+
+def test_a_loop_starts_again_too(tmp_path):
+    s = Probed("aaaaaaa@" * 5 + "bbbbbbb\n\nccccccc\n\n} so#", ["42}", "42}"])
+    row = drive.solve(s, SHORT, drive.parse_policy("probe:6:0.9:2:12"), limit=500, scratch=tmp_path / "row.bin")
+    assert row["restarts"] == 5 and "aaaaaaa" not in s.decode(s.context) and row["answer"] == "{} so"
+
+
+@pytest.mark.parametrize("text", ["tell:6:0.9:2:12", "sleep:append:keep-kv:15+probe:6:0.9:2:12"])
+def test_only_a_plain_probe_can_start_again(text):
+    with pytest.raises(argparse.ArgumentTypeError):
+        drive.parse_policy(text)
+
+
 def test_tell_says_the_answer_once_before_it_closes(tmp_path):
     trials = ["42}"] * 4
     s = Probed("aaaaaaa\n\nbbbbbbb\n\nccc|" + _pad(SAY) + "{42}#", trials)

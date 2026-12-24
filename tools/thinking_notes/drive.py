@@ -21,6 +21,9 @@ For each task and policy:
   probe:N:SURE:SAME  the short answer is asked for every N tokens; the last SAME
             being equal and each SURE ends the thinking (probes.py); also behind
             a folding policy: STYLE:MODE:ARM:CHUNK+probe:N:SURE:SAME;
+  probe:N:SURE:SAME:AFTER  and thinking that has not settled AFTER tokens (or
+            loops) is thrown away: the prompt is thought through again with
+            another seed, as long as the limit leaves room for AFTER more;
   tell:N:SURE:SAME  as probe, but the first time the model is only told what
             it already answers (probes.TELL) and may end by itself or object;
   close:N   the thinking is closed after N tokens and the answer asked for.
@@ -89,11 +92,12 @@ class Policy:
     every: int = 0
     rule: probes.Rule | None = None
     tells: bool = False  # the rule first tells, then closes
+    after: int = 0  # tokens an attempt may think without settling (0: no limit)
 
     @property
     def name(self) -> str:
         folding = f"{self.style}:{self.mode}:{self.arm}:{self.chunk}" if self.folds else f"{self.style}:{self.chunk}"
-        probing = f"{'tell' if self.tells else 'probe'}:{self.every}:{self.rule.sure:g}:{self.rule.same}" if self.every else ""
+        probing = f"{'tell' if self.tells else 'probe'}:{self.every}:{self.rule.sure:g}:{self.rule.same}" + f":{self.after}" * bool(self.after) if self.every else ""
         return probing if self.style == "probe" else folding + f"+{probing}" * bool(probing)
 
     @property
@@ -281,6 +285,7 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
     short: list[probes.Probe] = []
     told: list[int] = []  # what "tell" fed
     since = 0  # tokens thought since the last short answer
+    restarts = begun = 0  # begun: the total at which the present attempt began
     said, recalled, recalled_tokens = "", 0, 0  # said: the part without what was fed into it
     total = loops = turn = hot = 0  # hot: tokens still to be drawn warmer
     peak, answer, thinking, finish = len(head), "", True, ""
@@ -293,6 +298,20 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
         part.extend(ids)
         thinking = False
         answer = task.probe[0] if short_form else ""
+
+    def again() -> bool:
+        """Throws the thinking away and starts over, if there is room."""
+        nonlocal restarts, begun, said
+        if not policy.after or limit - total < policy.after:
+            return False
+        session.feed(head, restart=True)
+        parts.append(session.decode(part))
+        part.clear()
+        short.clear()
+        library.forget()
+        said, begun = "", total
+        restarts += 1
+        return True
 
     def probe() -> None:
         nonlocal since
@@ -309,11 +328,14 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
                 short.clear()
             else:
                 close(short_form=True)
+        elif total - begun >= policy.after:
+            again()
 
     def fold(looped: bool = False) -> None:
         nonlocal said, hot
         if policy.style == "probe" and looped:
-            close(short_form=True)
+            if not again():
+                close(short_form=True)
             return
         if policy.style == "check":
             sure, text = trial(session, scratch, speech.answer_open, [end_thought, end_reply])
@@ -402,7 +424,7 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             finish = "stop"
         elif reply["finish"] == "loop":
             loops += 1
-            if not folding or loops > MAX_LOOPS:
+            if not folding or loops > MAX_LOOPS and not policy.after:
                 finish = "loop"
             else:
                 fold(looped=True)
@@ -432,6 +454,8 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
         row |= {"asleep_tokens": folder.asleep_tokens, "asleep_peak": folder.asleep_peak, "again": worked_again(parts, folder.written)}
     if checks:
         row["checks"] = checks
+    if policy and policy.after:
+        row["restarts"] = restarts
     return row
 
 
@@ -499,7 +523,7 @@ def table(rows: list[dict]) -> str:
 
 
 def parse_policy(text: str) -> Policy | None:
-    """"full", close:TOKENS, pause:TOKENS, check:TOKENS, probe:TOKENS:SURE:SAME
+    """"full", close:TOKENS, pause:TOKENS, check:TOKENS, probe:TOKENS:SURE:SAME[:AFTER]
     or STYLE:MODE:ARM:CHUNK, this one also with "+probe:..." behind it."""
     if text == "full":
         return None
@@ -507,11 +531,13 @@ def parse_policy(text: str) -> Policy | None:
         return Policy(plain[1], "", "", int(plain[2]))
     text, _, probing = text.partition("+") if not text.startswith(("probe:", "tell:")) else ("", "", text)
     if probing:
-        if not (asked := re.fullmatch(r"(?:probe|tell):([1-9]\d*):([01]|0\.\d+):([1-9])", probing)):
-            raise argparse.ArgumentTypeError(f"{probing}: want probe:TOKENS:SURE:SAME or tell:TOKENS:SURE:SAME")
+        if not (asked := re.fullmatch(r"(?:probe|tell):([1-9]\d*):([01]|0\.\d+):([1-9])(?::([1-9]\d*))?", probing)):
+            raise argparse.ArgumentTypeError(f"{probing}: want probe:TOKENS:SURE:SAME[:AFTER] or tell:TOKENS:SURE:SAME")
+        if asked[4] and (text or probing.startswith("tell")):
+            raise argparse.ArgumentTypeError(f"{probing}: only a plain probe can start again")
         every, rule = int(asked[1]), probes.Rule(float(asked[2]), int(asked[3]))
         folding = parse_policy(text) if text else Policy("probe", "", "", every)
-        return replace(folding, every=every, rule=rule, tells=probing.startswith("tell"))
+        return replace(folding, every=every, rule=rule, tells=probing.startswith("tell"), after=int(asked[4] or 0))
     style, mode, arm, chunk = text.split(":")
     if arm.startswith("tail") and mode != "append":
         raise argparse.ArgumentTypeError(f"{text}: a tail needs the mode append")

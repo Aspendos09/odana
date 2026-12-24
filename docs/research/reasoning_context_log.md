@@ -716,3 +716,23 @@ yazıyor. İkisi de "kesmek yerine söylemek" (fikir 4) seçeneğini ölçmemiş
 **Yoklamanın bedeli (ölçüldü, `odana_eval7.exe`, ~6K bağlam).** Yer imi: `save` + `restore` 113 ms → `mark` + `rewind` 0,7 ms. 8 token'lık giriş 129 ms, sonuç
 token'ı başına 15 ms; bir kısa yoklama ~0,2 s, yani 500 token'da bir sorulunca ~%2,5. Kayıtlı düşünmeyi yeniden oynatmanın süresi ise önişlemede (~620 token/s).
 
+5. **Araç çağrısı kısa cevaptır (henüz ölçülmedi).** Kodlama ajanında bir turun "cevabı" çoğu kez araç çağrısıdır: adı ve hedefi 5–20 token, biçimi sunucuca
+   bilinir. Yani `Task.probe` gerektirmeden, her ajan isteğinde sorulabilir: düşünmeyi kapat, araç çağrısı girişini besle, ad + ilk değişkeni oku. İki yoklama
+   aynıysa düşünmeyi bitir ya da aracı **önden çalıştır** (yalnız okuyan araçlar). [2607.03333](https://www.alphaxiv.org/abs/2607.03333) *SPORK* ikinci yolu
+   ölçmüş (araç adı tahmini %75–100, Qwen3-32B) [arama özeti]; düşünmeyi bununla bitirmeyi ölçen bulamadım.
+   **Ölçümden önce okunan:** SPORK düşünmeyi hiç bitirmiyor, yalnız okuyan araçları önden çalıştırıyor. Değişkenler dahil tam aynı çağrı oranı (GAIA) başta %8,
+   düşünmenin %80'inde %61, sonunda %97 [Ö]. Yani arama metni gibi serbest değişkenler geç oturuyor. *Beklenti (25 Aralık 00.05, ölçümden önce):* erken yoklama
+   son çağrıyla çoğu adımda **aynı olmaz**; kural (iki aynı, ortalama ≥ 0,9) adımların en çok üçte birinde kapatır. Geçme koşulu: kapattığı adımların ≥ %90'ında
+   çağrı, düşünme bitince yapılacak olanla aynı olmalı. Kayıtlı ajan koşularının adımları üzerinde ölçülecek (`tool_probe.jsonl`).
+   [2412.20993](https://arxiv.org/html/2412.20993) *Certaindex/DynaSoR* yalnız cevapların aynılığına bakıyor, token olasılığına bakmıyor; kısa cevabı olmayan
+   işleri ele almıyor. Bizim verimizde yalnız aynılık doğru cevap kaybettirdi (10.2).
+
+6. **Oturmayan düşünmeyi uzatma, baştan başlat.** Kural (iki aynı, emin kısa cevap) N token içinde kapatmadıysa düşünme atılır, istem yeni tohumla baştan düşünülür.
+   Dayanak: `flight.py` yalnız 3. tohumda, ama orada 1129 token'da oturdu; bitmeyen koşular uzadıkça düzelmiyor. Okunanlar: R1-Distill-7B'de AIME koşularının
+   %43,5'i 10 bin token'da bitmiyor, bitenlerin %96,5'i, bitmeyenlerin %11,5'i doğru ([2607.21433](https://arxiv.org/html/2607.21433)); başka tohumla
+   bitip bitmediğini ölçmemişler. *Thinking Traps / TAAR* (ACL 2026 Findings) yeniden başlatmayı öneriyor [arama özeti; PDF okunamadı].
+   *Çevrimdışı hesap (`restart.py`, görülen 4 dosya × 3 tohum, bütün tohum sıraları; N aynı veride seçildi, kanıt sayılmaz):* N = 2000: 4,00/4 dosya, 2454
+   token; N = 3000: 4,00/4, 2880; başlatmasız: 3,33/4, 4017. N = 1000 erken: 6017 token.
+   *Beklenti (25 Aralık 00.10, görülmeyen dosyaların yoklamaları daha yokken):* N = 3000 görülmeyen 4 dosyada başlatmasız kuraldan az olmayan doğru ve daha az token.
+   Yanılma yolu: her tohum aynı yanlışta emin olursa başlatma işe yaramaz.
+
