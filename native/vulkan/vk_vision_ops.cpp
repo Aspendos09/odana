@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "vulkan/vk_internal.h"
+#include "vulkan/vk_select.h"
 
 namespace odana::vulkan {
 
@@ -93,33 +94,43 @@ void VkBackend::Gelu(backend::Tensor x, int64_t n, backend::GeluKind kind) {
 void VkBackend::EmbedBlend(const backend::Weight& table,
                            Span<const int32_t> index, Span<const float> weights,
                            int64_t taps, backend::Tensor out) {
-  // The table is F32 in the mapped file (the encoder's learned positions);
-  // blend on the host and upload, as Embed does for token rows.
+  // Upload tap indices/weights and blend directly on GPU (embed_blend.comp).
   const int64_t n = out.rows, cols = table.cols;
-  if (embed_scratch_.size() < size_t(n * cols)) {
-    embed_scratch_.resize(size_t(n * cols));
-  }
-  const gguf::TensorInfo& ti = tensor_infos_[table.index];
-  const float* base =
-      reinterpret_cast<const float*>(tensor_data_.data + ti.offset);
-  for (int64_t r = 0; r < n; ++r) {
-    float* dst = embed_scratch_.data() + r * cols;
-    std::fill(dst, dst + cols, 0.0f);
-    for (int64_t k = 0; k < taps; ++k) {
-      const uint64_t at = uint64_t(r * taps + k);
-      const float* src = base + int64_t(index[at]) * cols;
-      for (int64_t i = 0; i < cols; ++i) dst[i] += weights[at] * src[i];
-    }
-  }
-  const VkDeviceSize bytes = VkDeviceSize(n * cols) * sizeof(float);
-  EnsureStaging(bytes);
-  Flush();  // an earlier recorded copy may still read the staging buffer
-  std::memcpy(staging_.mapped().data(), embed_scratch_.data(), size_t(bytes));
+  if (n <= 0 || cols <= 0 || taps <= 0) return;
+  EnsureScratch(embed_blend_idx_, n, taps);
+  EnsureScratch(embed_blend_wts_, n, taps);
+  const std::span<const uint8_t> idx_bytes{
+      reinterpret_cast<const uint8_t*>(index.data),
+      size_t(index.size * sizeof(int32_t))};
+  const std::span<const uint8_t> wts_bytes{
+      reinterpret_cast<const uint8_t*>(weights.data),
+      size_t(weights.size * sizeof(float))};
+  const VkDeviceSize total_bytes =
+      VkDeviceSize(idx_bytes.size() + wts_bytes.size());
+  EnsureStaging(total_bytes);
+  Flush();
+  std::memcpy(staging_.mapped().data(), idx_bytes.data(), idx_bytes.size());
+  std::memcpy(staging_.mapped().data() + idx_bytes.size(), wts_bytes.data(),
+              wts_bytes.size());
   BeginCmd();
-  const VkBufferCopy region{0, 0, bytes};
-  fns_.vkCmdCopyBuffer(cmd_, staging_.handle(), tensors_[out.id].buf.handle(),
-                       1, &region);
+  const VkBufferCopy c_idx{0, 0, VkDeviceSize(idx_bytes.size())};
+  const VkBufferCopy c_wts{VkDeviceSize(idx_bytes.size()), 0,
+                           VkDeviceSize(wts_bytes.size())};
+  fns_.vkCmdCopyBuffer(cmd_, staging_.handle(),
+                       tensors_[embed_blend_idx_.id].buf.handle(), 1, &c_idx);
+  fns_.vkCmdCopyBuffer(cmd_, staging_.handle(),
+                       tensors_[embed_blend_wts_.id].buf.handle(), 1, &c_wts);
   TransferBarrier();
+  const std::array<VkBuffer, 4> bufs = {
+      weights_[table.index].buf.handle(),
+      tensors_[embed_blend_idx_.id].buf.handle(),
+      tensors_[embed_blend_wts_.id].buf.handle(),
+      tensors_[out.id].buf.handle()};
+  const EmbedBlendPC pc{uint32_t(n), uint32_t(cols), uint32_t(taps)};
+  const uint32_t groups = uint32_t((uint64_t(n) * uint64_t(cols) + 255u) / 256u);
+  DispatchSimple(p_embed_blend_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("embed_blend", ProfileKind::kOther, n, cols),
+                 groups, 1, 1);
   ++tensors_[out.id].version;
 }
 
@@ -135,7 +146,7 @@ void VkBackend::Rope(backend::Heads x, int64_t n, int64_t head_dim,
   const HeadNormRopePC pc{
       uint32_t(x.tensor.cols), uint32_t(x.offset),     uint32_t(x.stride),
       uint32_t(head_dim),      uint32_t(rope_dims),    uint32_t(table_first),
-      uint32_t(out.tensor.cols), uint32_t(out.first), 0.0f};
+      uint32_t(out.tensor.cols), uint32_t(out.first), 0.0f, 0u};
   const int64_t heads = out.tensor.cols / head_dim;
   DispatchSimple(normal_pairs ? p_rope_only_normal_ : p_rope_only_, bufs,
                  std::as_bytes(std::span{&pc, 1}),
@@ -166,7 +177,15 @@ void VkBackend::FullAttention(backend::Heads q, backend::Heads k,
       uint32_t(v.tensor.cols), uint32_t(v.offset), uint32_t(v.stride),
       uint32_t(out.cols),
       shape.scale};
-  const bool f16 = fast_math_ && has_fp16_ && shape.head_dim % 8 == 0;
+  OpKey fa_key{};
+  fa_key.op = Op::kFullAttention;
+  fa_key.n = n;
+  fa_key.group = shape.heads / shape.kv_heads;
+  fa_key.head_dim = shape.head_dim;
+  fa_key.fast_math = fast_math_;
+  const Choice fa_choice = SelectWithDb(fa_key, facts_, tuning_, &perf_db_);
+  LogFallbackOnce(fa_key, fa_choice);
+  const bool f16 = fa_choice.variant == Variant::kFullAttentionF16;
   const bool d64 = f16 && shape.head_dim == 64;
   const char* name =
       d64 ? "full_attention_f16_d64"

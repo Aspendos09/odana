@@ -75,6 +75,10 @@ struct AttentionShape {
   int64_t kv_heads;
   int64_t head_dim;
   float scale;
+  int32_t window = 0;          // >0: sliding window of `window` positions
+  float logit_softcap = 0.0f;  // >0: cap * tanh(s / cap) after scale
+  int32_t bidir_start = -1;    // bidirectional span [bidir_start, bidir_end)
+  int32_t bidir_end = -1;
 };
 
 /// Heads laid out with a stride inside each row of a tensor: head h of a row
@@ -186,6 +190,9 @@ struct StepTicket {
 
 class Backend {
  public:
+  /// True for dry-run planning backends (no device buffers or host weight
+  /// bytes, ARCHITECTURE 16.3). Models may skip host-only table reads.
+  [[nodiscard]] virtual bool IsDryRun() const { return false; }
   /// A zero-filled rows x cols tensor; !valid() when out of memory.
   [[nodiscard]] virtual Tensor Allocate(int64_t rows, int64_t cols) = 0;
   /// An attention KV cache of rows positions x cols values, stored in the
@@ -193,6 +200,12 @@ class Backend {
   /// Attention; never Upload/Read). Default: Allocate's FP32. Vulkan --fast
   /// stores FP16, half the bytes (ARCHITECTURE 5.3.6).
   [[nodiscard]] virtual Tensor AllocateKv(int64_t rows, int64_t cols) {
+    return Allocate(rows, cols);
+  }
+  /// Allocates a recurrent state matrix (e.g. GatedDeltaNet state).
+  /// Default: Allocate's FP32. Fast CPU with ODANA_GDN_FP16=1 stores FP16
+  /// while still computing updates in FP32.
+  [[nodiscard]] virtual Tensor AllocateState(int64_t rows, int64_t cols) {
     return Allocate(rows, cols);
   }
   /// Copies t.size() host floats into t.
@@ -654,6 +667,46 @@ class Backend {
   virtual void FullAttention(Heads q, Heads k, Heads v, int64_t n,
                              const AttentionShape& shape, Tensor out) {
     (void)q, (void)k, (void)v, (void)n, (void)shape, (void)out;
+  }
+  /// Normalized Walsh-Hadamard transform along each of n rows in blocks of
+  /// block_size (128 for Bonsai FWHT, 512 for Pack of Pups), followed by
+  /// elementwise multiplication by `signs` when non-null (ARCHITECTURE 16.11).
+  virtual void HadamardTransform(Tensor x, int64_t n, int64_t block_size,
+                                 const Weight* signs, Tensor out) {
+    (void)x, (void)n, (void)block_size, (void)signs, (void)out;
+  }
+  /// Clamps the first `count` floats of `x` in place to `[lo, hi]`.
+  virtual void Clamp(Tensor x, int64_t count, float lo, float hi) {
+    (void)x, (void)count, (void)lo, (void)hi;
+  }
+  /// Elementwise binary/unary op on `count` floats in place in `a`:
+  ///   op == 0: a[a_offset + i] *= b[b_offset + i] * scale_b
+  ///   op == 1: a[a_offset + i] = scale_a * a[a_offset + i] + scale_b * b[b_offset + i]
+  ///   op == 2: a[a_offset + i] *= scale_a  (b may alias a)
+  ///   op == 3: a[a_offset + i] *= sigmoid(b[b_offset + i]) (GLU gate)
+  ///   op == 4: a[a_offset + i] = silu(a[a_offset + i])  (b may alias a)
+  virtual void ElemBinary(Tensor a, int64_t a_offset, Tensor b,
+                          int64_t b_offset, int64_t count, uint32_t op,
+                          float scale_a = 1.0f, float scale_b = 1.0f) {
+    (void)a, (void)a_offset, (void)b, (void)b_offset, (void)count, (void)op;
+    (void)scale_a, (void)scale_b;
+  }
+  void Mul(Tensor a, Tensor b, int64_t count) {
+    ElemBinary(a, 0, b, 0, count, 0u, 1.0f, 1.0f);
+  }
+  void Axpby(Tensor a, int64_t a_offset, Tensor b, int64_t b_offset,
+             int64_t count, float scale_a, float scale_b) {
+    ElemBinary(a, a_offset, b, b_offset, count, 1u, scale_a, scale_b);
+  }
+  void Scale(Tensor a, int64_t a_offset, int64_t count, float scale) {
+    ElemBinary(a, a_offset, a, a_offset, count, 2u, scale, 0.0f);
+  }
+  void GluSigmoid(Tensor a, int64_t a_offset, Tensor b, int64_t b_offset,
+                  int64_t count) {
+    ElemBinary(a, a_offset, b, b_offset, count, 3u, 1.0f, 1.0f);
+  }
+  void SiluInPlace(Tensor a, int64_t a_offset, int64_t count) {
+    ElemBinary(a, a_offset, a, a_offset, count, 4u, 1.0f, 0.0f);
   }
 
  protected:

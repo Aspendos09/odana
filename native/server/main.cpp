@@ -22,6 +22,7 @@
 #include <string>
 
 #include "engine/engine.h"
+#include "engine/speculative.h"
 #include "server/chat_api.h"
 #include "server/http.h"
 #include "server/metrics.h"
@@ -66,7 +67,8 @@ int main(int argc, char** argv) {
                  "[--presence-penalty P] [--frequency-penalty F] "
                  "[--reasoning-budget N] [--reasoning-effort E] "
                  "[--mask-tool-outputs] [--mask-keep-recent N] "
-                 "[--mask-trigger-pct P] [--no-thinking]\n",
+                 "[--mask-trigger-pct P] [--no-thinking] "
+                 "[--spec-ngram] [--spec-mtp] [--spec-draft N]\n",
                  argv[0]);
     return 2;
   }
@@ -94,6 +96,8 @@ int main(int argc, char** argv) {
   size_t mask_keep_recent = 4;
   int64_t mask_trigger_pct = 70;
   bool thinking = true;  // --no-thinking
+  bool spec_ngram = false, spec_mtp = false;
+  int32_t spec_draft = 4;
   for (int i = 2; i < argc; ++i) {
     const auto value = [&]() -> std::string {
       return i + 1 < argc ? argv[++i] : std::string();
@@ -110,6 +114,10 @@ int main(int argc, char** argv) {
       SetEnv("ODANA_KV_Q8", "1");
     else if (std::strcmp(argv[i], "--kv-turbo") == 0)
       SetEnv("ODANA_KV_TURBO", "1");
+    else if (std::strcmp(argv[i], "--gdn-fp16") == 0)
+      SetEnv("ODANA_GDN_FP16", "1");
+    else if (std::strcmp(argv[i], "--kv-gpu-layers") == 0)
+      SetEnv("ODANA_KV_GPU_LAYERS", value());
     else if (std::strcmp(argv[i], "--ctx") == 0)
       SetEnv("ODANA_MAX_CONTEXT", value());
     else if (std::strcmp(argv[i], "--alias") == 0)
@@ -156,6 +164,12 @@ int main(int argc, char** argv) {
       if (v > 0 && v <= 100) mask_trigger_pct = int64_t(v);
     } else if (std::strcmp(argv[i], "--no-thinking") == 0)
       thinking = false;
+    else if (std::strcmp(argv[i], "--spec-ngram") == 0)
+      spec_ngram = true;
+    else if (std::strcmp(argv[i], "--spec-mtp") == 0)
+      spec_mtp = true;
+    else if (std::strcmp(argv[i], "--spec-draft") == 0)
+      spec_draft = std::max(1, std::atoi(value().c_str()));
     else {
       std::fprintf(stderr, "unknown option %s\n", argv[i]);
       return 2;
@@ -165,7 +179,7 @@ int main(int argc, char** argv) {
   static odana::engine::Engine engine;  // large: keep it off the stack
   const auto load_start = std::chrono::steady_clock::now();
   if (const std::string error =
-          engine.Load(model_path.c_str(), use_vulkan, fast);
+          engine.Load(model_path.c_str(), use_vulkan, fast, "", spec_mtp);
       !error.empty()) {
     std::fprintf(stderr, "load failed: %s\n", error.c_str());
     return 1;
@@ -205,6 +219,13 @@ int main(int argc, char** argv) {
   }
   if (mask_tool_outputs) {
     api.SetMaskToolOutputs(true, mask_keep_recent, mask_trigger_pct);
+  }
+  if (spec_ngram || spec_mtp) {
+    odana::engine::SpecConfig cfg{};
+    cfg.mode = spec_mtp ? odana::engine::SpecMode::kMtp
+                        : odana::engine::SpecMode::kNgram;
+    cfg.max_draft = spec_draft;
+    api.SetSpecConfig(cfg);
   }
   static odana::engine::VisionEngine vision;  // --mmproj (ARCHITECTURE 4.9 A)
   if (!mmproj.empty()) {

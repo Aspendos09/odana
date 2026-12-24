@@ -29,8 +29,12 @@
 #include <vector>
 
 #include "engine/engine.h"
+#include "engine/audio.h"
 #include "engine/image_file.h"
+#include "engine/speculative.h"
 #include "engine/vision.h"
+#include "vulkan/vk_plan.h"
+#include "vulkan/vk_tune.h"
 
 namespace {
 constexpr int kDefaultNewTokens = 64;
@@ -135,10 +139,39 @@ int32_t ForwardWithImage(odana::engine::Engine& model, const ImageInput& image,
       {image.rows.data(), image.rows.size()},
       n,
       {positions.data(), positions.size()},
-      std::max(image.grid.width, image.grid.height)};
+      std::max(image.grid.width, image.grid.height),
+      model.architecture() == "gemma4"};
   int32_t next = model.ForwardEmbeddings(input, pos);
   pos += int32_t(n);
   const auto tail = model.tokenizer().Encode(suffix);
+  if (!tail.empty()) {
+    next = model.Forward(tail, pos);
+    pos += int32_t(tail.size());
+  }
+  *position = pos;
+  return next;
+}
+
+/// Runs optional audio embeddings (causal, sequential 1D positions) followed
+/// by prompt tokens; returns the greedy token after the prompt.
+int32_t ForwardWithAudio(odana::engine::Engine& model,
+                         const std::vector<float>& audio_rows,
+                         const std::string& prompt, int32_t* position) {
+  const int64_t n = int64_t(audio_rows.size() / size_t(model.hidden()));
+  std::vector<int32_t> positions;
+  positions.reserve(size_t(3 * n));
+  for (int32_t i = 0; i < int32_t(n); ++i) {
+    positions.insert(positions.end(), {i, i, i});
+  }
+  const odana::models::EmbeddingInput input{
+      {audio_rows.data(), audio_rows.size()},
+      n,
+      {positions.data(), positions.size()},
+      int32_t(n),
+      false};
+  int32_t next = model.ForwardEmbeddings(input, 0);
+  int32_t pos = int32_t(n);
+  const auto tail = model.tokenizer().Encode(prompt);
   if (!tail.empty()) {
     next = model.Forward(tail, pos);
     pos += int32_t(tail.size());
@@ -516,13 +549,75 @@ int main(int argc, char** argv) {
                  argv[0]);
     return 2;
   }
+  // Dry-run --plan and --tune need only the model path (no prompt required).
+  for (int i = 2; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--plan") == 0 ||
+        std::strcmp(argv[i], "--tune") == 0) {
+      const bool do_tune = std::strcmp(argv[i], "--tune") == 0;
+      bool fast_plan = false;
+      int32_t plan_ctx = odana::engine::kMaxContextVulkanFast;
+      const char* profile_name = "rdna2";
+      std::string perfdb_path;
+      for (int j = 2; j < argc; ++j) {
+        if (std::strcmp(argv[j], "--fast") == 0) fast_plan = true;
+        if (std::strcmp(argv[j], "--ctx") == 0 && j + 1 < argc) {
+          plan_ctx = std::max(1, std::atoi(argv[j + 1]));
+        }
+        if (std::strcmp(argv[j], "--device-profile") == 0 && j + 1 < argc) {
+          profile_name = argv[j + 1];
+        }
+        if (std::strcmp(argv[j], "--perfdb") == 0 && j + 1 < argc) {
+          perfdb_path = argv[j + 1];
+        }
+      }
+      bool ok = false;
+      const odana::vulkan::DeviceFacts facts =
+          odana::vulkan::SyntheticProfile(profile_name, &ok);
+      if (!ok) {
+        std::fprintf(stderr, "error: unknown --device-profile '%s'\n",
+                     profile_name);
+        return 2;
+      }
+      std::string header;
+      odana::gguf::File file{};
+      if (const std::string err =
+              odana::vulkan::ReadGgufHeaderOnly(argv[1], &header, &file);
+          !err.empty()) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+      }
+      odana::vulkan::PerfDb db;
+      db.LoadSystemDefaults();
+      if (perfdb_path.empty()) {
+        perfdb_path = odana::vulkan::PerfDb::UserDbPath(profile_name);
+      }
+      if (do_tune) {
+        const std::string summary = odana::vulkan::RunTuneForModel(
+            file, facts, odana::vulkan::TuningFor(facts), fast_plan, plan_ctx,
+            perfdb_path, &db);
+        std::fputs(summary.c_str(), stdout);
+        return 0;
+      }
+      (void)db.LoadUserFile(perfdb_path);
+      int unsupported = 0;
+      const std::string report = odana::vulkan::RunPlan(
+          file, facts, odana::vulkan::TuningFor(facts), fast_plan, plan_ctx,
+          &db, &unsupported, nullptr);
+      std::fputs(report.c_str(), stdout);
+      return unsupported > 0 ? 2 : 0;
+    }
+  }
   const int max_new =
       argc > 3 && argv[3][0] != '-' ? std::atoi(argv[3]) : kDefaultNewTokens;
   bool raw = false, ids_only = false, use_vulkan = false, fast_math = false,
        profile = false, bench = false, roofline = false;
+  bool spec_ngram = false, spec_mtp = false;
+  int32_t spec_draft = 4;
   int32_t depth = kDefaultBenchDepth;  // --depth N: context before d tests
   const char* mmproj = nullptr;
   const char* image_path = nullptr;
+  const char* audio_mmproj = nullptr;
+  const char* audio_path = nullptr;
   int64_t image_tokens = kDefaultImageTokens;
   for (int i = 2; i < argc; ++i) {
     if (std::strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) {
@@ -530,6 +625,12 @@ int main(int argc, char** argv) {
     }
     if (std::strcmp(argv[i], "--image") == 0 && i + 1 < argc) {
       image_path = argv[i + 1];
+    }
+    if (std::strcmp(argv[i], "--audio-mmproj") == 0 && i + 1 < argc) {
+      audio_mmproj = argv[i + 1];
+    }
+    if (std::strcmp(argv[i], "--audio") == 0 && i + 1 < argc) {
+      audio_path = argv[i + 1];
     }
     if (std::strcmp(argv[i], "--image-tokens") == 0 && i + 1 < argc) {
       image_tokens =
@@ -542,6 +643,11 @@ int main(int argc, char** argv) {
     profile = profile || std::strcmp(argv[i], "--profile") == 0;
     bench = bench || std::strcmp(argv[i], "--bench") == 0;
     roofline = roofline || std::strcmp(argv[i], "--roofline") == 0;
+    spec_ngram = spec_ngram || std::strcmp(argv[i], "--spec-ngram") == 0;
+    spec_mtp = spec_mtp || std::strcmp(argv[i], "--spec-mtp") == 0;
+    if (std::strcmp(argv[i], "--spec-draft") == 0 && i + 1 < argc) {
+      spec_draft = std::max(1, std::atoi(argv[i + 1]));
+    }
     if (std::strcmp(argv[i], "--kv-q8") == 0) {
 #ifdef _WIN32
       _putenv_s("ODANA_KV_Q8", "1");
@@ -554,6 +660,20 @@ int main(int argc, char** argv) {
       _putenv_s("ODANA_KV_TURBO", "1");
 #else
       setenv("ODANA_KV_TURBO", "1", 1);
+#endif
+    }
+    if (std::strcmp(argv[i], "--gdn-fp16") == 0) {
+#ifdef _WIN32
+      _putenv_s("ODANA_GDN_FP16", "1");
+#else
+      setenv("ODANA_GDN_FP16", "1", 1);
+#endif
+    }
+    if (std::strcmp(argv[i], "--kv-gpu-layers") == 0 && i + 1 < argc) {
+#ifdef _WIN32
+      _putenv_s("ODANA_KV_GPU_LAYERS", argv[i + 1]);
+#else
+      setenv("ODANA_KV_GPU_LAYERS", argv[i + 1], 1);
 #endif
     }
     if (std::strcmp(argv[i], "--depth") == 0 && i + 1 < argc) {
@@ -581,7 +701,8 @@ int main(int argc, char** argv) {
   }
   odana::engine::Engine model;
   auto load_start = std::chrono::steady_clock::now();
-  const std::string error = model.Load(argv[1], use_vulkan, fast_math);
+  const std::string error =
+      model.Load(argv[1], use_vulkan, fast_math, "", spec_mtp);
   if (!error.empty()) {
     std::fprintf(stderr, "error: %s\n", error.c_str());
     return 1;
@@ -620,6 +741,37 @@ int main(int argc, char** argv) {
         image.grid.width, image.grid.height, image.encode_seconds,
         image.load_seconds);
   }
+  std::vector<float> audio_rows;
+  if (audio_path != nullptr || audio_mmproj != nullptr) {
+    if (audio_path == nullptr || audio_mmproj == nullptr) {
+      std::fprintf(stderr, "error: --audio-mmproj and --audio go together\n");
+      return 1;
+    }
+    const std::vector<uint8_t> wav = ReadFile(audio_path);
+    odana::engine::AudioEngine audio;
+    if (const std::string err = audio.Load(audio_mmproj, use_vulkan, fast_math);
+        !err.empty()) {
+      std::fprintf(stderr, "error: audio-mmproj: %s\n", err.c_str());
+      return 1;
+    }
+    const auto& ac = audio.config();
+    if (ac.projection != model.hidden()) {
+      std::fprintf(stderr,
+                   "error: audio-mmproj projects to %lld values, model width "
+                   "is %lld\n",
+                   static_cast<long long>(ac.projection),
+                   static_cast<long long>(model.hidden()));
+      return 1;
+    }
+    audio_rows.resize(size_t(odana::engine::kMaxAudioFrames * ac.projection));
+    const int64_t floats = audio.EncodeWav(
+        {wav.data(), wav.size()}, {audio_rows.data(), audio_rows.size()});
+    if (floats <= 0) {
+      std::fprintf(stderr, "error: audio encoding failed\n");
+      return 1;
+    }
+    audio_rows.resize(size_t(floats));
+  }
   const auto ids = model.tokenizer().Encode(prompt);
   if (ids_only) {  // for web/demo.html, which has no tokenizer yet
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -637,6 +789,8 @@ int main(int argc, char** argv) {
   const int32_t next =
       image_path != nullptr
           ? ForwardWithImage(model, image, prefix, prompt, &position)
+      : audio_path != nullptr
+          ? ForwardWithAudio(model, audio_rows, prompt, &position)
           : model.Forward(ids, 0);  // the whole prompt in one call
   const double prompt_s = Seconds(start);
   if (prof_prompt) {
@@ -646,13 +800,37 @@ int main(int argc, char** argv) {
   }
   if (profile && !prof_prompt) model.EnableProfiling(true);
   start = std::chrono::steady_clock::now();
-  const int generated =
-      DecodeGreedy(model, next, position, max_new, [&](int32_t token) {
-        if (token == model.tokenizer().eos() || token == kImEnd) return false;
-        std::fputs(model.tokenizer().Decode(token).c_str(), stdout);
-        std::fflush(stdout);
-        return true;
-      });
+  int generated = 0;
+  odana::engine::SpecStats spec_stats{};
+  if (spec_ngram || (spec_mtp && model.HasMtp())) {
+    std::vector<int32_t> history(ids.begin(), ids.end());
+    odana::engine::SpecConfig cfg{};
+    cfg.mode = spec_mtp && model.HasMtp() ? odana::engine::SpecMode::kMtp
+                                          : odana::engine::SpecMode::kNgram;
+    cfg.max_draft = spec_draft;
+    generated = odana::engine::DecodeSpeculative(
+        model, history, next, position, max_new, model.tokenizer().eos(), cfg,
+        &spec_stats, [&](int32_t token) {
+          if (token == model.tokenizer().eos() || token == kImEnd) return false;
+          std::fputs(model.tokenizer().Decode(token).c_str(), stdout);
+          std::fflush(stdout);
+          return true;
+        });
+    std::fprintf(stderr,
+                 "\n[spec mode=%s drafted=%lld accepted=%lld steps=%lld]",
+                 cfg.mode == odana::engine::SpecMode::kMtp ? "mtp" : "ngram",
+                 static_cast<long long>(spec_stats.drafted),
+                 static_cast<long long>(spec_stats.accepted),
+                 static_cast<long long>(spec_stats.steps));
+  } else {
+    generated =
+        DecodeGreedy(model, next, position, max_new, [&](int32_t token) {
+          if (token == model.tokenizer().eos() || token == kImEnd) return false;
+          std::fputs(model.tokenizer().Decode(token).c_str(), stdout);
+          std::fflush(stdout);
+          return true;
+        });
+  }
   std::fprintf(stderr,
                "\n[prompt %zu tok, %.2f tok/s; generated %d tok, %.2f tok/s]\n",
                ids.size(), double(ids.size()) / prompt_s, generated,

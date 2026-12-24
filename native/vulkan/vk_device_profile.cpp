@@ -49,6 +49,8 @@ constexpr DeviceFacts kIntel = Gpu(kVendorIntel, 8, 32);
 constexpr DeviceFacts kMali = Fixed(kVendorArm, 16);
 constexpr DeviceFacts kV3d = Fixed(kVendorBroadcom, 16);
 constexpr DeviceFacts kLavapipe = Fixed(kVendorMesa, 8, /*cpu=*/true);
+constexpr DeviceFacts kArm64Lavapipe = Fixed(kVendorMesa, 4, /*cpu=*/true);
+constexpr DeviceFacts kAdreno = Fixed(kVendorQualcomm, 64);
 
 // Families come from capabilities, not device-id tables.
 static_assert(ClassifyFamily(kRdna) == GpuFamily::kAmdRdna);
@@ -57,7 +59,13 @@ static_assert(ClassifyFamily(kNvidia) == GpuFamily::kNvidia);
 static_assert(ClassifyFamily(kIntel) == GpuFamily::kIntel);
 static_assert(ClassifyFamily(kMali) == GpuFamily::kArmMali);
 static_assert(ClassifyFamily(kV3d) == GpuFamily::kBroadcomV3d);
+static_assert(ClassifyFamily(kAdreno) == GpuFamily::kQualcommAdreno);
 static_assert(ClassifyFamily(kLavapipe) == GpuFamily::kSoftware);
+static_assert(ClassifyFamily(kArm64Lavapipe) == GpuFamily::kSoftware);
+static_assert(PickSubgroup(0, 4, kArm64Lavapipe).ok);
+static_assert(!PickSubgroup(0, 8, kArm64Lavapipe).ok);
+static_assert(DecSliceValid(1024) && DecSliceValid(2048) && !DecSliceValid(512));
+static_assert(DecSharedBytes(1024) == kDecSharedBytes);
 static_assert(ClassifyFamily(Fixed(0x1234, 32)) == GpuFamily::kUnknown);
 
 // RDNA keeps today's RX 6700 XT value (no speed change there).

@@ -56,9 +56,11 @@ class CpuPmu {
   [[nodiscard]] static std::string Format(const PmuSample& s);
 
  private:
+#if defined(__linux__)
   static constexpr int kNumCounters = 6;
   int fds_[kNumCounters] = {-1, -1, -1, -1, -1, -1};
   uint64_t start_[kNumCounters] = {};
+#endif
   bool open_ = false;
 };
 

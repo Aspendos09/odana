@@ -24,6 +24,7 @@
 
 #include "vulkan/vk_backend.h"
 #include "vulkan/vk_internal.h"
+#include "vulkan/vk_select.h"
 
 namespace odana::vulkan {
 
@@ -285,9 +286,23 @@ void VkBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
                               backend::Output mode, backend::Rows out) {
   const int64_t experts = router.rows;
   const int64_t ff = gate.rows / experts;
+  OpKey moe_key{};
+  moe_key.op = Op::kMoeExperts;
+  moe_key.ggml_type = gate.type;
+  moe_key.ggml_type2 = down.type;
+  moe_key.layout = Layout::kSplitGateUp;
+  moe_key.rows = ff;
+  moe_key.cols = gate.cols;
+  moe_key.n = n;
+  moe_key.experts = experts;
+  moe_key.used = used;
+  moe_key.fast_math = fast_math_;
+  const Choice moe_choice = SelectWithDb(moe_key, facts_, tuning_, &perf_db_);
+  LogFallbackOnce(moe_key, moe_choice);
   if (MoeSlot(gate.type) < 0 || MoeSlot(up.type) < 0 ||
       MoeSlot(down.type) < 0 || experts > kMaxMoeExperts ||
-      gate.cols % 256 != 0 || ff % 256 != 0) {
+      gate.cols % 256 != 0 || ff % 256 != 0 ||
+      moe_choice.variant == Variant::kUnsupported) {
     std::fprintf(stderr, "MoeSoftmaxFfn: unsupported expert types or shapes\n");
     return;
   }
@@ -313,7 +328,8 @@ void VkBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
                    uint32_t(n), 1, 1);
   }
   // Prompt: expert weights once per tile.
-  if (n >= kMoeGemmMinTokens && experts <= kMoeSortMaxExperts) {
+  if (moe_choice.variant == Variant::kMoeMmF16 ||
+      moe_choice.variant == Variant::kMoeMmF32) {
     MoeSplitPrompt(in, n, gate, up, down, experts, used, mode, out);
     ++tensors_[moe_h_.id].version;
     ++tensors_[out.tensor.id].version;
@@ -385,14 +401,25 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
     return;
   }
   const auto kv_fmt = tensors_[keys.id].kv_fmt;
-  if (kv_fmt == TensorRecord::KvFormat::kTurbo4 ||
-      shape.head_dim > int64_t(kQsaMaxHeadDim) || shape.head_dim % 4 != 0) {
-    std::fprintf(stderr, "qsa_attention: KV format or head_dim unsupported\n");
-    return;
-  }
-  if (qsa.index_heads > int64_t(kQsaMaxIndexHeads) ||
-      qsa.index_dim > int64_t(kIndexerMaxDim) || qsa.index_dim % 4 != 0) {
-    std::fprintf(stderr, "qsa_score: indexer shape unsupported\n");
+  OpKey qsa_key{};
+  qsa_key.op = Op::kQsaAttention;
+  qsa_key.layout = kv_fmt == TensorRecord::KvFormat::kTurbo4
+                       ? Layout::kKvTurbo4
+                       : (kv_fmt == TensorRecord::KvFormat::kQ8
+                              ? Layout::kKvQ8
+                              : (kv_fmt == TensorRecord::KvFormat::kF16
+                                     ? Layout::kKvF16
+                                     : Layout::kKvF32));
+  qsa_key.n = n;
+  qsa_key.group = shape.heads / shape.kv_heads;
+  qsa_key.head_dim = shape.head_dim;
+  qsa_key.index_heads = qsa.index_heads;
+  qsa_key.index_dim = qsa.index_dim;
+  qsa_key.fast_math = fast_math_;
+  const Choice qsa_choice = SelectWithDb(qsa_key, facts_, tuning_, &perf_db_);
+  LogFallbackOnce(qsa_key, qsa_choice);
+  if (qsa_choice.variant == Variant::kUnsupported) {
+    std::fprintf(stderr, "qsa_attention: %s\n", qsa_choice.reason);
     return;
   }
   const int64_t max_positions = qsa.top_blocks * qsa.ratio + qsa.ratio;
@@ -443,12 +470,51 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
                             shape.scale};
     const bool kv16 = kv_fmt == TensorRecord::KvFormat::kF16;
     const bool kv8 = kv_fmt == TensorRecord::KvFormat::kQ8;
+    const VkPipelineObj& qsa_pipe =
+        kv8 ? p_qsa_attention_kv8_
+            : (kv16 ? p_qsa_attention_kv16_ : p_qsa_attention_);
+    if (qsa_pipe.handle() == VK_NULL_HANDLE) {
+      // Device shared memory cannot hold the batched qsa_attention shader;
+      // run each query row through the single-row gather + dense decode path.
+      // Order r = 0..n-1 preserves row 0 of qsa_positions_ for r == 0, then
+      // overwrites it from each subsequent non-overlapping row r >= 1.
+      EnsureScratch(qsa_row_q_, 1, q.cols);
+      EnsureScratch(qsa_row_out_, 1, out.cols);
+      const VkDeviceSize q_row_bytes = VkDeviceSize(q.cols) * sizeof(float);
+      const VkDeviceSize out_row_bytes = VkDeviceSize(out.cols) * sizeof(float);
+      const VkDeviceSize pos_row_bytes =
+          VkDeviceSize(max_positions) * sizeof(int32_t);
+      for (int64_t r = 0; r < n; ++r) {
+        TransferBarrier();
+        const VkBufferCopy q_copy{VkDeviceSize(r) * q_row_bytes, 0,
+                                  q_row_bytes};
+        fns_.vkCmdCopyBuffer(cmd_, tensors_[q.id].buf.handle(),
+                             tensors_[qsa_row_q_.id].buf.handle(), 1, &q_copy);
+        if (r != 0) {
+          const VkBufferCopy pos_copy{VkDeviceSize(r) * pos_row_bytes, 0,
+                                      pos_row_bytes};
+          fns_.vkCmdCopyBuffer(cmd_, tensors_[qsa_positions_.id].buf.handle(),
+                               tensors_[qsa_positions_.id].buf.handle(), 1,
+                               &pos_copy);
+        }
+        TransferBarrier();
+        QsaDecodeAttention(qsa_row_q_, keys, values, shape,
+                           int32_t(first_position + r), qsa, max_positions,
+                           qsa_row_out_);
+        TransferBarrier();
+        const VkBufferCopy out_copy{0, VkDeviceSize(r) * out_row_bytes,
+                                    out_row_bytes};
+        fns_.vkCmdCopyBuffer(cmd_, tensors_[qsa_row_out_.id].buf.handle(),
+                             tensors_[out.id].buf.handle(), 1, &out_copy);
+        TransferBarrier();
+      }
+      ++tensors_[out.id].version;
+      return;
+    }
     // A workgroup serves up to kQsaHeadsPerGroup query heads of one KV head.
     const int64_t head_chunks =
         CeilDiv(shape.heads / shape.kv_heads, int64_t(kQsaHeadsPerGroup));
-    DispatchSimple(kv8 ? p_qsa_attention_kv8_
-                       : (kv16 ? p_qsa_attention_kv16_ : p_qsa_attention_),
-                   bufs,
+    DispatchSimple(qsa_pipe, bufs,
                    std::as_bytes(std::span{&pc, 1}),
                    AttentionStamp("qsa_attention", shape, n, first_position,
                                   keys.cols, kv8 ? 1.125 : (kv16 ? 2.0 : 4.0)),

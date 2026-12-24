@@ -60,6 +60,33 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint kHead4 = 32u;
+shared float s_part[32];
+
+float ReduceSum32(float v) {
+  float total = subgroupAdd(v);
+  if (gl_SubgroupSize < 32u) {
+    if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = total;
+    barrier();
+    total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
+    barrier();
+  }
+  return total;
+}
+
+#ifdef KV8
+float ClusterMax8(float v) {
+  if (gl_SubgroupSize >= 8u) return subgroupClusteredMax(v, 8u);
+  float m = subgroupMax(v);
+  uint tid = gl_LocalInvocationID.x;
+  if ((tid & 3u) == 0u) s_part[tid >> 2u] = m;
+  barrier();
+  uint pair = (tid >> 3u) * 2u;
+  float res = max(s_part[pair], s_part[pair + 1u]);
+  barrier();
+  return res;
+}
+#endif
 
 void StoreCache(bool keys, uint at, vec4 v) {
 #ifdef KV16
@@ -70,7 +97,7 @@ void StoreCache(bool keys, uint at, vec4 v) {
   uint in_blk = at & 31u;
   uint u_base = blk * 36u;
   float lmax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
-  float amax = subgroupClusteredMax(lmax, 8u);
+  float amax = ClusterMax8(lmax);
   if ((in_blk & 7u) == 0u) {
     uint sb = in_blk >> 3u;
     if (keys) Keys32[u_base + sb] = floatBitsToUint(amax);
@@ -120,7 +147,7 @@ void main() {
   if (slot < pc.heads) {  // Q head
     uint at = (t * pc.heads + slot) * kHead4 + lane;
     vec4 x = Q4[at] * QClip4[slot * kHead4 + lane];
-    float f = ClipFactor(subgroupAdd(dot(x, x)), pc.qk_clip);
+    float f = ClipFactor(ReduceSum32(dot(x, x)), pc.qk_clip);
 #ifdef KV_TURBO
     Q4[at] = TurboForward128(lane, x * f * tau);
 #else
@@ -131,17 +158,17 @@ void main() {
     bool in_head = lane < pc.n_rel;
     uint at = (t * pc.heads + h) * pc.n_rel + lane;
     float x = in_head ? R[at] * RClip[h * pc.n_rel + lane] : 0.0;
-    float f = ClipFactor(subgroupAdd(x * x), pc.r_clip);
+    float f = ClipFactor(ReduceSum32(x * x), pc.r_clip);
     if (in_head) R[at] = x * f * tau;
   } else if (slot < 2u * pc.heads + pc.kv_heads) {  // K head
     uint h = slot - 2u * pc.heads;
     vec4 x = Kin4[t * kv_cols4 + h * kHead4 + lane];
-    float f = ClipFactor(subgroupAdd(dot(x, x)), pc.qk_clip);
+    float f = ClipFactor(ReduceSum32(dot(x, x)), pc.qk_clip);
     StoreCache(true, cache_row * kv_cols4 + h * kHead4 + lane, x * f);
   } else {  // V head
     uint h = slot - 2u * pc.heads - pc.kv_heads;
     vec4 x = Vin4[t * kv_cols4 + h * kHead4 + lane];
-    float inv = inversesqrt(subgroupAdd(dot(x, x)) / 128.0 + pc.eps);
+    float inv = inversesqrt(ReduceSum32(dot(x, x)) / 128.0 + pc.eps);
     StoreCache(false, cache_row * kv_cols4 + h * kHead4 + lane, x * inv);
   }
 }

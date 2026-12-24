@@ -15,6 +15,7 @@ Verifies on tiny synthetic qwen3 and qwen35 models (no GPU required):
 """
 
 import ctypes
+import os
 import platform
 import subprocess
 from pathlib import Path
@@ -44,6 +45,13 @@ PROMPT = [1, 2, 3, 4, 5]
 
 @pytest.fixture(scope="module")
 def native_build(tmp_path_factory) -> dict:
+    # A Raspberry Pi has no Zig: ODANA_TEST_NATIVE_DIR points to a directory
+    # with a cross-compiled libodana.so and odana (docs/DEV_WORKFLOW.md).
+    if prebuilt := os.environ.get("ODANA_TEST_NATIVE_DIR"):
+        return {
+            "lib": Path(prebuilt) / "libodana.so",
+            "cli": Path(prebuilt) / "odana",
+        }
     from tools import build
 
     out = tmp_path_factory.mktemp("native_fast")
@@ -267,21 +275,17 @@ def test_cpu_fast_qwen35_matches_reference(native_build, qwen35_model, monkeypat
     assert fast_next == ref_next
 
 
-def test_cpu_fast_quantized_weights_q8_0_and_f16(native_build, tmp_path, monkeypatch):
-    """Tiny qwen3 model with Q8_0 / F16 / Q4_K / Q6_K matrices matches reference."""
-    monkeypatch.setenv("ODANA_THREADS", "2")
+def _write_mixed_quant_model(path: Path, ffn: int = 256, ctx: int = 64) -> int:
+    """Writes a one-layer qwen3 with every matrix type; returns the vocab size."""
     rng = np.random.default_rng(7)
-    vocab, hidden, layers, heads, kv_heads, head_dim, ffn, ctx = (
+    vocab, hidden, layers, heads, kv_heads, head_dim = (
         64,
         256,
         1,
         2,
         1,
         128,
-        256,
-        64,
     )
-    path = tmp_path / "tiny-mixed-quants.gguf"
     w = GGUFWriter(str(path), "qwen3")
     w.add_block_count(layers)
     w.add_embedding_length(hidden)
@@ -372,6 +376,14 @@ def test_cpu_fast_quantized_weights_q8_0_and_f16(native_build, tmp_path, monkeyp
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+    return vocab
+
+
+def test_cpu_fast_quantized_weights_q8_0_and_f16(native_build, tmp_path, monkeypatch):
+    """Tiny qwen3 model with Q8_0 / F16 / Q4_K / Q6_K matrices matches reference."""
+    monkeypatch.setenv("ODANA_THREADS", "2")
+    path = tmp_path / "tiny-mixed-quants.gguf"
+    vocab = _write_mixed_quant_model(path)
 
     ref_lib = _load_lib(native_build["lib"])
     assert ref_lib.odana_model_load(str(path).encode()) == 0, _error_text(ref_lib)
@@ -417,3 +429,84 @@ def test_cpu_cli_fast_roofline_and_profile(native_build, qwen3_model):
     )
     assert r2.returncode == 0, r2.stderr
     assert "lost" in r2.stderr.lower() or "roof" in r2.stderr.lower()
+
+
+# Batch lengths around the 4-token panel, the 128-token tile and the attention
+# row block, so partial panels, tiles and row blocks are all covered.
+BATCH_LENGTHS = [2, 3, 4, 5, 33, 130, 200]
+LONG_CTX = 1200
+
+
+def _logits_step_by_step(lib, ids: list[int], vocab: int) -> np.ndarray:
+    """Logits after feeding ids one token per call (the matvec path)."""
+    for i, token in enumerate(ids):
+        arr = (ctypes.c_int32 * 1)(token)
+        lib.odana_model_forward(arr, 1, i)
+    out = np.zeros(vocab, dtype=np.float32)
+    assert int(lib.odana_model_logits(out.ctypes.data, out.size)) == vocab
+    return out
+
+
+@pytest.mark.parametrize("kv_q8", ["0", "1"])
+def test_cpu_fast_batch_equals_single_steps(native_build, tmp_path, monkeypatch, kv_q8):
+    """The tile GEMM and blocked attention give the single-token results.
+
+    ffn = 2304 is 9 weight blocks, more than one cache chunk of the GEMM.
+    """
+    monkeypatch.setenv("ODANA_THREADS", "3")
+    monkeypatch.setenv("ODANA_KV_Q8", kv_q8)
+    path = tmp_path / "mixed-wide.gguf"
+    vocab = _write_mixed_quant_model(path, ffn=2304, ctx=LONG_CTX)
+    lib = _load_lib(native_build["lib"])
+    assert lib.odana_model_load_fast(str(path).encode()) == 0, _error_text(lib)
+    for n in BATCH_LENGTHS:
+        ids = [(i * 11 + 3) % vocab for i in range(n)]
+        _, batch = _run_logits(lib, ids, vocab)
+        single = _logits_step_by_step(lib, ids, vocab)
+        scale = max(float(np.max(np.abs(single))), 1.0)
+        assert np.max(np.abs(batch - single)) <= 1e-3 * scale, n
+
+
+@pytest.mark.parametrize("kv_q8", ["0", "1"])
+def test_cpu_fast_long_decode_attention_matches_reference(
+    native_build, tmp_path, monkeypatch, kv_q8
+):
+    """Decode past 1000 positions splits attention by position, not by head."""
+    monkeypatch.setenv("ODANA_THREADS", "3")
+    monkeypatch.setenv("ODANA_KV_Q8", kv_q8)
+    path = tmp_path / "mixed-long.gguf"
+    vocab = _write_mixed_quant_model(path, ctx=LONG_CTX)
+    ids = [(i * 13 + 1) % vocab for i in range(1100)]
+    results = []
+    for load in ("odana_model_load", "odana_model_load_fast"):
+        lib = _load_lib(native_build["lib"])
+        assert getattr(lib, load)(str(path).encode()) == 0, _error_text(lib)
+        _run_logits(lib, ids, vocab)
+        lib.odana_model_step(5, len(ids))
+        out = np.zeros(vocab, dtype=np.float32)
+        lib.odana_model_logits(out.ctypes.data, out.size)
+        results.append(out)
+    scale = max(float(np.max(np.abs(results[0]))), 1.0)
+    assert np.max(np.abs(results[1] - results[0])) <= 5e-2 * scale
+
+
+def test_cpu_fast_prompt_attention_streams_kv_once_per_row_block(
+    native_build, tmp_path, monkeypatch
+):
+    """KV bytes read from memory must not grow with every query token."""
+    monkeypatch.setenv("ODANA_THREADS", "2")
+    monkeypatch.setenv("ODANA_KV_Q8", "1")
+    path = tmp_path / "mixed-bytes.gguf"
+    vocab = _write_mixed_quant_model(path, ctx=LONG_CTX)
+    lib = _load_lib(native_build["lib"])
+    assert lib.odana_model_load_fast(str(path).encode()) == 0, _error_text(lib)
+    n = 256
+    lib.odana_profile_enable(1)
+    _run_logits(lib, [i % vocab for i in range(n)], vocab)
+    rows = [r.split(",") for r in _read_text(lib.odana_profile_report).splitlines()]
+    lib.odana_profile_enable(0)
+    column = rows[0].index("bytes")
+    kv_bytes = sum(float(r[column]) for r in rows[1:] if r[0] == "attention")
+    row_bytes = 2 * 128 * 34 / 32  # K and V, one 128-wide Q8_0 head
+    per_token = n * (n + 1) / 2 * row_bytes  # every query re-reads its prefix
+    assert 0 < kv_bytes <= per_token / 8

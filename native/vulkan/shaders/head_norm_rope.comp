@@ -25,6 +25,7 @@ layout(push_constant) uniform PC {
   uint out_cols;
   uint out_first;
   float eps;
+  uint has_weight;
 } pc;
 
 shared float s_part[32];
@@ -53,7 +54,7 @@ void main() {
     for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
   }
   float inv = inversesqrt(total / float(pc.head_dim) + pc.eps);
-#define GAIN(j) G[j]
+#define GAIN(j) (pc.has_weight != 0u ? G[j] : 1.0)
 #endif
   uint half_rot = pc.rope_dims >> 1u;
   uint angle_base = (pc.first_pos + t) * pc.rope_dims;

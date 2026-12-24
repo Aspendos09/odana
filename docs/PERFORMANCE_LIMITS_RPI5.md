@@ -55,8 +55,8 @@ Bu doküman, `odana`’nın üçüncü hedefi olan **Raspberry Pi 5** (`ARCHITEC
 | **Decode — Qwen3.5-4B Q4_K_M** (~2,5 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~5,0 tok/s | **3,63 tok/s** *(§39: 3,76; d130K 1,57)* | 3,18 tok/s |
 | **Decode — Qwen3.5-2B Q4_K_M** (~1,28 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~9,9 tok/s | **7,98 tok/s** *(RSS 1,53 GiB, ctx 256K)* | 7,32 tok/s *(RSS 2,67 GiB)* |
 | **Decode — Qwen3.5-0.8B Q4_K_M** (~0,53 GB) | 32-bit LPDDR4X (**12,67 GB/s**) | ~23,9 tok/s | **17,14 tok/s** *(RSS 0,79 GiB, ctx 256K)* | — |
-| **Prompt (`pp532`) — Qwen3-1.7B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~180 tok/s | **51,22 tok/s** *(§39: 37,70)* | 49,36 tok/s |
-| **Prompt (`pp532`) — Qwen3.5-4B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~77 tok/s | **19,96–20,58 tok/s** *(§39: 14,77)* | 18,32 tok/s |
+| **Prompt (`pp532`) — Qwen3-1.7B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~180 tok/s | **90,1 tok/s** *(471 token, §44; §42: 51,22)* | 49,5 tok/s |
+| **Prompt (`pp532`) — Qwen3.5-4B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~77 tok/s | **36,8–37,4 tok/s** *(483 token, §44; §42: 20,58)* | 19,0 tok/s |
 | **Prompt (`pp532`) — Qwen3.5-2B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~148 tok/s | **51,91 tok/s** | 47,61 tok/s |
 | **Prompt (`pp532`) — Qwen3.5-0.8B Q4_K_M** | CPU `SDOT` (**0,60 TOPS**) | ~360 tok/s | **125,92 tok/s** | — |
 | **Prompt Dikkati (CPU FP16)** | CPU `asimdhp` (**0,30 TFLOPS**) | 307 GFLOPS | *GQA gruplu NEON + SDOT Q8_0 KV* | — |

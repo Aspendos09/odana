@@ -40,6 +40,7 @@
 #include "gguf/gguf.h"
 #include "vulkan/vk_device_profile.h"
 #include "vulkan/vk_fns.h"
+#include "vulkan/vk_perfdb.h"
 
 namespace odana::vulkan {
 
@@ -202,6 +203,13 @@ class VkBackend final : public backend::Backend {
   /// Before Init: whether --fast keeps KV caches in Q8 while ODANA_KV_Q8 is
   /// unset (the engine turns it on for Qwen4, RESEARCH 36).
   void SetKvQ8Default(bool on) { kv_q8_default_ = on; }
+  /// Hybrid VRAM + Host RAM KV cache limits (ARCHITECTURE 4.10.1):
+  /// kv_gpu_layers >= 0 keeps the first N KV layer pairs in VRAM and spills
+  /// the rest to host-visible coherent RAM; budget >= 0 spills automatically
+  /// once cumulative KV bytes exceed the budget.
+  void SetKvGpuLayers(int32_t layers) { kv_gpu_layers_ = layers; }
+  void SetKvVramBudget(int64_t bytes) { kv_vram_budget_ = bytes; }
+  [[nodiscard]] int64_t kv_host_bytes() const { return kv_host_bytes_; }
   [[nodiscard]] bool kv_q8() const { return kv_q8_; }
 
   [[nodiscard]] const std::string& device_name() const { return device_name_; }
@@ -356,6 +364,10 @@ class VkBackend final : public backend::Backend {
                    const backend::Weight& forget, float eps,
                    backend::Rows out) override;
   void Softcap(backend::Tensor x, int64_t count, float cap) override;
+  void Clamp(backend::Tensor x, int64_t count, float lo, float hi) override;
+  void ElemBinary(backend::Tensor a, int64_t a_offset, backend::Tensor b,
+                  int64_t b_offset, int64_t count, uint32_t op,
+                  float scale_a = 1.0f, float scale_b = 1.0f) override;
 
   // Feature::kVision (ARCHITECTURE 4.8). EmbedBlend runs on the host from
   // the mapped F32 table and uploads the rows, as Embed does.
@@ -376,6 +388,9 @@ class VkBackend final : public backend::Backend {
   void FullAttention(backend::Heads q, backend::Heads k, backend::Heads v,
                      int64_t n, const backend::AttentionShape& shape,
                      backend::Tensor out) override;
+  void HadamardTransform(backend::Tensor x, int64_t n, int64_t block_size,
+                         const backend::Weight* signs,
+                         backend::Tensor out) override;
   /// FP32 tensors only (not an FP16 KV cache).
   void CopyRows(backend::Tensor src, int64_t n, backend::Rows dst) override;
   void CopyRowRange(backend::Rows src, int64_t n, backend::Rows dst) override;
@@ -809,6 +824,8 @@ class VkBackend final : public backend::Backend {
   // Device profile and tuning (ARCHITECTURE 5.3.11): set in CreateDevice.
   DeviceFacts facts_{};
   Tuning tuning_{};
+  PerfDb perf_db_{};
+  TuneMode tune_mode_ = TuneMode::kUse;
   std::string tune_error_;  // malformed ODANA_VK_TUNE
 
   // Command buffer ring (ARCHITECTURE 5.3.7): Barrier() submits the current
@@ -839,10 +856,16 @@ class VkBackend final : public backend::Backend {
   std::array<bool, kCmdRing> in_flight_{};
   int cmd_slot_ = 0;
   int64_t tensor_bytes_ = 0;  // sum of Allocate / AllocateKv buffer sizes
+  int64_t kv_vram_bytes_ = 0;
+  int64_t kv_host_bytes_ = 0;
+  int64_t kv_vram_budget_ = -1;  // -1 = unlimited
+  int32_t kv_gpu_layers_ = -1;   // -1 = auto from budget
+  int32_t kv_alloc_index_ = 0;   // K, V pairs allocated so far
   /// A tensor of bytes device bytes holding rows x cols values.
   [[nodiscard]] backend::Tensor AllocateBytes(int64_t rows, int64_t cols,
                                               VkDeviceSize bytes,
-                                              TensorRecord::KvFormat kv_fmt);
+                                              TensorRecord::KvFormat kv_fmt,
+                                              bool host_kv = false);
   uint32_t barriers_since_submit_ = 0;
   // Lazy barriers (ARCHITECTURE 5.3.12; ODANA_VK_LAZY_BARRIER=0 turns them
   // off, profiling turns them off): a requested barrier not yet recorded, and
@@ -983,17 +1006,26 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_qsa_attention_{};
   VkPipelineObj p_qsa_attention_kv16_{};
   VkPipelineObj p_qsa_attention_kv8_{};
-  static constexpr size_t kMoeSplitTypes = 10;  // kMoeSplitGgmlTypes.size()
+  static constexpr size_t kMoeSplitTypes = 14;  // kMoeSplitGgmlTypes.size()
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_proj_{};
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_split_down_{};
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_proj_{};
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_split_down_{};
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_proj_f16_{};
   std::array<VkPipelineObj, kMoeSplitTypes> p_moe_mm_split_down_f16_{};
+  static constexpr size_t kTernaryCount = 4;    // kTernaryTypes.size()
+  std::array<VkPipelineObj, kTernaryCount> p_linear_ternary_{};
+  static constexpr size_t kMoeKQuantCount = 4;  // kMoeKQuantTypes.size()
+  std::array<VkPipelineObj, kMoeKQuantCount> p_moe_kquant_gate_up_{};
+  std::array<VkPipelineObj, kMoeKQuantCount> p_moe_kquant_down_{};
+  VkPipelineObj p_embed_blend_{};
+  backend::Tensor embed_blend_idx_{}, embed_blend_wts_{};
   // QSA scratch: block keys, chosen positions, counts (per query row).
   backend::Tensor qsa_keys_{}, qsa_positions_{}, qsa_counts_{};
   // A decode row's selected K / V rows, contiguous (qsa_gather.comp).
   backend::Tensor qsa_gather_k_{}, qsa_gather_v_{};
+  // Single-row scratch when batched qsa_attention exceeds device LDS.
+  backend::Tensor qsa_row_q_{}, qsa_row_out_{};
   // Inkling 2 Mini weight types (linear_iq.comp, ARCHITECTURE 5.3.8): one
   // matvec pipeline per type, slot from IqSlot(); the i-quant grids they read
   // (core/quants/iq_grids.h, binding 3).
@@ -1033,9 +1065,12 @@ class VkBackend final : public backend::Backend {
   /// Whether jobs fit one loop_ctrl dispatch pair (LoopControlMany).
   [[nodiscard]] bool CanMergeControls(Span<const ControlJob> jobs) const;
   VkPipelineObj p_softcap_{};
+  VkPipelineObj p_clamp_{};
+  VkPipelineObj p_elem_binary_{};
   // Vision encoder kernels (ARCHITECTURE 4.8).
   VkPipelineObj p_rope_only_{}, p_rope_only_normal_{}, p_layer_norm_{};
   VkPipelineObj p_add_bias_{}, p_add_scaled_{}, p_gelu_{};
+  VkPipelineObj p_hadamard_128_{}, p_hadamard_512_{};
   VkPipelineObj p_full_attention_{};
   VkPipelineObj p_full_attention_f16_{};
   VkPipelineObj p_full_attention_f16_d64_{};

@@ -1,0 +1,40 @@
+#version 450
+// Elementwise binary/unary operations in place on buffer A (Gemma 4 GeGLU,
+// Conformer residuals, GLU gating, SiLU):
+//   op == 0: A[a_off + i] *= B[b_off + i] * scale_b
+//   op == 1: A[a_off + i] = scale_a * A[a_off + i] + scale_b * B[b_off + i]
+//   op == 2: A[a_off + i] *= scale_a
+//   op == 3: A[a_off + i] *= sigmoid(B[b_off + i])
+//   op == 4: A[a_off + i] = silu(A[a_off + i])
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };
+
+layout(push_constant) uniform PC {
+  uint a_off;
+  uint b_off;
+  uint count;
+  uint op;
+  float scale_a;
+  float scale_b;
+} pc;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.count) return;
+  uint ai = pc.a_off + i;
+  float a = A[ai];
+  if (pc.op == 0u) {
+    A[ai] = a * B[pc.b_off + i] * pc.scale_b;
+  } else if (pc.op == 1u) {
+    A[ai] = pc.scale_a * a + pc.scale_b * B[pc.b_off + i];
+  } else if (pc.op == 2u) {
+    A[ai] = a * pc.scale_a;
+  } else if (pc.op == 3u) {
+    float b = B[pc.b_off + i];
+    A[ai] = a / (1.0 + exp(-b));
+  } else if (pc.op == 4u) {
+    A[ai] = a / (1.0 + exp(-a));
+  }
+}

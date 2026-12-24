@@ -326,3 +326,86 @@ Uygulanan değişiklikler (`native/cpu/`, `build.zig`):
   `get_throttled=0xf0000` (aktif alt nibble `0x0`, **aktif throttling yok**).
 - İki model de `--kv-q8` ile 3/3 eksiksiz geçtiği için FP16 KV geri dönüş koşusuna gerek kalmadı.
 
+## 44. Prompt GEMM'inin ve dikkatin bloklanması, çözüm yolları (2026-12-24) [D]
+
+Ölçüm düzeneği: `yesil`, 4 iş parçacığı, `--fast --kv-q8`, soğutulmuş dönüşümlü koşular, saat 2400 MHz. "Önce" = aynı
+günün çalışma ağacı, bu değişiklikler olmadan. Kısa prompt 471 / 483 token, uzun prompt 3765 token.
+
+| Model | Metrik | Önce | Sonra | `llama.cpp` (aynı prompt) |
+|---|---|---:|---:|---:|
+| Qwen3-1.7B Q4_K_M | kısa prompt | 52,2 tok/s | **90,1** (+%72) | 49,5 |
+| | uzun prompt | 26,8 | **61,1** (2,28×) | ölçülmedi |
+| | çözüm | 9,9 | 9,9 | 8,8 |
+| Qwen3.5-4B Q4_K_M | kısa prompt | 20,5–20,9 | **36,8–37,4** (+%79) | 19,0 |
+| | çözüm | 3,69 | 3,64 | 3,23 |
+
+Uzun promptun "sonra" değeri tam sayılı değer karışımından önceki derlemededir. Qwen3.5-4B başka bir modelden hemen sonra
+koşunca 28–32 tok/s ölçüldü; arka arkaya koşularda 36,8–37,3. Olası neden, paketlenmeyen `lm_head`'in (510 MB) SD karttan
+yeniden okunması (doğrudan ölçülmedi).
+
+### 44.1 Ne değişti
+
+1. **Karo GEMM (`cpu_gemm_arm64`):** ağırlık bloğu her 4 token için değil, 128 tokenlik karo başına bir kez `int8`'e açılır;
+   iki taraf 4 sütunluk gruplarla iç içedir, `SDOT` şerit indeksiyle 4 satır toplar, yatay toplama yok. Bellekteki paketli
+   ağırlık düzeni aynı kaldı: çözüm ve RAM etkilenmez. Yapay veriyle 4 çekirdekte:
+
+   | Tür | Eski (profil) | 1 şerit | 2 şerit birlikte |
+   |---|---:|---:|---:|
+   | Q4_K | 191–195 GOPS | 291 | **321** |
+   | Q5_K | ~148 | 286 | **313** |
+   | Q6_K | 110–113 | 296 | **313** |
+
+   Bu, 0,60 TOPS `SDOT` tavanının ~%52'si; gerçek modelde %49–54. Tarama: 32 panel (128 token), 10 blokluk sütun dilimi en
+   iyi; 64 panel ve kısa dilim daha yavaş. Alt blok ölçeği için `MLA.4S` 416, `SCVTF + FMLA` 378 GOPS (açma maliyeti hariç
+   deney); §40'taki "`MLA.4S`'ten kaçın" sonucu bu düzende geçerli değil.
+2. **Ortak bloklu dikkat (`cpu_attention`, bütün mimariler):** 32 sorgu satırı bir K/V bloğunu L1'deyken paylaşır. Önceden
+   her sorgu tokeni önbelleğin tamamını bellekten yeniden okuyordu. Q8_0 KV'de değerler `int8` kalır, 14 bitlik ağırlıkla
+   `SDOT` ile karıştırılır. 512 konumdan uzun tek token çözümünde iş, başa göre değil konuma göre bölünür: 1527 tokende
+   dikkat 15,6 → 12,8 ms/token (iki ara sürüm arası).
+3. **DeltaNet:** bir tokenin güncellemesi sonrakinin sönümüyle tek geçişte. KV satırı yazımı NEON ve çok iş parçacıklı.
+
+### 44.2 Kalite
+
+KL, son token + 4 zorlanmış adım, `--kv-q8`; bütün satırlarda en olası token aynı (5/5).
+
+| Karşılaştırma | Ortalama | En yüksek |
+|---|---:|---:|
+| Qwen3.5-0.8B, referansa karşı (21 token) | 0,00195 (önce 0,00138) | 0,0033 |
+| Qwen3-1.7B, referansa karşı (21 token) | 0,00201 (önce 0,00314) | 0,0041 |
+| Qwen3.5-0.8B, eski derlemeye karşı (1400 token) | 0,00226 | 0,0086 |
+| Qwen3-1.7B, eski derlemeye karşı (1400 token) | 0,00089 | 0,0014 |
+
+KL koşuları DeltaNet geçiş birleştirmesini içerir. Qwen3.5-2B 3912 tokenlik kayıtta gizli 3 kodun 3'ünü buldu.
+
+### 44.3 Çözümü hızlandırma denemeleri
+
+- **n-gram spekülatif çözümleme (`--spec-ngram`, zaten vardı) [D]:** kod yeniden yazmada Qwen3.5-4B 3,46 → 4,31 (taslak 3) /
+  **4,35** (taslak 7), Qwen3-1.7B 9,92 → **11,72** / 11,65 tok/s. Serbest metinde taslak hiç oluşmadı: 2,98 → 2,87 ve
+  10,10 → 10,30 (gürültü). Çıktı her durumda birebir aynı. Model başına bir kod ve bir metin istemi.
+- **FP16 DeltaNet durumu (`--gdn-fp16`), NEON çevirimiyle:** 4B çözüm 3,69 → 3,73–3,74 tok/s (~%1,3). Qwen3.5-2B'de 61 adım:
+  ortalama KL 0,0004, **en yüksek 0,0159**; hatırlama 3/3. Kapıyı (< 0,01) geçmediği için varsayılan **değil**.
+- **İş parçacığı sayısı:** 4B çözüm 2 / 3 / 4 iş parçacığında 3,28 / 3,67 / 3,70. Ayrı çözüm sayısı gerekmez.
+
+### 44.4 Olumsuz sonuçlar
+
+- GEMM'de etkinleştirme için yazılımsal önden getirme (512 / 1104 / 2208 B): fark yok, çıkarıldı.
+- Çözüm dikkatinde satır önden getirme (4–16 satır ileri): fark yok ya da daha yavaş, çıkarıldı.
+- DeltaNet tek token adımı 4'er satırla: 10,7 → 11,2–13,1 ms; kazanç yalnız promptta.
+
+### 44.5 Güç kaynağı
+
+Yük altında çekirdek günlüğünde bir kez `Undervoltage detected!` görüldü (`get_throttled` geçmiş bitleri `0xf0000`); bir
+llama.cpp koşusunda `0x8` (yumuşak sıcaklık sınırı) etkindi ve saat 2,2 GHz'e indi.
+
+### 44.6 Ternary-Bonsai-2-4B: biçim (kod yazılmadı) [D]
+
+Kaynak: https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf (dosya başlıkları) ve
+https://github.com/PrismML-Eng/llama.cpp `prism` dalı.
+
+- Dosyalar: `PTQ1_0` 0,95 GB (ggml türü **143**), `PQ2_0` 1,15 GB, `Q2_0` 1,21 GB (tür 42). Mimari `qwen35`, 32 blok, 2560 / 9216.
+- Dönüşüm `prism.hadamard.*` alanlarında: sürüm 2, blok **512**, `sign_mode = explicit` (2560 / 4096 / 9216 genişlikleri için
+  işaret vektörü), dönüştürülmüş 200 ağırlığın adı, `token_embd` için ters dönüşüm, `gdn_v_grouped = true`.
+- **Od Ana bugün bunu okumuyor:** `core/models/qwen35.cpp` `qwen35.hadamard_block_size` arıyor. Bu dosya yüklenirse dönüşüm
+  atlanır ve çıktı yanlış olur; önce açık bir ret, sonra destek gerekir.
+- `PTQ1_0` üçlü sırası bizim `kCodecPtq1_0` ile aynı değil: değerler 5'li bayt içinde değil, bayt grupları boyunca dizilir ve
+  `q · 3^n` taşmasıyla çözülür (`dequantize_row_ptq1_0`).

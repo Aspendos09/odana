@@ -214,6 +214,22 @@ dikkat ve FFN sonrası normlar, katman çıkış ölçeği (`layer_scalar`), gö
 `30 · tanh(logit / 30)` sınırlaması, iki ayrı RoPE (yerelde θ = 1e4; globalde θ = 1e6, kısmi 0,25), PLE
 (token başına katman başına 256 boyutlu ek girdi: arama tablosu + izdüşüm), KV paylaşımı.
 
+**Uygulama tasarımı (2026-12-20):**
+- `core/models/gemma4.{h,cpp}` (libc'siz, WASM uyumlu): `gemma4.*` GGUF üstverisini okur; kayan/global dikkat
+  döngüsü (`sliding_window_pattern`), çift RoPE tablosu, son `shared_kv_layers` katmanda aynı türdeki son
+  paylaşımsız katmanın KV önbelleğini yeniden kullanma, isteğe bağlı PLE (`per_layer_token_embd`,
+  `per_layer_model_proj`, `inp_gate`, `proj`, `post_norm`), `layer_output_scale`, `final_logit_softcapping`,
+  `EmbeddingInput::bidirectional` ile görüntü token bloklarında çift yönlü dikkat ve tam durum/KV satır anlık
+  görüntüleri.
+- Ortak arka uç ilkel işlemleri (CPU, `CpuFastBackend`, Vulkan):
+  - `AttentionShape`: `window` (kayan pencere), `logit_softcap` (softmax öncesi `cap · tanh(s / cap)`),
+    `bidir_start` / `bidir_end` (çift yönlü dikkat aralığı); Vulkan'da `attention.comp` (`kSlots = 4` ile
+    `head_dim <= 512`) bu alanlardan biri etkin olduğunda doğrudan kullanılır.
+  - `Backend::Clamp(x, count, lo, hi)`: `ClampLinear` için yerinde sınırlama (Vulkan'da `clamp.comp`).
+  - Ağırlıksız RMSNorm (`norm.weight.rows == 0`): `RmsNormRows` ve `HeadNormRope` içinde V normu ve
+    kodlayıcı normları için (Vulkan'da `has_weight` itme sabiti).
+  - `Backend::Softcap`: CPU referans arka ucuna eklendi.
+
 ### 2.4 Inkling 2 Mini (`inkling2_loop`)
 
 Kaynak: `thinkingmachines/Inkling-2-Mini` `config.json`, llama.cpp `src/models/inkling2-loop.cpp`.
@@ -1247,6 +1263,21 @@ Gerçek model testi (bir resim hakkında soru) GPU'da.
 - CLI `--mmproj --image`;
 - `core/audio/audio_input` (WAV, Gemma 4 log-mel).
 
+**Gemma 4 görüntü ve ses kodlayıcıları (2026-12-20 tasarımı):**
+- `core/models/gemma4_vision.{h,cpp}` (`clip.projector_type`: `gemma4v` / `gemma4uv`, libc'siz): yama gömme +
+  2D konum enterpolasyonu (`EmbedBlend`), isteğe bağlı `ClampLinear` (`Backend::Clamp`), pre/post RMSNorm,
+  Q/K RMSNorm + ağırlıksız V RMSNorm, 2D RoPE, nedensel olmayan `FullAttention`, GeGLU (`Gelu(kTanh)`),
+  `merge × merge` uzamsal ortalama havuzlama, isteğe bağlı `mm.soft_emb_norm` ve `mm.input_projection`.
+  `VisionEngine::Load` ile entegre edilir.
+- `core/models/gemma4_audio.{h,cpp}` (`clip.projector_type`: `gemma4a` / `gemma4ua`, libc'siz):
+  `core/audio/audio_input` (16 kHz WAV → 128 mel log-spektrogram) üzerinde 2 katmanlı 2×2 adımlı Conv2D
+  alt örnekleme (`GELU-tanh` + doğrusal izdüşüm) → Conformer blokları (0,5× FFN1 GeGLU, MHSA + 1D RoPE,
+  derinlik yönlü nedensel Conv1D modülü [GLU → DW conv → RMSNorm → SiLU → PW], 0,5× FFN2, son blok normu) →
+  `a.post_norm` + `mm.a.proj` ses→LLM izdüşümü.
+- `native/engine/audio.{h,cpp}` (`AudioEngine`), C API (`odana_audio_load`, `odana_audio_error`,
+  `odana_audio_encode_mel`, `odana_audio_encode_wav`) ve CLI `--audio-mmproj` / `--audio` ile `Gemma4::ForwardEmbeddings`
+  (`bidirectional = false`) bağlantısı.
+
 Eksikler:
 - `rope_offset_` anlık görüntüye girmiyor;
 - sunucu `image_url`, JPEG;
@@ -1558,6 +1589,12 @@ notu. Her önlem tek tek ve önce/sonra olarak ölçülür.
      | 8K, tüm uzmanlar VRAM'de | 1342 | 83,7 | 1395 | 82,5 |
      | 64K F16 KV (6 katman host) | 1194 | 73,2 | 1282 | 72,8 |
      | **64K varsayılan: Q8 KV** (3 katman host) | 1312 | 78,6 | 1378 | 78,6 |
+4. **Hibrit (VRAM + Host RAM) KV önbelleği (2026-12-20):** Qwen4 gibi 1M bağlamlı modellerde KV önbelleği tek başına
+   VRAM bütçesini aştığında (`--kv-gpu-layers N` / `ODANA_KV_GPU_LAYERS` ya da otomatik `EnginePolicy::kv_vram_budget_bytes`),
+   ilk `N` tam-dikkat katmanının K/V tamponları `DEVICE_LOCAL` VRAM'de kalır; taşan katmanların K/V tamponları
+   `HOST_VISIBLE | HOST_COHERENT` (`avoid_device_local = true`) sistem belleğinde ayrılır ve PCIe üzerinden mevcut
+   dikkat çekirdekleriyle şeffaf olarak okunur/yazılır. `SaveKvRows` / `RestoreKvRows` ve önbellek biçimleri (F32/F16/Q8/Turbo4)
+   aynen çalışır. `VkBackend::kv_host_bytes()` ve `odana_kv_host_bytes()` taşan bayt miktarını raporlar.
      | 128K F16 (12 katman host) | 1028 | 66,2 | 1126 | 65,6 |
      | 128K Q8 KV (8 katman host) | 1161 | 70,9 | 1270 | 71,0 |
      | 256K Q8 KV (17 katman host) | 976 | 61,1 | 1102 | 61,6 |
@@ -1575,6 +1612,44 @@ notu. Her önlem tek tek ve önce/sonra olarak ölçülür.
    `tests/tiny_qwen4.py`; (c) CPU arka ucu uçtan uca = oracle (`odana_eval`); (d) Vulkan `exact` = oracle; (e) uzman
    yerleşimi + bölünmüş GGUF, gerçek UD-IQ2_XXS ilk tokenler llama.cpp (`E:\local-llm\bin`, `qwen4exp` destekli)
    ile; (f) IQ1_M + UD-IQ1_S; (g) seçim yolu (uzun bağlam); (h) hız: `llama-bench` ile aynı dosya.
+
+### 4.11 Spekülatif çözümleme: Sıfır-RAM SuffixDecoding ve MTP başı (2026-12-20)
+
+Amaç: bellek bant genişliği duvarını (`LPDDR4X` / `GDDR6` / tek kullanıcı) **açgözlü (greedy) çıktıyı bit-özdeş
+koruyarak** aşmak. İki taslak üretici aynı doğrulayıcı döngüyü paylaşır:
+
+- **Sıfır-RAM n-gram / `SuffixProposer` (`native/engine/speculative.{h,cpp}`):** ek model/RAM istemez; geçmiş
+  token dizisinde en uzun sonek eşleşmesini (3–16 token, eşitlikte en son oluşum) sınırlı tarama penceresiyle
+  (< 20 µs, §16.10) bulup sonraki `K` tokeni taslaklar. Kodlama ajanı tekrarlarında ve Pi 5 deterministik `SDOT`
+  yolunda doğrudan kazanç sağlar.
+- **MTP (NextN) başı (`--spec-mtp`, `Qwen35` ve `Qwen4`):** `nextn_predict_layers >= 1` taşıyan dosyalarda
+  `blk.<trunk>` bloğu yüklenir (`--spec-mtp` kapalıyken VRAM'e alınmaz). Her taslak adımı:
+  `h_in = eh_proj([RMSNorm(embed(t_next), enorm) | RMSNorm(h_trunk, hnorm)])` (önce `enorm(e)`, sonra `hnorm(h)`)
+  → tek dikkat + FFN bloğu (kendi küçük KV önbelleğiyle) → `shared_head_norm` → ortak `output_` başı → argmax.
+
+```mermaid
+flowchart LR
+  H["Token geçmişi / h_trunk"] --> P["Taslak üretici<br/>SuffixProposer veya MtpProposer"]
+  P -->|"d_1..d_K (K=0..N)"| V["Model::ForwardGreedyAll<br/>[t_base, d_1..d_K]"]
+  V --> A{"En uzun eşleşen önek a"}
+  A -->|"a == K veya StateBytes == 0"| E["Emit d_1..d_a, out[a]<br/>pos += a + 1"]
+  A -->|"a < K ve StateBytes > 0"| R["RestoreState(pos)<br/>ForwardNoHead([t_base, d_1..d_a])"]
+  R --> E
+```
+
+- **Model arayüzü (`core/models/model.h`):**
+  - `ForwardGreedyAll(tokens, first_position, out_tokens)`: `tokens.size <= max_batch_` iken tek `Chunk` geçişi
+    yapıp her satır için `output_` + `Argmax` sonucunu `out_tokens`'a yazar. Varsayılan uygulama token token
+    `Step` çağırır.
+  - `ForwardNoHead(tokens, first_position)`: özyinelemeli durum geri sarıldığında (`a < K && StateBytes() > 0`)
+    `output_` izdüşümü olmadan `Chunk` oynatıp KV ve DeltaNet durumlarını tam `pos + a + 1` konumuna taşır.
+  - `HasMtp()` / `MtpDraft(next_token, position)` / `ResetMtpCache(position)`: MTP bloğu aktifse sonraki taslak
+    tokenini döndürür.
+- **Doğruluk sözleşmesi:** `StateBytes() == 0` olan modellerde (Qwen3) KV satırları `pos + a + 1`'den sonra
+  üzerine yazılacağı için geri alma maliyeti 0'dır. Özyinelemeli modellerde (Qwen3.5, Inkling, Qwen4) her doğrulama
+  öncesi `SaveState`, kısmi kabulde (`a < K`) `RestoreState` + `ForwardNoHead` zorunludur.
+- **Sunucu ve CLI:** `--spec-ngram`, `--spec-draft N`, `--spec-mtp`. Sunucu yalnızca açgözlü (`temperature == 0`)
+  isteklerde devreye alır; örneklemeli isteklerin dağılımı değişmez.
 
 ### 4.12 Düşünürken not alma: KV'den aralık silme ve ölçüm oturumu (2026-12-22, Aşama 0)
 
@@ -1690,12 +1765,14 @@ flowchart LR
 - `hidden`: `h' = h_R + ω (h_R − h_1)`, sonra çıkış katmanları ve baş bir kez koşar. Inkling'de `h`, akış satırı ile döngünün
   yığına koyduğu blokların tamamıdır (çıkış katmanları ikisini de okur). İşlem `Backend::Axpby`, ana belleğe gidiş yok.
   Çıkış katmanlarının KV'si ve konvolüsyon durumları `h'`den oluşur.
-- `logits`: `z' = z_R + ω_a (z_R − z_1)`, `ω_a = ω [1 − (p₁ − p₂)]`; `p₁`, `p₂` `softmax(z_R)`'nin en büyük iki değeri. `z_1` için
-  çıkış katmanları **1. geçişten hemen sonra**, 2. geçişten önce koşar: o konumun KV satırlarını gerçek geçiş zaten yeniden
-  yazar, yalnız konvolüsyon durumları ve akış satırı yedeklenip geri konur. Geçmiş token'ların KV'si gerçek akışındır.
-  Bedel her token'da bir çıkış + baş koşusu; `p₁ − p₂` ancak sonda belli olduğu için bu sırayla atlanamaz.
+- `logits`: `z' = z_R + ω_a (z_R − z_1)`, `ω_a = ω [1 − (p₁ − p₂)]`; `p₁`, `p₂` `softmax(z_R)`'nin en büyük iki değeri.
+  **Seyrek kapı (`sure`):** `p₁ − p₂ > sure` olan token olduğu gibi kalır (`ω_a < ω (1 − sure)`), ikinci çıkış koşusu yapılmaz;
+  `sure = 1` her token'ı karşılaştırır. Sıra bu yüzden: 1. geçişin akış satırı ve blokları saklanır → gerçek geçişler, çıkış ve baş →
+  `z_R` ana bellekte okunur → yalnız kararsızsa çıkış + baş `h_1` üzerinde bir kez daha koşar. O ikinci koşu gerçek akışın izini
+  bozar, sonra geri konur: konvolüsyon durumları kopyadan, o konumun KV satırları ise saklanan `k`, `v` girdisi `ClipQKV`'den
+  yeniden geçirilerek (önbellek biçiminden bağımsız: FP32, FP16, Q8 aynı yol). Geçmiş token'ların KV'si hep gerçek akışındır.
 - Yalnız tek token'lık `Forward`'da (üretim) çalışır; istem işlerken kapalıdır. Açıkken zincirli adım (`ChainStep`) kapalıdır.
-- Oturumda `contrast {mode, omega}`; `drive.py`'de `--contrast KİP:ω`, satır adına `+KİP-ω` eklenir.
+- Oturumda `contrast {mode, omega, sure}`; `drive.py`'de `--contrast KİP:ω[:sure]`, satır adına `+KİP-ω[-sure]` eklenir.
 
 **Ek kollar (`docs/research/reasoning_context_experiments.md`, E1–E6).** Hepsi aynı araçlara veri olarak eklenir:
 
@@ -1793,7 +1870,7 @@ flowchart LR
   M["Model grafiği<br/>(arka uçtan habersiz)"] --> B["CpuFastBackend<br/>(--fast, Vulkan'sız)"]
   B --> S["CpuSelect<br/>(saf constexpr, Eligibility,<br/>perf fallback günlüğü)"]
   F["CpuFacts<br/>çekirdek, sayfa, hwcap<br/>(DOTPROD/FP16/AVX2)"] --> S
-  S --> K["Çekirdekler<br/>ARM64 SDOT matvec /<br/>4x4 repacked GEMM /<br/>Q8_0+FP16 KV dikkat /<br/>NEON GDN + genel yedek"]
+  S --> K["Çekirdekler<br/>ARM64 SDOT matvec /<br/>karo GEMM (128 token) /<br/>ortak bloklu dikkat /<br/>NEON GDN + genel yedek"]
   K --> P["CpuPool<br/>(düşük gecikmeli spin+futex bariyer)"]
   B --> R["CpuRoofline<br/>(64 KiB..64 MiB okuma eğrisi,<br/>FP32/FP16/SDOT, bariyer ms)"]
   B --> PMU["CpuPmu (isteğe bağlı)<br/>Linux perf_event_open(2)<br/>yetkisiz Cortex-A76 PMU"]
@@ -1816,6 +1893,14 @@ flowchart LR
     (`roof_barrier`).
   - `cpu_fast_backend.{h,cpp}`: `backend::Backend` uygulaması; `AllocateKv`, işlem başına süre/bayt/FLOP profili,
     isteğe bağlı ağırlık yeniden paketleme (`Q4_K`/`Q6_K` 4-satır şeritli düzen).
+  - `cpu_attention.{h,cpp}`: bütün mimarilerin kullandığı önbellek bloklu dikkat (2026-12-24, RESEARCH 44). Promptta iş birimi
+    (KV başı, 32 sorgu satırı); satırlar 64 konumluk K/V bloğunu L1'deyken paylaşır. 512 konumdan uzun tek token çözümünde
+    iş parçacıkları konumları böler (bölme iş parçacığı sayısına bağlı, zamana değil: sonuç tekrarlanır). Kayan pencere,
+    çift yönlü aralık ve yumuşak sınır aynı yoldan geçer. Mimariye özgü olan yalnız en içteki çekirdektir (nokta çarpımı,
+    karışım, softmax).
+  - `cpu_gemm_arm64.{h,cpp}`: karo GEMM. Ağırlık bloğu 128 tokenlik karo başına bir kez açılır, `SDOT` şerit indeksiyle
+    çarpılır, iki 4-satır şeridi birlikte işlenir. Karo ve L2 bütçesi `cpu_select.h`'dedir (`kGemmTilePanels`,
+    `kGemmL2Bytes`, `GemmChunkBlocks`). Q8_0 KV'nin tam sayılı dikkat çekirdekleri de buradadır.
   - `cpu_kernels_arm64.{h,cpp}` / `cpu_kernels_generic.{h,cpp}`: çalışma zamanında `getauxval(AT_HWCAP)` ile
     `ASIMDDP` (`SDOT`) ve `FPHP`/`ASIMDHP` (`FP16`) algılanır; ikili genel `aarch64` kalır, hızlı çekirdekler ayrı
     hedef bayrağıyla derlenir.

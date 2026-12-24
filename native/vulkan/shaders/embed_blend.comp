@@ -1,0 +1,31 @@
+#version 450
+// GPU Backend::EmbedBlend (vision learned position interpolation,
+// ARCHITECTURE 4.8): Out[r][c] = sum_{k=0..taps-1} W[r*taps+k] *
+// Table[Index[r*taps+k] * cols + c].
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer BufTable { float Table[]; };
+layout(set = 0, binding = 1) readonly buffer BufIndex { int Index[]; };
+layout(set = 0, binding = 2) readonly buffer BufWeights { float Weights[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+  uint rows;
+  uint cols;
+  uint taps;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint total = pc.rows * pc.cols;
+  if (idx >= total) return;
+  uint r = idx / pc.cols;
+  uint c = idx % pc.cols;
+  uint tap_base = r * pc.taps;
+  float sum = 0.0;
+  for (uint k = 0u; k < pc.taps; ++k) {
+    int ti = Index[tap_base + k];
+    sum += Weights[tap_base + k] * Table[uint(ti) * pc.cols + c];
+  }
+  Out[idx] = sum;
+}

@@ -62,6 +62,19 @@ layout(push_constant) uniform PC {
 
 const uint kHead4 = 32u;  // 128 dims / 4 per lane
 const float kLog2E = 1.4426950408889634;
+shared float s_part[8];  // supports subgroup size >= 4 (32 / 4 = 8)
+
+float ReduceSum32(float v) {
+  float total = subgroupAdd(v);
+  if (gl_SubgroupSize < 32u) {
+    if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = total;
+    barrier();
+    total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
+    barrier();
+  }
+  return total;
+}
 
 vec4 LoadK(uint at) {
 #ifdef KV16
@@ -123,7 +136,7 @@ void main() {
     uint kbase = (j % pc.ring_rows) * kv_cols4 + kv_head_off;
     float part = dot(q, LoadK(kbase + lane)) * pc.scale;
     if (d < pc.extent && rel_lane) part += RelBias[d * pc.n_rel + lane] * r;
-    float score = (subgroupAdd(part) - sink) * kLog2E;
+    float score = (ReduceSum32(part) - sink) * kLog2E;
     float m_new = max(m, score);
     float alpha = exp2(m - m_new);
     float w = exp2(score - m_new);

@@ -6,6 +6,7 @@
 #include <climits>
 
 #include "engine/unicode_cat.h"
+#include "server/json.h"
 
 namespace odana::engine {
 namespace {
@@ -385,6 +386,113 @@ bool Tokenizer::Load(const gguf::File& file) {
     eos_ = int32_t(eos_id);
   }
   // GPT-2 bytes_to_unicode: printable bytes map to themselves, others to 256+.
+  uint32_t next = 256;
+  for (uint32_t b = 0; b < 256; ++b) {
+    const bool printable =
+        (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;
+    byte_symbol_[b] = Utf8(printable ? b : next++);
+    symbol_byte_[byte_symbol_[b]] = uint8_t(b);
+  }
+  return true;
+}
+
+bool Tokenizer::LoadHfJson(std::string_view tokenizer_json,
+                           std::string_view tokenizer_config_json) {
+  tokens_.clear();
+  special_.clear();
+  ids_.clear();
+  merge_rank_.clear();
+  specials_.clear();
+  special_first_.fill(false);
+  pre_ = PreTokenizer::kQwen2;
+  ignore_merges_ = false;
+  eos_ = -1;
+
+  std::string err;
+  const auto root = server::json::Parse(tokenizer_json, &err);
+  if (!root || !root->IsObject()) return false;
+  const auto* model = root->Find("model");
+  if (!model || !model->IsObject()) return false;
+  const auto* vocab = model->Find("vocab");
+  const auto* merges = model->Find("merges");
+  if (!vocab || !vocab->IsObject() || !merges || !merges->IsArray()) {
+    return false;
+  }
+
+  int64_t max_id = -1;
+  for (const auto& [tok, id_v] : vocab->members) {
+    if (id_v.kind == server::json::Kind::kNumber && int64_t(id_v.number) > max_id) {
+      max_id = int64_t(id_v.number);
+    }
+  }
+  if (const auto* added = root->Find("added_tokens"); added && added->IsArray()) {
+    for (const auto& item : added->items) {
+      if (!item.IsObject()) continue;
+      if (const auto* id_v = item.Find("id");
+          id_v && id_v->kind == server::json::Kind::kNumber &&
+          int64_t(id_v->number) > max_id) {
+        max_id = int64_t(id_v->number);
+      }
+    }
+  }
+  if (max_id < 0) return false;
+  tokens_.assign(size_t(max_id + 1), {});
+  special_.assign(tokens_.size(), false);
+  for (const auto& [tok, id_v] : vocab->members) {
+    if (id_v.kind != server::json::Kind::kNumber) continue;
+    const int64_t id = int64_t(id_v.number);
+    if (id >= 0 && size_t(id) < tokens_.size()) {
+      tokens_[size_t(id)] = tok;
+      ids_[tok] = int32_t(id);
+    }
+  }
+  if (const auto* added = root->Find("added_tokens"); added && added->IsArray()) {
+    for (const auto& item : added->items) {
+      if (!item.IsObject()) continue;
+      const auto* id_v = item.Find("id");
+      const auto* content_v = item.Find("content");
+      const auto* special_v = item.Find("special");
+      if (!id_v || id_v->kind != server::json::Kind::kNumber || !content_v ||
+          !content_v->IsString()) {
+        continue;
+      }
+      const int64_t id = int64_t(id_v->number);
+      if (id < 0 || size_t(id) >= tokens_.size()) continue;
+      tokens_[size_t(id)] = content_v->text;
+      ids_[content_v->text] = int32_t(id);
+      if (special_v && special_v->IsBool() && special_v->boolean &&
+          !content_v->text.empty()) {
+        special_[size_t(id)] = true;
+        specials_.push_back(int32_t(id));
+        special_first_[uint8_t(content_v->text[0])] = true;
+      }
+    }
+  }
+  for (size_t i = 0; i < merges->items.size(); ++i) {
+    const auto& m = merges->items[i];
+    if (m.IsString()) {
+      merge_rank_.emplace(m.text, int32_t(i));
+    } else if (m.IsArray() && m.items.size() == 2 && m.items[0].IsString() &&
+               m.items[1].IsString()) {
+      merge_rank_.emplace(m.items[0].text + " " + m.items[1].text, int32_t(i));
+    }
+  }
+  if (const auto* im = model->Find("ignore_merges"); im && im->IsBool()) {
+    ignore_merges_ = im->boolean;
+  }
+  if (!tokenizer_config_json.empty()) {
+    std::string cerr;
+    if (const auto cfg = server::json::Parse(tokenizer_config_json, &cerr);
+        cfg && cfg->IsObject()) {
+      if (const auto* eos_v = cfg->Find("eos_token"); eos_v && eos_v->IsString()) {
+        const auto it = ids_.find(eos_v->text);
+        if (it != ids_.end()) eos_ = it->second;
+      }
+    }
+  }
+  std::sort(specials_.begin(), specials_.end(), [&](int32_t a, int32_t b) {
+    return tokens_[a].size() > tokens_[b].size();
+  });
   uint32_t next = 256;
   for (uint32_t b = 0; b < 256; ++b) {
     const bool printable =

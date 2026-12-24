@@ -40,6 +40,13 @@ def norm(x: np.ndarray, weight: np.ndarray) -> np.ndarray:
     return rms(x, m.EPS) * weight
 
 
+def lead(row: np.ndarray) -> float:
+    """How much more probable the best token is than the second."""
+    p = np.exp(row - row.max())
+    second, best = np.sort(p / p.sum())[-2:]
+    return float(best - second)
+
+
 def sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-x))
 
@@ -213,10 +220,43 @@ class Oracle:
         moe = self.moe(i, x)
         return ffn_inp + self.convolve(moe, self.get(p + "ffn_post_conv.weight"), None)
 
-    def forward(self, tokens: list[int], drop: tuple[int, int, int] | None = None) -> np.ndarray:
+    def coda(self, cur, blocks: list, positions) -> np.ndarray:
+        """Epilogue layers and the output head: capped logits of every row."""
+        blocks = list(blocks)
+        for i in range(m.LOOP_END, m.LAYERS):
+            cur = self.layer(i, cur, blocks, positions)
+        x = self.mix(blocks, cur, self.get("output_res_query.weight"))[:, 0]
+        x = norm(x, self.get("output_norm.weight"))
+        logits = x @ self.get("output.weight").T
+        return (m.SOFTCAP * np.tanh(logits / m.SOFTCAP))[:, : m.VOCAB_UNPADDED]
+
+    def contrasted(self, first, last, positions, mode: str, omega: float, at: int, sure: float = 1) -> np.ndarray:
+        """LoopCD (arXiv 2610.02185) on the rows from `at` on. first, last:
+        (stream, blocks) after the first and the last loop pass. sure: rows whose
+        two best tokens are further apart than this stay as they are (logits)."""
+        streams = [np.stack([a, *b]) for (a, b) in (first, last)]  # [1 + blocks, T, D]
+        if mode == "hidden":
+            moved = streams[1].copy()
+            moved[:, at:] += omega * (streams[1] - streams[0])[:, at:]
+            return self.coda(moved[0], list(moved[1:]), positions)
+        logits = self.coda(last[0], last[1], positions)
+        out = logits.copy()
+        for t in range(at, len(positions)):
+            if lead(logits[t]) > sure:
+                continue
+            # Only row t comes from the first pass; the past is the real one.
+            early = streams[1][:, : t + 1].copy()
+            early[:, t] = streams[0][:, t]
+            z1 = self.coda(early[0], list(early[1:]), positions[: t + 1])[t]
+            out[t] = logits[t] + omega * (1 - lead(logits[t])) * (logits[t] - z1)
+        return out
+
+    def forward(self, tokens: list[int], drop: tuple[int, int, int] | None = None,
+                contrast: tuple | None = None) -> np.ndarray:
         """Logits [len(tokens), VOCAB_UNPADDED] after each position. drop =
         (at, first, count): after the first `at` tokens, positions
-        [first, first + count) are forgotten and later ones move back."""
+        [first, first + count) are forgotten and later ones move back.
+        contrast = (mode, omega, at[, sure]): see contrasted()."""
         self.drop = drop
         positions = np.arange(len(tokens))
         if drop is not None:
@@ -237,10 +277,8 @@ class Oracle:
                 if pass_index > 0:
                     messages = self.mix(bank, bank_out, self.get(f"blk.{i}.loop_msg_query.weight"))
                 cur = self.layer(i, cur, blocks, positions, messages)
-        for i in range(m.LOOP_END, m.LAYERS):
-            cur = self.layer(i, cur, blocks, positions)
-        x = self.mix(blocks, cur, self.get("output_res_query.weight"))[:, 0]
-        x = norm(x, self.get("output_norm.weight"))
-        logits = x @ self.get("output.weight").T
-        logits = m.SOFTCAP * np.tanh(logits / m.SOFTCAP)
-        return logits[:, : m.VOCAB_UNPADDED]
+            if pass_index == 0:
+                first = cur, list(blocks)
+        if contrast is not None:
+            return self.contrasted(first, (cur, blocks), positions, *contrast)
+        return self.coda(cur, blocks, positions)

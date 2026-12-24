@@ -36,10 +36,11 @@ namespace odana::models {
 
 /// Qwen3.5 hyperparameters (names follow the GGUF keys, ARCHITECTURE 2.1).
 struct Qwen35Config {
-  int64_t layers = 0, dim = 0, ffn = 0, context = 0;
+  int64_t layers = 0, nextn_layers = 0, dim = 0, ffn = 0, context = 0;
   int64_t heads = 0, kv_heads = 0, head_dim = 0, rope_dims = 0;
   int64_t conv_kernel = 0, state = 0, k_heads = 0, v_heads = 0, inner = 0;
   int64_t full_attention_interval = 0;
+  int64_t hadamard_block_size = 0;  // optional FWHT block size (0 = disabled)
   double rope_base = 0, eps = 0;
   // M-RoPE pairs for t, h, w (rope.dimension_sections; image tokens,
   // ARCHITECTURE 4.8). All zero: every pair uses t.
@@ -77,9 +78,21 @@ class Qwen35 final : public Model {
   [[nodiscard]] InitStatus Init(const gguf::File& file,
                                 backend::Backend& backend, Allocator& allocator,
                                 int32_t max_context, int32_t max_batch,
-                                Span<const KvOverride> overrides = {});
+                                Span<const KvOverride> overrides = {},
+                                bool enable_mtp = false);
   [[nodiscard]] int32_t Forward(Span<const int32_t> tokens,
                                 int32_t first_position) override;
+  [[nodiscard]] bool ForwardGreedyAll(Span<const int32_t> tokens,
+                                      int32_t first_position,
+                                      Span<int32_t> out_tokens) override;
+  [[nodiscard]] bool ForwardNoHead(Span<const int32_t> tokens,
+                                   int32_t first_position) override;
+  [[nodiscard]] bool HasMtp() const override { return has_mtp_; }
+  [[nodiscard]] int32_t MtpDraft(int32_t next_token, int32_t position) override;
+  void ResetMtpCache(int32_t position) override {
+    (void)position;
+    mtp_pos_ = 0;
+  }
   /// Image rows with M-RoPE positions (ARCHITECTURE 4.8).
   [[nodiscard]] int32_t ForwardEmbeddings(const EmbeddingInput& input,
                                           int32_t first_position) override;
@@ -112,7 +125,12 @@ class Qwen35 final : public Model {
     backend::Tensor conv_state;  // (conv_kernel - 1) x conv_channels
     backend::Tensor state;       // v_heads x (state * state)
   };
+  struct MtpLayer {
+    Layer block;  // full-attention + FFN on block config_.layers
+    backend::Weight eh_proj, enorm, hnorm, shared_head_norm;
+  };
   [[nodiscard]] InitStatus FindWeights(const gguf::File& file);
+  [[nodiscard]] bool FindMtpWeights(const gguf::File& file);
   [[nodiscard]] InitStatus CheckShapes() const;
   [[nodiscard]] InitStatus AllocateTensors(Allocator& allocator);
   template <class Fn>
@@ -126,6 +144,8 @@ class Qwen35 final : public Model {
   /// Fills mrope_ rows 0 .. n - 1 for positions start + input offsets.
   void FillImageRope(Span<const int32_t> positions, int64_t n, int64_t start);
   [[nodiscard]] bool ValidStart(int64_t n, int32_t first_position) const;
+  /// Greedy token after row `row` (the output head).
+  [[nodiscard]] int32_t HeadRow(int32_t row);
   /// Greedy token after row last_row_ (the output head).
   [[nodiscard]] int32_t Head();
   void GatedAttention(const Layer& l, int64_t n, int32_t first_position,
@@ -155,6 +175,13 @@ class Qwen35 final : public Model {
   backend::Tensor logits_{};  // one row: the last token
   backend::Tensor rope_{};    // max_context x rope_dims: cosines, then sines
   backend::Tensor mrope_{};   // max_batch x rope_dims: one image chunk's angles
+  // Optional MTP (nextn_predict_layers >= 1) head state.
+  bool enable_mtp_ = false;
+  bool has_mtp_ = false;
+  int32_t mtp_pos_ = 0;
+  MtpLayer mtp_{};
+  backend::Tensor mtp_e_{}, mtp_h_{}, mtp_normed_{}, mtp_eh_{};
+  Span<float> mtp_host_;                 // 2 * dim host concat staging
   Span<float> mrope_host_, embed_host_;  // staging for mrope_ and x_
   Span<float> logits_host_;              // filled by Logits()
   Span<const float> zeros_;  // host zeros, as large as the largest state

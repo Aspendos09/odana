@@ -168,6 +168,43 @@ int32_t Qwen3::Forward(Span<const int32_t> tokens, int32_t first_position) {
   return backend_->Argmax(logits_, 0);
 }
 
+bool Qwen3::ForwardGreedyAll(Span<const int32_t> tokens, int32_t first_position,
+                             Span<int32_t> out_tokens) {
+  if (tokens.empty() || out_tokens.size != tokens.size ||
+      tokens.size > uint64_t(max_batch_) || first_position < 0 ||
+      int64_t(first_position) + int64_t(tokens.size) > max_context_) {
+    return false;
+  }
+  for (const int32_t token : tokens) {
+    if (token < 0 || token >= embed_.rows) return false;
+  }
+  Chunk(tokens, first_position);
+  for (uint64_t r = 0; r < tokens.size; ++r) {
+    backend_->Linear(output_, {x_, int32_t(r)}, 1, NormOf(output_norm_),
+                     Output::kOverwrite, {logits_});
+    out_tokens[r] = backend_->Argmax(logits_, 0);
+  }
+  return true;
+}
+
+bool Qwen3::ForwardNoHead(Span<const int32_t> tokens, int32_t first_position) {
+  if (tokens.empty() || first_position < 0 ||
+      int64_t(first_position) + int64_t(tokens.size) > max_context_) {
+    return false;
+  }
+  for (const int32_t token : tokens) {
+    if (token < 0 || token >= embed_.rows) return false;
+  }
+  for (uint64_t done = 0; done < tokens.size;) {
+    const uint64_t left = tokens.size - done;
+    const uint64_t count =
+        left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
+    Chunk(tokens.Sub(done, count), first_position + int32_t(done));
+    done += count;
+  }
+  return true;
+}
+
 Span<const float> Qwen3::Logits() {
   backend_->Read(logits_, 0, logits_host_);
   return logits_host_;

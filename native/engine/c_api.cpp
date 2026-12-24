@@ -62,15 +62,21 @@
 #include <string>
 
 #include "base/export.h"
+#include "cpu/cpu_fast_backend.h"
+#include "engine/audio.h"
 #include "engine/engine.h"
+#include "engine/policy.h"
+#include "engine/speculative.h"
 #include "engine/vision.h"
 #include "quants/dequant.h"
+#include "quants/hadamard.h"
 #include "server/anthropic_api.h"
 #include "server/chat_template.h"
 #include "server/json.h"
 #include "server/metrics.h"
 #include "server/sampler.h"
 #include "server/tool_parser.h"
+#include "vulkan/vk_plan.h"
 
 namespace {
 std::optional<odana::engine::Engine> g_model;
@@ -78,6 +84,8 @@ std::string g_error;
 std::string g_chat_error;  // last odana_chat_render failure
 std::optional<odana::engine::VisionEngine> g_vision;
 std::string g_vision_error;
+std::optional<odana::engine::AudioEngine> g_audio;
+std::string g_audio_error;
 
 double Copy(const std::string& text, uint8_t* out, double capacity) {
   if (double(text.size()) <= capacity)
@@ -183,7 +191,25 @@ int32_t odana_model_forward_embeddings(const float* rows, int32_t n,
       {rows, count * uint64_t(g_model->hidden())},
       n,
       {positions, 3 * count},
-      advance};
+      advance,
+      false};
+  return g_model->ForwardEmbeddings(input, first_position);
+}
+
+ODANA_EXPORT(odana_model_forward_embeddings_ex)
+int32_t odana_model_forward_embeddings_ex(const float* rows, int32_t n,
+                                          const int32_t* positions,
+                                          int32_t advance,
+                                          int32_t first_position,
+                                          int32_t bidirectional) {
+  if (!g_model || n <= 0) return -1;
+  const uint64_t count = uint64_t(n);
+  const odana::models::EmbeddingInput input{
+      {rows, count * uint64_t(g_model->hidden())},
+      n,
+      {positions, 3 * count},
+      advance,
+      bidirectional != 0};
   return g_model->ForwardEmbeddings(input, first_position);
 }
 
@@ -241,6 +267,11 @@ ODANA_EXPORT(odana_tensor_bytes) double odana_tensor_bytes() {
   return !g_model ? 0 : double(g_model->tensor_bytes());
 }
 
+/// KV cache bytes spilled to host-visible coherent RAM (hybrid KV).
+ODANA_EXPORT(odana_kv_host_bytes) double odana_kv_host_bytes() {
+  return !g_model ? 0 : double(g_model->kv_host_bytes());
+}
+
 ODANA_EXPORT(odana_model_eos) int32_t odana_model_eos() {
   return !g_model ? -1 : g_model->tokenizer().eos();
 }
@@ -274,6 +305,19 @@ double odana_chat_render_inkling2(const char* request, uint8_t* out,
   auto value = odana::server::json::Parse(request, &g_chat_error);
   if (!value) return -1;
   auto prompt = odana::server::RenderInkling2(*value, &g_chat_error);
+  if (!prompt) return -1;
+  return Copy(*prompt, out, capacity);
+}
+
+ODANA_EXPORT(odana_chat_render_inkling2_vision)
+double odana_chat_render_inkling2_vision(const char* request, uint8_t* out,
+                                         double capacity) {
+  g_chat_error.clear();
+  auto value = odana::server::json::Parse(request, &g_chat_error);
+  if (!value) return -1;
+  std::vector<std::string> image_urls;
+  auto prompt = odana::server::RenderInkling2(*value, &g_chat_error, nullptr,
+                                              nullptr, &image_urls);
   if (!prompt) return -1;
   return Copy(*prompt, out, capacity);
 }
@@ -478,8 +522,10 @@ double odana_chat_error(uint8_t* out, double capacity) {
 ODANA_EXPORT(odana_vision_load)
 int32_t odana_vision_load(const char* path, int32_t use_vulkan) {
   g_vision.emplace();
-  g_vision_error =
-      g_vision->Load(path, use_vulkan != 0, /*fast_math=*/use_vulkan == 2);
+  // 0 = CPU reference, 1 = Vulkan exact, 2 = Vulkan fast, 3 = CPU fast.
+  const bool vk = use_vulkan == 1 || use_vulkan == 2;
+  const bool fast = use_vulkan == 2 || use_vulkan == 3;
+  g_vision_error = g_vision->Load(path, vk, fast);
   if (g_vision_error.empty()) return 0;
   g_vision.reset();
   return 1;
@@ -511,4 +557,207 @@ double odana_vision_encode_image(const uint8_t* rgb, int32_t w, int32_t h,
   return double(g_vision->EncodeImage(
       {rgb, uint64_t(w) * uint64_t(h) * 3}, {w, h}, int64_t(min_pixels),
       int64_t(max_pixels), {out, uint64_t(capacity)}));
+}
+
+ODANA_EXPORT(odana_audio_load)
+int32_t odana_audio_load(const char* path, int32_t use_vulkan) {
+  g_audio.emplace();
+  // 0 = CPU reference, 1 = Vulkan exact, 2 = Vulkan fast, 3 = CPU fast.
+  const bool vk = use_vulkan == 1 || use_vulkan == 2;
+  const bool fast = use_vulkan == 2 || use_vulkan == 3;
+  g_audio_error = g_audio->Load(path, vk, fast);
+  if (g_audio_error.empty()) return 0;
+  g_audio.reset();
+  return 1;
+}
+
+ODANA_EXPORT(odana_audio_error)
+double odana_audio_error(uint8_t* out, double capacity) {
+  return Copy(g_audio_error, out, capacity);
+}
+
+ODANA_EXPORT(odana_audio_encode_mel)
+double odana_audio_encode_mel(const float* mel, int32_t frames, float* out,
+                              double capacity) {
+  if (!g_audio || frames <= 0) return -1;
+  const uint64_t mel_floats =
+      uint64_t(frames) * uint64_t(g_audio->config().mel_bins);
+  return double(g_audio->EncodeMel({mel, mel_floats}, frames,
+                                   {out, uint64_t(capacity)}));
+}
+
+ODANA_EXPORT(odana_audio_encode_wav)
+double odana_audio_encode_wav(const uint8_t* wav, double wav_bytes, float* out,
+                              double capacity) {
+  if (!g_audio || wav_bytes <= 0) return -1;
+  return double(g_audio->EncodeWav({wav, uint64_t(wav_bytes)},
+                                   {out, uint64_t(capacity)}));
+}
+
+/// Normalized FWHT (block 128 or 512) followed by optional sign multiply
+/// (ARCHITECTURE 16.11, RESEARCH 38). Returns 0 on success, -1 on bad args.
+ODANA_EXPORT(odana_hadamard_rows)
+int32_t odana_hadamard_rows(const float* x, int32_t n, int32_t cols,
+                            int32_t block_size, const float* signs,
+                            float* out) {
+  return odana::quants::HadamardTransformRows(x, n, cols, block_size, signs,
+                                              out)
+             ? 0
+             : -1;
+}
+
+/// GPU-free dry-run plan from GGUF headers (ARCHITECTURE 16.3). Returns bytes
+/// needed for the report text, or -1 on error (odana_model_error explains).
+ODANA_EXPORT(odana_plan_report)
+double odana_plan_report(const char* path, int32_t fast_math, int32_t context,
+                         const char* profile_name, uint8_t* out,
+                         double capacity) {
+  if (path == nullptr || context <= 0) {
+    g_error = "invalid plan arguments";
+    return -1;
+  }
+  bool ok = false;
+  const odana::vulkan::DeviceFacts facts = odana::vulkan::SyntheticProfile(
+      profile_name != nullptr ? profile_name : "rdna2", &ok);
+  if (!ok) {
+    g_error = std::string("unknown device profile: ") +
+              (profile_name != nullptr ? profile_name : "");
+    return -1;
+  }
+  std::string header;
+  odana::gguf::File file{};
+  g_error = odana::vulkan::ReadGgufHeaderOnly(path, &header, &file);
+  if (!g_error.empty()) return -1;
+  const std::string report = odana::vulkan::RunPlan(
+      file, facts, odana::vulkan::TuningFor(facts), fast_math != 0, context);
+  return Copy(report, out, capacity);
+}
+
+/// Computes property-based engine policy from a GGUF header (ARCHITECTURE
+/// 16.6). Returns bytes needed for "kv_q8=<0|1> moe_gpu_layers=<N> ctx=<C>
+/// context_bytes=<B>", or -1 on error.
+ODANA_EXPORT(odana_policy_summary)
+double odana_policy_summary(const char* path, double free_vram_bytes,
+                            int32_t fast_math, int32_t context, uint8_t* out,
+                            double capacity) {
+  if (path == nullptr || context <= 0) {
+    g_error = "invalid policy arguments";
+    return -1;
+  }
+  std::string header;
+  odana::gguf::File file{};
+  g_error = odana::vulkan::ReadGgufHeaderOnly(path, &header, &file);
+  if (!g_error.empty()) return -1;
+  const odana::engine::ModelProperties props =
+      odana::engine::ExtractModelProperties(file, path);
+  odana::engine::QualityTable quality;
+  quality.LoadFromEnvOrDefaults();
+  const odana::engine::EnginePolicy pol = odana::engine::ComputePolicy(
+      props, int64_t(free_vram_bytes), fast_math != 0, context, quality,
+      int64_t(odana::cpu::ReadAvailableRamBytes()));
+  char buf[256]{};
+  std::snprintf(buf, sizeof(buf),
+                "kv_q8=%d moe_gpu_layers=%lld ctx=%d context_bytes=%lld "
+                "has_moe=%d host_emb=%d hybrid_kv=%d",
+                pol.kv_q8_default ? 1 : 0,
+                static_cast<long long>(pol.moe_gpu_layers), pol.max_context,
+                static_cast<long long>(pol.context_bytes),
+                props.has_moe_experts ? 1 : 0,
+                props.host_only_embedding ? 1 : 0, pol.hybrid_kv ? 1 : 0);
+  return Copy(buf, out, capacity);
+}
+
+/// Loads path with explicit backend, fast_math, and enable_mtp flags.
+/// Returns 0 ok, 1 error (odana_model_error explains).
+ODANA_EXPORT(odana_model_load_ex)
+int32_t odana_model_load_ex(const char* path, int32_t use_vulkan,
+                            int32_t fast_math, int32_t enable_mtp) {
+  g_model.emplace();
+  g_error = g_model->Load(path, use_vulkan != 0, fast_math != 0, "",
+                          enable_mtp != 0);
+  return g_error.empty() ? 0 : 1;
+}
+
+/// Runs tokens[0..n) at first_pos.. and writes greedy argmax after EVERY row
+/// into out_ids[0..n). Returns 0 ok, -1 error.
+ODANA_EXPORT(odana_model_forward_greedy_all)
+int32_t odana_model_forward_greedy_all(const int32_t* ids, int32_t n,
+                                       int32_t first_pos, int32_t* out_ids) {
+  if (!g_model || ids == nullptr || out_ids == nullptr || n <= 0) return -1;
+  return g_model->ForwardGreedyAll({ids, size_t(n)}, first_pos,
+                                   {out_ids, size_t(n)})
+             ? 0
+             : -1;
+}
+
+ODANA_EXPORT(odana_model_has_mtp) int32_t odana_model_has_mtp() {
+  return (g_model && g_model->HasMtp()) ? 1 : 0;
+}
+
+ODANA_EXPORT(odana_model_mtp_draft)
+int32_t odana_model_mtp_draft(int32_t next_token, int32_t position) {
+  return g_model ? g_model->MtpDraft(next_token, position) : -1;
+}
+
+ODANA_EXPORT(odana_spec_propose_suffix)
+int32_t odana_spec_propose_suffix(const int32_t* history, int32_t n_history,
+                                  int32_t max_draft, int32_t min_ngram,
+                                  int32_t max_ngram, int32_t* out_draft) {
+  if (history == nullptr || out_draft == nullptr || n_history <= 0 ||
+      max_draft <= 0) {
+    return 0;
+  }
+  const auto draft = odana::engine::SuffixProposer::Propose(
+      {history, size_t(n_history)}, size_t(max_draft), size_t(min_ngram),
+      size_t(max_ngram));
+  for (size_t i = 0; i < draft.size(); ++i) out_draft[i] = draft[i];
+  return int32_t(draft.size());
+}
+
+namespace {
+int32_t RunSpecDecode(odana::engine::SpecMode mode, const int32_t* prompt,
+                      int32_t n_prompt, int32_t max_new, int32_t max_draft,
+                      int32_t* out_ids, int64_t out_stats[4]) {
+  if (!g_model || prompt == nullptr || n_prompt <= 0 || max_new <= 0 ||
+      out_ids == nullptr) {
+    return -1;
+  }
+  const int32_t first = g_model->Forward({prompt, size_t(n_prompt)}, 0);
+  if (first < 0) return -1;
+  std::vector<int32_t> history(prompt, prompt + n_prompt);
+  odana::engine::SpecConfig cfg{};
+  cfg.mode = mode;
+  cfg.max_draft = max_draft > 0 ? max_draft : 4;
+  odana::engine::SpecStats stats{};
+  int32_t count = 0;
+  const int32_t emitted = odana::engine::DecodeSpeculative(
+      *g_model, history, first, n_prompt, max_new, g_model->tokenizer().eos(),
+      cfg, &stats, [&](int32_t tok) {
+        out_ids[count++] = tok;
+        return true;
+      });
+  if (out_stats != nullptr) {
+    out_stats[0] = stats.steps;
+    out_stats[1] = stats.drafted;
+    out_stats[2] = stats.accepted;
+    out_stats[3] = stats.verify_calls;
+  }
+  return emitted;
+}
+}  // namespace
+
+ODANA_EXPORT(odana_spec_decode_ngram)
+int32_t odana_spec_decode_ngram(const int32_t* prompt, int32_t n_prompt,
+                                int32_t max_new, int32_t max_draft,
+                                int32_t* out_ids, int64_t* out_stats) {
+  return RunSpecDecode(odana::engine::SpecMode::kNgram, prompt, n_prompt,
+                       max_new, max_draft, out_ids, out_stats);
+}
+
+ODANA_EXPORT(odana_spec_decode_mtp)
+int32_t odana_spec_decode_mtp(const int32_t* prompt, int32_t n_prompt,
+                              int32_t max_new, int32_t max_draft,
+                              int32_t* out_ids, int64_t* out_stats) {
+  return RunSpecDecode(odana::engine::SpecMode::kMtp, prompt, n_prompt,
+                       max_new, max_draft, out_ids, out_stats);
 }

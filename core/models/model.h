@@ -41,7 +41,12 @@ struct EmbeddingInput {
   int64_t n = 0;
   Span<const int32_t> positions;
   int32_t advance = 0;
+  bool bidirectional = false;
 };
+
+/// What a looped model contrasts while it decodes (LoopCD, ARCHITECTURE 4.12):
+/// the stream after the last loop pass, or the logits, against the first pass.
+enum class LoopContrast : uint8_t { kOff, kHidden, kLogits };
 
 class Model {
  public:
@@ -87,6 +92,16 @@ class Model {
     (void)end;
     return false;
   }
+  /// Contrasts loop passes in every later Forward of a single token; longer
+  /// inputs (prompts) run as always. omega >= 0: the strength, for kLogits its
+  /// upper bound. sure (kLogits, >= 0): a token whose two best probabilities
+  /// are further apart stays as it is and costs nothing extra; 1 contrasts
+  /// every token. False (nothing changed) when the model has no loop.
+  [[nodiscard]] virtual bool SetLoopContrast(LoopContrast mode, float omega,
+                                             float sure) {
+    (void)omega, (void)sure;
+    return mode == LoopContrast::kOff;
+  }
   /// Bytes one position takes across the full-attention KV caches (those
   /// StateBytes leaves out); 0 when the model has none.
   [[nodiscard]] virtual int64_t KvRowBytes() const { return 0; }
@@ -130,6 +145,34 @@ class Model {
   [[nodiscard]] int32_t Step(int32_t token, int32_t position) {
     return Forward({&token, 1}, position);
   }
+
+  // Speculative decoding hooks (ARCHITECTURE 4.11).
+  /// Runs `tokens` (at most max_batch_) at positions first_position .. and
+  /// writes the greedy next token after EVERY row into out_tokens.
+  [[nodiscard]] virtual bool ForwardGreedyAll(Span<const int32_t> tokens,
+                                              int32_t first_position,
+                                              Span<int32_t> out_tokens) {
+    (void)tokens;
+    (void)first_position;
+    (void)out_tokens;
+    return false;
+  }
+  /// Runs `tokens` to advance KV/recurrent caches without computing logits.
+  [[nodiscard]] virtual bool ForwardNoHead(Span<const int32_t> tokens,
+                                           int32_t first_position) {
+    return Forward(tokens, first_position) != kInvalidInput;
+  }
+  /// Whether this model loaded an MTP (nextn_predict_layers >= 1) draft head.
+  [[nodiscard]] virtual bool HasMtp() const { return false; }
+  /// Drafts one next token from the MTP head given `next_token` at `position`
+  /// (uses trunk hidden state saved by the preceding Forward / ForwardGreedyAll).
+  [[nodiscard]] virtual int32_t MtpDraft(int32_t next_token, int32_t position) {
+    (void)next_token;
+    (void)position;
+    return kInvalidInput;
+  }
+  /// Resets/rewinds MTP cache state to `position`.
+  virtual void ResetMtpCache(int32_t position) { (void)position; }
 
   // Chained greedy decode (ARCHITECTURE 5.3.10): the token Forward or the
   // last ChainStep picked stays on the device and feeds the next step, so the

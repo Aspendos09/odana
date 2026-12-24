@@ -5,7 +5,9 @@
 #include "backend/cpu_backend.h"
 
 #include "base/math.h"
+#include "quants/codec.h"
 #include "quants/dequant.h"
+#include "quants/hadamard.h"
 
 namespace odana::backend {
 namespace {
@@ -18,7 +20,11 @@ void RmsNormRow(Span<const float> x, Span<const float> weight, float eps,
   double sum = 0;
   for (const float v : x) sum += double(v) * v;
   const float scale = float(1.0 / Sqrt(sum / double(x.size) + eps));
-  for (uint64_t i = 0; i < x.size; ++i) y[i] = x[i] * scale * weight[i];
+  if (weight.empty()) {
+    for (uint64_t i = 0; i < x.size; ++i) y[i] = x[i] * scale;
+  } else {
+    for (uint64_t i = 0; i < x.size; ++i) y[i] = x[i] * scale * weight[i];
+  }
 }
 
 /// silu(g) = g / (1 + e^-g).
@@ -80,6 +86,7 @@ Bytes CpuBackend::WeightBytes(const Weight& w) const {
 }
 
 Span<const float> CpuBackend::F32(const Weight& w) const {
+  if (w.rows == 0) return {};
   // GGUF aligns tensor data to 32 bytes, so the cast is aligned.
   return {reinterpret_cast<const float*>(WeightBytes(w).data),
           uint64_t(w.cols * w.rows)};
@@ -184,6 +191,19 @@ void CpuBackend::Matmul(const Weight& w, Span<const float> x, int64_t n,
                         Span<float> y, int64_t y_stride, Output mode) {
   const Span<float> row = weight_row_.Get(*allocator_, w.cols);
   if (row.empty()) return;
+  Span<const float> input = x;
+  if (w.type >= 1000u) {
+    const quants::CodecTraits* traits = quants::CodecTraitsOf(w.type);
+    if (traits != nullptr &&
+        traits->transform == quants::InputTransform::kFwht128) {
+      const Span<float> tmp = hadamard_.Get(*allocator_, n * w.cols);
+      if (tmp.empty() || !quants::HadamardTransformRows(x.data, n, w.cols, 128,
+                                                        nullptr, tmp.data)) {
+        return;
+      }
+      input = tmp;
+    }
+  }
   const int64_t row_bytes = quants::RowBytes(w.type, w.cols);
   const Bytes bytes = WeightBytes(w);
   const uint64_t cols = uint64_t(w.cols);
@@ -191,7 +211,7 @@ void CpuBackend::Matmul(const Weight& w, Span<const float> x, int64_t n,
     quants::Dequantize(w.type,
                        {bytes.data + r * row_bytes, uint64_t(row_bytes)}, row);
     for (int64_t t = 0; t < n; ++t) {
-      const float sum = Dot(row, x.Sub(uint64_t(t) * cols, cols));
+      const float sum = Dot(row, input.Sub(uint64_t(t) * cols, cols));
       float& out = y[uint64_t(t * y_stride + r)];
       out = mode == Output::kAdd ? out + sum : sum;
     }
@@ -245,29 +265,45 @@ void CpuBackend::NormRope(Tensor x, int64_t n, Norm norm, int64_t head_dim,
 void CpuBackend::Attention(Tensor q, int64_t n, Tensor keys, Tensor values,
                            const AttentionShape& shape, int32_t first_position,
                            Tensor out) {
-  const Span<float> scores = scores_.Get(*allocator_, first_position + n);
+  int64_t max_len = first_position + n;
+  if (shape.bidir_end > max_len) max_len = shape.bidir_end;
+  const Span<float> scores = scores_.Get(*allocator_, max_len);
   if (scores.empty()) return;
   const uint64_t d = uint64_t(shape.head_dim);
   const int64_t group = shape.heads / shape.kv_heads;
   for (int64_t r = 0; r < n; ++r) {
-    const int64_t last = first_position + r;  // causal: positions 0..last
+    const int64_t pos = first_position + r;
+    int64_t t_start = (shape.window > 0 && pos - shape.window + 1 > 0)
+                          ? pos - shape.window + 1
+                          : 0;
+    int64_t t_end = pos;
+    if (shape.bidir_end > shape.bidir_start && pos >= shape.bidir_start &&
+        pos < shape.bidir_end) {
+      if (shape.bidir_start < t_start) t_start = shape.bidir_start;
+      t_end = shape.bidir_end - 1;
+    }
     for (int64_t h = 0; h < shape.heads; ++h) {
       const uint64_t kv = uint64_t(h / group) * d;
       const Span<const float> qh = Row(q, r).Sub(uint64_t(h) * d, d);
       float max_score = -__builtin_inff();
-      for (int64_t t = 0; t <= last; ++t) {
-        scores[uint64_t(t)] = Dot(qh, Row(keys, t).Sub(kv, d)) * shape.scale;
-        if (scores[uint64_t(t)] > max_score) max_score = scores[uint64_t(t)];
+      for (int64_t t = t_start; t <= t_end; ++t) {
+        float s = Dot(qh, Row(keys, t).Sub(kv, d)) * shape.scale;
+        if (shape.logit_softcap > 0.0f) {
+          s = float(double(shape.logit_softcap) *
+                    Tanh(double(s) / double(shape.logit_softcap)));
+        }
+        scores[uint64_t(t)] = s;
+        if (s > max_score) max_score = s;
       }
       float total = 0;
-      for (int64_t t = 0; t <= last; ++t) {
+      for (int64_t t = t_start; t <= t_end; ++t) {
         float& s = scores[uint64_t(t)];
         s = float(Exp(double(s - max_score)));
         total += s;
       }
       const Span<float> o = Row(out, r).Sub(uint64_t(h) * d, d);
       for (float& v : o) v = 0;
-      for (int64_t t = 0; t <= last; ++t) {
+      for (int64_t t = t_start; t <= t_end; ++t) {
         const Span<float> value = Row(values, t).Sub(kv, d);
         const float p = scores[uint64_t(t)] / total;
         for (uint64_t i = 0; i < d; ++i) o[i] += p * value[i];
@@ -283,7 +319,8 @@ void CpuBackend::HeadNormRope(Heads x, int64_t n, Norm norm, int64_t head_dim,
   const Span<const float> weight = F32(norm.weight);
   const int64_t heads = out.tensor.cols / head_dim;
   for (int64_t r = 0; r < n; ++r) {
-    const Span<float> angles = Row(table, first_position + r);  // cos, sin
+    const Span<float> angles =
+        half > 0 ? Row(table, first_position + r) : Span<float>{};  // cos, sin
     const Span<float> src = Row(x.tensor, r);
     const Span<float> dst = Row(out.tensor, out.first + r);
     for (int64_t h = 0; h < heads; ++h) {
@@ -918,6 +955,55 @@ void CpuBackend::FullAttention(Heads q, Heads k, Heads v, int64_t n,
         for (uint64_t i = 0; i < d; ++i) o[i] += p * vh[i];
       }
     }
+  }
+}
+
+void CpuBackend::HadamardTransform(Tensor x, int64_t n, int64_t block_size,
+                                   const Weight* signs, Tensor out) {
+  const float* sign_ptr = signs != nullptr ? F32(*signs).data : nullptr;
+  quants::HadamardTransformRows(tensors_[x.id].data, n, x.cols, block_size,
+                                sign_ptr, tensors_[out.id].data);
+}
+
+void CpuBackend::Softcap(Tensor x, int64_t count, float cap) {
+  if (cap <= 0.0f) return;
+  const Span<float> data = tensors_[x.id].Sub(0, uint64_t(count));
+  for (float& v : data) v = float(double(cap) * Tanh(double(v) / double(cap)));
+}
+
+void CpuBackend::Clamp(Tensor x, int64_t count, float lo, float hi) {
+  const Span<float> data = tensors_[x.id].Sub(0, uint64_t(count));
+  for (float& v : data) {
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+  }
+}
+
+void CpuBackend::ElemBinary(Tensor a, int64_t a_offset, Tensor b,
+                            int64_t b_offset, int64_t count, uint32_t op,
+                            float scale_a, float scale_b) {
+  const Span<float> da = tensors_[a.id].Sub(uint64_t(a_offset), uint64_t(count));
+  const Span<const float> db =
+      tensors_[b.id].Sub(uint64_t(b_offset), uint64_t(count));
+  if (op == 0u) {
+    for (uint64_t i = 0; i < uint64_t(count); ++i)
+      da[i] *= db[i] * scale_b;
+  } else if (op == 1u) {
+    for (uint64_t i = 0; i < uint64_t(count); ++i)
+      da[i] = scale_a * da[i] + scale_b * db[i];
+  } else if (op == 2u) {
+    for (uint64_t i = 0; i < uint64_t(count); ++i) da[i] *= scale_a;
+  } else if (op == 3u) {
+    for (uint64_t i = 0; i < uint64_t(count); ++i) da[i] *= Sigmoid(db[i]);
+  } else if (op == 4u) {
+    for (uint64_t i = 0; i < uint64_t(count); ++i) da[i] = Silu(da[i]);
+  }
+}
+
+void CpuBackend::RmsNormRows(Tensor x, int64_t n, Norm norm, Rows out) {
+  const Span<const float> w = F32(norm.weight);
+  for (int64_t r = 0; r < n; ++r) {
+    RmsNormRow(Row(x, r), w, norm.eps, Row(out.tensor, out.first + r));
   }
 }
 

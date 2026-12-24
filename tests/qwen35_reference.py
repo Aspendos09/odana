@@ -368,6 +368,7 @@ class Qwen35Reference:
             h = rms_norm(x, w.vector(p + "post_attention_norm.weight"), c.eps)
             ffn = silu(w[p + "ffn_gate.weight"] @ h) * (w[p + "ffn_up.weight"] @ h)
             x = x + w[p + "ffn_down.weight"] @ ffn
+        self.last_hidden = x.copy()
         self.position += 1
         return self.output @ rms_norm(x, w.vector("output_norm.weight"), c.eps)
 

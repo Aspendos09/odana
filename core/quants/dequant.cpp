@@ -6,6 +6,7 @@
 #include "base/bytes.h"
 #include "gguf/ggml_types.h"
 #include "quants/iq_grids.h"
+#include "quants/ternary.h"
 
 namespace odana::quants {
 namespace {
@@ -138,6 +139,66 @@ constexpr int kIq1MBytes = 56;    // 32 index bytes, 16 qh, 8 scale bytes
 constexpr int kIq3XxsBytes = 98;  // half d, 64 index, 8 u32 signs+scale
 constexpr int kIq4NlBytes = 18;   // half d, 16 bytes of nibbles (32 values)
 constexpr int kIq4NlValues = 32;
+constexpr int kMxfp4Values = 32;
+constexpr int kMxfp4Bytes = 17;   // e8m0 scale + 16 nibble bytes
+constexpr int kNvfp4Values = 64;
+constexpr int kNvfp4Bytes = 36;   // 4 ue4m3 scales + 32 nibble bytes
+constexpr int kQ2_0Values = 64;
+constexpr int kQ2_0Bytes = 18;    // half d + 16 2-bit bytes
+
+inline float E8m0HalfToFloat(uint8_t e) {
+  if (e == 0) return BitCast<float>(0x00400000u);  // 2^-127 * 0.5 = 2^-128
+  if (e == 1) return BitCast<float>(0x00400000u);
+  return BitCast<float>(uint32_t(e - 1u) << 23);
+}
+
+inline float Ue4m3HalfToFloat(uint8_t e) {
+  if (e == 0u || e == 0x7fu) return 0.0f;
+  const uint32_t ex = (e >> 3) & 15u;
+  const float man = float(e & 7u);
+  // ggml_ue4m3_to_fp32 * 0.5:
+  //   ex == 0: man * 2^-10
+  //   ex > 0:  (1 + man / 8) * 2^(ex - 8)
+  if (ex == 0u) return man * BitCast<float>((127u - 10u) << 23);
+  return (1.0f + man * 0.125f) * BitCast<float>((127u + ex - 8u) << 23);
+}
+
+void DequantizeMxfp4(const uint8_t* block, float* y) {
+  static constexpr float kValues[16] = {
+      0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+      0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+  const float d = E8m0HalfToFloat(block[0]);
+  const uint8_t* qs = block + 1;
+  for (int i = 0; i < 16; ++i) {
+    y[i] = kValues[qs[i] & 15u] * d;
+    y[i + 16] = kValues[qs[i] >> 4] * d;
+  }
+}
+
+void DequantizeNvfp4(const uint8_t* block, float* y) {
+  static constexpr float kValues[16] = {
+      0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+      0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+  for (int s = 0; s < 4; ++s) {
+    const float d = Ue4m3HalfToFloat(block[s]);
+    const uint8_t* qs = block + 4 + 8 * s;
+    for (int k = 0; k < 8; ++k) {
+      y[16 * s + k] = kValues[qs[k] & 15u] * d;
+      y[16 * s + 8 + k] = kValues[qs[k] >> 4] * d;
+    }
+  }
+}
+
+void DequantizeQ2_0(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  const uint8_t* qs = block + 2;
+  for (int i = 0; i < 16; ++i) {
+    const uint8_t b = qs[i];
+    for (int k = 0; k < 4; ++k) {
+      y[4 * i + k] = float(int((b >> (2 * k)) & 3u) - 1) * d;
+    }
+  }
+}
 constexpr float kIq1Delta = 0.125f;  // IQ1S_DELTA (ggml-common.h)
 constexpr int kGridGroups = kQK / 8;  // 8-value groups per super-block
 
@@ -329,6 +390,7 @@ float HalfToFloat(uint16_t half) {
 }
 
 bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
+  if (type >= 1000u) return DequantizeExtended(type, src, n, dst);
   switch (GgmlType(type)) {
     case GgmlType::kF32:
       for (int64_t i = 0; i < n; ++i)
@@ -371,6 +433,15 @@ bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
     case GgmlType::kIQ4_NL:
       Blocks(src, n, dst, kIq4NlValues, kIq4NlBytes, DequantizeIq4Nl);
       return true;
+    case GgmlType::kMXFP4:
+      Blocks(src, n, dst, kMxfp4Values, kMxfp4Bytes, DequantizeMxfp4);
+      return true;
+    case GgmlType::kNVFP4:
+      Blocks(src, n, dst, kNvfp4Values, kNvfp4Bytes, DequantizeNvfp4);
+      return true;
+    case GgmlType::kQ2_0:
+      Blocks(src, n, dst, kQ2_0Values, kQ2_0Bytes, DequantizeQ2_0);
+      return true;
     case GgmlType::kQ8_0:
       for (int64_t i = 0; i < n / 32; ++i)
         DequantizeQ80(src + i * kQ8Bytes, dst + i * 32);
@@ -393,6 +464,10 @@ bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
 }
 
 int64_t RowBytes(uint32_t type, int64_t n) {
+  if (type >= 1000u) {
+    const int64_t ext = ExtendedRowBytes(type, n);
+    return ext >= 0 ? ext : 0;
+  }
   const auto* traits = gguf::TraitsOf(type);
   if (traits == nullptr || traits->block_size == 0) return 0;
   return n / traits->block_size * traits->type_size;

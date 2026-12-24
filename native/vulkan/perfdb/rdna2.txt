@@ -1,0 +1,10 @@
+# odana-perfdb v1
+# System baseline for amd-rdna (RX 6700 XT measured defaults, ARCHITECTURE 16.5)
+family=amd-rdna op=linear type=12 layout=default r=12 c=12 n=4 grp=0 exp=0 hd=0 fast=1 -> variant=mul_mmq mmq_threads=128 mmq_tm=4 mmq_tn=8
+family=amd-rdna op=linear type=14 layout=default r=12 c=12 n=4 grp=0 exp=0 hd=0 fast=1 -> variant=mul_mmq mmq_threads=128 mmq_tm=4 mmq_tn=8
+family=amd-rdna op=linear type=13 layout=default r=12 c=12 n=4 grp=0 exp=0 hd=0 fast=1 -> variant=mul_mmq mmq_threads=128 mmq_tm=4 mmq_tn=8
+family=amd-rdna op=linear type=8 layout=default r=12 c=12 n=4 grp=0 exp=0 hd=0 fast=1 -> variant=mul_mmq mmq_threads=128 mmq_tm=4 mmq_tn=8
+family=amd-rdna op=attention type=0 layout=kv_f16 r=4 c=10 n=4 grp=4 exp=0 hd=128 fast=1 -> variant=attention_fa fa_rows=32
+family=amd-rdna op=attention type=0 layout=kv_q8 r=5 c=10 n=4 grp=8 exp=0 hd=128 fast=1 -> variant=attention_fa fa_rows=32
+family=amd-rdna op=attention type=0 layout=kv_f16 r=4 c=10 n=0 grp=4 exp=0 hd=128 fast=1 -> variant=attention_dec
+family=amd-rdna op=attention type=0 layout=kv_q8 r=5 c=10 n=0 grp=8 exp=0 hd=128 fast=1 -> variant=attention_dec

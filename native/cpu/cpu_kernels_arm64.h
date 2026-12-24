@@ -7,9 +7,8 @@
 // detection and fallback selection (cpu_select.cpp), thread partitioning
 // (cpu_fast_backend.cpp).
 //
-// Extending: Iteration 2 adds load-time 4-row repacked Q4_K/Q6_K strips and the
-// MR=4 x NR=4 SDOT GEMM micro-kernel here; Iteration 3 adds Q8_0 SDOT
-// attention and NEON GatedDeltaNet.
+// Extending: decode (one token) kernels and activations go here; anything that
+// serves many tokens or KV positions at once goes to cpu_gemm_arm64.h.
 
 #pragma once
 
@@ -116,18 +115,6 @@ void RepackQ5KStrip4(const uint8_t* wbase, int64_t row_bytes, int64_t nblocks,
 void RepackQ6KStrip4(const uint8_t* wbase, int64_t row_bytes, int64_t nblocks,
                      RepackedQ6K4* dst);
 
-/// Repacked 4-row x nt-token (1 <= nt <= 4) SDOT micro-kernels.
-/// Writes out[t * out_stride + m] (or += when add=true).
-void GemmQ4KRepacked4xN(const RepackedQ4K4* strip, const BlockQ8K* x,
-                        int64_t x_stride, int64_t nblocks, int nt, float* out,
-                        int64_t out_stride, bool add);
-void GemmQ5KRepacked4xN(const RepackedQ5K4* strip, const BlockQ8K* x,
-                        int64_t x_stride, int64_t nblocks, int nt, float* out,
-                        int64_t out_stride, bool add);
-void GemmQ6KRepacked4xN(const RepackedQ6K4* strip, const BlockQ8K* x,
-                        int64_t x_stride, int64_t nblocks, int nt, float* out,
-                        int64_t out_stride, bool add);
-
 /// Convenience 4-row decode (n=1) over repacked strips.
 void MatvecQ4KRepacked4(const RepackedQ4K4* strip, const BlockQ8K* x,
                         int64_t nblocks, float out[4]);
@@ -136,29 +123,33 @@ void MatvecQ5KRepacked4(const RepackedQ5K4* strip, const BlockQ8K* x,
 void MatvecQ6KRepacked4(const RepackedQ6K4* strip, const BlockQ8K* x,
                         int64_t nblocks, float out[4]);
 
-/// Attention helpers: direct Q8_0 SDOT dot product, GQA KV-head-grouped
-/// dot/accum (reads each K/V row ONCE across all Q heads in the group), NEON
-/// softmax, and FP16 helpers (zero dequant temp buffers, ARCHITECTURE 5.1.1).
-float DotQ8_0_Q8_0_Single(const uint8_t* q_q8, const uint8_t* k_q8,
-                          int64_t nblocks);
+/// Dots one Q8_0 key with `group` Q8_0 queries: the 1 to 3 positions left
+/// over by the panel kernels of cpu_gemm_arm64.h.
 void DotQ8_0_Q8_0_Group(const uint8_t* const* q_ptrs, int group,
                         const uint8_t* k_q8, int64_t nblocks, float* out_dots);
-void AccumQ8_0_F32(float weight, const uint8_t* v_q8, int64_t nblocks,
-                   float* out);
-void AccumQ8_0_F32_Group(const float* weights, int group, const uint8_t* v_q8,
-                         int64_t nblocks, float* const* out_ptrs);
-float DotF16_F32(const uint16_t* wrow, const float* x, int64_t cols);
-void DotF16_F32_Group(const float* const* q_ptrs, int group, const uint16_t* k,
-                      int64_t cols, float* out_dots);
-void AccumF16_F32(float weight, const uint16_t* v, int64_t cols, float* out);
-void AccumF16_F32_Group(const float* weights, int group, const uint16_t* v,
-                        int64_t cols, float* const* out_ptrs);
+
+/// scores = softmax(scores), given their maximum.
 void SoftmaxRowF32(float* scores, int64_t len, float max_s);
 
-/// NEON GatedDeltaNet single-token inner update (kd x vd contiguous state).
-void DeltaNetStepF32(float* S, const float* qn, const float* kn, const float* v,
-                     float g, float bt, int64_t kd, int64_t vd, float* delta,
-                     float* oh);
+/// GatedDeltaNet passes over one head's kd x vd state S (ARCHITECTURE 2.1).
+/// Per token: S *= g; delta = v - S^T k; delta *= beta; S += k delta^T;
+/// out = S^T q. DeltaNetDecayF32 does the first two steps (delta holds v on
+/// entry).
+void DeltaNetDecayF32(float* S, float g, const float* k, int64_t kd, int64_t vd,
+                      float* delta);
+
+/// The next token's decay, done in the same pass as this token's update.
+struct DeltaNetNext {
+  float g;
+  const float* k;
+  float* delta;  // holds the next token's v on entry
+};
+
+/// S += k delta^T; out = S^T q; then, when next is given, its decay step, so
+/// a prompt makes one pass over S per token instead of two.
+void DeltaNetUpdateF32(float* S, const float* k, const float* delta,
+                       const float* q, int64_t kd, int64_t vd, float* out,
+                       const DeltaNetNext* next);
 
 /// NEON vectorized activations (fast polynomial exp, < 1e-6 max error).
 void SiluMulF32(float* g, const float* u, int64_t n);
@@ -167,33 +158,5 @@ void SigmoidMulF32(float* y, const float* gate, int64_t n);
 void CausalConvSiluRowMajorF32(const float* x, const float* kernel,
                                const float* state, int64_t n, int64_t ch,
                                int64_t k, float* out);
-
-/// Packs up to 4 tokens of Q8_K activations into contiguous [b][0..3] layout
-/// (zero-padded when nt < 4) for zero-stride inner loads in Gemm*4x4Packed.
-void PackQ8KPanel4(const BlockQ8K* src, int64_t x_stride, int64_t nblocks,
-                   int nt, BlockQ8K* dst);
-
-/// Zero-MLA.4S ADDP+FMLA 4x4 SDOT micro-kernels over a packed [nblocks][4]
-/// Q8_K panel. Writes out[t * out_stride + m] for t in [0, valid_nt).
-void GemmQ4K4x4Packed(const RepackedQ4K4* strip, const BlockQ8K* x_packed,
-                      int64_t nblocks, int valid_nt, float* out,
-                      int64_t out_stride, bool add);
-void GemmQ5K4x4Packed(const RepackedQ5K4* strip, const BlockQ8K* x_packed,
-                      int64_t nblocks, int valid_nt, float* out,
-                      int64_t out_stride, bool add);
-void GemmQ6K4x4Packed(const RepackedQ6K4* strip, const BlockQ8K* x_packed,
-                      int64_t nblocks, int valid_nt, float* out,
-                      int64_t out_stride, bool add);
-
-/// Tile-level repacked 4-row x [0..nt) SDOT GEMM.
-void GemmQ4KRepackedTile(const RepackedQ4K4* strip, const BlockQ8K* x,
-                         int64_t x_stride, int64_t nblocks, int64_t nt,
-                         float* out, int64_t out_stride, bool add);
-void GemmQ5KRepackedTile(const RepackedQ5K4* strip, const BlockQ8K* x,
-                         int64_t x_stride, int64_t nblocks, int64_t nt,
-                         float* out, int64_t out_stride, bool add);
-void GemmQ6KRepackedTile(const RepackedQ6K4* strip, const BlockQ8K* x,
-                         int64_t x_stride, int64_t nblocks, int64_t nt,
-                         float* out, int64_t out_stride, bool add);
 
 }  // namespace odana::cpu::arm64

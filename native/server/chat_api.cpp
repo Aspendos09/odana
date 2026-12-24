@@ -1580,7 +1580,8 @@ std::string ChatApi::RenderAndTokenize(const Value& render, Prepared* out) {
   std::vector<std::string> image_urls;
   std::optional<std::string> prompt_text =
       is_inkling_
-          ? RenderInkling2(render, &error, &prefix_bytes, &history_bytes)
+          ? RenderInkling2(render, &error, &prefix_bytes, &history_bytes,
+                           &image_urls)
           : RenderQwen35(render, &error, &prefix_bytes, &image_urls,
                          &history_bytes);
   if (!prompt_text) return error;
@@ -1822,6 +1823,12 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
       !HasPenalties(opt.sampling) &&
       (opt.sampling.temperature <= 0.0f || opt.sampling.top_k == 1);
   std::vector<int32_t> generated_tokens;
+  std::vector<int32_t> spec_queue;
+  std::vector<uint8_t> spec_saved_state;
+  const bool use_spec =
+      greedy && opt.sampling.temperature == 0.0f &&
+      (spec_config_.mode == engine::SpecMode::kNgram ||
+       (spec_config_.mode == engine::SpecMode::kMtp && engine_.HasMtp()));
   // Per-token timing (ARCHITECTURE 4.7.3): a few clock reads per token, no
   // allocation beyond token_ms's amortized growth.
   std::vector<float> token_ms;  // time between consecutive sampled tokens
@@ -1903,14 +1910,85 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
     }
     if (generated == budget) break;  // not fed: its logits are not needed
     const Clock::time_point step_start = Clock::now();
-    next_greedy_ = engine_.Step(token, int32_t(consumed_.size()));
+    if (use_spec && !spec_queue.empty()) {
+      consumed_.push_back(token);
+      next_greedy_ = spec_queue.front();
+      spec_queue.erase(spec_queue.begin());
+    } else if (use_spec) {
+      consumed_.push_back(token);
+      const int32_t pos = int32_t(consumed_.size() - 1);
+      const int32_t rem_tokens = int32_t(budget - generated - 1);
+      const int32_t rem_ctx = int32_t(max_context_ - pos - 1);
+      const int32_t k_cap = std::max(
+          0, std::min({spec_config_.max_draft, rem_tokens, rem_ctx}));
+      std::vector<int32_t> draft;
+      if (k_cap > 0 && spec_config_.mode == engine::SpecMode::kNgram) {
+        draft = engine::SuffixProposer::Propose(
+            consumed_, size_t(k_cap), spec_config_.min_ngram,
+            spec_config_.max_ngram);
+      } else if (k_cap > 0 && spec_config_.mode == engine::SpecMode::kMtp) {
+        engine_.ResetMtpCache(0);
+        draft.reserve(size_t(k_cap));
+        for (int32_t i = 0; i < k_cap; ++i) {
+          const int32_t tin = i == 0 ? token : draft[size_t(i - 1)];
+          const int32_t d = engine_.MtpDraft(tin, pos + i);
+          if (d < 0) break;
+          draft.push_back(d);
+          if (std::ranges::find(stop_ids_, d) != stop_ids_.end()) break;
+        }
+      }
+      bool spec_done = false;
+      const int64_t sb = engine_.StateBytes();
+      if (!draft.empty() && (sb == 0 || [&] {
+            spec_saved_state.resize(size_t(sb));
+            return engine_.SaveState(spec_saved_state);
+          }())) {
+        std::vector<int32_t> verify;
+        verify.reserve(draft.size() + 1);
+        verify.push_back(token);
+        for (int32_t d : draft) verify.push_back(d);
+        std::vector<int32_t> verified(verify.size(), -1);
+        if (engine_.ForwardGreedyAll(verify, pos, verified)) {
+          size_t acc = 0;
+          while (acc < draft.size() && verified[acc] == draft[acc]) {
+            spec_queue.push_back(draft[acc]);
+            ++acc;
+            if (std::ranges::find(stop_ids_, draft[acc - 1]) !=
+                stop_ids_.end()) {
+              break;
+            }
+          }
+          if (acc < draft.size() && sb > 0) {
+            (void)engine_.RestoreState(spec_saved_state, pos);
+            (void)engine_.ForwardNoHead(
+                std::span<const int32_t>(verify.data(), acc + 1), pos);
+          }
+          const bool hit_stop =
+              acc > 0 &&
+              std::ranges::find(stop_ids_, draft[acc - 1]) != stop_ids_.end();
+          if (!hit_stop) {
+            spec_queue.push_back(verified[acc]);
+          }
+          next_greedy_ = spec_queue.front();
+          spec_queue.erase(spec_queue.begin());
+          spec_done = true;
+        } else if (sb > 0) {
+          (void)engine_.RestoreState(spec_saved_state, pos);
+        }
+      }
+      if (!spec_done) {
+        next_greedy_ = engine_.Step(token, pos);
+      }
+    } else {
+      next_greedy_ = engine_.Step(token, int32_t(consumed_.size()));
+      consumed_.push_back(token);
+    }
     mark = Clock::now();
     stats.step_ms += MsBetween(step_start, mark);
     if (next_greedy_ < 0) {
       finish = "error";
       break;
     }
-    consumed_.push_back(token);
     if (reasoning_budget_ > 0 && in_thinking && !forced_thinking_close &&
         thinking_tokens >= reasoning_budget_ && next_greedy_ >= 0 &&
         generated < budget) {
@@ -1945,6 +2023,9 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
         writer.Delta(tracker.Next(partial));
       }
     }
+  }
+  if (!spec_queue.empty()) {
+    consumed_.clear();  // engine state ran ahead of consumed_
   }
 
   const Clock::time_point decode_end = Clock::now();

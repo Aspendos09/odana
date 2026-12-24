@@ -31,7 +31,10 @@ std::string VisionEngine::Load(const char* path, bool use_vulkan,
   }
   const Str projector = ProjectorType(file_);
   is_inkling_ = models::SameText(projector, "inkling2v"_str);
-  if (!is_inkling_ && !models::SameText(projector, "qwen3vl_merger"_str)) {
+  is_gemma4_ = models::SameText(projector, "gemma4v"_str) ||
+               models::SameText(projector, "gemma4uv"_str);
+  if (!is_inkling_ && !is_gemma4_ &&
+      !models::SameText(projector, "qwen3vl_merger"_str)) {
     return "unsupported projector type \"" +
            std::string(projector.data, projector.size) + "\"";
   }
@@ -52,13 +55,17 @@ std::string VisionEngine::Load(const char* path, bool use_vulkan,
     (void)fast_math;
     return "built without Vulkan support";
 #endif
+  } else if (fast_math) {
+    cpu_fast_backend_.emplace();
+    cpu_fast_backend_->Attach(file_, tensor_data);
+    chosen = &*cpu_fast_backend_;
   } else {
-    (void)fast_math;
     cpu_backend_.Attach(file_, tensor_data, Heap());
   }
   const models::InitStatus init =
-      is_inkling_ ? inkling2_.Init(file_, *chosen, Heap(), kMaxVisionPatches)
-                  : encoder_.Init(file_, *chosen, Heap(), kMaxVisionPatches);
+      is_gemma4_ ? gemma4_.Init(file_, *chosen, Heap(), kMaxVisionPatches)
+      : is_inkling_ ? inkling2_.Init(file_, *chosen, Heap(), kMaxVisionPatches)
+                    : encoder_.Init(file_, *chosen, Heap(), kMaxVisionPatches);
   if (init != models::InitStatus::kOk) {
     return "vision encoder init failed (" + std::to_string(int(init)) + ")";
   }
@@ -68,8 +75,9 @@ std::string VisionEngine::Load(const char* path, bool use_vulkan,
 int64_t VisionEngine::EncodePatches(Span<const float> patches, int32_t grid_h,
                                     int32_t grid_w, Span<float> out) {
   const bool ok =
-      is_inkling_ ? inkling2_.Encode(patches, grid_h, grid_w, out)
-                  : encoder_.Encode(patches, grid_h, grid_w, out);
+      is_gemma4_ ? gemma4_.Encode(patches, grid_h, grid_w, out)
+      : is_inkling_ ? inkling2_.Encode(patches, grid_h, grid_w, out)
+                    : encoder_.Encode(patches, grid_h, grid_w, out);
   return ok ? int64_t(out.size) : -1;
 }
 
@@ -86,7 +94,9 @@ static vision::ImageSize Target(const models::Qwen35VisionConfig& c,
 int64_t VisionEngine::ImageTokens(vision::ImageSize size, int64_t min_pixels,
                                   int64_t max_pixels) const {
   const models::Qwen35VisionConfig& c = config();
-  const int64_t cap = is_inkling_ ? inkling2_.max_patches() : encoder_.max_patches();
+  const int64_t cap = is_gemma4_ ? gemma4_.max_patches()
+                      : is_inkling_ ? inkling2_.max_patches()
+                                    : encoder_.max_patches();
   const vision::ImageSize t = Target(c, cap, size, min_pixels, max_pixels);
   if (t.width == 0) return -1;
   return int64_t(t.width / c.factor()) * (t.height / c.factor());
@@ -96,8 +106,9 @@ int64_t VisionEngine::EncodeImage(Span<const uint8_t> rgb,
                                   vision::ImageSize size, int64_t min_pixels,
                                   int64_t max_pixels, Span<float> out) {
   const models::Qwen35VisionConfig& c = config();
-  const int64_t max_p =
-      is_inkling_ ? inkling2_.max_patches() : encoder_.max_patches();
+  const int64_t max_p = is_gemma4_ ? gemma4_.max_patches()
+                        : is_inkling_ ? inkling2_.max_patches()
+                                      : encoder_.max_patches();
   const vision::ImageSize target =
       Target(c, max_p, size, min_pixels, max_pixels);
   if (target.width == 0 ||

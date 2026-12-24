@@ -1,16 +1,25 @@
 // Native engine (see engine.h).
 
 #include "engine/engine.h"
+#include "engine/policy.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <string_view>
 #include <utility>
 
+#include "io/hf_mapping.h"
+#include "io/safetensors.h"
 #include "models/gguf_lookup.h"
+#include "models/qwen35_layout.h"
 #include "quants/dequant.h"
+#include "server/json.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -102,46 +111,6 @@ std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file, Str arch,
   }
   *host_layers = std::count(host_block.begin(), host_block.end(), true);
   return places;
-}
-
-/// VRAM kept free for activations, scratch and driver overhead when experts
-/// are placed automatically (measured on Qwen4 at max_batch 512: see
-/// docs/ARCHITECTURE.md 4.10.1).
-constexpr int64_t kActivationReserveBytes = int64_t(512) << 20;
-// Q8 KV cache bytes per value: 144 bytes per 128 values (vk AllocateKv).
-constexpr double kQ8KvBytesPerValue = 144.0 / 128.0;
-
-/// The most blocks whose experts fit in free_bytes of VRAM next to every
-/// other device weight (all_device places), context_bytes and the reserve;
-/// -1 when all fit (ARCHITECTURE 4.10.1 decision 1).
-int64_t AutoMoeGpuLayers(const gguf::File& file,
-                         const std::vector<vulkan::WeightPlace>& all_device,
-                         int64_t free_bytes, int64_t context_bytes) {
-  std::vector<int64_t> expert_bytes;  // per block
-  int64_t other = 0;
-  for (uint64_t i = 0; i < file.tensors.size; ++i) {
-    if (all_device[i] != vulkan::WeightPlace::kDevice) continue;
-    const gguf::TensorInfo& t = file.tensors[i];
-    const std::string_view name(
-        reinterpret_cast<const char*>(file.bytes.data + t.name_offset),
-        size_t(t.name_size));
-    std::string_view rest;
-    const int64_t block = BlockOf(name, &rest);
-    if (block >= 0 && rest.starts_with("ffn_") &&
-        rest.ends_with("_exps.weight")) {
-      if (expert_bytes.size() <= size_t(block))
-        expert_bytes.resize(size_t(block) + 1);
-      expert_bytes[size_t(block)] += int64_t(t.nbytes);
-    } else {
-      other += int64_t(t.nbytes);
-    }
-  }
-  int64_t left = free_bytes - other - context_bytes - kActivationReserveBytes;
-  for (size_t b = 0; b < expert_bytes.size(); ++b) {
-    left -= expert_bytes[b];
-    if (left < 0) return int64_t(b);
-  }
-  return -1;
 }
 #endif
 
@@ -276,70 +245,300 @@ models::HostTable Engine::HostTensor(Str name) const {
   return {};
 }
 
+namespace {
+
+std::string ReadSmallTextFile(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  if (!in) return {};
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+void AppendLeU64(std::string* buf, uint64_t v) {
+  buf->append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+
+void AppendLeF64(std::string* buf, double v) {
+  buf->append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+
+}  // namespace
+
+std::string Engine::LoadSafetensors(const std::string& path,
+                                    Bytes* out_tensor_data,
+                                    bool* out_tokenizer_loaded) {
+  namespace fs = std::filesystem;
+  *out_tokenizer_loaded = false;
+  std::error_code ec;
+  const fs::path target(path);
+  const bool is_dir = fs::is_directory(target, ec);
+  const fs::path dir = is_dir ? target : target.parent_path();
+
+  std::vector<fs::path> shard_paths;
+  if (is_dir) {
+    const fs::path pack_path = dir / "pack.json";
+    const fs::path idx_path = dir / "model.safetensors.index.json";
+    if (fs::is_regular_file(pack_path, ec)) {
+      const auto names = io::PackJsonShards(ReadSmallTextFile(pack_path));
+      for (const std::string& n : names) shard_paths.push_back(dir / n);
+    } else if (fs::is_regular_file(idx_path, ec)) {
+      std::string err;
+      const auto root = server::json::Parse(ReadSmallTextFile(idx_path), &err);
+      if (!root || !root->IsObject()) {
+        return "model.safetensors.index.json: " + err;
+      }
+      if (const auto* wm = root->Find("weight_map"); wm && wm->IsObject()) {
+        for (const auto& [k, v] : wm->members) {
+          (void)k;
+          if (!v.IsString()) continue;
+          const fs::path sp = dir / v.text;
+          if (std::find(shard_paths.begin(), shard_paths.end(), sp) ==
+              shard_paths.end()) {
+            shard_paths.push_back(sp);
+          }
+        }
+      }
+    } else {
+      for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file(ec) &&
+            entry.path().extension() == ".safetensors") {
+          shard_paths.push_back(entry.path());
+        }
+      }
+      std::sort(shard_paths.begin(), shard_paths.end());
+    }
+  } else {
+    shard_paths.push_back(target);
+  }
+  if (shard_paths.empty()) return "safetensors: no shard files found";
+
+  io::SafetensorsSource src;
+  const fs::path cfg_path = dir / "config.json";
+  if (fs::is_regular_file(cfg_path, ec)) {
+    const std::string cfg_text = ReadSmallTextFile(cfg_path);
+    if (std::string err = src.LoadConfigJson(cfg_text); !err.empty()) {
+      return err;
+    }
+    io::ApplyHfConfigMapping(&src);
+  }
+
+  for (size_t i = 0; i < shard_paths.size(); ++i) {
+    auto m = std::make_unique<MappedFile>();
+    const std::string shard_str = shard_paths[i].string();
+    if (!m->Open(shard_str.c_str())) {
+      return "safetensors: cannot open " + shard_str;
+    }
+    if (std::string err = src.AddShard(m->bytes(), uint32_t(i)); !err.empty()) {
+      return err;
+    }
+    part_maps_.push_back(std::move(m));
+  }
+
+  // Single shard is zero-copy straight from MappedFile; multi-shard packs raw
+  // tensor data slices into a contiguous arena so every backend works cleanly.
+  const auto& entries = src.entries();
+  const auto& shards = src.shards();
+  std::vector<uint64_t> tensor_offsets(entries.size(), 0);
+  if (shards.size() == 1) {
+    const Bytes sbytes = shards[0].bytes;
+    const uint64_t doff = shards[0].data_offset;
+    *out_tensor_data = {sbytes.data + doff, sbytes.size - doff};
+    for (size_t i = 0; i < entries.size(); ++i) {
+      tensor_offsets[i] = entries[i].offset;
+    }
+  } else {
+    uint64_t total = 0;
+    for (const auto& e : entries) {
+      total = (total + 31ull) & ~31ull;
+      total += e.nbytes;
+    }
+    st_data_arena_.assign(size_t(total), 0);
+    uint64_t cursor = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+      cursor = (cursor + 31ull) & ~31ull;
+      const Bytes raw = src.TensorBytes(i);
+      if (raw.size > 0) {
+        std::memcpy(st_data_arena_.data() + cursor, raw.data, size_t(raw.size));
+      }
+      tensor_offsets[i] = cursor;
+      cursor += raw.size;
+    }
+    *out_tensor_data = {st_data_arena_.data(), st_data_arena_.size()};
+  }
+
+  // Serialize KV pairs into st_meta_buf_ using GGUF wire layout.
+  st_meta_buf_.clear();
+  const auto& strs = src.strings();
+  const auto& nums = src.numbers();
+  Span<gguf::Kv> kvs =
+      AllocateSpan<gguf::Kv>(Heap(), uint64_t(strs.size() + nums.size()));
+  uint64_t kv_i = 0;
+  for (const auto& [k, v] : strs) {
+    const uint64_t koff = st_meta_buf_.size();
+    st_meta_buf_.append(k);
+    const uint64_t voff = st_meta_buf_.size();
+    AppendLeU64(&st_meta_buf_, v.size());
+    st_meta_buf_.append(v);
+    kvs[kv_i++] = {koff, k.size(), gguf::ValueType::kString,
+                   gguf::ValueType::kString, 1, voff};
+  }
+  for (const auto& [k, v] : nums) {
+    const uint64_t koff = st_meta_buf_.size();
+    st_meta_buf_.append(k);
+    const uint64_t voff = st_meta_buf_.size();
+    AppendLeF64(&st_meta_buf_, v);
+    kvs[kv_i++] = {koff, k.size(), gguf::ValueType::kF64, gguf::ValueType::kF64,
+                   1, voff};
+  }
+
+  Str arch_str = "qwen3"_str;
+  (void)src.GetString("general.architecture"_str, &arch_str);
+  const std::string_view arch_sv(arch_str.data, arch_str.size);
+  st_mapped_names_.clear();
+  st_mapped_names_.reserve(entries.size());
+  Span<gguf::TensorInfo> tinfos =
+      AllocateSpan<gguf::TensorInfo>(Heap(), uint64_t(entries.size()));
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& e = entries[i];
+    st_mapped_names_.push_back(io::MapHfTensorName(e.name, arch_sv));
+    const std::string& mname = st_mapped_names_.back();
+    gguf::TensorInfo ti{};
+    ti.name_offset = 0;
+    ti.name_size = mname.size();
+    ti.n_dims = e.n_dims;
+    ti.type = e.codec_id;
+    for (int d = 0; d < 4; ++d) ti.dims[d] = e.dims[d];
+    ti.offset = tensor_offsets[i];
+    ti.nbytes = e.nbytes;
+    ti.info_offset = 0;
+    ti.alias = reinterpret_cast<const uint8_t*>(mname.data());
+    tinfos[i] = ti;
+  }
+
+  file_ = {};
+  file_.bytes = {reinterpret_cast<const uint8_t*>(st_meta_buf_.data()),
+                 st_meta_buf_.size()};
+  file_.version = 3;
+  file_.alignment = 32;
+  file_.kvs = kvs;
+  file_.tensors = tinfos;
+  file_.data_offset = 0;
+  file_.data_size = out_tensor_data->size;
+  st_loaded_ = true;
+
+  const fs::path tok_path = dir / "tokenizer.json";
+  if (fs::is_regular_file(tok_path, ec)) {
+    const std::string tok_json = ReadSmallTextFile(tok_path);
+    const fs::path tcfg_path = dir / "tokenizer_config.json";
+    const std::string tcfg_json = fs::is_regular_file(tcfg_path, ec)
+                                      ? ReadSmallTextFile(tcfg_path)
+                                      : std::string{};
+    if (!tokenizer_.LoadHfJson(tok_json, tcfg_json)) {
+      return "tokenizer.json: failed to parse";
+    }
+    *out_tokenizer_loaded = true;
+  }
+  return "";
+}
+
 std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
-                         std::string overrides) {
+                         std::string overrides, bool enable_mtp) {
   overrides_text_ = std::move(overrides);
   if (std::string err = ParseOverrides(); !err.empty()) return err;
-  if (!map_.Open(path)) return "cannot open or map model file";
-  const Bytes bytes = map_.bytes();
-  const auto status = gguf::Parse(bytes, bytes.size, Heap(), &file_);
-  if (status != gguf::Status::kOk) {
-    return std::string("GGUF: ") + gguf::StatusName(status);
+  std::error_code ec;
+  const std::string_view path_sv =
+      path != nullptr ? std::string_view(path) : "";
+  const bool is_st =
+      !path_sv.empty() &&
+      (std::filesystem::is_directory(path_sv, ec) ||
+       path_sv.ends_with(".safetensors"));
+  Bytes bytes{};
+  Bytes tensor_data{};
+  bool tokenizer_loaded = false;
+  if (is_st) {
+    if (std::string err = LoadSafetensors(std::string(path_sv), &tensor_data,
+                                          &tokenizer_loaded);
+        !err.empty()) {
+      return err;
+    }
+    bytes = tensor_data;
+  } else {
+    if (!map_.Open(path)) return "cannot open or map model file";
+    bytes = map_.bytes();
+    const auto status = gguf::Parse(bytes, bytes.size, Heap(), &file_);
+    if (status != gguf::Status::kOk) {
+      return std::string("GGUF: ") + gguf::StatusName(status);
+    }
+    if (std::string err = OpenSplitParts(path); !err.empty()) return err;
+    if (models::SameText(Architecture(file_), "qwen35"_str)) {
+      const models::InitStatus lay =
+          models::NormalizeQwen35Layout(&file_, Heap(), overrides_.view());
+      if (lay != models::InitStatus::kOk) {
+        return "qwen35 layout: shape mismatch or out of memory";
+      }
+    }
+    tensor_data = {bytes.data + file_.data_offset,
+                   bytes.size - file_.data_offset};
   }
-  if (std::string err = OpenSplitParts(path); !err.empty()) return err;
-  const Bytes tensor_data{bytes.data + file_.data_offset,
-                          bytes.size - file_.data_offset};
   backend::Backend* chosen = &cpu_backend_;
   int32_t max_batch = kMaxBatchCpu;
   int32_t max_context = kMaxContextCpu;
   if (use_vulkan) {
 #ifdef ODANA_WITH_VULKAN
     vk_backend_.emplace();
-    // ODANA_MOE_GPU_LAYERS=N: experts of the first N blocks in VRAM, the
-    // rest in host memory (--moe-gpu-layers). Unset, for Qwen4: as many as
-    // fit next to the context's caches in the free VRAM; else all in VRAM.
+    // Property-based policy (ARCHITECTURE 16.6): no model-name branches.
+    // Quality-gated defaults come from docs/quality.md (KL < 0.01).
     const Str arch = Architecture(file_);
-    const bool qwen4 = models::SameText(arch, "qwen4exp"_str);
+    const ModelProperties props = ExtractModelProperties(file_, path);
+    QualityTable quality;
+    quality.LoadFromEnvOrDefaults();
+    int32_t req_ctx =
+        fast_math ? kMaxContextVulkanFast : kMaxContextVulkanExact;
+    if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
+      req_ctx = std::max(1, std::atoi(env));
+    }
+    const EnginePolicy initial_pol =
+        ComputePolicy(props, 0, fast_math, req_ctx, quality,
+                      int64_t(cpu::ReadAvailableRamBytes()));
+    const char* kv_gpu_env = std::getenv("ODANA_KV_GPU_LAYERS");
+    if (kv_gpu_env != nullptr) {
+      vk_backend_->SetKvGpuLayers(std::max(0, std::atoi(kv_gpu_env)));
+    }
     const char* moe_env = std::getenv("ODANA_MOE_GPU_LAYERS");
     const auto place = [&](int64_t free_bytes) {
       int64_t moe_gpu_layers = -1, host_layers = 0;
+      const EnginePolicy pol =
+          ComputePolicy(props, free_bytes, fast_math, req_ctx, quality,
+                        int64_t(cpu::ReadAvailableRamBytes()));
+      if (kv_gpu_env == nullptr && pol.hybrid_kv) {
+        vk_backend_->SetKvVramBudget(pol.kv_vram_budget_bytes);
+      }
       if (moe_env != nullptr) {
         moe_gpu_layers = std::max(0, std::atoi(moe_env));
-      } else if (qwen4) {
-        int64_t context =
-            fast_math ? kMaxContextVulkanFast : kMaxContextVulkanExact;
-        if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
-          context = std::max(1, std::atoi(env));
+      } else if (props.has_moe_experts) {
+        moe_gpu_layers = pol.moe_gpu_layers;
+        if (moe_gpu_layers >= 0) {
+          std::fprintf(stderr,
+                       "vram free %.2f GB, context %lld%s needs %.2f GB: "
+                       "experts of %lld blocks in VRAM\n",
+                       double(free_bytes) / 1e9,
+                       static_cast<long long>(pol.max_context),
+                       vk_backend_->kv_q8() ? " (KV Q8)" : "",
+                       double(pol.context_bytes) / 1e9,
+                       static_cast<long long>(moe_gpu_layers));
         }
-        // Init decided the cache format before placing weights.
-        const bool kv_q8 = vk_backend_->kv_q8();
-        const double kv_value_bytes =
-            !fast_math ? 4.0 : (kv_q8 ? kQ8KvBytesPerValue : 2.0);
-        const int64_t context_bytes =
-            models::Qwen4ContextBytes(file_, context, kv_value_bytes);
-        moe_gpu_layers = AutoMoeGpuLayers(
-            file_, WeightPlaces(file_, arch, -1, true, &host_layers),
-            free_bytes, context_bytes);
-        std::fprintf(stderr,
-                     "vram free %.2f GB, context %lld%s needs %.2f GB: experts "
-                     "of %s blocks in VRAM\n",
-                     double(free_bytes) / 1e9, static_cast<long long>(context),
-                     kv_q8 ? " (KV Q8)" : "", double(context_bytes) / 1e9,
-                     moe_gpu_layers < 0
-                         ? "all"
-                         : std::to_string(moe_gpu_layers).c_str());
       }
       std::vector<vulkan::WeightPlace> places =
-          WeightPlaces(file_, arch, moe_gpu_layers, qwen4, &host_layers);
+          WeightPlaces(file_, arch, moe_gpu_layers, props.host_only_embedding,
+                       &host_layers);
       if (host_layers > 0) {
         std::fprintf(stderr, "experts in host memory: %lld layers\n",
                      static_cast<long long>(host_layers));
       }
       return places;
     };
-    // Qwen4 --fast: Q8 KV cache by default (KL against exact <= 0.0033 over
-    // the answer, RESEARCH 36); the room goes to experts in VRAM.
-    vk_backend_->SetKvQ8Default(qwen4);
+    vk_backend_->SetKvQ8Default(initial_pol.kv_q8_default);
     const std::string err =
         vk_backend_->Init(file_, tensor_data, fast_math, place);
     if (!err.empty()) {
@@ -389,7 +588,7 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     }
     model_ = &qwen35_;
     init = qwen35_.Init(file_, *chosen, Heap(), max_context, max_batch,
-                        overrides_.view());
+                        overrides_.view(), enable_mtp);
   } else if (models::SameText(arch, "inkling2_loop"_str)) {
     if (overrides_.size > 0) {
       return "override-kv: not supported for inkling2_loop yet";
@@ -403,6 +602,12 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     model_ = &qwen4_;
     init = qwen4_.Init(file_, *chosen, Heap(), max_context, max_batch,
                        HostTensor("per_layer_token_embd.weight"_str));
+  } else if (models::SameText(arch, "gemma4"_str)) {
+    if (overrides_.size > 0) {
+      return "override-kv: not supported for gemma4 yet";
+    }
+    model_ = &gemma4_;
+    init = gemma4_.Init(file_, *chosen, Heap(), max_context, max_batch);
   } else if (models::SameText(arch, "qwen3"_str)) {
     if (overrides_.size > 0) {
       return "override-kv: not supported for qwen3 yet (ARCHITECTURE 4.1)";
@@ -416,7 +621,7 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
   if (init != models::InitStatus::kOk) {
     return "model init failed (" + std::to_string(int(init)) + ")";
   }
-  if (!tokenizer_.Load(file_)) return "missing tokenizer";
+  if (!tokenizer_loaded && !tokenizer_.Load(file_)) return "missing tokenizer";
   models::Name key;
   key.Add(arch).Add(".embedding_length"_str);
   double hidden = 0;

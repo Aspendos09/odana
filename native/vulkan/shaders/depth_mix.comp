@@ -45,7 +45,7 @@ layout(push_constant) uniform PC {
 const uint kMaxStates = 8u;
 const uint kMaxQueries = 4u;
 const uint kSlice = 256u;  // values per workgroup (local_size_x)
-const uint kMaxWaves = kSlice / 8u;  // smallest subgroup size we allow: 8
+const uint kMaxWaves = kSlice / 4u;  // supports subgroup size >= 4 (Lavapipe)
 const uint kValues = kMaxStates * (1u + kMaxQueries);  // reduced per slice
 
 /// Value i of state s for token t; states past the last read the cur row

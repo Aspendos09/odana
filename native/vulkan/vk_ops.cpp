@@ -24,10 +24,47 @@
 
 #include "vulkan/vk_backend.h"
 #include "vulkan/vk_internal.h"
+#include "vulkan/vk_select.h"
 
 namespace odana::vulkan {
 
 using namespace internal;
+
+// Verify vk_select.h mirrors vk_internal.h exactly (no Vulkan headers in
+// vk_select.h).
+static_assert(kSelTypeF32 == kGgmlF32 && kSelTypeF16 == kGgmlF16 &&
+              kSelTypeQ8_0 == kGgmlQ8_0 && kSelTypeQ4K == kGgmlQ4K &&
+              kSelTypeQ5K == kGgmlQ5K && kSelTypeQ6K == kGgmlQ6K &&
+              kSelTypeIq2Xxs == kGgmlIq2Xxs && kSelTypeIq2Xs == kGgmlIq2Xs &&
+              kSelTypeIq3Xxs == kGgmlIq3Xxs && kSelTypeIq1S == kGgmlIq1S &&
+              kSelTypeIq4Nl == kGgmlIq4Nl && kSelTypeIq3S == kGgmlIq3S &&
+              kSelTypeIq2S == kGgmlIq2S && kSelTypeIq4Xs == kGgmlIq4Xs &&
+              kSelTypeIq1M == kGgmlIq1M && kSelTypeMxfp4 == kGgmlMxfp4 &&
+              kSelTypeNvfp4 == kGgmlNvfp4 && kSelTypeQ2_0 == kGgmlQ2_0);
+static_assert(kSelGemmMinTokens == kGemmMinTokens &&
+              kSelBf16GemmMinRows == kBf16GemmMinRows &&
+              kSelSplitKMaxRows == kSplitKMaxRows &&
+              kSelMmqQ8_0ColStep == kMmqQ8_0ColStep &&
+              kSelMoeGemmMinTokens == kMoeGemmMinTokens &&
+              kSelMoeSortMaxExperts == kMoeSortMaxExperts &&
+              kSelMaxMoeExperts == kMaxMoeExperts &&
+              kSelDecMaxGroup == kDecMaxGroup &&
+              kSelFaHeadDim == kFaHeadDim &&
+              kSelFaHeadDimWide == kFaHeadDimWide &&
+              kSelRelDecNRel == kRelDecNRel &&
+              kSelFullAttentionMaxDim == kFullAttentionMaxDim &&
+              kSelQsaMaxHeadDim == kQsaMaxHeadDim &&
+              kSelQsaMaxIndexHeads == kQsaMaxIndexHeads &&
+              kSelIndexerMaxDim == kIndexerMaxDim);
+
+namespace {
+
+bool ForceSerialAttn() {
+  const char* env = std::getenv("ODANA_VK_ATTN");
+  return env != nullptr && std::strcmp(env, "serial") == 0;
+}
+
+}  // namespace
 
 VkBuffer VkBackend::QuantizeInputQ8(InputBinding in, int64_t cols, int64_t n) {
   const VkDeviceSize bytes =
@@ -59,7 +96,9 @@ VkBuffer VkBackend::PrepareInputQ8(uint32_t x_id, int64_t x_first, int64_t n,
   if (norm.enabled) {
     // Qwen3.5's DeltaNet layer feeds one normed input to several Q8_1
     // products (qkv, z): reuse the quantized rows while x is unchanged.
-    const NormCache key{x_id,     x.version, x_first, n, norm.weight.index,
+    const bool has_w = norm.weight.rows > 0;
+    const uint32_t norm_idx = has_w ? norm.weight.index : UINT32_MAX;
+    const NormCache key{x_id,     x.version, x_first, n, norm_idx,
                         norm.eps, true};
     if (q8_norm_cache_.valid && q8_norm_cache_.x_id == key.x_id &&
         q8_norm_cache_.x_version == key.x_version &&
@@ -74,7 +113,8 @@ VkBuffer VkBackend::PrepareInputQ8(uint32_t x_id, int64_t x_first, int64_t n,
     q8_norm_cache_ = key;
     BeginCmd();
     const std::array<VkBuffer, 3> bufs = {
-        x.buf.handle(), weights_[norm.weight.index].buf.handle(),
+        x.buf.handle(),
+        has_w ? weights_[norm.weight.index].buf.handle() : x.buf.handle(),
         q8_scratch_.handle()};
     const VkDescriptorSet set = BindBuffers(p_rms_norm_q8_1_, bufs);
     fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -82,7 +122,8 @@ VkBuffer VkBackend::PrepareInputQ8(uint32_t x_id, int64_t x_first, int64_t n,
     fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  p_rms_norm_q8_1_.layout(), 0, 1, &set, 0,
                                  nullptr);
-    const RmsNormPC pc{uint32_t(x_first), uint32_t(x.cols), norm.eps};
+    const RmsNormPC pc{uint32_t(x_first), uint32_t(x.cols), norm.eps,
+                       has_w ? 1u : 0u};
     fns_.vkCmdPushConstants(cmd_, p_rms_norm_q8_1_.layout(),
                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     StampBegin(RowsStamp("rms_norm_q8_1", ProfileKind::kNorm, n, x.cols));
@@ -133,30 +174,34 @@ VkBackend::InputBinding VkBackend::PrepareInput(uint32_t x_id, int64_t x_first,
                                                 bool barrier) {
   const TensorRecord& x = tensors_[x_id];
   if (!norm.enabled) return {x.buf.handle(), uint32_t(x_first)};
+  const bool has_w = norm.weight.rows > 0;
+  const uint32_t norm_idx = has_w ? norm.weight.index : UINT32_MAX;
   if (norm_cache_.valid && norm_cache_.x_id == x_id &&
       norm_cache_.x_version == x.version && norm_cache_.x_first == x_first &&
-      norm_cache_.n == n && norm_cache_.norm_index == norm.weight.index &&
+      norm_cache_.n == n && norm_cache_.norm_index == norm_idx &&
       norm_cache_.eps == norm.eps) {
     return {norm_scratch_.handle(), 0};
   }
   EnsureScratchNorm(VkDeviceSize(n * x.cols) * sizeof(float));
   BeginCmd();
   const std::array<VkBuffer, 3> bufs = {
-      x.buf.handle(), weights_[norm.weight.index].buf.handle(),
+      x.buf.handle(),
+      has_w ? weights_[norm.weight.index].buf.handle() : x.buf.handle(),
       norm_scratch_.handle()};
   const VkDescriptorSet set = BindBuffers(p_rms_norm_, bufs);
   fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                          p_rms_norm_.handle());
   fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                p_rms_norm_.layout(), 0, 1, &set, 0, nullptr);
-  const RmsNormPC pc{uint32_t(x_first), uint32_t(x.cols), norm.eps};
+  const RmsNormPC pc{uint32_t(x_first), uint32_t(x.cols), norm.eps,
+                     has_w ? 1u : 0u};
   fns_.vkCmdPushConstants(cmd_, p_rms_norm_.layout(),
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
   StampBegin(RowsStamp("rms_norm", ProfileKind::kNorm, n, x.cols));
   fns_.vkCmdDispatch(cmd_, uint32_t(n), 1, 1);
   StampEnd();
   if (barrier) Barrier();
-  norm_cache_ = {x_id,     x.version, x_first, n, norm.weight.index,
+  norm_cache_ = {x_id,     x.version, x_first, n, norm_idx,
                  norm.eps, true};
   return {norm_scratch_.handle(), 0};
 }
@@ -231,18 +276,30 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
   const VkBuffer dst_buf = (dst_override != VK_NULL_HANDLE)
                                ? dst_override
                                : tensors_[y.tensor.id].buf.handle();
+  OpKey key{};
+  key.op = Op::kLinear;
+  key.ggml_type = w.type;
+  key.rows = w.rows;
+  key.cols = w.cols;
+  key.n = n;
+  key.fast_math = fast_math_;
+  key.has_q8_input = (q8_buf != VK_NULL_HANDLE);
+  key.bf16_gemm_enabled = bf16_gemm_;
+  const Choice choice = SelectWithDb(key, facts_, tuning_, &perf_db_);
+  LogFallbackOnce(key, choice);
+
   // --fast IQ4_XS: the DP4A matvec on Q8_1 input (Inkling's lm_head).
-  if (w.type == kGgmlIq4Xs && has_int_dot_ && w.cols % 256 == 0) {
+  if (w.type == kGgmlIq4Xs && choice.variant == Variant::kLinearDp4a) {
     DispatchLinearDp4a(w, p_linear_iq4_xs_dp4a_, "linear_iq4_xs_dp4a", in, n,
                        mode, dst_buf, uint32_t(y.first), with_barrier, q8_buf);
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }
-  const bool f32_gemm = fast_math_ && has_fp16_ && w.type == kGgmlF32 &&
-                        n >= kBf16GemmMinRows && w.cols % 4 == 0;
-  if (f32_gemm || (bf16_gemm_ && w.type == kIqGgmlTypes[7] &&
-                   n >= kBf16GemmMinRows && w.cols % 2 == 0)) {
-    const bool f16 = fast_math_ && has_fp16_ && (w.cols % 4 == 0);
+  const bool f32_gemm = choice.variant == Variant::kMulMmF32F16;
+  const bool bf16_gemm_sel = choice.variant == Variant::kMulMmBf16F16 ||
+                             choice.variant == Variant::kMulMmBf16;
+  if (f32_gemm || bf16_gemm_sel) {
+    const bool f16 = choice.variant == Variant::kMulMmBf16F16;
     const std::array<VkBuffer, 3> bufs = {weights_[w.index].buf.handle(),
                                           in.buffer, dst_buf};
     const MulMmBf16PC pc{uint32_t(w.rows),
@@ -274,23 +331,43 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }
-  // Q8_0 prompts: the int8 MMQ GEMM when the input is Q8_1 (--fast with
-  // DP4A, UsesQ8Input); otherwise matvecs, one token per workgroup z.
-  if (w.type == kGgmlQ8_0 && q8_buf != VK_NULL_HANDLE && UseMmq(w, n)) {
+  if (const int tslot = TernarySlot(w.type); tslot >= 0) {
+    const VkPipelineObj& p = p_linear_ternary_[size_t(tslot)];
+    BeginCmd();
+    const std::array<VkBuffer, 4> bufs = {weights_[w.index].buf.handle(),
+                                          in.buffer, dst_buf,
+                                          iq_grid_.handle()};
+    const VkDescriptorSet set = BindBuffers(p, bufs);
+    fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle());
+    fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                 p.layout(), 0, 1, &set, 0, nullptr);
+    const LinearPC pc{uint32_t(w.rows), uint32_t(w.cols), in.x_first,
+                      uint32_t(y.first), mode == backend::Output::kAdd ? 1u : 0u};
+    fns_.vkCmdPushConstants(cmd_, p.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                            sizeof(pc), &pc);
+    const int64_t row_groups =
+        int64_t(MatvecGroups(uint64_t(w.rows), tuning_.matvec_rows));
+    const uint32_t gx =
+        uint32_t(row_groups > kMaxWorkgroupsX ? kMaxWorkgroupsX : row_groups);
+    const uint32_t gy =
+        uint32_t((row_groups + kMaxWorkgroupsX - 1) / kMaxWorkgroupsX);
+    StampBegin(MatmulStamp(kTernaryNames[size_t(tslot)], w, n));
+    fns_.vkCmdDispatch(cmd_, gx, gy, uint32_t(n));
+    StampEnd();
+    if (with_barrier) Barrier();
+    if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
+    return;
+  }
+  // Q8_0 / K-quant prompt GEMMs selected via Select().
+  if (choice.variant == Variant::kMulMmq ||
+      choice.variant == Variant::kMulMmF16 ||
+      choice.variant == Variant::kMulMmF32) {
     DispatchMulMm(w, in, n, mode, dst_buf, uint32_t(y.first), with_barrier,
                   q8_buf);
     if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
     return;
   }
-  const bool k_quant = (w.type == kGgmlQ4K || w.type == kGgmlQ6K);
-  if (n >= 4 && (k_quant || w.type == kGgmlQ5K)) {
-    DispatchMulMm(w, in, n, mode, dst_buf, uint32_t(y.first), with_barrier,
-                  q8_buf);
-    if (dst_override == VK_NULL_HANDLE) ++tensors_[y.tensor.id].version;
-    return;
-  }
-  const bool use_dp4a =
-      has_int_dot_ && (k_quant || w.type == kGgmlQ5K) && (w.cols % 256 == 0);
+  const bool use_dp4a = choice.variant == Variant::kLinearDp4a;
   VkBuffer x_buf = in.buffer;
   uint32_t x_first = in.x_first;
   if (use_dp4a) {
@@ -300,7 +377,7 @@ void VkBackend::DispatchLinear(const backend::Weight& w, InputBinding in,
   }
   // Few-row Q8_0 matvecs (one token): one row per workgroup, its waves
   // splitting the columns, so the dispatch has enough waves to stream.
-  const bool split_k = w.type == kGgmlQ8_0 && n == 1 && w.rows < kSplitKMaxRows;
+  const bool split_k = choice.variant == Variant::kLinearSplitK;
   const VkPipelineObj& p =
       (w.type == kGgmlQ5K)    ? (use_dp4a ? p_linear_q5k_dp4a_ : p_linear_q5k_)
       : split_k               ? p_linear_q8_0_split_k_
@@ -444,15 +521,18 @@ void VkBackend::DispatchMoe(const VkPipelineObj& p,
 
 void VkBackend::RmsNormRows(backend::Tensor x, int64_t n, backend::Norm norm,
                             backend::Rows out) {
+  const bool has_w = norm.weight.rows > 0;
   const std::array<VkBuffer, 3> bufs = {
-      tensors_[x.id].buf.handle(), weights_[norm.weight.index].buf.handle(),
+      tensors_[x.id].buf.handle(),
+      has_w ? weights_[norm.weight.index].buf.handle()
+            : tensors_[x.id].buf.handle(),
       tensors_[out.tensor.id].buf.handle()};
   // rms_norm.comp writes output row t at t: bind with out.first == 0 only.
   if (out.first != 0) {
     std::fprintf(stderr, "RmsNormRows: out.first must be 0\n");
     return;
   }
-  const RmsNormPC pc{0u, uint32_t(x.cols), norm.eps};
+  const RmsNormPC pc{0u, uint32_t(x.cols), norm.eps, has_w ? 1u : 0u};
   DispatchSimple(p_rms_norm_, bufs, std::as_bytes(std::span{&pc, 1}),
                  RowsStamp("rms_norm", ProfileKind::kNorm, n, x.cols),
                  uint32_t(n), 1, 1);
@@ -587,10 +667,25 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
   const bool is_turbo = kv_fmt == TensorRecord::KvFormat::kTurbo4;
   const uint32_t group = uint32_t(shape.heads / shape.kv_heads);
   // ODANA_VK_ATTN=serial keeps rel_attention (A/B and tests), as for Qwen.
-  const char* serial = std::getenv("ODANA_VK_ATTN");
-  const bool force_serial = serial && std::strcmp(serial, "serial") == 0;
-  if (kv_fmt != TensorRecord::KvFormat::kF32 && n == 1 &&
-      shape.n_rel == kRelDecNRel && group <= kDecMaxGroup && !force_serial &&
+  const bool force_serial = ForceSerialAttn();
+  OpKey rel_key{};
+  rel_key.op = Op::kRelAttention;
+  rel_key.layout = kv_fmt == TensorRecord::KvFormat::kTurbo4
+                       ? Layout::kKvTurbo4
+                       : (kv_fmt == TensorRecord::KvFormat::kQ8
+                              ? Layout::kKvQ8
+                              : (kv_fmt == TensorRecord::KvFormat::kF16
+                                     ? Layout::kKvF16
+                                     : Layout::kKvF32));
+  rel_key.n = n;
+  rel_key.group = group;
+  rel_key.n_rel = shape.n_rel;
+  rel_key.head_dim = kInklingHeadDim;
+  rel_key.fast_math = fast_math_;
+  rel_key.force_serial_attn = force_serial;
+  const Choice rel_choice = SelectWithDb(rel_key, facts_, tuning_, &perf_db_);
+  LogFallbackOnce(rel_key, rel_choice);
+  if (rel_choice.variant == Variant::kRelAttentionDec &&
       (is_turbo
            ? p_rel_attention_dec_turbo_.handle()
            : (kv_fmt == TensorRecord::KvFormat::kQ8
@@ -600,8 +695,7 @@ void VkBackend::RelAttention(backend::Tensor q, backend::Tensor r,
                        first_position, out);
     return;
   }
-  if (kv_fmt != TensorRecord::KvFormat::kF32 && n > 1 &&
-      shape.n_rel == kRelDecNRel && group <= tuning_.fa_rows && !force_serial &&
+  if (rel_choice.variant == Variant::kRelAttentionFa &&
       (is_turbo ? p_rel_attention_fa_turbo_.handle()
                 : p_rel_attention_fa_f16_.handle()) != VK_NULL_HANDLE) {
     DispatchRelFlashAttention(q, r, sinks, n, keys, values, rel_bias, shape,
@@ -730,7 +824,8 @@ void VkBackend::RelAttentionDecode(backend::Tensor q, backend::Tensor r,
   const int64_t last = int64_t(first_position) + 1;
   const int64_t span =
       shape.window > 0 && shape.window < last ? shape.window : last;
-  const uint32_t splits = DecodeSplits(span, shape.kv_heads, kRelDecMinSlice);
+  const uint32_t splits = DecodeSplits(span, shape.kv_heads, kRelDecMinSlice,
+                                       int64_t(tuning_.dec_slice));
   const uint32_t head4 = uint32_t(kInklingHeadDim / 4);
   EnsureAttnScratch(VkDeviceSize(shape.heads) * splits * (head4 + 1u) * 16u);
   const std::array<VkBuffer, 7> bufs = {
@@ -916,12 +1011,36 @@ void VkBackend::CopyRowRange(backend::Rows src, int64_t n, backend::Rows dst) {
 }
 
 void VkBackend::Softcap(backend::Tensor x, int64_t count, float cap) {
+  if (cap <= 0.0f) return;
   const std::array<VkBuffer, 1> bufs = {tensors_[x.id].buf.handle()};
   const SoftcapPC pc{0u, uint32_t(count), cap};
   DispatchSimple(p_softcap_, bufs, std::as_bytes(std::span{&pc, 1}),
                  RowsStamp("softcap", ProfileKind::kOther, 1, count),
                  uint32_t((count + kRowThreads - 1) / kRowThreads), 1, 1);
   ++tensors_[x.id].version;
+}
+
+void VkBackend::Clamp(backend::Tensor x, int64_t count, float lo, float hi) {
+  const std::array<VkBuffer, 1> bufs = {tensors_[x.id].buf.handle()};
+  const ClampPC pc{uint32_t(count), lo, hi};
+  DispatchSimple(p_clamp_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("clamp", ProfileKind::kOther, 1, count),
+                 uint32_t((count + kRowThreads - 1) / kRowThreads), 1, 1);
+  ++tensors_[x.id].version;
+}
+
+void VkBackend::ElemBinary(backend::Tensor a, int64_t a_offset,
+                           backend::Tensor b, int64_t b_offset, int64_t count,
+                           uint32_t op, float scale_a, float scale_b) {
+  if (count <= 0) return;
+  const std::array<VkBuffer, 2> bufs = {tensors_[a.id].buf.handle(),
+                                        tensors_[b.id].buf.handle()};
+  const ElemBinaryPC pc{uint32_t(a_offset), uint32_t(b_offset), uint32_t(count),
+                        op, scale_a, scale_b};
+  DispatchSimple(p_elem_binary_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("elem_binary", ProfileKind::kOther, 1, count),
+                 uint32_t((count + kRowThreads - 1) / kRowThreads), 1, 1);
+  ++tensors_[a.id].version;
 }
 
 void VkBackend::MoeFfn(
@@ -932,11 +1051,15 @@ void VkBackend::MoeFfn(
     const backend::MoeShape& shape, backend::Output mode, backend::Rows out) {
   const int gate_slot = IqSlot(gate_up.type);
   const int down_slot = IqSlot(down.type);
-  if (gate_slot < 0 || down_slot < 0 || shape.experts > kMaxMoeExperts ||
+  const int gate_kq = MoeKQuantSlot(gate_up.type);
+  const int down_kq = MoeKQuantSlot(down.type);
+  if ((gate_slot < 0 && gate_kq < 0) || (down_slot < 0 && down_kq < 0) ||
+      shape.experts > kMaxMoeExperts ||
       gate_up.rows != shape.experts * 2 * shape.ff || down.cols != shape.ff) {
     std::fprintf(stderr, "MoeFfn: unsupported expert types or shapes\n");
     return;
   }
+  const bool use_kq = (gate_slot < 0 || down_slot < 0);
   const int64_t used = shape.used;
   EnsureScratch(moe_logits_, n, shape.experts);
   EnsureScratch(moe_ids_, n, used);
@@ -982,14 +1105,29 @@ void VkBackend::MoeFfn(
   const auto scale_buf = [&](const backend::Weight& s) {
     return s.rows != 0 ? weights_[s.index].buf.handle() : wts_buf;
   };
-  if (n >= kMoeGemmMinTokens) {
+  OpKey moe_key{};
+  moe_key.op = Op::kMoeExperts;
+  moe_key.ggml_type = gate_up.type;
+  moe_key.ggml_type2 = down.type;
+  moe_key.layout = Layout::kFusedGateUp;
+  moe_key.rows = shape.ff;
+  moe_key.cols = gate_up.cols;
+  moe_key.n = n;
+  moe_key.experts = shape.experts;
+  moe_key.used = used;
+  moe_key.fast_math = fast_math_;
+  const Choice moe_choice = SelectWithDb(moe_key, facts_, tuning_, &perf_db_);
+  LogFallbackOnce(moe_key, moe_choice);
+  if (!use_kq && (moe_choice.variant == Variant::kMoeMmF16 ||
+                  moe_choice.variant == Variant::kMoeMmF32)) {
     MoePrompt(in, n, gate_up, gate_up_scale, down, down_scale, shape, mode, out,
               gate_slot, down_slot);
     ++tensors_[moe_h_.id].version;
     ++tensors_[out.tensor.id].version;
     return;
   }
-  if (UseMoeDec(gate_slot, down_slot, gate_up.cols, shape.ff, used)) {
+  if (!use_kq && moe_choice.variant == Variant::kMoeDecDp4a &&
+      UseMoeDec(gate_slot, down_slot, gate_up.cols, shape.ff, used)) {
     MoeDecode(in, n, gate_up, gate_up_scale, down, down_scale, shape, mode, out,
               gate_slot, down_slot);
     ++tensors_[moe_h_.id].version;
@@ -1013,7 +1151,10 @@ void VkBackend::MoeFfn(
                    0u,
                    shape.situ_beta,
                    shape.situ_linear_beta};
-    DispatchMoe(p_moe_gate_up_[size_t(gate_slot)], bufs, &pc, sizeof(pc),
+    const VkPipelineObj& gate_pipe =
+        gate_slot >= 0 ? p_moe_gate_up_[size_t(gate_slot)]
+                       : p_moe_kquant_gate_up_[size_t(gate_kq)];
+    DispatchMoe(gate_pipe, bufs, &pc, sizeof(pc),
                 uint32_t(MatvecGroups(uint64_t(shape.ff), tuning_.matvec_rows)),
                 uint32_t(used), uint32_t(n),
                 MoeStamp("moe_gate_up", gate_up, shape, n));
@@ -1038,7 +1179,10 @@ void VkBackend::MoeFfn(
                    mode == backend::Output::kAdd ? 1u : 0u,
                    0.0f,
                    0.0f};
-    DispatchMoe(p_moe_down_[size_t(down_slot)], bufs, &pc, sizeof(pc),
+    const VkPipelineObj& down_pipe =
+        down_slot >= 0 ? p_moe_down_[size_t(down_slot)]
+                       : p_moe_kquant_down_[size_t(down_kq)];
+    DispatchMoe(down_pipe, bufs, &pc, sizeof(pc),
                 uint32_t(MatvecGroups(uint64_t(rows), tuning_.matvec_rows)), 1,
                 uint32_t(n), MoeStamp("moe_down", down, shape, n));
   }
@@ -1285,7 +1429,19 @@ void VkBackend::GateUp(const backend::Weight& gate, const backend::Weight& up,
                        backend::Tensor out) {
   // The fused decode kernels (gate_up_q4k[_dp4a]) read Q4_K only; every other
   // type, and prefill, takes the two-GEMM path, which handles all types.
-  const bool fused_q4k = n < 4 && gate.type == kGgmlQ4K && up.type == kGgmlQ4K;
+  OpKey gu_key{};
+  gu_key.op = Op::kGateUp;
+  gu_key.ggml_type = gate.type;
+  gu_key.ggml_type2 = up.type;
+  gu_key.rows = gate.rows;
+  gu_key.cols = gate.cols;
+  gu_key.n = n;
+  gu_key.fast_math = fast_math_;
+  gu_key.has_q8_input = UseMmq(gate, n) && UseMmq(up, n);
+  const Choice gu_choice = SelectWithDb(gu_key, facts_, tuning_, &perf_db_);
+  LogFallbackOnce(gu_key, gu_choice);
+  const bool fused_q4k = gu_choice.variant == Variant::kGateUpDp4a ||
+                         gu_choice.variant == Variant::kGateUpF32;
   if (!fused_q4k) {
     const VkDeviceSize bytes = VkDeviceSize(n * gate.rows) * sizeof(float);
     EnsureGateScratch(bytes);
@@ -1583,13 +1739,18 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
                         : (wide ? p_attention_dec_f16_d256_ : p_attention_dec_f16_));
   const bool dec_pipe_ready =
       (is_q8 ? has_int_dot_ : has_fp16_) && dec_pipe.handle() != VK_NULL_HANDLE;
-  const bool dec =
-      compressed_kv && dec_pipe_ready && UseDecodeAttention(shape, n);
+  const bool special_attn = shape.window > 0 || shape.logit_softcap > 0.0f ||
+                            shape.bidir_end > shape.bidir_start ||
+                            shape.head_dim > kFaHeadDimWide;
+  const bool dec = !special_attn && compressed_kv && dec_pipe_ready &&
+                   UseDecodeAttention(shape, n);
   // Decode workgroups per KV head (kv_split slices of kDecMaxGroup heads).
   const uint32_t kv_split =
       group > uint32_t(kDecMaxGroup) ? group / uint32_t(kDecMaxGroup) : 1u;
   const uint32_t splits =
-      dec ? DecodeSplits(total_kv, shape.kv_heads * kv_split)
+      special_attn ? 1u
+      : dec ? DecodeSplits(total_kv, shape.kv_heads * kv_split, kDecMinSlice,
+                           int64_t(tuning_.dec_slice))
       : (!is_q8 && !is_turbo && n == 1 && total_kv >= 24)
           ? std::min<uint32_t>(32u, uint32_t((total_kv + 11) / 12))
           : 1u;
@@ -1672,7 +1833,7 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
   const std::array<VkBuffer, 4> bufs = {
       tensors_[q.id].buf.handle(), tensors_[keys.id].buf.handle(),
       tensors_[values.id].buf.handle(), tensors_[out.id].buf.handle()};
-  if (compressed_kv && UseFlashAttention(shape, n)) {
+  if (!special_attn && compressed_kv && UseFlashAttention(shape, n)) {
     DispatchFlashAttention(bufs, shape, n, first_position, keys.cols, kv_fmt);
     if (is_turbo) DispatchTurboUnrotate(out, n);
     ++tensors_[out.id].version;
@@ -1694,9 +1855,16 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
   fns_.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p_attn.handle());
   fns_.vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                p_attn.layout(), 0, 1, &set, 0, nullptr);
-  const AttentionPC pc{uint32_t(shape.heads),    group,
-                       uint32_t(shape.head_dim), uint32_t(keys.cols),
-                       uint32_t(first_position), shape.scale};
+  const AttentionPC pc{uint32_t(shape.heads),
+                       group,
+                       uint32_t(shape.head_dim),
+                       uint32_t(keys.cols),
+                       uint32_t(first_position),
+                       shape.scale,
+                       uint32_t(shape.window > 0 ? shape.window : 0),
+                       shape.logit_softcap,
+                       shape.bidir_start,
+                       shape.bidir_end};
   fns_.vkCmdPushConstants(cmd_, p_attn.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
   StampBegin(AttentionStamp(akernel, shape, n, first_position, keys.cols,
@@ -1709,13 +1877,17 @@ void VkBackend::Attention(backend::Tensor q, int64_t n, backend::Tensor keys,
 
 bool VkBackend::UseFlashAttention(const backend::AttentionShape& shape,
                                   int64_t n) const {
-  // ODANA_VK_ATTN=serial keeps the old kernel (tests compare against it).
-  const char* env = std::getenv("ODANA_VK_ATTN");
-  if (env && std::strcmp(env, "serial") == 0) return false;
-  const int64_t group = shape.heads / shape.kv_heads;
-  return fast_math_ && has_fp16_ && n > 1 &&
-         (shape.head_dim == kFaHeadDim || shape.head_dim == kFaHeadDimWide) &&
-         group > 0 && tuning_.fa_rows % uint32_t(group) == 0 &&
+  OpKey key{};
+  key.op = Op::kAttention;
+  key.layout = Layout::kKvF16;  // caller checks compressed_kv
+  key.n = n;
+  key.group = shape.heads / shape.kv_heads;
+  key.head_dim = shape.head_dim;
+  key.fast_math = fast_math_;
+  key.force_serial_attn = ForceSerialAttn();
+  const Choice choice = SelectWithDb(key, facts_, tuning_, &perf_db_);
+  LogFallbackOnce(key, choice);
+  return choice.variant == Variant::kAttentionFa &&
          // Left out when its shared memory does not fit the device.
          (shape.head_dim == kFaHeadDim ? p_attention_fa_f16_
                                        : p_attention_fa_f16_d256_)
@@ -1724,13 +1896,17 @@ bool VkBackend::UseFlashAttention(const backend::AttentionShape& shape,
 
 bool VkBackend::UseDecodeAttention(const backend::AttentionShape& shape,
                                    int64_t n) const {
-  const char* env = std::getenv("ODANA_VK_ATTN");
-  if (env && std::strcmp(env, "serial") == 0) return false;
-  const int64_t group = shape.heads / shape.kv_heads;
-  // Larger groups run as kDecMaxGroup-head slices (AttentionDecPC kv_split).
-  return fast_math_ && has_fp16_ && n == 1 &&
-         (shape.head_dim == kFaHeadDim || shape.head_dim == kFaHeadDimWide) &&
-         group > 0 && (group <= kDecMaxGroup || group % kDecMaxGroup == 0);
+  OpKey key{};
+  key.op = Op::kAttention;
+  key.layout = kv_q8_ ? Layout::kKvQ8 : Layout::kKvF16;
+  key.n = n;
+  key.group = shape.heads / shape.kv_heads;
+  key.head_dim = shape.head_dim;
+  key.fast_math = fast_math_;
+  key.force_serial_attn = ForceSerialAttn();
+  const Choice choice = SelectWithDb(key, facts_, tuning_, &perf_db_);
+  LogFallbackOnce(key, choice);
+  return choice.variant == Variant::kAttentionDec;
 }
 
 void VkBackend::DispatchFlashAttention(std::span<const VkBuffer> bufs,
@@ -1864,14 +2040,19 @@ void VkBackend::RecordHeadNormRope(backend::Heads x, int64_t n,
                                    int64_t rope_dims, backend::Tensor table,
                                    int32_t first_position, backend::Rows out,
                                    bool with_barrier) {
+  const bool has_w = norm.weight.rows > 0;
   const std::array<VkBuffer, 4> bufs = {
       tensors_[x.tensor.id].buf.handle(),
-      weights_[norm.weight.index].buf.handle(), tensors_[table.id].buf.handle(),
+      has_w ? weights_[norm.weight.index].buf.handle()
+            : tensors_[x.tensor.id].buf.handle(),
+      table.valid() ? tensors_[table.id].buf.handle()
+                    : tensors_[x.tensor.id].buf.handle(),
       tensors_[out.tensor.id].buf.handle()};
   const HeadNormRopePC pc{
       uint32_t(x.tensor.cols),   uint32_t(x.offset),  uint32_t(x.stride),
       uint32_t(head_dim),        uint32_t(rope_dims), uint32_t(first_position),
-      uint32_t(out.tensor.cols), uint32_t(out.first), norm.eps};
+      uint32_t(out.tensor.cols), uint32_t(out.first), norm.eps,
+      has_w ? 1u : 0u};
   const int64_t heads = out.tensor.cols / head_dim;
   DispatchSimple(
       p_head_norm_rope_, bufs, std::as_bytes(std::span{&pc, 1}),
@@ -1975,6 +2156,31 @@ void VkBackend::GatedRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
                  uint32_t(x.cols / head_dim), uint32_t(n), 1);
   ++tensors_[x.id].version;
   q8_shadow_key_ = {x.id, tensors_[x.id].version, 0, n, 0, 0.0f, writes_q8};
+}
+
+void VkBackend::HadamardTransform(backend::Tensor x, int64_t n,
+                                  int64_t block_size,
+                                  const backend::Weight* signs,
+                                  backend::Tensor out) {
+  if (n <= 0 || x.cols <= 0 || x.cols % block_size != 0) return;
+  const VkPipelineObj* pipe = block_size == 128   ? &p_hadamard_128_
+                              : block_size == 512 ? &p_hadamard_512_
+                                                  : nullptr;
+  if (pipe == nullptr || pipe->handle() == VK_NULL_HANDLE) {
+    std::fprintf(stderr, "hadamard: unsupported block_size %lld\n",
+                 static_cast<long long>(block_size));
+    return;
+  }
+  const bool has_signs = signs != nullptr && signs->rows > 0;
+  const VkBuffer sign_buf =
+      has_signs ? weights_[signs->index].buf.handle() : tensors_[x.id].buf.handle();
+  const std::array<VkBuffer, 3> bufs = {tensors_[x.id].buf.handle(), sign_buf,
+                                        tensors_[out.id].buf.handle()};
+  const HadamardPC pc{uint32_t(x.cols), has_signs ? 1u : 0u};
+  DispatchSimple(*pipe, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("hadamard", ProfileKind::kNorm, n, x.cols),
+                 uint32_t(x.cols / block_size), uint32_t(n), 1);
+  ++tensors_[out.id].version;
 }
 
 }  // namespace odana::vulkan

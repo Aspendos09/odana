@@ -14,6 +14,8 @@
 //   save {slot} / restore {slot} / forget {slot} -> {position}
 //   drop {first, count, window_from} -> {position, ms}
 //       window_from: "" or a slot saved at `first` (DropPositions' earlier)
+//   contrast {mode, omega, sure} -> {position} LoopCD for later single tokens;
+//       mode: hidden, logits or off (Model::SetLoopContrast)
 //   logits {path} -> {position}         float32 row of the last token
 //   read_kv {path, first, count} / write_kv {path, first} -> {position, ms}
 //       raw full-attention rows (Model::SaveKvRows layout) to / from a file;
@@ -168,6 +170,7 @@ class Session {
       error = slots_.erase(TextOf(request, "slot")) ? "" : "no such slot";
     }
     if (op == "drop") error = Drop(request);
+    if (op == "contrast") error = Contrast(request);
     if (op == "logits") error = WriteLogits(TextOf(request, "path"));
     if (op == "read_kv") error = ReadKv(request);
     if (op == "write_kv") error = WriteKv(request);
@@ -338,6 +341,24 @@ class Session {
     }
     position_ -= count;
     return "";
+  }
+
+  std::string Contrast(const Value& request) {
+    using models::LoopContrast;
+    const std::string mode = TextOf(request, "mode");
+    LoopContrast contrast = LoopContrast::kOff;
+    if (mode == "hidden") {
+      contrast = LoopContrast::kHidden;
+    } else if (mode == "logits") {
+      contrast = LoopContrast::kLogits;
+    } else if (mode != "off") {
+      return "unknown contrast mode";
+    }
+    const float omega = float(NumberOf(request, "omega", 0));
+    const float sure = float(NumberOf(request, "sure", 1));
+    return engine_.SetLoopContrast(contrast, omega, sure)
+               ? ""
+               : "no loop to contrast, or a bad omega or sure";
   }
 
   std::string WriteLogits(const std::string& path) const {

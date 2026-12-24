@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "engine/engine.h"
+#include "engine/speculative.h"
 #include "engine/vision.h"
 #include "server/chat_store.h"
 #include "server/http.h"
@@ -73,6 +74,8 @@ class ChatApi {
     mask_keep_recent_ = keep_recent;
     mask_trigger_pct_ = trigger_pct;
   }
+  /// Speculative decoding configuration (greedy requests only).
+  void SetSpecConfig(const engine::SpecConfig& cfg) { spec_config_ = cfg; }
   /// Host memory for parked sequences, bytes (--cache-ram); 0 parks nothing.
   void SetParkLimit(size_t bytes) { park_limit_bytes_ = bytes; }
   /// Keeps conversations in folder dir, up to limit_bytes (--cache-disk,
@@ -271,6 +274,7 @@ class ChatApi {
   bool mask_tool_outputs_ = false;          // SetMaskToolOutputs
   size_t mask_keep_recent_ = 4;             // SetMaskToolOutputs
   int64_t mask_trigger_pct_ = 70;           // SetMaskToolOutputs (% of ctx)
+  engine::SpecConfig spec_config_{};        // SetSpecConfig
   int64_t cached_tokens_ = 0;  // prompt tokens the last Prefill reused
   // Phase times of the current request (ARCHITECTURE 4.7.3), reset by
   // Generate; Prefill, AddImage and SaveParkedRows add to them.

@@ -103,6 +103,11 @@ class Qwen4 final : public Model {
                                 HostTable ple_table);
   [[nodiscard]] int32_t Forward(Span<const int32_t> tokens,
                                 int32_t first_position) override;
+  [[nodiscard]] bool ForwardGreedyAll(Span<const int32_t> tokens,
+                                      int32_t first_position,
+                                      Span<int32_t> out_tokens) override;
+  [[nodiscard]] bool ForwardNoHead(Span<const int32_t> tokens,
+                                   int32_t first_position) override;
   [[nodiscard]] Span<const float> Logits() override;
   [[nodiscard]] int64_t vocab() const override { return output_.rows; }
   [[nodiscard]] int64_t max_context() const override { return max_context_; }
@@ -164,6 +169,8 @@ class Qwen4 final : public Model {
   void DeltaNet(const Layer& l, int64_t n);
   void Qsa(const Layer& l, int64_t n, int32_t first_position);
   void Moe(const Layer& l, int64_t n);
+  /// Greedy token after row `row` (the output mixer and head).
+  [[nodiscard]] int32_t HeadRow(int32_t row);
   /// Greedy token after row last_row_ (the output mixer and head).
   [[nodiscard]] int32_t Head();
   [[nodiscard]] backend::Norm NormOf(const backend::Weight& w) const {

@@ -17,8 +17,15 @@
 
 #include "base/bytes.h"
 #include "cpu/cpu_kernels_arm64.h"
+#if defined(__aarch64__)
+#include "cpu/cpu_gemm_arm64.h"
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include "cpu/cpu_kernels_x86.h"
+#endif
 #include "models/gguf_lookup.h"
 #include "quants/dequant.h"
+#include "quants/hadamard.h"
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -65,6 +72,7 @@ inline uint16_t FloatToHalf(float value) {
 
 inline float HalfToFloatFast(uint16_t h) { return quants::HalfToFloat(h); }
 
+#if !defined(__aarch64__)  // ARM64 uses the NEON version
 inline void QuantizeQ8_0Row(const float* src, int64_t cols, uint8_t* dst) {
   const int64_t blocks = cols / kQ8Block;
   for (int64_t b = 0; b < blocks; ++b) {
@@ -85,6 +93,7 @@ inline void QuantizeQ8_0Row(const float* src, int64_t cols, uint8_t* dst) {
     }
   }
 }
+#endif
 
 inline void DequantQ8_0Row(const uint8_t* src, int64_t cols, float* dst) {
   const int64_t blocks = cols / kQ8Block;
@@ -104,7 +113,11 @@ inline void RmsNormRow(const float* x, const float* w, int64_t cols, float eps,
   double sum = 0.0;
   for (int64_t i = 0; i < cols; ++i) sum += double(x[i]) * double(x[i]);
   const float scale = float(1.0 / std::sqrt(sum / double(cols) + double(eps)));
-  for (int64_t i = 0; i < cols; ++i) y[i] = x[i] * scale * w[i];
+  if (w != nullptr) {
+    for (int64_t i = 0; i < cols; ++i) y[i] = x[i] * scale * w[i];
+  } else {
+    for (int64_t i = 0; i < cols; ++i) y[i] = x[i] * scale;
+  }
 }
 
 inline void L2NormalizeRow(float* x, int64_t cols, float eps) {
@@ -373,6 +386,10 @@ void CpuFastBackend::Attach(const gguf::File& file, Bytes data,
   if (const char* env = std::getenv("ODANA_KV_Q8")) {
     if (std::strcmp(env, "1") == 0) kv_format_ = KvFormat::kQ8_0;
   }
+  gdn_fp16_ = false;
+  if (const char* env = std::getenv("ODANA_GDN_FP16")) {
+    if (std::strcmp(env, "1") == 0) gdn_fp16_ = true;
+  }
 
   thread_row_.resize(size_t(facts_.threads));
   thread_scores_.resize(size_t(facts_.threads));
@@ -391,6 +408,8 @@ std::string CpuFastBackend::Describe() const {
   out += std::to_string(facts_.page_size / 1024) + "K page";
   if (facts_.has_dotprod) out += ", SDOT";
   if (facts_.has_fp16) out += ", FP16";
+  if (facts_.has_avx2 && facts_.has_fma) out += ", AVX2";
+  if (gdn_fp16_) out += ", GDN FP16";
   out += ", ";
   out += kv;
   out += ")";
@@ -415,6 +434,7 @@ const uint8_t* CpuFastBackend::WeightPtr(const backend::Weight& w) const {
 }
 
 const float* CpuFastBackend::F32Weight(const backend::Weight& w) const {
+  if (w.rows == 0) return nullptr;
   return reinterpret_cast<const float*>(WeightPtr(w));
 }
 
@@ -497,6 +517,24 @@ backend::Tensor CpuFastBackend::AllocateKv(int64_t rows, int64_t cols) {
   return {id, rows, cols};
 }
 
+backend::Tensor CpuFastBackend::AllocateState(int64_t rows, int64_t cols) {
+  if (!gdn_fp16_) return Allocate(rows, cols);
+  if (rows <= 0 || cols <= 0) return {0, rows, cols};
+  const int64_t rb = RowBytesFor(cols, KvFormat::kFp16);
+  const uint64_t bytes = uint64_t(rows) * uint64_t(rb);
+  Buffer b;
+  b.bytes = bytes;
+  b.rows = rows;
+  b.cols = cols;
+  b.row_bytes = rb;
+  b.format = KvFormat::kFp16;
+  b.ptr = new uint8_t[bytes]();
+  b.mmapped = false;
+  const uint32_t id = uint32_t(buffers_.size());
+  buffers_.push_back(b);
+  return {id, rows, cols};
+}
+
 void CpuFastBackend::Upload(backend::Tensor t, Span<const float> values) {
   UploadRows(t, 0, values);
 }
@@ -505,11 +543,18 @@ void CpuFastBackend::UploadRows(backend::Tensor t, int64_t first_row,
                                 Span<const float> values) {
   if (t.id == 0 || t.id >= buffers_.size()) return;
   Buffer& b = buffers_[t.id];
-  if (b.format != KvFormat::kFp32 || first_row < 0) return;
-  const uint64_t off = uint64_t(first_row * t.cols) * sizeof(float);
-  const uint64_t len = values.size * sizeof(float);
-  if (off + len > b.bytes) return;
-  std::memcpy(b.ptr + off, values.data, size_t(len));
+  if (first_row < 0) return;
+  if (b.format == KvFormat::kFp32) {
+    const uint64_t off = uint64_t(first_row * t.cols) * sizeof(float);
+    const uint64_t len = values.size * sizeof(float);
+    if (off + len > b.bytes) return;
+    std::memcpy(b.ptr + off, values.data, size_t(len));
+  } else if (b.format == KvFormat::kFp16) {
+    const uint64_t start = uint64_t(first_row * t.cols);
+    if (start + values.size > uint64_t(b.rows * b.cols)) return;
+    auto* dst = reinterpret_cast<uint16_t*>(b.ptr) + start;
+    for (uint64_t i = 0; i < values.size; ++i) dst[i] = FloatToHalf(values[i]);
+  }
 }
 
 void CpuFastBackend::Read(backend::Tensor t, int64_t row, Span<float> out) {
@@ -522,11 +567,17 @@ void CpuFastBackend::ReadRows(backend::Tensor t, int64_t first_row,
     return;
   }
   const Buffer& b = buffers_[t.id];
-  if (b.format != KvFormat::kFp32) return;
-  const uint64_t off = uint64_t(first_row * t.cols) * sizeof(float);
-  const uint64_t len = out.size * sizeof(float);
-  if (off + len > b.bytes) return;
-  std::memcpy(out.data, b.ptr + off, size_t(len));
+  if (b.format == KvFormat::kFp32) {
+    const uint64_t off = uint64_t(first_row * t.cols) * sizeof(float);
+    const uint64_t len = out.size * sizeof(float);
+    if (off + len > b.bytes) return;
+    std::memcpy(out.data, b.ptr + off, size_t(len));
+  } else if (b.format == KvFormat::kFp16) {
+    const uint64_t start = uint64_t(first_row * t.cols);
+    if (start + out.size > uint64_t(b.rows * b.cols)) return;
+    const auto* src = reinterpret_cast<const uint16_t*>(b.ptr) + start;
+    for (uint64_t i = 0; i < out.size; ++i) out[i] = HalfToFloatFast(src[i]);
+  }
 }
 
 int64_t CpuFastBackend::TensorBytes(backend::Tensor t) const {
@@ -552,6 +603,20 @@ bool CpuFastBackend::UploadBytesAt(backend::Tensor t, uint64_t offset,
   return true;
 }
 
+void CpuFastBackend::LoadKvRow(const Buffer& src, int64_t row, int64_t kv_head,
+                               int64_t d, float* dst) const {
+  const uint8_t* rp = src.ptr + uint64_t(row) * uint64_t(src.row_bytes);
+  if (src.format == KvFormat::kFp32) {
+    std::memcpy(dst, reinterpret_cast<const float*>(rp) + kv_head * d,
+                size_t(d) * sizeof(float));
+  } else if (src.format == KvFormat::kFp16) {
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(rp) + kv_head * d;
+    for (int64_t i = 0; i < d; ++i) dst[i] = HalfToFloatFast(h[i]);
+  } else {
+    DequantQ8_0Row(rp + kv_head * (d / kQ8Block) * kQ8BlockBytes, d, dst);
+  }
+}
+
 void CpuFastBackend::StoreKvRow(Buffer& dst, int64_t row, const float* src,
                                 int64_t cols) {
   uint8_t* row_ptr = dst.ptr + uint64_t(row) * uint64_t(dst.row_bytes);
@@ -559,9 +624,17 @@ void CpuFastBackend::StoreKvRow(Buffer& dst, int64_t row, const float* src,
     std::memcpy(row_ptr, src, size_t(cols) * sizeof(float));
   } else if (dst.format == KvFormat::kFp16) {
     uint16_t* h = reinterpret_cast<uint16_t*>(row_ptr);
+#if defined(__aarch64__)
+    arm64::FloatToHalfRow(src, h, cols);
+#else
     for (int64_t i = 0; i < cols; ++i) h[i] = FloatToHalf(src[i]);
+#endif
   } else {
+#if defined(__aarch64__)
+    arm64::QuantizeQ8_0(src, row_ptr, cols);
+#else
     QuantizeQ8_0Row(src, cols, row_ptr);
+#endif
   }
 }
 
@@ -615,6 +688,14 @@ const float* CpuFastBackend::NormalizedRows(backend::Tensor x, int64_t first,
 #if defined(__aarch64__)
       arm64::RmsNormF32(src + r * cols, nw, cols, norm.eps,
                         norm_scratch_.data() + r * cols);
+#elif defined(__x86_64__) || defined(_M_X64)
+      if (facts_.has_avx2 && facts_.has_fma) {
+        x86::RmsNormF32_Avx2(src + r * cols, nw, cols, norm.eps,
+                             norm_scratch_.data() + r * cols);
+      } else {
+        RmsNormRow(src + r * cols, nw, cols, norm.eps,
+                   norm_scratch_.data() + r * cols);
+      }
 #else
       RmsNormRow(src + r * cols, nw, cols, norm.eps,
                  norm_scratch_.data() + r * cols);
@@ -671,12 +752,83 @@ void CpuFastBackend::QuantizeInputFor(uint32_t type, const float* input,
 #endif
 }
 
+/// Prompt matmul over repacked 4-row strips: y[t][r] for n tokens whose Q8_K
+/// form is in q8k_scratch_. Tokens are cut into tiles that share one unpack of
+/// each weight block; columns are cut so a tile's activations stay in L2.
+void CpuFastBackend::GemmRepacked(const backend::Weight& w, const void* strips,
+                                  int64_t n, float* y, int64_t y_stride,
+                                  bool add) {
+#if defined(__aarch64__)
+  const int64_t nb = w.cols / arm64::kQK;
+  const int64_t panels = (n + arm64::kPanelTokens - 1) / arm64::kPanelTokens;
+  const auto* q8 =
+      reinterpret_cast<const arm64::BlockQ8K*>(q8k_scratch_.data());
+  const size_t bytes = size_t(panels * nb) * sizeof(arm64::PanelQ8K);
+  constexpr size_t kAlign = alignof(arm64::PanelQ8K);
+  if (q8k_packed_.size() < bytes + kAlign) q8k_packed_.resize(bytes + kAlign);
+  auto address = reinterpret_cast<uintptr_t>(q8k_packed_.data());
+  address = (address + kAlign - 1) & ~uintptr_t(kAlign - 1);
+  auto* packed = reinterpret_cast<arm64::PanelQ8K*>(address);
+
+  constexpr int64_t kTile = kGemmTilePanels;
+  pool_.ParallelFor(panels, 1, [&](int, int64_t p0, int64_t p1) {
+    for (int64_t p = p0; p < p1; ++p) {
+      const int64_t tile = p / kTile * kTile;
+      const int64_t width = std::min(kTile, panels - tile);
+      const int64_t first = tile * arm64::kPanelTokens;
+      arm64::PackTileQ8K(q8 + first * nb, nb, n - first, p - tile,
+                         p - tile + 1, width, packed + tile * nb);
+    }
+  });
+
+  arm64::StripType type = arm64::StripType::kQ4K;
+  size_t strip_bytes = size_t(nb) * sizeof(arm64::RepackedQ4K4);
+  if (w.type == kTypeQ5_K) {
+    type = arm64::StripType::kQ5K;
+    strip_bytes = size_t(nb) * sizeof(arm64::RepackedQ5K4);
+  } else if (w.type == kTypeQ6_K) {
+    type = arm64::StripType::kQ6K;
+    strip_bytes = size_t(nb) * sizeof(arm64::RepackedQ6K4);
+  }
+  const auto* base = static_cast<const uint8_t*>(strips);
+  const int64_t count = w.rows / arm64::kRepackRows;
+  const int64_t grain = std::max<int64_t>(2, count / (facts_.threads * 8));
+  pool_.ParallelFor(count, grain, [&](int, int64_t s0, int64_t s1) {
+    for (int64_t tile = 0; tile < panels; tile += kTile) {
+      const int64_t width = std::min(kTile, panels - tile);
+      const int64_t first = tile * arm64::kPanelTokens;
+      const int64_t tokens = std::min(width * arm64::kPanelTokens, n - first);
+      const int64_t chunk = 
+          GemmChunkBlocks(nb, width, sizeof(arm64::PanelQ8K));
+      for (int64_t b = 0; b < nb; b += chunk) {
+        const int64_t b1 = std::min(nb, b + chunk);
+        for (int64_t s = s0; s < s1; s += 2) {
+          const int strips_now = s + 1 < s1 ? 2 : 1;
+          arm64::GemmStripTile(type, base + size_t(s) * strip_bytes, strips_now,
+                               nb, packed + tile * nb, width, tokens, b, b1,
+                               y + first * y_stride + s * arm64::kRepackRows,
+                               y_stride, add || b > 0);
+        }
+      }
+    }
+  });
+#else
+  (void)w;
+  (void)strips;
+  (void)n;
+  (void)y;
+  (void)y_stride;
+  (void)add;
+#endif
+}
+
 void CpuFastBackend::MatmulDispatch(const backend::Weight& w,
                                     const float* input, int64_t n, float* y,
                                     int64_t y_stride, backend::Output mode,
                                     const char* op_tag, bool input_quantized) {
   const auto t0 = profiling_ ? Clock::now() : Clock::time_point{};
-  const CpuOpKey key{CpuOp::kLinear, w.type, w.rows, w.cols, n, false};
+  const CpuOpKey key{CpuOp::kLinear, w.type, w.rows, w.cols, n,
+                     FindRepacked(w.index) != nullptr};
   const CpuChoice choice = Select(key, facts_);
   LogFallbackOnce(key, choice);
 
@@ -729,49 +881,7 @@ void CpuFastBackend::MatmulDispatch(const backend::Weight& w,
           }
         });
       } else {
-        // Pack all tokens into contiguous [panel][b][4] BlockQ8K panels ONCE
-        // before ParallelFor so every thread streams packed L2-hot panels with
-        // zero stride overhead and zero MLA.4S stalls.
-        const int64_t panels = (n + 3) / 4;
-        const size_t pack_bytes =
-            size_t(panels * nb * 4) * sizeof(arm64::BlockQ8K);
-        if (q8k_packed_.size() < pack_bytes) q8k_packed_.resize(pack_bytes);
-        auto* xp = reinterpret_cast<arm64::BlockQ8K*>(q8k_packed_.data());
-        pool_.ParallelFor(panels, 1, [&](int, int64_t p0, int64_t p1) {
-          for (int64_t p = p0; p < p1; ++p) {
-            const int64_t tb = p * 4;
-            const int nt = int(std::min<int64_t>(4, n - tb));
-            arm64::PackQ8KPanel4(q8 + tb * nb, nb, nb, nt, xp + p * nb * 4);
-          }
-        });
-        constexpr int64_t kTileP = 16;  // 16 * 4 = 64 tokens per L2 tile
-        pool_.ParallelFor(strips, grain, [&](int, int64_t s0, int64_t s1) {
-          for (int64_t pb = 0; pb < panels; pb += kTileP) {
-            const int64_t pe = std::min<int64_t>(panels, pb + kTileP);
-            for (int64_t s = s0; s < s1; ++s) {
-              const int64_t r = s * 4;
-              for (int64_t p = pb; p < pe; ++p) {
-                const int64_t tb = p * 4;
-                const int nt = int(std::min<int64_t>(4, n - tb));
-                float* dst = y + tb * y_stride + r;
-                const arm64::BlockQ8K* psrc = xp + p * nb * 4;
-                if (w.type == kTypeQ4_K) {
-                  arm64::GemmQ4K4x4Packed(
-                      static_cast<const arm64::RepackedQ4K4*>(rptr) + s * nb,
-                      psrc, nb, nt, dst, y_stride, add);
-                } else if (w.type == kTypeQ5_K) {
-                  arm64::GemmQ5K4x4Packed(
-                      static_cast<const arm64::RepackedQ5K4*>(rptr) + s * nb,
-                      psrc, nb, nt, dst, y_stride, add);
-                } else {
-                  arm64::GemmQ6K4x4Packed(
-                      static_cast<const arm64::RepackedQ6K4*>(rptr) + s * nb,
-                      psrc, nb, nt, dst, y_stride, add);
-                }
-              }
-            }
-          }
-        });
+        GemmRepacked(w, rptr, n, y, y_stride, add);
       }
       if (profiling_) {
         const double flops = 2.0 * double(w.rows) * double(cols) * double(n);
@@ -991,6 +1101,50 @@ void CpuFastBackend::MatmulDispatch(const backend::Weight& w,
   (void)input_quantized;
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+  if (facts_.has_avx2 && facts_.has_fma &&
+      (w.type == kTypeF32 || w.type == kTypeF16 ||
+       (w.type == kTypeQ8_0 && (cols % 32) == 0) ||
+       ((w.type == kTypeQ4_K || w.type == kTypeQ5_K || w.type == kTypeQ6_K) &&
+        (cols % 256) == 0))) {
+    const int64_t grain = std::max<int64_t>(4, w.rows / (facts_.threads * 8));
+    pool_.ParallelFor(w.rows, grain, [&](int, int64_t r0, int64_t r1) {
+      for (int64_t r = r0; r < r1; ++r) {
+        const uint8_t* wr = wbase + r * rb;
+        for (int64_t t = 0; t < n; ++t) {
+          const float* xp = input + t * cols;
+          float sum = 0.0f;
+          if (w.type == kTypeF32) {
+            sum = x86::DotF32_Avx2(reinterpret_cast<const float*>(wr), xp,
+                                   cols);
+          } else if (w.type == kTypeF16) {
+            sum = x86::DotF16_F32_Avx2(reinterpret_cast<const uint16_t*>(wr),
+                                       xp, cols);
+          } else if (w.type == kTypeQ8_0) {
+            sum = x86::DotQ8_0_F32_Avx2(wr, xp, cols);
+          } else if (w.type == kTypeQ4_K) {
+            sum = x86::DotQ4K_F32_Avx2(wr, xp, cols);
+          } else if (w.type == kTypeQ5_K) {
+            sum = x86::DotQ5K_F32_Avx2(wr, xp, cols);
+          } else {
+            sum = x86::DotQ6K_F32_Avx2(wr, xp, cols);
+          }
+          float& dst = y[t * y_stride + r];
+          dst = add ? dst + sum : sum;
+        }
+      }
+    });
+    if (profiling_) {
+      const double flops = 2.0 * double(w.rows) * double(cols) * double(n);
+      const double bytes = double(w.rows) * double(rb) +
+                           double(n) * double(cols + w.rows) * sizeof(float);
+      RecordProfile(op_tag, w.type, w.rows, cols, n, ProfileKind::kMatmul,
+                    ElapsedUs(t0), flops, bytes);
+    }
+    return;
+  }
+#endif
+
   for (auto& buf : thread_row_) {
     if (int64_t(buf.size()) < cols) buf.resize(size_t(cols));
   }
@@ -1040,9 +1194,11 @@ void CpuFastBackend::Linear(const backend::Weight& w, backend::Rows x,
   }
   MatmulDispatch(w, input, n, gate_up_scratch_.data(), w.rows,
                  backend::Output::kOverwrite, "linear_kv");
-  for (int64_t r = 0; r < n; ++r) {
-    StoreKvRow(yb, y.first + r, gate_up_scratch_.data() + r * w.rows, w.rows);
-  }
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      StoreKvRow(yb, y.first + r, gate_up_scratch_.data() + r * w.rows, w.rows);
+    }
+  });
 }
 
 void CpuFastBackend::LinearMany(Span<const backend::Weight> weights,
@@ -1091,10 +1247,12 @@ void CpuFastBackend::LinearMany(Span<const backend::Weight> weights,
       }
       MatmulDispatch(w, input, n, gate_up_scratch_.data(), w.rows,
                      backend::Output::kOverwrite, "linear_many_kv", prequant);
-      for (int64_t r = 0; r < n; ++r) {
-        StoreKvRow(yb, y.first + r, gate_up_scratch_.data() + r * w.rows,
-                   w.rows);
-      }
+      pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+          StoreKvRow(yb, y.first + r, gate_up_scratch_.data() + r * w.rows,
+                     w.rows);
+        }
+      });
     }
   }
 }
@@ -1138,10 +1296,8 @@ void CpuFastBackend::GateUp(const backend::Weight& gate,
           arm64::DotQ4K_Q8K_4Rows(gbase + r * rb, rb, q8, nb, gv);
           arm64::DotQ4K_Q8K_4Rows(ubase + r * rb, rb, q8, nb, uv);
         }
-        dst[r + 0] = Silu(gv[0]) * uv[0];
-        dst[r + 1] = Silu(gv[1]) * uv[1];
-        dst[r + 2] = Silu(gv[2]) * uv[2];
-        dst[r + 3] = Silu(gv[3]) * uv[3];
+        arm64::SiluMulF32(gv, uv, 4);
+        std::memcpy(dst + r, gv, sizeof(gv));
       }
     });
     if (profiling_) {
@@ -1174,6 +1330,12 @@ void CpuFastBackend::GateUp(const backend::Weight& gate,
       const float* ur = u + r * ff;
 #if defined(__aarch64__)
       arm64::SiluMulF32(gr, ur, ff);
+#elif defined(__x86_64__) || defined(_M_X64)
+      if (facts_.has_avx2 && facts_.has_fma) {
+        x86::SiluMul_Avx2(gr, ur, ff);
+      } else {
+        for (int64_t i = 0; i < ff; ++i) gr[i] = Silu(gr[i]) * ur[i];
+      }
 #else
       for (int64_t i = 0; i < ff; ++i) gr[i] = Silu(gr[i]) * ur[i];
 #endif
@@ -1240,7 +1402,8 @@ void CpuFastBackend::HeadNormRope(backend::Heads x, int64_t n,
     std::vector<float>& tmp = thread_kv_tmp_[size_t(tid)];
     if (int64_t(tmp.size()) < width) tmp.resize(size_t(width));
     for (int64_t r = r0; r < r1; ++r) {
-      const float* angles = tdata + (first_position + r) * table.cols;
+      const float* angles =
+          half > 0 ? tdata + (first_position + r) * table.cols : nullptr;
       const float* src = xdata + r * x.tensor.cols + x.offset;
       for (int64_t h = 0; h < heads; ++h) {
         float* head = tmp.data() + h * head_dim;
@@ -1252,7 +1415,14 @@ void CpuFastBackend::HeadNormRope(backend::Heads x, int64_t n,
           head[i + half] = a * s + b * c;
         }
       }
-      StoreKvRow(dst, out.first + r, tmp.data(), width);
+      if (dst.format == KvFormat::kFp32) {
+        // Honor Reshaped FP32 views (out.tensor.cols may differ from alloc).
+        std::memcpy(dst.ptr +
+                        uint64_t(out.first + r) * uint64_t(width) * sizeof(float),
+                    tmp.data(), size_t(width) * sizeof(float));
+      } else {
+        StoreKvRow(dst, out.first + r, tmp.data(), width);
+      }
     }
   });
   if (profiling_) {
@@ -1292,209 +1462,27 @@ void CpuFastBackend::Attention(backend::Tensor q, int64_t n,
   const Buffer& vb = buffers_[values.id];
   const int64_t d = shape.head_dim;
   const int64_t heads = shape.heads;
-  const int64_t kv_heads = shape.kv_heads;
-  const int64_t group = heads / kv_heads;
-  const int64_t max_len = first_position + n;
-  const float scale = shape.scale;
-  const float* qdata = F32Data(q);
-  float* odata = F32Data(out);
-
-  const size_t score_need = size_t(group * max_len);
-  for (auto& buf : thread_scores_) {
-    if (buf.size() < score_need) buf.resize(score_need);
-  }
-  const size_t kv_tmp_need = size_t(std::max<int64_t>(keys.cols, d * 2));
-  for (auto& buf : thread_kv_tmp_) {
-    if (buf.size() < kv_tmp_need) buf.resize(kv_tmp_need);
-  }
-#if defined(__aarch64__)
-  const bool use_q8_sdot = facts_.has_dotprod && kb.format == KvFormat::kQ8_0 &&
-                           vb.format == KvFormat::kQ8_0 &&
-                           (d % arm64::kQ8_0Block) == 0;
-  const int64_t q8_nb = d / arm64::kQ8_0Block;
-  const int64_t kv_head_bytes =
-      kb.format == KvFormat::kQ8_0 ? q8_nb * arm64::kQ8_0Bytes : d * 2;
-  if (use_q8_sdot) {
-    if (thread_q_q8_.size() < thread_scores_.size()) {
-      thread_q_q8_.resize(thread_scores_.size());
-    }
-    const size_t q8_need = size_t(group * kv_head_bytes);
-    for (auto& buf : thread_q_q8_) {
-      if (buf.size() < q8_need) buf.resize(q8_need);
-    }
-  }
-#endif
-
-  // Parallelize over (query token, KV head) so every K/V cache row is read
-  // ONCE and shared across all `group` query heads (fixes 1/group roofline).
-  pool_.ParallelFor(n * kv_heads, 1, [&](int tid, int64_t i0, int64_t i1) {
-    float* scores_base = thread_scores_[size_t(tid)].data();
-    float* ktmp = thread_kv_tmp_[size_t(tid)].data();
-    float* vtmp = ktmp + d;
-    std::vector<float> max_s(static_cast<size_t>(group));
-    std::vector<float> dots(static_cast<size_t>(group));
-    std::vector<float> weights(static_cast<size_t>(group));
-    std::vector<float*> out_ptrs(static_cast<size_t>(group));
-    std::vector<const float*> q_f32_ptrs(static_cast<size_t>(group));
-#if defined(__aarch64__)
-    std::vector<const uint8_t*> q_q8_ptrs(static_cast<size_t>(group));
-    uint8_t* q_q8_base =
-        use_q8_sdot ? thread_q_q8_[size_t(tid)].data() : nullptr;
-#endif
-    for (int64_t idx = i0; idx < i1; ++idx) {
-      const int64_t r = idx / kv_heads;
-      const int64_t kvh = idx % kv_heads;
-      const int64_t len = first_position + r + 1;
-      const int64_t h0 = kvh * group;
-      for (int64_t g = 0; g < group; ++g) {
-        q_f32_ptrs[size_t(g)] = qdata + r * q.cols + (h0 + g) * d;
-        out_ptrs[size_t(g)] = odata + r * out.cols + (h0 + g) * d;
-        std::memset(out_ptrs[size_t(g)], 0, size_t(d) * sizeof(float));
-        max_s[size_t(g)] = -INFINITY;
-      }
-#if defined(__aarch64__)
-      if (use_q8_sdot) {
-        for (int64_t g = 0; g < group; ++g) {
-          uint8_t* qp = q_q8_base + g * kv_head_bytes;
-          arm64::QuantizeQ8_0(q_f32_ptrs[size_t(g)], qp, d);
-          q_q8_ptrs[size_t(g)] = qp;
-        }
-        const uint8_t* kbase = kb.ptr + kvh * kv_head_bytes;
-        for (int64_t p = 0; p < len; ++p) {
-          if (p + 2 < len) {
-            __builtin_prefetch(kbase + uint64_t(p + 2) * uint64_t(kb.row_bytes),
-                               0, 0);
-          }
-          arm64::DotQ8_0_Q8_0_Group(
-              q_q8_ptrs.data(), int(group),
-              kbase + uint64_t(p) * uint64_t(kb.row_bytes), q8_nb, dots.data());
-          for (int64_t g = 0; g < group; ++g) {
-            const float s = dots[size_t(g)] * scale;
-            scores_base[g * max_len + p] = s;
-            max_s[size_t(g)] = std::max(max_s[size_t(g)], s);
-          }
-        }
-        for (int64_t g = 0; g < group; ++g) {
-          arm64::SoftmaxRowF32(scores_base + g * max_len, len,
-                               max_s[size_t(g)]);
-        }
-        const uint8_t* vbase = vb.ptr + kvh * kv_head_bytes;
-        for (int64_t p = 0; p < len; ++p) {
-          if (p + 2 < len) {
-            __builtin_prefetch(vbase + uint64_t(p + 2) * uint64_t(vb.row_bytes),
-                               0, 0);
-          }
-          for (int64_t g = 0; g < group; ++g) {
-            weights[size_t(g)] = scores_base[g * max_len + p];
-          }
-          arm64::AccumQ8_0_F32_Group(
-              weights.data(), int(group),
-              vbase + uint64_t(p) * uint64_t(vb.row_bytes), q8_nb,
-              out_ptrs.data());
-        }
-        continue;
-      }
-      if (kb.format == KvFormat::kFp16 && vb.format == KvFormat::kFp16) {
-        for (int64_t p = 0; p < len; ++p) {
-          if (p + 2 < len) {
-            __builtin_prefetch(kb.ptr +
-                                   uint64_t(p + 2) * uint64_t(kb.row_bytes) +
-                                   kvh * kv_head_bytes,
-                               0, 0);
-          }
-          const auto* kp = reinterpret_cast<const uint16_t*>(
-                               kb.ptr + uint64_t(p) * uint64_t(kb.row_bytes)) +
-                           kvh * d;
-          arm64::DotF16_F32_Group(q_f32_ptrs.data(), int(group), kp, d,
-                                  dots.data());
-          for (int64_t g = 0; g < group; ++g) {
-            const float s = dots[size_t(g)] * scale;
-            scores_base[g * max_len + p] = s;
-            max_s[size_t(g)] = std::max(max_s[size_t(g)], s);
-          }
-        }
-        for (int64_t g = 0; g < group; ++g) {
-          arm64::SoftmaxRowF32(scores_base + g * max_len, len,
-                               max_s[size_t(g)]);
-        }
-        for (int64_t p = 0; p < len; ++p) {
-          if (p + 2 < len) {
-            __builtin_prefetch(vb.ptr +
-                                   uint64_t(p + 2) * uint64_t(vb.row_bytes) +
-                                   kvh * kv_head_bytes,
-                               0, 0);
-          }
-          const auto* vp = reinterpret_cast<const uint16_t*>(
-                               vb.ptr + uint64_t(p) * uint64_t(vb.row_bytes)) +
-                           kvh * d;
-          for (int64_t g = 0; g < group; ++g) {
-            weights[size_t(g)] = scores_base[g * max_len + p];
-          }
-          arm64::AccumF16_F32_Group(weights.data(), int(group), vp, d,
-                                    out_ptrs.data());
-        }
-        continue;
-      }
-#endif
-      for (int64_t p = 0; p < len; ++p) {
-        const uint8_t* kp = kb.ptr + uint64_t(p) * uint64_t(kb.row_bytes);
-        const float* kh = nullptr;
-        if (kb.format == KvFormat::kFp32) {
-          kh = reinterpret_cast<const float*>(kp) + kvh * d;
-        } else if (kb.format == KvFormat::kFp16) {
-          const uint16_t* hptr =
-              reinterpret_cast<const uint16_t*>(kp) + kvh * d;
-          for (int64_t j = 0; j < d; ++j) ktmp[j] = HalfToFloatFast(hptr[j]);
-          kh = ktmp;
-        } else {
-          DequantQ8_0Row(kp + kvh * (d / kQ8Block) * kQ8BlockBytes, d, ktmp);
-          kh = ktmp;
-        }
-        for (int64_t g = 0; g < group; ++g) {
-          const float s = DotF32(q_f32_ptrs[size_t(g)], kh, d) * scale;
-          scores_base[g * max_len + p] = s;
-          max_s[size_t(g)] = std::max(max_s[size_t(g)], s);
-        }
-      }
-      for (int64_t g = 0; g < group; ++g) {
-        float* sg = scores_base + g * max_len;
-        float sum = 0.0f;
-        for (int64_t p = 0; p < len; ++p) {
-          sg[p] = std::exp(sg[p] - max_s[size_t(g)]);
-          sum += sg[p];
-        }
-        const float inv = 1.0f / sum;
-        for (int64_t p = 0; p < len; ++p) sg[p] *= inv;
-      }
-      for (int64_t p = 0; p < len; ++p) {
-        const uint8_t* vp = vb.ptr + uint64_t(p) * uint64_t(vb.row_bytes);
-        const float* vh = nullptr;
-        if (vb.format == KvFormat::kFp32) {
-          vh = reinterpret_cast<const float*>(vp) + kvh * d;
-        } else if (vb.format == KvFormat::kFp16) {
-          const uint16_t* hptr =
-              reinterpret_cast<const uint16_t*>(vp) + kvh * d;
-          for (int64_t j = 0; j < d; ++j) vtmp[j] = HalfToFloatFast(hptr[j]);
-          vh = vtmp;
-        } else {
-          DequantQ8_0Row(vp + kvh * (d / kQ8Block) * kQ8BlockBytes, d, vtmp);
-          vh = vtmp;
-        }
-        for (int64_t g = 0; g < group; ++g) {
-          const float w = scores_base[g * max_len + p];
-          float* oh = out_ptrs[size_t(g)];
-          for (int64_t j = 0; j < d; ++j) oh[j] += w * vh[j];
-        }
-      }
-    }
-  });
+  AttentionJob job;
+  job.keys = {kb.ptr, kb.row_bytes, RowBytesFor(d, kb.format), kb.format};
+  job.values = {vb.ptr, vb.row_bytes, RowBytesFor(d, vb.format), vb.format};
+  job.q = F32Data(q);
+  job.q_stride = q.cols;
+  job.out = F32Data(out);
+  job.out_stride = out.cols;
+  job.n = n;
+  job.first_position = first_position;
+  job.shape = shape;
+  RunAttention(job, facts_, pool_, attention_scratch_);
 
   if (profiling_) {
     const double avg_len = double(first_position) + 0.5 * double(n + 1);
     const double flops = 4.0 * double(n * heads) * avg_len * double(d);
-    const double kv_bytes = double(n * shape.kv_heads) * avg_len *
-                            double(kb.row_bytes + vb.row_bytes) /
-                            double(shape.kv_heads);
+    // A block of query rows shares one pass over the cache.
+    const int64_t block =
+        AttnRowsPerBlock(heads / shape.kv_heads, first_position + n);
+    const double passes = double((n + block - 1) / block);
+    const double kv_bytes =
+        passes * avg_len * double(kb.row_bytes + vb.row_bytes);
     RecordProfile("attention", uint32_t(kb.format), heads, d, n,
                   ProfileKind::kAttention, ElapsedUs(t0), flops, kv_bytes);
   }
@@ -1622,17 +1610,69 @@ void CpuFastBackend::GatedDeltaNet(backend::Tensor qkv, backend::Tensor alpha,
   const float* b_data = F32Data(beta);
   const float* dtb = F32Weight(dt_bias);
   const float* dec = F32Weight(decay);
-  float* s_data = F32Data(state);
+  Buffer& state_buf = buffers_[state.id];
+  const bool state_fp16 = state_buf.format == KvFormat::kFp16;
+  float* s_data = state_fp16 ? nullptr : F32Data(state);
+  uint16_t* s_hdata =
+      state_fp16 ? reinterpret_cast<uint16_t*>(state_buf.ptr) : nullptr;
   float* o_data = F32Data(out);
   const float q_scale = 1.0f / std::sqrt(float(kd));
 
   pool_.ParallelFor(shape.v_heads, 1, [&](int, int64_t h0, int64_t h1) {
-    std::vector<float> qn(static_cast<size_t>(kd));
-    std::vector<float> kn(static_cast<size_t>(kd));
-    std::vector<float> delta(static_cast<size_t>(vd));
+    std::vector<float> qn(static_cast<size_t>(2 * kd));
+    std::vector<float> kn(static_cast<size_t>(2 * kd));
+    std::vector<float> delta(static_cast<size_t>(2 * vd));
+    std::vector<float> state_tmp;
+    if (state_fp16) state_tmp.resize(static_cast<size_t>(kd * vd));
     for (int64_t h = h0; h < h1; ++h) {
       const int64_t kh = h % shape.k_heads;
-      float* S = s_data + h * kd * vd;
+      float* S = state_fp16 ? state_tmp.data() : s_data + h * kd * vd;
+      if (state_fp16) {
+        const uint16_t* Sh = s_hdata + h * kd * vd;
+#if defined(__aarch64__)
+        arm64::HalfToFloatRow(Sh, S, kd * vd);
+#else
+        for (int64_t i = 0; i < kd * vd; ++i) S[i] = HalfToFloatFast(Sh[i]);
+#endif
+      }
+#if defined(__aarch64__)
+      // Two token slots: the update pass of token r also decays for r + 1.
+      const auto prepare = [&](int64_t r) {
+        const size_t slot = size_t(r % 2);
+        float* qs = qn.data() + slot * size_t(kd);
+        float* ks = kn.data() + slot * size_t(kd);
+        const float* row = qkv_data + r * qkv.cols;
+        std::memcpy(qs, row + kh * kd, size_t(kd) * sizeof(float));
+        std::memcpy(ks, row + k_width + kh * kd, size_t(kd) * sizeof(float));
+        std::memcpy(delta.data() + slot * size_t(vd),
+                    row + 2 * k_width + h * vd, size_t(vd) * sizeof(float));
+        L2NormalizeRow(qs, kd, shape.eps);
+        L2NormalizeRow(ks, kd, shape.eps);
+        for (int64_t i = 0; i < kd; ++i) qs[i] *= q_scale;
+      };
+      const auto decay = [&](int64_t r) {
+        return std::exp(dec[h] * Softplus(a_data[r * alpha.cols + h] + dtb[h]));
+      };
+      prepare(0);
+      arm64::DeltaNetDecayF32(S, decay(0), kn.data(), kd, vd, delta.data());
+      for (int64_t r = 0; r < n; ++r) {
+        const size_t slot = size_t(r % 2);
+        float* ds = delta.data() + slot * size_t(vd);
+        const float bt = Sigmoid(b_data[r * beta.cols + h]);
+        for (int64_t j = 0; j < vd; ++j) ds[j] *= bt;
+        arm64::DeltaNetNext next{};
+        const bool has_next = r + 1 < n;
+        if (has_next) {
+          prepare(r + 1);
+          next = {decay(r + 1), kn.data() + (1 - slot) * size_t(kd),
+                  delta.data() + (1 - slot) * size_t(vd)};
+        }
+        arm64::DeltaNetUpdateF32(S, kn.data() + slot * size_t(kd), ds,
+                                 qn.data() + slot * size_t(kd), kd, vd,
+                                 o_data + r * out.cols + h * vd,
+                                 has_next ? &next : nullptr);
+      }
+#else
       for (int64_t r = 0; r < n; ++r) {
         const float* row = qkv_data + r * qkv.cols;
         std::memcpy(qn.data(), row + kh * kd, size_t(kd) * sizeof(float));
@@ -1648,10 +1688,6 @@ void CpuFastBackend::GatedDeltaNet(backend::Tensor qkv, backend::Tensor alpha,
         const float bt = Sigmoid(b_data[r * beta.cols + h]);
 
         float* oh = o_data + r * out.cols + h * vd;
-#if defined(__aarch64__)
-        arm64::DeltaNetStepF32(S, qn.data(), kn.data(), v, g, bt, kd, vd,
-                               delta.data(), oh);
-#else
         for (int64_t i = 0; i < kd * vd; ++i) S[i] *= g;
         for (int64_t j = 0; j < vd; ++j) delta[j] = v[j];
         for (int64_t i = 0; i < kd; ++i) {
@@ -1670,6 +1706,14 @@ void CpuFastBackend::GatedDeltaNet(backend::Tensor qkv, backend::Tensor alpha,
             oh[j] += Si[j] * qi;
           }
         }
+      }
+#endif
+      if (state_fp16) {
+        uint16_t* Sh = s_hdata + h * kd * vd;
+#if defined(__aarch64__)
+        arm64::FloatToHalfRow(S, Sh, kd * vd);
+#else
+        for (int64_t i = 0; i < kd * vd; ++i) Sh[i] = FloatToHalf(S[i]);
 #endif
       }
     }
@@ -1700,6 +1744,12 @@ void CpuFastBackend::GatedRmsNorm(backend::Tensor x, int64_t n,
         float* head = xr + h * head_dim;
 #if defined(__aarch64__)
         arm64::RmsNormF32(head, nw, head_dim, norm.eps, head);
+#elif defined(__x86_64__) || defined(_M_X64)
+        if (facts_.has_avx2 && facts_.has_fma) {
+          x86::RmsNormF32_Avx2(head, nw, head_dim, norm.eps, head);
+        } else {
+          RmsNormRow(head, nw, head_dim, norm.eps, head);
+        }
 #else
         RmsNormRow(head, nw, head_dim, norm.eps, head);
 #endif
@@ -1716,6 +1766,1055 @@ void CpuFastBackend::GatedRmsNorm(backend::Tensor x, int64_t n,
                   ElapsedUs(t0), double(n * x.cols * 6),
                   double(n * x.cols * 3 * sizeof(float)));
   }
+}
+
+void CpuFastBackend::HadamardTransform(backend::Tensor x, int64_t n,
+                                       int64_t block_size,
+                                       const backend::Weight* signs,
+                                       backend::Tensor out) {
+  const auto t0 = profiling_ ? Clock::now() : Clock::time_point{};
+  const float* sign_ptr = signs != nullptr ? F32Weight(*signs) : nullptr;
+  const float* xdata = F32Data(x);
+  float* odata = F32Data(out);
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    quants::HadamardTransformRows(xdata + r0 * x.cols, r1 - r0, x.cols,
+                                  block_size, sign_ptr, odata + r0 * out.cols);
+  });
+  if (profiling_) {
+    double log2b = 0.0;
+    for (int64_t s = 1; s < block_size; s <<= 1) log2b += 1.0;
+    RecordProfile("hadamard", kTypeF32, n, x.cols, n, ProfileKind::kNorm,
+                  ElapsedUs(t0), double(n * x.cols) * log2b,
+                  double(n * x.cols * 2 * sizeof(float)));
+  }
+}
+
+void CpuFastBackend::RmsNormRows(backend::Tensor x, int64_t n,
+                                 backend::Norm norm, backend::Rows out) {
+  const float* w = norm.weight.rows > 0 ? F32Weight(norm.weight) : nullptr;
+  const float* xdata = F32Data(x);
+  float* odata = F32Data(out.tensor);
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* xr = xdata + r * x.cols;
+      float* yr = odata + (out.first + r) * out.tensor.cols;
+#if defined(__aarch64__)
+      if (w != nullptr) {
+        arm64::RmsNormF32(xr, w, x.cols, norm.eps, yr);
+      } else {
+        RmsNormRow(xr, nullptr, x.cols, norm.eps, yr);
+      }
+#elif defined(__x86_64__) || defined(_M_X64)
+      if (facts_.has_avx2 && facts_.has_fma) {
+        x86::RmsNormF32_Avx2(xr, w, x.cols, norm.eps, yr);
+      } else {
+        RmsNormRow(xr, w, x.cols, norm.eps, yr);
+      }
+#else
+      RmsNormRow(xr, w, x.cols, norm.eps, yr);
+#endif
+    }
+  });
+}
+
+// --- Feature::kVision (ARCHITECTURE 4.8).
+
+void CpuFastBackend::LayerNorm(backend::Tensor x, int64_t n,
+                               const backend::Weight& w,
+                               const backend::Weight& b, float eps,
+                               backend::Rows out) {
+  const float* weight = F32Weight(w);
+  const float* bias = F32Weight(b);
+  const float* xdata = F32Data(x);
+  float* odata = F32Data(out.tensor);
+  const int64_t cols = x.cols;
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* src = xdata + r * cols;
+      float* dst = odata + (out.first + r) * out.tensor.cols;
+      double mean = 0.0, var = 0.0;
+      for (int64_t i = 0; i < cols; ++i) mean += src[i];
+      mean /= double(cols);
+      for (int64_t i = 0; i < cols; ++i) {
+        const double d = double(src[i]) - mean;
+        var += d * d;
+      }
+      var /= double(cols);
+      const double inv = 1.0 / std::sqrt(var + double(eps));
+      for (int64_t i = 0; i < cols; ++i) {
+        dst[i] = float((double(src[i]) - mean) * inv) * weight[i] + bias[i];
+      }
+    }
+  });
+}
+
+void CpuFastBackend::AddBias(backend::Rows y, int64_t n,
+                             const backend::Weight& bias) {
+  const float* b = F32Weight(bias);
+  float* ydata = F32Data(y.tensor);
+  const int64_t cols = y.tensor.cols;
+  pool_.ParallelFor(n, 8, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      float* row = ydata + (y.first + r) * cols;
+      for (int64_t i = 0; i < cols; ++i) row[i] += b[i];
+    }
+  });
+}
+
+void CpuFastBackend::AddScaled(backend::Tensor x, int64_t n,
+                               const backend::Weight& scale, backend::Rows y) {
+  const float* s = F32Weight(scale);
+  const float* xdata = F32Data(x);
+  float* ydata = F32Data(y.tensor);
+  const int64_t cols = y.tensor.cols;
+  pool_.ParallelFor(n, 8, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* src = xdata + r * x.cols;
+      float* dst = ydata + (y.first + r) * cols;
+      for (int64_t i = 0; i < cols; ++i) dst[i] += s[i] * src[i];
+    }
+  });
+}
+
+void CpuFastBackend::Gelu(backend::Tensor x, int64_t n,
+                          backend::GeluKind kind) {
+  constexpr double kSqrtTwoOverPi = 0.79788456080286535588;
+  constexpr double kCubic = 0.044715;
+  constexpr double kInvSqrtTwo = 0.70710678118654752440;
+  float* data = F32Data(x);
+  const int64_t total = n * x.cols;
+  pool_.ParallelFor(total, 1024, [&](int, int64_t i0, int64_t i1) {
+    for (int64_t i = i0; i < i1; ++i) {
+      const double d = data[i];
+      const double inner =
+          kind == backend::GeluKind::kTanh
+              ? std::tanh(kSqrtTwoOverPi * (d + kCubic * d * d * d))
+              : std::erf(d * kInvSqrtTwo);
+      data[i] = float(0.5 * d * (1.0 + inner));
+    }
+  });
+}
+
+void CpuFastBackend::EmbedBlend(const backend::Weight& table,
+                                Span<const int32_t> index,
+                                Span<const float> weights, int64_t taps,
+                                backend::Tensor out) {
+  const float* t = F32Weight(table);
+  float* odata = F32Data(out);
+  const int64_t cols = table.cols;
+  pool_.ParallelFor(out.rows, 8, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      float* dst = odata + r * out.cols;
+      std::memset(dst, 0, size_t(cols) * sizeof(float));
+      for (int64_t k = 0; k < taps; ++k) {
+        const int64_t at = r * taps + k;
+        const float* src = t + int64_t(index[uint64_t(at)]) * cols;
+        const float w = weights[uint64_t(at)];
+        for (int64_t i = 0; i < cols; ++i) dst[i] += w * src[i];
+      }
+    }
+  });
+}
+
+void CpuFastBackend::Rope(backend::Heads x, int64_t n, int64_t head_dim,
+                          int64_t rope_dims, backend::Tensor table,
+                          int64_t table_first, backend::Rows out,
+                          bool normal_pairs) {
+  const int64_t half = rope_dims / 2;
+  const int64_t heads = out.tensor.cols / head_dim;
+  const float* xdata = F32Data(x.tensor);
+  const float* tdata = F32Data(table);
+  float* odata = F32Data(out.tensor);
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* angles = tdata + (table_first + r) * table.cols;
+      const float* src = xdata + r * x.tensor.cols;
+      float* dst = odata + (out.first + r) * out.tensor.cols;
+      for (int64_t h = 0; h < heads; ++h) {
+        const float* in = src + x.offset + h * x.stride;
+        float* head = dst + h * head_dim;
+        std::memcpy(head, in, size_t(head_dim) * sizeof(float));
+        for (int64_t i = 0; i < half; ++i) {
+          const float c = angles[i], s = angles[half + i];
+          const int64_t i0 = normal_pairs ? 2 * i : i;
+          const int64_t i1 = normal_pairs ? 2 * i + 1 : i + half;
+          const float a = head[i0], b = head[i1];
+          head[i0] = a * c - b * s;
+          head[i1] = a * s + b * c;
+        }
+      }
+    }
+  });
+}
+
+void CpuFastBackend::FullAttention(backend::Heads q, backend::Heads k,
+                                   backend::Heads v, int64_t n,
+                                   const backend::AttentionShape& shape,
+                                   backend::Tensor out) {
+  const int64_t d = shape.head_dim;
+  const int64_t heads = shape.heads;
+  const int64_t group = heads / shape.kv_heads;
+  const float* qdata = F32Data(q.tensor);
+  const float* kdata = F32Data(k.tensor);
+  const float* vdata = F32Data(v.tensor);
+  float* odata = F32Data(out);
+  const int64_t jobs = n * heads;
+  for (auto& s : thread_scores_) {
+    if (int64_t(s.size()) < n) s.resize(size_t(n));
+  }
+  pool_.ParallelFor(jobs, 4, [&](int tid, int64_t j0, int64_t j1) {
+    float* scores = thread_scores_[size_t(tid)].data();
+    for (int64_t job = j0; job < j1; ++job) {
+      const int64_t r = job / heads;
+      const int64_t h = job % heads;
+      const int64_t g = h / group;
+      const float* qh = qdata + r * q.tensor.cols + q.offset + h * q.stride;
+      float max_s = -INFINITY;
+      for (int64_t t = 0; t < n; ++t) {
+        const float* kh = kdata + t * k.tensor.cols + k.offset + g * k.stride;
+        float dot = 0.0f;
+#if defined(__x86_64__) || defined(_M_X64)
+        if (facts_.has_avx2 && facts_.has_fma) {
+          dot = x86::DotF32_Avx2(qh, kh, d);
+        } else {
+          dot = DotF32(qh, kh, d);
+        }
+#else
+        dot = DotF32(qh, kh, d);
+#endif
+        const float s = dot * shape.scale;
+        scores[t] = s;
+        if (s > max_s) max_s = s;
+      }
+      float total = 0.0f;
+      for (int64_t t = 0; t < n; ++t) {
+        scores[t] = std::exp(scores[t] - max_s);
+        total += scores[t];
+      }
+      const float inv = 1.0f / total;
+      float* oh = odata + r * out.cols + h * d;
+      std::memset(oh, 0, size_t(d) * sizeof(float));
+      for (int64_t t = 0; t < n; ++t) {
+        const float p = scores[t] * inv;
+        const float* vh = vdata + t * v.tensor.cols + v.offset + g * v.stride;
+        for (int64_t i = 0; i < d; ++i) oh[i] += p * vh[i];
+      }
+    }
+  });
+}
+
+// --- Feature::kQwen4 (ARCHITECTURE 4.10.1).
+
+void CpuFastBackend::CopyColumns(backend::Tensor src, int64_t n,
+                                 int64_t first_col, backend::Tensor dst) {
+  const float* sdata = F32Data(src);
+  float* ddata = F32Data(dst);
+  pool_.ParallelFor(n, 8, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      std::memcpy(ddata + r * dst.cols, sdata + r * src.cols + first_col,
+                  size_t(dst.cols) * sizeof(float));
+    }
+  });
+}
+
+void CpuFastBackend::HcNorm(backend::Tensor x, int64_t n, int64_t hc,
+                            backend::Norm norm, backend::Tensor out) {
+  const int64_t dim = x.cols / hc;
+  const float* nw = F32Weight(norm.weight);
+  const float* xdata = F32Data(x);
+  float* odata = F32Data(out);
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      for (int64_t s = 0; s < hc; ++s) {
+        RmsNormRow(xdata + r * x.cols + s * dim, nw + s * dim, dim, norm.eps,
+                   odata + r * out.cols + s * dim);
+      }
+    }
+  });
+}
+
+void CpuFastBackend::HcLowRank(backend::Tensor v, int64_t n, int64_t hc,
+                               backend::Tensor lo, backend::Tensor weights) {
+  const float inv = 1.0f / float(hc);
+  const float* vdata = F32Data(v);
+  float* ldata = F32Data(lo);
+  float* wdata = weights.valid() ? F32Data(weights) : nullptr;
+  pool_.ParallelFor(n, 8, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* src = vdata + r * v.cols;
+      float* low = ldata + r * lo.cols;
+      for (int64_t i = 0; i < lo.cols; ++i) low[i] = Silu(src[i] * inv);
+      if (wdata != nullptr) {
+        float* w = wdata + r * weights.cols;
+        for (int64_t s = 0; s < hc; ++s) {
+          w[s] = 2.0f * Sigmoid(src[lo.cols + s] * inv);
+        }
+      }
+    }
+  });
+}
+
+void CpuFastBackend::HcMixMean(backend::Tensor xn, backend::Tensor gate,
+                               int64_t n, int64_t hc, backend::Tensor out) {
+  const int64_t dim = out.cols;
+  const float inv = 1.0f / float(hc);
+  const float* xdata = F32Data(xn);
+  const float* gdata = F32Data(gate);
+  float* odata = F32Data(out);
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* x = xdata + r * xn.cols;
+      const float* g = gdata + r * gate.cols;
+      float* o = odata + r * dim;
+      for (int64_t i = 0; i < dim; ++i) {
+        float sum = 0.0f;
+        for (int64_t s = 0; s < hc; ++s) {
+          sum += x[s * dim + i] * Sigmoid(g[s * dim + i]);
+        }
+        o[i] = sum * inv;
+      }
+    }
+  });
+}
+
+void CpuFastBackend::HcCombine(backend::Tensor res, backend::Tensor block,
+                               backend::Tensor weights, int64_t n, int64_t hc) {
+  const int64_t dim = block.cols;
+  float* rdata = F32Data(res);
+  const float* bdata = F32Data(block);
+  const float* wdata = F32Data(weights);
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      float* x = rdata + r * res.cols;
+      const float* b = bdata + r * dim;
+      const float* w = wdata + r * weights.cols;
+      for (int64_t s = 0; s < hc; ++s) {
+        const float ws = w[s];
+        for (int64_t i = 0; i < dim; ++i) x[s * dim + i] += ws * b[i];
+      }
+    }
+  });
+}
+
+void CpuFastBackend::PleGate(backend::Tensor key, backend::Tensor query,
+                             backend::Tensor value, int64_t n, int64_t hc,
+                             backend::Tensor out) {
+  const int64_t dim = value.cols;
+  const float inv_sqrt = 1.0f / std::sqrt(float(dim));
+  const float* kdata = F32Data(key);
+  const float* qdata = F32Data(query);
+  const float* vdata = F32Data(value);
+  float* odata = F32Data(out);
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* v = vdata + r * dim;
+      float* o = odata + r * out.cols;
+      for (int64_t s = 0; s < hc; ++s) {
+        const float g = DotF32(kdata + r * key.cols + s * dim,
+                               qdata + r * query.cols + s * dim, dim) *
+                        inv_sqrt;
+        const float abs_g = std::fabs(g);
+        const float mag = std::sqrt(abs_g > 1e-6f ? abs_g : 1e-6f);
+        const float sign = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
+        const float gate = Sigmoid(sign * mag);
+        for (int64_t i = 0; i < dim; ++i) o[s * dim + i] = v[i] * gate;
+      }
+    }
+  });
+}
+
+void CpuFastBackend::DilatedConvSiluAdd(backend::Tensor x, int64_t n,
+                                        const backend::Weight& kernel,
+                                        int64_t dilation, backend::Tensor state,
+                                        backend::Tensor add,
+                                        backend::Tensor out) {
+  const int64_t taps = kernel.cols;
+  const int64_t ch = x.cols;
+  const int64_t history = (taps - 1) * dilation;
+  std::vector<float> w(static_cast<size_t>(ch * taps));
+  const int64_t krb = quants::RowBytes(kernel.type, taps);
+  const uint8_t* kbase = WeightPtr(kernel);
+  for (int64_t c = 0; c < ch; ++c) {
+    quants::Dequantize(kernel.type, kbase + c * krb, taps, w.data() + c * taps);
+  }
+  const float* xdata = F32Data(x);
+  const float* adata = F32Data(add);
+  float* sdata = F32Data(state);
+  float* odata = F32Data(out);
+  std::vector<float> win(static_cast<size_t>((history + n) * ch));
+  if (history > 0) {
+    std::memcpy(win.data(), sdata, size_t(history * ch) * sizeof(float));
+  }
+  std::memcpy(win.data() + history * ch, xdata, size_t(n * ch) * sizeof(float));
+  pool_.ParallelFor(ch, 64, [&](int, int64_t c0, int64_t c1) {
+    for (int64_t c = c0; c < c1; ++c) {
+      const float* wc = w.data() + c * taps;
+      for (int64_t r = 0; r < n; ++r) {
+        float sum = 0.0f;
+        for (int64_t k = 0; k < taps; ++k) {
+          const int64_t at = history + r - (taps - 1 - k) * dilation;
+          sum += wc[k] * win[size_t(at * ch + c)];
+        }
+        odata[r * out.cols + c] += adata[r * add.cols + c] + Silu(sum);
+      }
+    }
+  });
+  if (history > 0) {
+    std::memcpy(sdata, win.data() + n * ch,
+                size_t(history * ch) * sizeof(float));
+  }
+}
+
+void CpuFastBackend::SigmoidGatedRmsNorm(backend::Tensor x, int64_t n,
+                                         backend::Norm norm, int64_t head_dim,
+                                         backend::Tensor z) {
+  const int64_t heads = x.cols / head_dim;
+  const float* nw = norm.weight.rows > 0 ? F32Weight(norm.weight) : nullptr;
+  float* xdata = F32Data(x);
+  const float* zdata = F32Data(z);
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      float* xr = xdata + r * x.cols;
+      const float* zr = zdata + r * z.cols;
+      for (int64_t h = 0; h < heads; ++h) {
+        float* head = xr + h * head_dim;
+        RmsNormRow(head, nw, head_dim, norm.eps, head);
+        for (int64_t i = 0; i < head_dim; ++i) {
+          head[i] *= Sigmoid(zr[h * head_dim + i]);
+        }
+      }
+    }
+  });
+}
+
+void CpuFastBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
+                                   const backend::Weight& router,
+                                   const backend::Weight& gate,
+                                   const backend::Weight& up,
+                                   const backend::Weight& down, int64_t used,
+                                   backend::Output mode, backend::Rows out) {
+  constexpr float kSoftmaxSumMin = 6.103515625e-5f;
+  const int64_t experts = router.rows;
+  const int64_t ff = gate.rows / experts;
+  const int64_t dim = x.cols;
+  const float* xdata = F32Data(x);
+  float* odata = F32Data(out.tensor);
+  std::vector<float> probs(static_cast<size_t>(n * experts));
+  MatmulDispatch(router, xdata, n, probs.data(), experts,
+                 backend::Output::kOverwrite, "moe_router");
+  const int64_t grb = quants::RowBytes(gate.type, gate.cols);
+  const int64_t urb = quants::RowBytes(up.type, up.cols);
+  const int64_t drb = quants::RowBytes(down.type, down.cols);
+  const uint8_t* gbase = WeightPtr(gate);
+  const uint8_t* ubase = WeightPtr(up);
+  const uint8_t* dbase = WeightPtr(down);
+  const int64_t max_cols = std::max(gate.cols, down.cols);
+  for (auto& buf : thread_row_) {
+    if (int64_t(buf.size()) < max_cols) buf.resize(size_t(max_cols));
+  }
+  std::vector<float> g(static_cast<size_t>(ff)), u(static_cast<size_t>(ff)),
+      y(static_cast<size_t>(dim));
+  std::vector<uint8_t> chosen(static_cast<size_t>(experts));
+  for (int64_t r = 0; r < n; ++r) {
+    const float* h = xdata + r * dim;
+    float* pr = probs.data() + r * experts;
+    float max_l = pr[0];
+    for (int64_t e = 1; e < experts; ++e) max_l = std::max(max_l, pr[e]);
+    float total = 0.0f;
+    for (int64_t e = 0; e < experts; ++e) {
+      pr[e] = std::exp(pr[e] - max_l);
+      total += pr[e];
+    }
+    for (int64_t e = 0; e < experts; ++e) pr[e] /= total;
+    std::fill(chosen.begin(), chosen.end(), 0);
+    float picked = 0.0f;
+    for (int64_t k = 0; k < used; ++k) {
+      int64_t best = -1;
+      for (int64_t e = 0; e < experts; ++e) {
+        if (!chosen[size_t(e)] && (best < 0 || pr[e] > pr[best])) best = e;
+      }
+      chosen[size_t(best)] = 1;
+      picked += pr[best];
+    }
+    const float norm = picked > kSoftmaxSumMin ? picked : kSoftmaxSumMin;
+    std::fill(y.begin(), y.end(), 0.0f);
+    for (int64_t e = 0; e < experts; ++e) {
+      if (!chosen[size_t(e)]) continue;
+      pool_.ParallelFor(ff, 16, [&](int tid, int64_t i0, int64_t i1) {
+        float* row = thread_row_[size_t(tid)].data();
+        for (int64_t i = i0; i < i1; ++i) {
+          const int64_t er = e * ff + i;
+          quants::Dequantize(gate.type, gbase + er * grb, gate.cols, row);
+          const float gv = DotF32(row, h, gate.cols);
+          quants::Dequantize(up.type, ubase + er * urb, up.cols, row);
+          const float uv = DotF32(row, h, up.cols);
+          g[size_t(i)] = Silu(gv) * uv;
+        }
+      });
+      const float w = pr[e] / norm;
+      pool_.ParallelFor(dim, 16, [&](int tid, int64_t i0, int64_t i1) {
+        float* row = thread_row_[size_t(tid)].data();
+        for (int64_t i = i0; i < i1; ++i) {
+          quants::Dequantize(down.type, dbase + (e * dim + i) * drb, down.cols,
+                             row);
+          y[size_t(i)] += w * DotF32(row, g.data(), down.cols);
+        }
+      });
+    }
+    float* dst = odata + (out.first + r) * out.tensor.cols;
+    if (mode == backend::Output::kAdd) {
+      for (int64_t i = 0; i < dim; ++i) dst[i] += y[size_t(i)];
+    } else {
+      std::memcpy(dst, y.data(), size_t(dim) * sizeof(float));
+    }
+  }
+}
+
+void CpuFastBackend::ScaleRowsBySigmoid(backend::Tensor y, int64_t n,
+                                        backend::Tensor s) {
+  float* ydata = F32Data(y);
+  const float* sdata = F32Data(s);
+  pool_.ParallelFor(n, 8, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float sc = Sigmoid(sdata[r * s.cols]);
+      float* row = ydata + r * y.cols;
+      for (int64_t i = 0; i < y.cols; ++i) row[i] *= sc;
+    }
+  });
+}
+
+void CpuFastBackend::IndexerPool(backend::Tensor raw, int64_t first_block,
+                                 int64_t blocks, int64_t ratio,
+                                 backend::Norm norm, int64_t rope_dims,
+                                 backend::Tensor table,
+                                 backend::Tensor pooled) {
+  const int64_t d = raw.cols;
+  const int64_t half = rope_dims / 2;
+  const float* nw = F32Weight(norm.weight);
+  const float* rdata = F32Data(raw);
+  const float* tdata = F32Data(table);
+  float* pdata = F32Data(pooled);
+  pool_.ParallelFor(blocks, 4, [&](int, int64_t b0, int64_t b1) {
+    for (int64_t bi = b0; bi < b1; ++bi) {
+      const int64_t b = first_block + bi;
+      float* dst = pdata + b * pooled.cols;
+      for (int64_t i = 0; i < d; ++i) {
+        float sum = 0.0f;
+        for (int64_t m = 0; m < ratio; ++m) {
+          sum += rdata[(b * ratio + m) * raw.cols + i];
+        }
+        dst[i] = sum / float(ratio);
+      }
+      RmsNormRow(dst, nw, d, norm.eps, dst);
+      const float* angles = tdata + (b * ratio) * table.cols;
+      for (int64_t i = 0; i < half; ++i) {
+        const float c = angles[i], s = angles[half + i];
+        const float a = dst[i], v = dst[i + half];
+        dst[i] = a * c - v * s;
+        dst[i + half] = a * s + v * c;
+      }
+    }
+  });
+}
+
+void CpuFastBackend::QsaAttention(backend::Tensor q, int64_t n,
+                                  backend::Tensor keys, backend::Tensor values,
+                                  const backend::AttentionShape& shape,
+                                  int32_t first_position,
+                                  backend::Tensor index_q,
+                                  backend::Tensor pooled,
+                                  const backend::QsaShape& qsa,
+                                  backend::Tensor out) {
+  const int64_t d = shape.head_dim;
+  const int64_t id = qsa.index_dim;
+  const int64_t group = shape.heads / shape.kv_heads;
+  const float iscale = 1.0f / std::sqrt(float(id));
+  const float* qdata = F32Data(q);
+  const float* iqdata = F32Data(index_q);
+  const float* pdata = F32Data(pooled);
+  const Buffer& kb = buffers_[keys.id];
+  const Buffer& vb = buffers_[values.id];
+  float* odata = F32Data(out);
+  pool_.ParallelFor(n, 1, [&](int, int64_t r0, int64_t r1) {
+    std::vector<float> score, ktmp(static_cast<size_t>(d)),
+        vtmp(static_cast<size_t>(d));
+    std::vector<uint8_t> chosen;
+    std::vector<int32_t> rows;
+    std::vector<float> attn_scores;
+    for (int64_t r = r0; r < r1; ++r) {
+      const int64_t p = first_position + r;
+      const int64_t visible = (p + 1) / qsa.ratio;
+      score.resize(size_t(visible));
+      chosen.assign(size_t(visible), 0);
+      for (int64_t b = 0; b < visible; ++b) {
+        float sum = 0.0f;
+        for (int64_t h = 0; h < qsa.index_heads; ++h) {
+          const float dot = DotF32(iqdata + r * index_q.cols + h * id,
+                                   pdata + b * pooled.cols, id);
+          if (dot > 0.0f) sum += dot;
+        }
+        score[size_t(b)] = sum * iscale;
+      }
+      const int64_t top = std::min(visible, qsa.top_blocks);
+      for (int64_t k = 0; k < top; ++k) {
+        int64_t best = -1;
+        for (int64_t b = 0; b < visible; ++b) {
+          if (!chosen[size_t(b)] &&
+              (best < 0 || score[size_t(b)] > score[size_t(best)])) {
+            best = b;
+          }
+        }
+        chosen[size_t(best)] = 1;
+      }
+      rows.clear();
+      for (int64_t b = 0; b < visible; ++b) {
+        if (!chosen[size_t(b)]) continue;
+        for (int64_t m = 0; m < qsa.ratio; ++m) {
+          rows.push_back(int32_t(b * qsa.ratio + m));
+        }
+      }
+      for (int64_t t = visible * qsa.ratio; t <= p; ++t) {
+        rows.push_back(int32_t(t));
+      }
+      attn_scores.resize(rows.size());
+      for (int64_t h = 0; h < shape.heads; ++h) {
+        const int64_t kvh = h / group;
+        const float* qh = qdata + r * q.cols + h * d;
+        float max_s = -INFINITY;
+        for (size_t i = 0; i < rows.size(); ++i) {
+          LoadKvRow(kb, rows[i], kvh, d, ktmp.data());
+          const float s = DotF32(qh, ktmp.data(), d) * shape.scale;
+          attn_scores[i] = s;
+          if (s > max_s) max_s = s;
+        }
+        float total = 0.0f;
+        for (size_t i = 0; i < rows.size(); ++i) {
+          attn_scores[i] = std::exp(attn_scores[i] - max_s);
+          total += attn_scores[i];
+        }
+        const float inv = 1.0f / total;
+        float* oh = odata + r * out.cols + h * d;
+        std::memset(oh, 0, size_t(d) * sizeof(float));
+        for (size_t i = 0; i < rows.size(); ++i) {
+          LoadKvRow(vb, rows[i], kvh, d, vtmp.data());
+          const float wt = attn_scores[i] * inv;
+          for (int64_t j = 0; j < d; ++j) oh[j] += wt * vtmp[size_t(j)];
+        }
+      }
+    }
+  });
+}
+
+// --- Feature::kInkling (ARCHITECTURE 5.3.8).
+
+void CpuFastBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
+                            const backend::Weight& router,
+                            const backend::Weight& probs_bias,
+                            const backend::Weight& gate_up,
+                            const backend::Weight& gate_up_scale,
+                            const backend::Weight& down,
+                            const backend::Weight& down_scale,
+                            const backend::MoeShape& shape,
+                            backend::Output mode, backend::Rows out) {
+  constexpr float kNormEps = 1e-20f;
+  const int64_t experts = router.rows;
+  const int64_t ff = gate_up.rows / (2 * experts);
+  const int64_t dim = x.cols;
+  const float* input = NormalizedRows(x, 0, n, norm);
+  const float* bias = probs_bias.rows > 0 ? F32Weight(probs_bias) : nullptr;
+  const float* gu_sc =
+      gate_up_scale.rows > 0 ? F32Weight(gate_up_scale) : nullptr;
+  const float* d_sc = down_scale.rows > 0 ? F32Weight(down_scale) : nullptr;
+  std::vector<float> logits(static_cast<size_t>(n * experts));
+  MatmulDispatch(router, input, n, logits.data(), experts,
+                 backend::Output::kOverwrite, "inkling_router");
+  const int64_t gurb = quants::RowBytes(gate_up.type, gate_up.cols);
+  const int64_t drb = quants::RowBytes(down.type, down.cols);
+  const uint8_t* gubase = WeightPtr(gate_up);
+  const uint8_t* dbase = WeightPtr(down);
+  const int64_t max_cols = std::max(gate_up.cols, down.cols);
+  for (auto& buf : thread_row_) {
+    if (int64_t(buf.size()) < max_cols) buf.resize(size_t(max_cols));
+  }
+  float* odata = F32Data(out.tensor);
+  std::vector<float> probs(static_cast<size_t>(experts)),
+      act(static_cast<size_t>(ff)), y(static_cast<size_t>(dim));
+  std::vector<uint8_t> chosen(static_cast<size_t>(experts));
+  for (int64_t r = 0; r < n; ++r) {
+    const float* h = input + r * dim;
+    const float* lr = logits.data() + r * experts;
+    for (int64_t e = 0; e < experts; ++e) probs[size_t(e)] = Sigmoid(lr[e]);
+    std::fill(chosen.begin(), chosen.end(), 0);
+    float psum = 0.0f;
+    for (int64_t k = 0; k < shape.used; ++k) {
+      int64_t best = -1;
+      float best_s = -INFINITY;
+      for (int64_t e = 0; e < experts; ++e) {
+        if (chosen[size_t(e)]) continue;
+        const float sc =
+            probs[size_t(e)] + (bias != nullptr ? bias[e] : 0.0f);
+        if (best < 0 || sc > best_s) {
+          best = e;
+          best_s = sc;
+        }
+      }
+      chosen[size_t(best)] = 1;
+      psum += probs[size_t(best)];
+    }
+    const float wscale = shape.weights_scale / (psum + kNormEps);
+    std::fill(y.begin(), y.end(), 0.0f);
+    for (int64_t e = 0; e < experts; ++e) {
+      if (!chosen[size_t(e)]) continue;
+      const float gs = gu_sc != nullptr ? gu_sc[e] : 1.0f;
+      const float ds = d_sc != nullptr ? d_sc[e] : 1.0f;
+      pool_.ParallelFor(ff, 16, [&](int tid, int64_t i0, int64_t i1) {
+        float* row = thread_row_[size_t(tid)].data();
+        for (int64_t i = i0; i < i1; ++i) {
+          const int64_t gr = e * 2 * ff + i;
+          const int64_t ur = gr + ff;
+          quants::Dequantize(gate_up.type, gubase + gr * gurb, gate_up.cols,
+                             row);
+          const float gv = DotF32(row, h, gate_up.cols) * gs;
+          quants::Dequantize(gate_up.type, gubase + ur * gurb, gate_up.cols,
+                             row);
+          const float uv = DotF32(row, h, gate_up.cols) * gs;
+          const float gact = shape.situ_beta *
+                             std::tanh(gv / shape.situ_beta) * Sigmoid(gv);
+          const float uact =
+              shape.situ_linear_beta > 0.0f
+                  ? shape.situ_linear_beta *
+                        std::tanh(uv / shape.situ_linear_beta)
+                  : uv;
+          act[size_t(i)] = gact * uact;
+        }
+      });
+      const float wt = probs[size_t(e)] * wscale * ds;
+      pool_.ParallelFor(dim, 16, [&](int tid, int64_t i0, int64_t i1) {
+        float* row = thread_row_[size_t(tid)].data();
+        for (int64_t i = i0; i < i1; ++i) {
+          quants::Dequantize(down.type, dbase + (e * dim + i) * drb, down.cols,
+                             row);
+          y[size_t(i)] += wt * DotF32(row, act.data(), down.cols);
+        }
+      });
+    }
+    float* dst = odata + (out.first + r) * out.tensor.cols;
+    if (mode == backend::Output::kAdd) {
+      for (int64_t i = 0; i < dim; ++i) dst[i] += y[size_t(i)];
+    } else {
+      std::memcpy(dst, y.data(), size_t(dim) * sizeof(float));
+    }
+  }
+}
+
+void CpuFastBackend::DepthMix(backend::Tensor stack, int64_t blocks,
+                              int64_t stack_stride, backend::Tensor cur,
+                              int64_t n, const backend::Weight& query,
+                              float eps, backend::Tensor out,
+                              int64_t out_stride) {
+  const int64_t dim = cur.cols;
+  const int64_t states = blocks + 1;
+  const int64_t queries = query.rows;
+  const float inv_sqrt = 1.0f / std::sqrt(float(dim));
+  const float* sdata = F32Data(stack);
+  const float* cdata = F32Data(cur);
+  const float* qdata = F32Weight(query);
+  float* odata = F32Data(out);
+  pool_.ParallelFor(n, 1, [&](int, int64_t r0, int64_t r1) {
+    std::vector<float> normed(static_cast<size_t>(states * dim));
+    std::vector<float> scores(static_cast<size_t>(states));
+    for (int64_t r = r0; r < r1; ++r) {
+      for (int64_t s = 0; s < blocks; ++s) {
+        RmsNormRow(sdata + (s * stack_stride + r) * dim, nullptr, dim, eps,
+                   normed.data() + s * dim);
+      }
+      RmsNormRow(cdata + r * dim, nullptr, dim, eps,
+                 normed.data() + blocks * dim);
+      for (int64_t j = 0; j < queries; ++j) {
+        const float* qj = qdata + j * dim;
+        float max_s = -INFINITY;
+        for (int64_t s = 0; s < states; ++s) {
+          const float v = DotF32(normed.data() + s * dim, qj, dim) * inv_sqrt;
+          scores[size_t(s)] = v;
+          if (v > max_s) max_s = v;
+        }
+        float total = 0.0f;
+        for (int64_t s = 0; s < states; ++s) {
+          scores[size_t(s)] = std::exp(scores[size_t(s)] - max_s);
+          total += scores[size_t(s)];
+        }
+        float* dst = odata + (j * out_stride + r) * dim;
+        std::memset(dst, 0, size_t(dim) * sizeof(float));
+        for (int64_t s = 0; s < states; ++s) {
+          const float wt = scores[size_t(s)] / total;
+          const float* ns = normed.data() + s * dim;
+          for (int64_t i = 0; i < dim; ++i) dst[i] += wt * ns[i];
+        }
+      }
+    }
+  });
+}
+
+void CpuFastBackend::ShortConv(backend::Tensor x, int64_t n,
+                               const backend::Weight& kernel,
+                               backend::Tensor dyn, int64_t head_size,
+                               backend::Tensor state, backend::Tensor residual,
+                               backend::Rows out) {
+  constexpr int64_t kTaps = 4;
+  const int64_t ch = x.cols;
+  const bool has_dyn = dyn.id != 0;
+  const bool has_res = residual.id != 0;
+  const float out_scale = 1.0f / std::sqrt(float(kTaps * (has_dyn ? 2 : 1) + 1));
+  const float* xdata = F32Data(x);
+  const float* kdata = F32Weight(kernel);
+  const float* ddata = has_dyn ? F32Data(dyn) : nullptr;
+  const float* rdata = has_res ? F32Data(residual) : nullptr;
+  float* sdata = F32Data(state);
+  float* odata = F32Data(out.tensor);
+  pool_.ParallelFor(ch, 64, [&](int, int64_t c0, int64_t c1) {
+    for (int64_t c = c0; c < c1; ++c) {
+      float win[kTaps];
+      for (int64_t k = 0; k + 1 < kTaps; ++k) win[k] = sdata[k * ch + c];
+      const int64_t head = has_dyn ? c / head_size : 0;
+      const float* wc = kdata + c * kTaps;
+      for (int64_t t = 0; t < n; ++t) {
+        const float xv = xdata[t * ch + c];
+        win[kTaps - 1] = xv;
+        float acc = 0.0f;
+        for (int64_t k = 0; k < kTaps; ++k) acc += wc[k] * win[k];
+        if (has_dyn) {
+          const float* dt = ddata + t * dyn.cols + head * kTaps;
+          for (int64_t lag = 0; lag < kTaps; ++lag) {
+            acc += dt[lag] * win[kTaps - 1 - lag];
+          }
+        }
+        const float res = has_res ? rdata[t * residual.cols + c] : 0.0f;
+        odata[(out.first + t) * out.tensor.cols + c] =
+            res + (xv + acc) * out_scale;
+        for (int64_t k = 0; k + 1 < kTaps; ++k) win[k] = win[k + 1];
+      }
+      for (int64_t k = 0; k + 1 < kTaps; ++k) sdata[k * ch + c] = win[k];
+    }
+  });
+}
+
+void CpuFastBackend::ClipQKV(backend::Tensor q, backend::Tensor r,
+                             backend::Tensor k, backend::Tensor v, int64_t n,
+                             const backend::Weight& q_clip,
+                             const backend::Weight& r_clip,
+                             const backend::ClipShape& shape,
+                             int32_t first_position, backend::Tensor keys,
+                             backend::Tensor values) {
+  constexpr int64_t d = 128;
+  const int64_t n_rel = shape.n_rel;
+  const int64_t kv_cols = shape.kv_heads * d;
+  float* qdata = F32Data(q);
+  float* rdata = F32Data(r);
+  const float* kdata = F32Data(k);
+  const float* vdata = F32Data(v);
+  const float* qc = F32Weight(q_clip);
+  const float* rc = F32Weight(r_clip);
+  Buffer& kb = buffers_[keys.id];
+  Buffer& vb = buffers_[values.id];
+  const int64_t ring = keys.rows;
+  pool_.ParallelFor(n, 4, [&](int, int64_t t0, int64_t t1) {
+    std::vector<float> tmp(static_cast<size_t>(kv_cols));
+    for (int64_t t = t0; t < t1; ++t) {
+      const int64_t pos = first_position + t;
+      const float tau =
+          shape.log_scale
+              ? 1.0f + shape.scale_alpha *
+                           std::log(std::max(1.0f, float(pos + 1) /
+                                                       shape.scale_floor))
+              : 1.0f;
+      const int64_t row = pos % ring;
+      for (int64_t h = 0; h < shape.heads; ++h) {
+        float* qh = qdata + (t * shape.heads + h) * d;
+        const float* qch = qc + h * d;
+        double ss = 0.0;
+        for (int64_t i = 0; i < d; ++i) {
+          qh[i] *= qch[i];
+          ss += double(qh[i]) * double(qh[i]);
+        }
+        const float f =
+            shape.qk_clip / std::max(float(std::sqrt(ss)), shape.qk_clip);
+        for (int64_t i = 0; i < d; ++i) qh[i] *= f * tau;
+
+        float* rh = rdata + (t * shape.heads + h) * n_rel;
+        const float* rch = rc + h * n_rel;
+        double rss = 0.0;
+        for (int64_t i = 0; i < n_rel; ++i) {
+          rh[i] *= rch[i];
+          rss += double(rh[i]) * double(rh[i]);
+        }
+        const float rf =
+            shape.r_clip / std::max(float(std::sqrt(rss)), shape.r_clip);
+        for (int64_t i = 0; i < n_rel; ++i) rh[i] *= rf * tau;
+      }
+      for (int64_t h = 0; h < shape.kv_heads; ++h) {
+        const float* kh = kdata + t * kv_cols + h * d;
+        double ss = 0.0;
+        for (int64_t i = 0; i < d; ++i) ss += double(kh[i]) * double(kh[i]);
+        const float f =
+            shape.qk_clip / std::max(float(std::sqrt(ss)), shape.qk_clip);
+        for (int64_t i = 0; i < d; ++i) tmp[size_t(h * d + i)] = kh[i] * f;
+      }
+      StoreKvRow(kb, row, tmp.data(), kv_cols);
+      for (int64_t h = 0; h < shape.kv_heads; ++h) {
+        const float* vh = vdata + t * kv_cols + h * d;
+        RmsNormRow(vh, nullptr, d, shape.eps, tmp.data() + h * d);
+      }
+      StoreKvRow(vb, row, tmp.data(), kv_cols);
+    }
+  });
+}
+
+void CpuFastBackend::RelAttention(backend::Tensor q, backend::Tensor r,
+                                  backend::Tensor sinks, int64_t n,
+                                  backend::Tensor keys, backend::Tensor values,
+                                  const backend::Weight& rel_bias,
+                                  const backend::RelAttentionShape& shape,
+                                  int32_t first_position, backend::Tensor out) {
+  constexpr int64_t d = 128;
+  const int64_t heads = shape.heads;
+  const int64_t group = heads / shape.kv_heads;
+  const int64_t ring = keys.rows;
+  const float* qdata = F32Data(q);
+  const float* rdata = F32Data(r);
+  const float* sdata = F32Data(sinks);
+  const float* rbdata = F32Weight(rel_bias);
+  const Buffer& kb = buffers_[keys.id];
+  const Buffer& vb = buffers_[values.id];
+  float* odata = F32Data(out);
+  pool_.ParallelFor(n * heads, 4, [&](int, int64_t j0, int64_t j1) {
+    std::vector<float> ktmp(static_cast<size_t>(d)),
+        vtmp(static_cast<size_t>(d)), scores;
+    for (int64_t job = j0; job < j1; ++job) {
+      const int64_t t = job / heads;
+      const int64_t h = job % heads;
+      const int64_t kvh = h / group;
+      const int64_t pos = first_position + t;
+      const int64_t start =
+          shape.window > 0 ? std::max<int64_t>(0, pos - shape.window + 1) : 0;
+      const int64_t len = pos - start + 1;
+      scores.resize(size_t(len));
+      const float* qh = qdata + (t * heads + h) * d;
+      const float* rh = rdata + (t * heads + h) * shape.n_rel;
+      const float sink = sdata[t * sinks.cols + h];
+      float max_s = 0.0f;  // sink key with logit 0
+      for (int64_t i = 0; i < len; ++i) {
+        const int64_t kp = start + i;
+        const int64_t dist = pos - kp;
+        LoadKvRow(kb, kp % ring, kvh, d, ktmp.data());
+        float bias = 0.0f;
+        if (dist < shape.extent) {
+          bias = DotF32(rbdata + dist * shape.n_rel, rh, shape.n_rel);
+        }
+        const float sc = DotF32(qh, ktmp.data(), d) * shape.scale + bias - sink;
+        scores[size_t(i)] = sc;
+        if (sc > max_s) max_s = sc;
+      }
+      float denom = std::exp(-max_s);  // sink contribution exp(0 - max_s)
+      for (int64_t i = 0; i < len; ++i) {
+        scores[size_t(i)] = std::exp(scores[size_t(i)] - max_s);
+        denom += scores[size_t(i)];
+      }
+      float* oh = odata + (t * heads + h) * d;
+      std::memset(oh, 0, size_t(d) * sizeof(float));
+      for (int64_t i = 0; i < len; ++i) {
+        LoadKvRow(vb, (start + i) % ring, kvh, d, vtmp.data());
+        const float wt = scores[size_t(i)] / denom;
+        for (int64_t c = 0; c < d; ++c) oh[c] += wt * vtmp[size_t(c)];
+      }
+    }
+  });
+}
+
+void CpuFastBackend::LoopControl(backend::Rows x, backend::Rows m, int64_t n,
+                                 const backend::Weight& down,
+                                 const backend::Weight& gain,
+                                 const backend::Weight& forget, float eps,
+                                 backend::Rows out) {
+  const int64_t dim = x.tensor.cols;
+  const int64_t rank = down.rows;
+  const float* xdata = F32Data(x.tensor);
+  const float* mdata = F32Data(m.tensor);
+  float* odata = F32Data(out.tensor);
+  std::vector<float> cat(static_cast<size_t>(n * 2 * dim));
+  for (int64_t r = 0; r < n; ++r) {
+    RmsNormRow(xdata + (x.first + r) * dim, nullptr, dim, eps,
+               cat.data() + r * 2 * dim);
+    RmsNormRow(mdata + (m.first + r) * dim, nullptr, dim, eps,
+               cat.data() + r * 2 * dim + dim);
+  }
+  std::vector<float> g(static_cast<size_t>(n * rank));
+  std::vector<float> gv(static_cast<size_t>(n * dim));
+  std::vector<float> fv(static_cast<size_t>(n * dim));
+  MatmulDispatch(down, cat.data(), n, g.data(), rank,
+                 backend::Output::kOverwrite, "ctrl_down");
+  MatmulDispatch(gain, g.data(), n, gv.data(), dim,
+                 backend::Output::kOverwrite, "ctrl_gain");
+  MatmulDispatch(forget, g.data(), n, fv.data(), dim,
+                 backend::Output::kOverwrite, "ctrl_forget");
+  pool_.ParallelFor(n, 4, [&](int, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* xr = xdata + (x.first + r) * dim;
+      const float* mr = mdata + (m.first + r) * dim;
+      const float* gr = gv.data() + r * dim;
+      const float* fr = fv.data() + r * dim;
+      float* orow = odata + (out.first + r) * dim;
+      for (int64_t i = 0; i < dim; ++i) {
+        const float xv = xr[i];
+        orow[i] = xv - std::tanh(fr[i]) * xv + std::tanh(gr[i]) * mr[i];
+      }
+    }
+  });
+}
+
+void CpuFastBackend::Softcap(backend::Tensor x, int64_t count, float cap) {
+  if (cap <= 0.0f) return;
+  float* data = F32Data(x);
+  const float inv = 1.0f / cap;
+  pool_.ParallelFor(count, 1024, [&](int, int64_t i0, int64_t i1) {
+    for (int64_t i = i0; i < i1; ++i) data[i] = cap * std::tanh(data[i] * inv);
+  });
+}
+
+void CpuFastBackend::Clamp(backend::Tensor x, int64_t count, float lo,
+                           float hi) {
+  float* data = F32Data(x);
+  pool_.ParallelFor(count, 1024, [&](int, int64_t i0, int64_t i1) {
+    for (int64_t i = i0; i < i1; ++i) {
+      data[i] = std::max(lo, std::min(hi, data[i]));
+    }
+  });
+}
+
+void CpuFastBackend::ElemBinary(backend::Tensor a, int64_t a_offset,
+                                backend::Tensor b, int64_t b_offset,
+                                int64_t count, uint32_t op, float scale_a,
+                                float scale_b) {
+  float* da = F32Data(a) + a_offset;
+  const float* db = F32Data(b) + b_offset;
+  pool_.ParallelFor(count, 1024, [&](int, int64_t i0, int64_t i1) {
+    if (op == 0u) {
+      for (int64_t i = i0; i < i1; ++i) da[i] *= db[i] * scale_b;
+    } else if (op == 1u) {
+      for (int64_t i = i0; i < i1; ++i) {
+        da[i] = scale_a * da[i] + scale_b * db[i];
+      }
+    } else if (op == 2u) {
+      for (int64_t i = i0; i < i1; ++i) da[i] *= scale_a;
+    } else if (op == 3u) {
+      for (int64_t i = i0; i < i1; ++i) {
+        da[i] /= 1.0f + std::exp(-db[i]);
+      }
+    } else if (op == 4u) {
+      for (int64_t i = i0; i < i1; ++i) {
+        da[i] /= 1.0f + std::exp(-da[i]);
+      }
+    }
+  });
 }
 
 }  // namespace odana::cpu

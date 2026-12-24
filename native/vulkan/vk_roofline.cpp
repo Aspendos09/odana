@@ -382,9 +382,11 @@ std::string VkBackend::LostCsv() {
   // RooflineCsv runs its own kernels under the profiler: keep this profile.
   const auto saved = profile_;
   const double saved_wall = profile_wall_us_;
+  const auto saved_host = host_timing_;
   if (roof_read_curve_.empty()) (void)RooflineCsv();
   profile_ = saved;
   profile_wall_us_ = saved_wall;
+  host_timing_ = saved_host;
 
   std::vector<LostRow> rows;
   for (const auto& [key, t] : profile_) {
@@ -394,6 +396,11 @@ std::string VkBackend::LostCsv() {
         RoofTimeUs(t.bytes / double(t.calls), t.flops / double(t.calls));
     rows.push_back({kernel, KindName(int(kind)), r, c, n, t.calls, t.us,
                     t.flops, t.bytes, per_call * double(t.calls)});
+  }
+  if (host_timing_.on && host_timing_.flushes > 0) {
+    const double host_us = host_timing_.record_us + host_timing_.submit_us;
+    rows.push_back({"host_record_submit", KindName(int(ProfileKind::kOther)), 0,
+                    0, 0, host_timing_.flushes, host_us, 0.0, 0.0, 0.0});
   }
   std::sort(rows.begin(), rows.end(), [](const LostRow& a, const LostRow& b) {
     return a.us - a.roof_us > b.us - b.roof_us;

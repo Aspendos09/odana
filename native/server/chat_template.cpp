@@ -458,10 +458,9 @@ std::string LookupToolNameForCallId(const Value& messages,
 
 }  // namespace
 
-std::optional<std::string> RenderInkling2(const json::Value& request,
-                                          std::string* error,
-                                          size_t* prefix_bytes,
-                                          size_t* history_bytes) {
+std::optional<std::string> RenderInkling2(
+    const json::Value& request, std::string* error, size_t* prefix_bytes,
+    size_t* history_bytes, std::vector<std::string>* image_urls) {
   const Value* messages = request.Find("messages");
   if (!messages || !messages->IsArray()) {
     *error = "request has no messages array";
@@ -523,6 +522,10 @@ std::optional<std::string> RenderInkling2(const json::Value& request,
 
     const Value* content = Member(message, "content");
     if (content && content->IsString()) {
+      if (content->text.find(kImageMarker) != std::string::npos) {
+        *error = kMarkerInText;
+        return std::nullopt;
+      }
       if (!content->text.empty() ||
           !(role == "assistant" && (has_tcs || has_reasoning))) {
         out += rtok + "<|content_text|>" + content->text + "<|end_message|>";
@@ -530,6 +533,10 @@ std::optional<std::string> RenderInkling2(const json::Value& request,
     } else if (content && content->IsArray() && !content->items.empty()) {
       for (const Value& part : content->items) {
         if (part.IsString()) {
+          if (part.text.find(kImageMarker) != std::string::npos) {
+            *error = kMarkerInText;
+            return std::nullopt;
+          }
           out += rtok + "<|content_text|>" + part.text + "<|end_message|>";
           continue;
         }
@@ -541,14 +548,34 @@ std::optional<std::string> RenderInkling2(const json::Value& request,
         if (!type || (type->IsString() &&
                       (type->text == "text" || type->text == "input_text"))) {
           const Value* tp = Member(part, "text");
-          out += rtok + "<|content_text|>" +
-                 (tp && tp->IsString() ? tp->text : std::string()) +
-                 "<|end_message|>";
-        } else if (type->IsString() &&
-                   (type->text == "image" || type->text == "input_image" ||
-                    type->text == "image_url")) {
-          *error = "images and video are not supported";
-          return std::nullopt;
+          const std::string piece =
+              (tp && tp->IsString() ? tp->text : std::string());
+          if (piece.find(kImageMarker) != std::string::npos) {
+            *error = kMarkerInText;
+            return std::nullopt;
+          }
+          out += rtok + "<|content_text|>" + piece + "<|end_message|>";
+        } else if (Member(part, "image_url") != nullptr ||
+                   (type->IsString() &&
+                    (type->text == "image" || type->text == "input_image" ||
+                     type->text == "image_url"))) {
+          if (image_urls == nullptr) {
+            *error = "images and video are not supported";
+            return std::nullopt;
+          }
+          const Value* img_val = Member(part, "image_url");
+          if (img_val == nullptr) img_val = Member(part, "image");
+          const Value* url =
+              (img_val && img_val->IsObject()) ? Member(*img_val, "url")
+                                               : img_val;
+          if (url == nullptr || !url->IsString()) {
+            *error = "image_url needs a url string";
+            return std::nullopt;
+          }
+          image_urls->push_back(url->text);
+          out += rtok + "<|content_image|>";
+          out += kImageMarker;
+          out += "<|end_message|>";
         } else if (type->IsString() &&
                    (type->text == "audio" || type->text == "input_audio" ||
                     type->text == "audio_url")) {

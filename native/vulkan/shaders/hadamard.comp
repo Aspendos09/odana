@@ -1,0 +1,56 @@
+#version 450
+// Normalized Fast Walsh-Hadamard Transform (FWHT) for Bonsai (128) and
+// LoyalAI Pack of Pups (512, followed by sign multiply: Hadamard FIRST,
+// then sign; ARCHITECTURE 16.11, RESEARCH 38).
+//
+// Dispatch: (cols / kBlockSize, n, 1), one workgroup per block per row.
+// Specialization constant 0 = kBlockSize (128 or 512).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint kBlockSize = 128u;
+
+layout(std430, binding = 0) readonly buffer InBuf { float X[]; };
+layout(std430, binding = 1) readonly buffer SignBuf { float S[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { float Y[]; };
+
+layout(push_constant) uniform PC {
+  uint cols;
+  uint has_signs;
+};
+
+shared float sh[512];
+
+void main() {
+  uint blk = gl_WorkGroupID.x;
+  uint row = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint base = row * cols + blk * kBlockSize;
+
+  for (uint i = tid; i < kBlockSize; i += gl_WorkGroupSize.x) {
+    sh[i] = X[base + i];
+  }
+  barrier();
+
+  for (uint step = 1u; step < kBlockSize; step <<= 1u) {
+    uint pairs = kBlockSize >> 1u;
+    for (uint p = tid; p < pairs; p += gl_WorkGroupSize.x) {
+      uint grp = p / step;
+      uint j = p & (step - 1u);
+      uint idx = grp * (step << 1u) + j;
+      float a = sh[idx];
+      float b = sh[idx + step];
+      sh[idx] = a + b;
+      sh[idx + step] = a - b;
+    }
+    barrier();
+  }
+
+  float scale = inversesqrt(float(kBlockSize));
+  for (uint i = tid; i < kBlockSize; i += gl_WorkGroupSize.x) {
+    float v = sh[i] * scale;
+    if (has_signs != 0u) {
+      v *= S[blk * kBlockSize + i];
+    }
+    Y[base + i] = v;
+  }
+}

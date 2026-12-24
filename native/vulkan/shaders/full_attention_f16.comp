@@ -30,7 +30,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint kThreads = 128u;
-const uint kRows = 32u;
+layout(constant_id = 0) const uint kRows = 32u;
 const uint kBk = 32u;
 #ifdef HEAD_DIM
 const uint kMaxDim = uint(HEAD_DIM);
@@ -68,6 +68,24 @@ uint PairSecond(uint jp) { return PairFirst(jp) + 8u; }
 void LoadQ(uint h, uint q0, uint dp) {
   uint tid = gl_LocalInvocationID.x;
   float qscale = pc.scale * kLog2E;
+  bool aligned4 = ((pc.q_cols | pc.q_offset | pc.q_stride | (dp << 1u)) & 3u) == 0u;
+  if (aligned4) {
+    uint dp2 = dp >> 1u;
+    for (uint idx = tid; idx < kRows * dp2; idx += kThreads) {
+      uint r = idx / dp2;
+      uint p2 = idx % dp2;
+      uint qrow = q0 + r;
+      vec4 qv = vec4(0.0);
+      if (qrow < pc.n) {
+        uint at = qrow * pc.q_cols + pc.q_offset + h * pc.q_stride + 4u * p2;
+        qv = vec4(Q[at], Q[at + 1u], Q[at + 2u], Q[at + 3u]) * qscale;
+      }
+      uint sh_at = r * kQStride + 2u * p2;
+      shQ[sh_at] = packHalf2x16(qv.xy);
+      shQ[sh_at + 1u] = packHalf2x16(qv.zw);
+    }
+    return;
+  }
   for (uint idx = tid; idx < kRows * dp; idx += kThreads) {
     uint r = idx / dp;
     uint p = idx % dp;
@@ -83,6 +101,24 @@ void LoadQ(uint h, uint q0, uint dp) {
 
 void LoadK(uint g, uint k0, uint count, uint dp) {
   uint tid = gl_LocalInvocationID.x;
+  bool aligned4 = ((pc.k_cols | pc.k_offset | pc.k_stride | (dp << 1u)) & 3u) == 0u;
+  if (aligned4) {
+    uint dp2 = dp >> 1u;
+    for (uint idx = tid; idx < kBk * dp2; idx += kThreads) {
+      uint j = idx / dp2;
+      uint p2 = idx % dp2;
+      uint lo = 0u, hi = 0u;
+      if (j < count) {
+        uint at = (k0 + j) * pc.k_cols + pc.k_offset + g * pc.k_stride + 4u * p2;
+        lo = packHalf2x16(vec2(K[at], K[at + 1u]));
+        hi = packHalf2x16(vec2(K[at + 2u], K[at + 3u]));
+      }
+      uint sh_at = j * kKStride + 2u * p2;
+      shK[sh_at] = lo;
+      shK[sh_at + 1u] = hi;
+    }
+    return;
+  }
   for (uint idx = tid; idx < kBk * dp; idx += kThreads) {
     uint j = idx / dp;
     uint p = idx % dp;

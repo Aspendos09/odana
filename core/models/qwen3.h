@@ -39,6 +39,11 @@ class Qwen3 final : public Model {
   /// token after the last one, or kInvalidInput.
   [[nodiscard]] int32_t Forward(Span<const int32_t> tokens,
                                 int32_t first_position) override;
+  [[nodiscard]] bool ForwardGreedyAll(Span<const int32_t> tokens,
+                                      int32_t first_position,
+                                      Span<int32_t> out_tokens) override;
+  [[nodiscard]] bool ForwardNoHead(Span<const int32_t> tokens,
+                                   int32_t first_position) override;
   /// The last Forward's logits (vocab floats), read from the backend.
   [[nodiscard]] Span<const float> Logits() override;
   [[nodiscard]] int64_t vocab() const override { return output_.rows; }

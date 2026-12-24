@@ -61,8 +61,8 @@ layout(push_constant) uniform PC {
 
 #include "quant_decode.glsl"
 
-const uint kBM = 64u;  // weight rows per tile
-const uint kBN = 64u;  // entries per tile (moe_sort kTile)
+layout(constant_id = 0) const uint kBM = 64u;  // weight rows per tile
+layout(constant_id = 1) const uint kBN = 64u;  // entries per tile (moe_sort kTile)
 const uint kBK = 32u;  // input values per step
 const uint kThreads = 128u;
 

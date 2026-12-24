@@ -35,6 +35,15 @@ const uint kBlockBytes = 56u;
 #elif defined(QTYPE_Q4_K)
 const uint kBlockValues = 256u;
 const uint kBlockBytes = 144u;
+#elif defined(QTYPE_Q5_K)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 176u;
+#elif defined(QTYPE_Q6_K)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 210u;
+#elif defined(QTYPE_Q8_0)
+const uint kBlockValues = 32u;
+const uint kBlockBytes = 34u;
 #elif defined(QTYPE_IQ3_XXS)
 const uint kBlockValues = 256u;
 const uint kBlockBytes = 98u;
@@ -62,6 +71,18 @@ const uint kBlockBytes = 16u;
 #elif defined(QTYPE_F32)
 const uint kBlockValues = 8u;  // one 8-value group = 32 bytes
 const uint kBlockBytes = 32u;
+#elif defined(QTYPE_PUP_TERNARY)
+const uint kBlockValues = 256u;  // 52 trit + 2 fp16 + 16 step bytes
+const uint kBlockBytes = 70u;
+#elif defined(QTYPE_PUP_INT8)
+const uint kBlockValues = 128u;  // 128 uint8 + 2 fp16 scale
+const uint kBlockBytes = 130u;
+#elif defined(QTYPE_PTQ1_0)
+const uint kBlockValues = 128u;  // 26 trit + 2 fp16 scale
+const uint kBlockBytes = 28u;
+#elif defined(QTYPE_Q1_0_G128)
+const uint kBlockValues = 128u;  // 16 sign bytes + 2 fp16 scale
+const uint kBlockBytes = 18u;
 #else
 #error "define one QTYPE_*"
 #endif
@@ -271,6 +292,101 @@ void Decode8(uint base, uint j, out float v[8]) {
   }
 #elif defined(QTYPE_F32)
   for (uint k = 0u; k < 8u; ++k) v[k] = uintBitsToFloat(W[(base >> 2u) + k]);
+#elif defined(QTYPE_Q5_K)
+  float d = HalfAt(base);
+  float dmin = HalfAt(base + 2u);
+  uint pair = j >> 3u;
+  uint sub = (j >> 2u) & 1u;
+  uint is = 2u * pair + sub;
+  uint sc = 0u, mn = 0u;
+  if (is < 4u) {
+    sc = ByteAt(base + 4u + is) & 63u;
+    mn = ByteAt(base + 4u + is + 4u) & 63u;
+  } else {
+    sc = (ByteAt(base + 4u + is + 4u) & 15u) |
+         ((ByteAt(base + 4u + is - 4u) >> 6u) << 4u);
+    mn = (ByteAt(base + 4u + is + 4u) >> 4u) |
+         ((ByteAt(base + 4u + is) >> 6u) << 4u);
+  }
+  float d1 = d * float(sc);
+  float m1 = dmin * float(mn);
+  uint qoff = base + 48u + 32u * pair + 8u * (j & 3u);
+  uint qhoff = base + 16u + 8u * (j & 3u);
+  uint hbit = 1u << (2u * pair + sub);
+  uint shift = 4u * sub;
+  for (uint k = 0u; k < 8u; ++k) {
+    uint q = (ByteAt(qoff + k) >> shift) & 15u;
+    if ((ByteAt(qhoff + k) & hbit) != 0u) q += 16u;
+    v[k] = d1 * float(q) - m1;
+  }
+#elif defined(QTYPE_Q6_K)
+  uint half_idx = j >> 4u;        // 0 or 1 (128 values per half)
+  uint in_half = j & 15u;         // 0..15 (16 groups of 8)
+  uint qgrp = in_half >> 2u;      // 0..3 (32 values each)
+  uint l0 = (in_half & 3u) * 8u;  // 0, 8, 16, 24
+  float d = HalfAt(base + 208u);
+  uint ql_base = base + 64u * half_idx + ((qgrp & 1u) != 0u ? 32u : 0u);
+  uint qh_base = base + 128u + 32u * half_idx;
+  uint sc_base = base + 192u + 8u * half_idx + 2u * qgrp;
+  uint ql_shift = qgrp >= 2u ? 4u : 0u;
+  uint qh_shift = 2u * qgrp;
+  for (uint k = 0u; k < 8u; ++k) {
+    uint l = l0 + k;
+    uint is = l >> 4u;
+    int sc = int(ByteAt(sc_base + is));
+    if (sc >= 128) sc -= 256;
+    uint q = ((ByteAt(ql_base + l) >> ql_shift) & 15u) |
+             (((ByteAt(qh_base + l) >> qh_shift) & 3u) << 4u);
+    v[k] = d * float(sc) * float(int(q) - 32);
+  }
+#elif defined(QTYPE_Q8_0)
+  float d = HalfAt(base);
+  uint qoff = base + 2u + 8u * j;
+  for (uint k = 0u; k < 8u; ++k) {
+    int q = int(ByteAt(qoff + k));
+    if (q >= 128) q -= 256;
+    v[k] = d * float(q);
+  }
+#elif defined(QTYPE_PUP_TERNARY)
+  const float kLevels[4] = float[4](-0.5, -0.15, 0.15, 0.5);
+  float scale = HalfAt(base + 52u);
+  uint first = j * 8u;
+  for (uint hg = 0u; hg < 2u; ++hg) {
+    uint g = (first >> 2u) + hg;
+    uint code = (ByteAt(base + 54u + (g >> 2u)) >> (2u * (g & 3u))) & 3u;
+    int tr[4];
+    int nnz = 0;
+    for (uint i = 0u; i < 4u; ++i) {
+      uint idx = g * 4u + i;
+      uint b = ByteAt(base + idx / 5u);
+      uint rem = idx % 5u;
+      for (uint r = 0u; r < rem; ++r) b /= 3u;
+      int t = int(b % 3u) - 1;
+      tr[i] = t;
+      if (t != 0) ++nnz;
+    }
+    float step = clamp(1.0 + kLevels[code] * inversesqrt(float(max(1, nnz))), 0.125, 2.0);
+    float mul = scale * step;
+    for (uint i = 0u; i < 4u; ++i) v[hg * 4u + i] = float(tr[i]) * mul;
+  }
+#elif defined(QTYPE_PUP_INT8)
+  float scale = HalfAt(base + 128u);
+  uint first = j * 8u;
+  for (uint k = 0u; k < 8u; ++k) v[k] = float(int(ByteAt(base + first + k)) - 127) * scale;
+#elif defined(QTYPE_PTQ1_0)
+  float scale = HalfAt(base + 26u);
+  uint first = j * 8u;
+  for (uint k = 0u; k < 8u; ++k) {
+    uint idx = first + k;
+    uint b = ByteAt(base + idx / 5u);
+    uint rem = idx % 5u;
+    for (uint r = 0u; r < rem; ++r) b /= 3u;
+    v[k] = float(int(b % 3u) - 1) * scale;
+  }
+#elif defined(QTYPE_Q1_0_G128)
+  float scale = HalfAt(base + 16u);
+  uint b = ByteAt(base + j);
+  for (uint k = 0u; k < 8u; ++k) v[k] = ((b >> k) & 1u) != 0u ? scale : -scale;
 #endif
 }
 

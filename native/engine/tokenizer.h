@@ -41,6 +41,10 @@ class Tokenizer {
   /// Reads vocabulary, token types, pre-tokenizer, ignore_merges, and merges;
   /// false if required keys are missing.
   bool Load(const gguf::File& file);
+  /// Reads HuggingFace tokenizer.json (and optional tokenizer_config.json for
+  /// eos_token); false if JSON is malformed or missing model.vocab/merges.
+  bool LoadHfJson(std::string_view tokenizer_json,
+                  std::string_view tokenizer_config_json = {});
   std::vector<int32_t> Encode(std::string_view text) const;
   std::string Decode(int32_t id) const;
   int32_t eos() const { return eos_; }

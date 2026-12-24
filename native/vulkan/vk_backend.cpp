@@ -176,12 +176,16 @@ VkBackend::~VkBackend() {
     p_f32_to_bf16_.Reset();
     ctrl_bf16_.clear();
     p_softcap_.Reset();
+    p_clamp_.Reset();
+    p_elem_binary_.Reset();
     p_rope_only_.Reset();
     p_rope_only_normal_.Reset();
     p_layer_norm_.Reset();
     p_add_bias_.Reset();
     p_add_scaled_.Reset();
     p_gelu_.Reset();
+    p_hadamard_128_.Reset();
+    p_hadamard_512_.Reset();
     p_full_attention_.Reset();
     p_full_attention_f16_.Reset();
     p_full_attention_f16_d64_.Reset();
@@ -264,6 +268,10 @@ VkBackend::~VkBackend() {
     for (VkPipelineObj& p : p_moe_mm_split_down_) p.Reset();
     for (VkPipelineObj& p : p_moe_mm_proj_f16_) p.Reset();
     for (VkPipelineObj& p : p_moe_mm_split_down_f16_) p.Reset();
+    for (VkPipelineObj& p : p_linear_ternary_) p.Reset();
+    for (VkPipelineObj& p : p_moe_kquant_gate_up_) p.Reset();
+    for (VkPipelineObj& p : p_moe_kquant_down_) p.Reset();
+    p_embed_blend_.Reset();
     for (VkFence f : fences_) {
       if (f != VK_NULL_HANDLE) fns_.vkDestroyFence(device_, f, nullptr);
     }
@@ -622,6 +630,13 @@ bool VkBackend::CreateDevice() {
   if (const char* env = std::getenv("ODANA_VK_HOST_TIMING")) {
     host_timing_.on = std::strcmp(env, "1") == 0;
   }
+  tune_mode_ = ParseTuneMode(std::getenv("ODANA_TUNE"));
+  perf_db_.enabled = (tune_mode_ != TuneMode::kOff);
+  if (perf_db_.enabled) {
+    perf_db_.LoadSystemDefaults();
+    const std::string user_path = PerfDb::UserDbPath(device_name_);
+    (void)perf_db_.LoadUserFile(user_path);
+  }
 
   VkDescriptorPoolSize pool_size{};
   pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -959,7 +974,7 @@ std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
     const uint32_t type = uint32_t(ti.type);
     if (type != kGgmlF32 && type != kGgmlF16 && type != kGgmlQ4K &&
         type != kGgmlQ6K && type != kGgmlQ5K && type != kGgmlQ8_0 &&
-        IqSlot(type) < 0 && MoeSlot(type) < 0) {
+        IqSlot(type) < 0 && MoeSlot(type) < 0 && TernarySlot(type) < 0) {
       return "unsupported ggml tensor type on Vulkan: " +
              std::to_string(uint32_t(ti.type));
     }
@@ -1034,6 +1049,11 @@ void VkBackend::EnableProfiling(bool enable) {
 void VkBackend::ResetProfile() {
   profile_.clear();
   profile_wall_us_ = 0;
+  host_timing_.record_us = 0;
+  host_timing_.submit_us = 0;
+  host_timing_.wait_us = 0;
+  host_timing_.submits = 0;
+  host_timing_.flushes = 0;
 }
 
 namespace {
@@ -1459,49 +1479,68 @@ backend::Tensor VkBackend::Allocate(int64_t rows, int64_t cols) {
 }
 
 backend::Tensor VkBackend::AllocateKv(int64_t rows, int64_t cols) {
-  if (!fast_math_) return Allocate(rows, cols);
-  if (kv_turbo_mode_ > 0 && cols % 128 == 0) {
-    // Mixed precision: sliding-window rings (rows <= 2048) stay Q8 for exact
-    // local attention; long global caches use Hadamard-rotated 4-bit TurboQuant.
-    constexpr int64_t kMixedWindowThresholdRows = 2048;
-    if (kv_turbo_mode_ == 2 || rows > kMixedWindowThresholdRows) {
-      constexpr VkDeviceSize kBytesPerTurbo4Block = 68;  // 17 uint32s / 128 dims
-      return AllocateBytes(
-          rows, cols,
-          VkDeviceSize(rows * (cols / 128)) * kBytesPerTurbo4Block,
-          TensorRecord::KvFormat::kTurbo4);
+  VkDeviceSize bytes = VkDeviceSize(rows * cols) * sizeof(float);
+  TensorRecord::KvFormat fmt = TensorRecord::KvFormat::kF32;
+  if (fast_math_) {
+    if (kv_turbo_mode_ > 0 && cols % 128 == 0) {
+      constexpr int64_t kMixedWindowThresholdRows = 2048;
+      if (kv_turbo_mode_ == 2 || rows > kMixedWindowThresholdRows) {
+        constexpr VkDeviceSize kBytesPerTurbo4Block = 68;
+        bytes = VkDeviceSize(rows * (cols / 128)) * kBytesPerTurbo4Block;
+        fmt = TensorRecord::KvFormat::kTurbo4;
+      } else {
+        constexpr VkDeviceSize kBytesPerQ8Block = 144;
+        bytes = VkDeviceSize(rows * (cols / 128)) * kBytesPerQ8Block;
+        fmt = TensorRecord::KvFormat::kQ8;
+      }
+    } else if (kv_q8_ && cols % 128 == 0) {
+      constexpr VkDeviceSize kBytesPerQ8Block = 144;
+      bytes = VkDeviceSize(rows * (cols / 128)) * kBytesPerQ8Block;
+      fmt = TensorRecord::KvFormat::kQ8;
+    } else {
+      constexpr VkDeviceSize kBytesPerHalf = 2;
+      bytes = VkDeviceSize(rows * cols) * kBytesPerHalf;
+      fmt = TensorRecord::KvFormat::kF16;
     }
-    constexpr VkDeviceSize kBytesPerQ8Block = 144;  // 9 uvec4s per 128 dims
-    return AllocateBytes(rows, cols,
-                         VkDeviceSize(rows * (cols / 128)) * kBytesPerQ8Block,
-                         TensorRecord::KvFormat::kQ8);
   }
-  if (kv_q8_ && cols % 128 == 0) {
-    constexpr VkDeviceSize kBytesPerQ8Block = 144;  // 9 uvec4s per 128 dims
-    return AllocateBytes(rows, cols,
-                         VkDeviceSize(rows * (cols / 128)) * kBytesPerQ8Block,
-                         TensorRecord::KvFormat::kQ8);
+  const int32_t layer_idx = kv_alloc_index_ / 2;
+  ++kv_alloc_index_;
+  const bool by_layer = kv_gpu_layers_ >= 0 && layer_idx >= kv_gpu_layers_;
+  const bool by_budget =
+      kv_vram_budget_ >= 0 && kv_vram_bytes_ + int64_t(bytes) > kv_vram_budget_;
+  const bool host_kv = by_layer || by_budget;
+  if (host_kv) {
+    kv_host_bytes_ += int64_t(bytes);
+  } else {
+    kv_vram_bytes_ += int64_t(bytes);
   }
-  constexpr VkDeviceSize kBytesPerHalf = 2;
-  return AllocateBytes(rows, cols, VkDeviceSize(rows * cols) * kBytesPerHalf,
-                       TensorRecord::KvFormat::kF16);
+  return AllocateBytes(rows, cols, bytes, fmt, host_kv);
 }
 
 backend::Tensor VkBackend::AllocateBytes(int64_t rows, int64_t cols,
                                          VkDeviceSize bytes,
-                                         TensorRecord::KvFormat kv_fmt) {
+                                         TensorRecord::KvFormat kv_fmt,
+                                         bool host_kv) {
   const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-  auto buf =
-      CreateBuffer(bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+  const VkMemoryPropertyFlags mem =
+      host_kv ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+              : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+  auto buf = CreateBuffer(bytes, usage, mem, host_kv, /*avoid_device_local=*/host_kv);
   if (!buf) return {};
-  // backend.h promises zero-filled tensors; device memory is not cleared by
-  // vkAllocateMemory. Allocation happens at load and on scratch growth only,
-  // so one fill per buffer costs nothing on the token path.
-  BeginCmd();
-  fns_.vkCmdFillBuffer(cmd_, buf->handle(), 0, VK_WHOLE_SIZE, 0u);
-  TransferBarrier();
+  if (host_kv && buf->mapped().data() != nullptr) {
+    std::memset(buf->mapped().data(), 0, size_t(bytes));
+    buf->Unmap();
+  } else {
+    // backend.h promises zero-filled tensors; device memory is not cleared by
+    // vkAllocateMemory. Allocation happens at load and on scratch growth only,
+    // so one fill per buffer costs nothing on the token path.
+    BeginCmd();
+    fns_.vkCmdFillBuffer(cmd_, buf->handle(), 0, VK_WHOLE_SIZE, 0u);
+    TransferBarrier();
+  }
   tensors_.push_back({rows, cols, std::move(*buf), 0, kv_fmt});
   tensor_bytes_ += int64_t(bytes);
   return {uint32_t(tensors_.size() - 1), rows, cols};

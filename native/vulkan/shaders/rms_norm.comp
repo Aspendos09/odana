@@ -2,7 +2,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 // Vectorized per-row RMSNorm (vec4 loads + subgroup reduction):
 // 256 threads per row (512 vec4s = 2 vec4 loads/thread for dim=2048).
-layout(local_size_x = 256) in;
+layout(local_size_x_id = 0, local_size_x = 256) in;
 
 layout(set = 0, binding = 0) readonly buffer BufX { vec4 X4[]; };
 layout(set = 0, binding = 1) readonly buffer BufG { vec4 G4[]; };
@@ -12,6 +12,7 @@ layout(push_constant) uniform PC {
   uint x_first;
   uint cols;
   float eps;
+  uint has_weight;
 } pc;
 
 shared float s_part[64];
@@ -24,7 +25,7 @@ void main() {
   uint ybase = t * cols4;
 
   float sum = 0.0;
-  for (uint i = tid; i < cols4; i += 256u) {
+  for (uint i = tid; i < cols4; i += gl_WorkGroupSize.x) {
     vec4 v = X4[xbase + i];
     sum += dot(v, v);
   }
@@ -34,7 +35,8 @@ void main() {
   float total = 0.0;
   for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
   float inv = inversesqrt(total / float(pc.cols) + pc.eps);
-  for (uint i = tid; i < cols4; i += 256u) {
-    Y4[ybase + i] = X4[xbase + i] * inv * G4[i];
+  for (uint i = tid; i < cols4; i += gl_WorkGroupSize.x) {
+    vec4 v = X4[xbase + i] * inv;
+    Y4[ybase + i] = (pc.has_weight != 0u) ? (v * G4[i]) : v;
   }
 }

@@ -74,7 +74,7 @@ constexpr std::array<const char*, 13> kIqNames = {
 /// tensors (Qwen4, ARCHITECTURE 4.10.1): moe_iq.comp MOE_PROJ and MOE_DOWN
 /// builds (p_moe_proj_ / p_moe_split_down_), in this order. IQ1_M is
 /// accepted on upload only for these (no linear_iq pipeline).
-constexpr std::array<uint32_t, 10> kMoeSplitGgmlTypes = {
+constexpr std::array<uint32_t, 14> kMoeSplitGgmlTypes = {
     16,  // IQ2_XXS
     17,  // IQ2_XS
     22,  // IQ2_S
@@ -85,7 +85,37 @@ constexpr std::array<uint32_t, 10> kMoeSplitGgmlTypes = {
     20,  // IQ4_NL
     23,  // IQ4_XS
     12,  // Q4_K
+    13,  // Q5_K
+    14,  // Q6_K
+    8,   // Q8_0
+    39,  // MXFP4
 };
+
+/// Ternary / 1-bit / INT8 extended codec types (core/quants/codec.h).
+constexpr std::array<uint32_t, 4> kTernaryTypes = {
+    1001,  // PTQ1_0
+    1002,  // Q1_0_G128
+    1003,  // PUP_TERNARY
+    1004,  // PUP_INT8
+};
+constexpr std::array<const char*, 4> kTernaryNames = {
+    "linear_ptq1_0", "linear_q1_0_g128", "linear_pup_ternary",
+    "linear_pup_int8"};
+constexpr int TernarySlot(uint32_t type) {
+  for (size_t i = 0; i < kTernaryTypes.size(); ++i) {
+    if (kTernaryTypes[i] == type) return int(i);
+  }
+  return -1;
+}
+
+/// K-quant / Q8_0 expert types for fused Inkling MoE (moe_iq.comp).
+constexpr std::array<uint32_t, 4> kMoeKQuantTypes = {12, 13, 14, 8};
+constexpr int MoeKQuantSlot(uint32_t type) {
+  for (size_t i = 0; i < kMoeKQuantTypes.size(); ++i) {
+    if (kMoeKQuantTypes[i] == type) return int(i);
+  }
+  return -1;
+}
 
 /// Slot of a type in kMoeSplitGgmlTypes, or -1.
 constexpr int MoeSlot(uint32_t type) {
@@ -149,6 +179,7 @@ struct RmsNormPC {
   uint32_t x_first;
   uint32_t cols;
   float eps;
+  uint32_t has_weight;
 };
 
 struct QuantQ8PC {
@@ -318,6 +349,21 @@ struct SoftcapPC {
   float cap;
 };
 
+struct ClampPC {
+  uint32_t count;
+  float lo;
+  float hi;
+};
+
+struct ElemBinaryPC {
+  uint32_t a_off;
+  uint32_t b_off;
+  uint32_t count;
+  uint32_t op;
+  float scale_a;
+  float scale_b;
+};
+
 // Vision encoder kernels' push constants (field meanings in the shaders).
 struct LayerNormPC {
   uint32_t cols;
@@ -387,6 +433,11 @@ struct SiluMulPC {
   uint32_t count4;
 };
 
+struct HadamardPC {
+  uint32_t cols;
+  uint32_t has_signs;
+};
+
 // Output tile edge (rows and tokens per workgroup) of the prompt GEMMs:
 // mul_mm_* (FP32/FP16) and mul_mmq_* (int8 MMQ, ARCHITECTURE 5.3.2).
 constexpr uint32_t kMulMmTile = 64;
@@ -444,6 +495,10 @@ struct AttentionPC {
   uint32_t kv_cols;
   uint32_t first_pos;
   float scale;
+  uint32_t window;
+  float logit_softcap;
+  int32_t bidir_start;
+  int32_t bidir_end;
 };
 
 // attention_fa_f16.comp push constants (ARCHITECTURE 5.3.4).
@@ -490,8 +545,9 @@ struct AttentionDecPC {
 // max(ceil(total / max slice), min(ceil(total / min_slice), target /
 // kv_heads)).
 inline uint32_t DecodeSplits(int64_t total_kv, int64_t kv_heads,
-                             int64_t min_slice = kDecMinSlice) {
-  const int64_t by_lds = (total_kv + kDecMaxSlice - 1) / kDecMaxSlice;
+                             int64_t min_slice = kDecMinSlice,
+                             int64_t max_slice = kDecMaxSlice) {
+  const int64_t by_lds = (total_kv + max_slice - 1) / max_slice;
   const int64_t by_min = (total_kv + min_slice - 1) / min_slice;
   const int64_t by_gpu = (kDecTargetWorkgroups + kv_heads - 1) / kv_heads;
   return uint32_t(std::max(by_lds, std::min(by_min, by_gpu)));
@@ -547,6 +603,7 @@ struct HeadNormRopePC {
   uint32_t out_cols;
   uint32_t out_first;
   float eps;
+  uint32_t has_weight;
 };
 
 // head_norm_rope_kv.comp's push constants (field meanings there).
@@ -651,6 +708,12 @@ struct QsaAttentionPC {  // qsa_attention.comp
   uint32_t head_dim;
   uint32_t max_positions;
   float scale;
+};
+
+struct EmbedBlendPC {  // embed_blend.comp
+  uint32_t rows;
+  uint32_t cols;
+  uint32_t taps;
 };
 constexpr uint32_t kDilatedConvMaxWindow = 32;  // dilated_conv: kMaxWindow
 constexpr uint32_t kIndexerMaxDim = 128;        // indexer_pool: kMaxDim

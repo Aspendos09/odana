@@ -15,9 +15,10 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <numeric>
+
+#include "base/math.h"
 
 namespace odana::server {
 namespace {
@@ -83,39 +84,6 @@ int32_t Argmax(std::span<const float> logits) {
   const auto at = std::find(logits.begin(), logits.end(), best);
   return at == logits.end() ? 0 : int32_t(at - logits.begin());
 }
-
-/// e^x for x <= 0, relative error < 1e-6; below kExpMin it returns
-/// e^kExpMin (~1e-38). Branch-free, unlike std::exp, so a loop of it becomes
-/// vector code: x = n ln2 + r with |r| <= ln2 / 2, e^x = 2^n * e^r.
-constexpr float ExpNonPositive(float x) {
-  constexpr float kExpMin = -87.0f;          // 2^n stays a normal float
-  constexpr float kLog2E = 1.44269504f;      // 1 / ln2
-  constexpr float kLn2High = 0.693359375f;   // ln2 in two parts: n * kLn2High
-  constexpr float kLn2Low = -2.12194440e-4f;  // is exact, the rest is small
-  constexpr float kRound = 12582912.0f;  // 1.5 * 2^23: adding it rounds to int
-  constexpr int32_t kExponentBias = 127;
-  constexpr int32_t kMantissaBits = 23;
-  x = x < kExpMin ? kExpMin : x;
-  const float shifted = x * kLog2E + kRound;
-  const float n = shifted - kRound;
-  const float r = (x - n * kLn2High) - n * kLn2Low;
-  // Taylor series of e^r to r^6: the next term is below 2e-7 at ln2 / 2.
-  float p = 1.0f / 720.0f;
-  p = p * r + 1.0f / 120.0f;
-  p = p * r + 1.0f / 24.0f;
-  p = p * r + 1.0f / 6.0f;
-  p = p * r + 0.5f;
-  p = p * r + 1.0f;
-  p = p * r + 1.0f;
-  const int32_t exponent = std::bit_cast<int32_t>(shifted) -
-                           std::bit_cast<int32_t>(kRound) + kExponentBias;
-  return p * std::bit_cast<float>(exponent << kMantissaBits);
-}
-static_assert(ExpNonPositive(0.0f) == 1.0f);
-static_assert(ExpNonPositive(-1.0f) > 0.3678790f &&
-              ExpNonPositive(-1.0f) < 0.3678799f);
-static_assert(ExpNonPositive(-40.0f) > 4.24834e-18f &&
-              ExpNonPositive(-40.0f) < 4.24836e-18f);
 
 /// Normalizes probs[0..n) to sum 1.
 void Normalize(std::vector<double>& probs) {

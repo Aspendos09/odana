@@ -27,13 +27,17 @@ layout(push_constant) uniform PC {
   uint kv_cols;
   uint first_pos;
   float scale;
+  uint window;
+  float logit_softcap;
+  int bidir_start;
+  int bidir_end;
 } pc;
 
 const float kLog2E = 1.4426950408889634;
 // Each lane owns the 4-dim groups lane + 32 * c (c < kSlots), so one wave
-// covers head_dim up to 32 * 4 * kSlots = 256 (Qwen3.5); smaller heads leave
-// the upper slots idle (a wave-uniform branch).
-const uint kSlots = 2u;
+// covers head_dim up to 32 * 4 * kSlots = 512 (Gemma 4 global); smaller heads
+// leave the upper slots idle (a wave-uniform branch).
+const uint kSlots = 4u;
 const uint kWave = 32u;
 
 shared float s_part[32];
@@ -93,17 +97,27 @@ void main() {
   }
   float m = -3.4e38;
   float denom = 0.0;
-  float scale_log2 = pc.scale * kLog2E;
-  uint last = pc.first_pos + t;
+  int pos = int(pc.first_pos + t);
+  int t_start = (pc.window > 0u) ? max(0, pos - int(pc.window) + 1) : 0;
+  int t_end = pos;
+  if (pc.bidir_end > pc.bidir_start && pos >= pc.bidir_start &&
+      pos < pc.bidir_end) {
+    t_start = min(t_start, pc.bidir_start);
+    t_end = pc.bidir_end - 1;
+  }
 
   if (gl_SubgroupSize >= 32u) {
-    for (uint j = 0u; j <= last; ++j) {
+    for (uint j = uint(t_start); j <= uint(t_end); ++j) {
       uint kbase = j * kv_cols4 + kv_head_off;
       float dot_part = 0.0;
       for (uint c = 0u; c < kSlots; ++c) {
         if (in_head[c]) dot_part += dot(q_reg[c], UnpackK(kbase + tid + kWave * c));
       }
-      float score = subgroupAdd(dot_part) * scale_log2;
+      float raw = subgroupAdd(dot_part) * pc.scale;
+      if (pc.logit_softcap > 0.0) {
+        raw = pc.logit_softcap * tanh(raw / pc.logit_softcap);
+      }
+      float score = raw * kLog2E;
       float m_new = max(m, score);
       float alpha = exp2(m - m_new);
       float w = exp2(score - m_new);
@@ -114,19 +128,23 @@ void main() {
       }
     }
   } else {
-    for (uint j = 0u; j <= last; ++j) {
+    for (uint j = uint(t_start); j <= uint(t_end); ++j) {
       uint kbase = j * kv_cols4 + kv_head_off;
       float dot_part = 0.0;
       for (uint c = 0u; c < kSlots; ++c) {
         if (in_head[c]) dot_part += dot(q_reg[c], UnpackK(kbase + tid + kWave * c));
       }
-      float sg = subgroupAdd(dot_part) * scale_log2;
+      float sg = subgroupAdd(dot_part);
       if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = sg;
       barrier();
       if (tid == 0u) {
         float total = 0.0;
         for (uint i = 0u; i < gl_NumSubgroups; ++i) total += s_part[i];
-        s_score = total;
+        float raw = total * pc.scale;
+        if (pc.logit_softcap > 0.0) {
+          raw = pc.logit_softcap * tanh(raw / pc.logit_softcap);
+        }
+        s_score = raw * kLog2E;
       }
       barrier();
       float score = s_score;

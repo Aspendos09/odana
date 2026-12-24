@@ -68,6 +68,7 @@ class CpuBackend final : public Backend {
                      Tensor out) override;
   void GatedRmsNorm(Tensor x, int64_t n, Norm norm, int64_t head_dim,
                     Tensor z) override;
+  void RmsNormRows(Tensor x, int64_t n, Norm norm, Rows out) override;
 
   // Feature::kQwen4.
   void CopyColumns(Tensor src, int64_t n, int64_t first_col,
@@ -111,6 +112,13 @@ class CpuBackend final : public Backend {
             bool normal_pairs = false) override;
   void FullAttention(Heads q, Heads k, Heads v, int64_t n,
                      const AttentionShape& shape, Tensor out) override;
+  void HadamardTransform(Tensor x, int64_t n, int64_t block_size,
+                         const Weight* signs, Tensor out) override;
+  void Softcap(Tensor x, int64_t count, float cap) override;
+  void Clamp(Tensor x, int64_t count, float lo, float hi) override;
+  void ElemBinary(Tensor a, int64_t a_offset, Tensor b, int64_t b_offset,
+                  int64_t count, uint32_t op, float scale_a = 1.0f,
+                  float scale_b = 1.0f) override;
 
  private:
   // Tensor ids per model: Qwen3 needs 2 per layer (KV cache) plus about 12;
@@ -157,7 +165,7 @@ class CpuBackend final : public Backend {
   Span<float> tensors_[kMaxTensors] = {};
   uint32_t count_ = 1;  // id 0 is reserved for "no tensor"
   Scratch norm_, gate_up_, weight_row_, scores_, conv_window_, delta_net_;
-  Scratch moe_, qsa_;
+  Scratch moe_, qsa_, hadamard_;
   Span<int32_t> qsa_rows_;  // QsaAttention's row list, grows like Scratch
 };
 

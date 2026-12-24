@@ -38,6 +38,7 @@ struct KeySpec {
 // Qwen3.5-4B header (ARCHITECTURE 2.1).
 constexpr KeySpec<int64_t> kIntKeys[] = {
     {"qwen35.block_count"_str, &Qwen35Config::layers, true},
+    {"qwen35.nextn_predict_layers"_str, &Qwen35Config::nextn_layers, false},
     {"qwen35.embedding_length"_str, &Qwen35Config::dim, true},
     {"qwen35.feed_forward_length"_str, &Qwen35Config::ffn, true},
     {"qwen35.context_length"_str, &Qwen35Config::context, false},
@@ -52,6 +53,8 @@ constexpr KeySpec<int64_t> kIntKeys[] = {
     {"qwen35.ssm.inner_size"_str, &Qwen35Config::inner, true},
     {"qwen35.full_attention_interval"_str,
      &Qwen35Config::full_attention_interval, false},
+    {"qwen35.hadamard_block_size"_str, &Qwen35Config::hadamard_block_size,
+     false},
 };
 constexpr KeySpec<double> kFloatKeys[] = {
     {"qwen35.rope.freq_base"_str, &Qwen35Config::rope_base, true},
@@ -123,7 +126,8 @@ constexpr bool Consistent(const Qwen35Config& c) {
          c.rope_dims > 0 && c.rope_dims % 2 == 0 && c.rope_dims <= c.head_dim &&
          c.conv_kernel > 1 && c.state > 0 && c.k_heads > 0 && c.v_heads > 0 &&
          c.v_heads % c.k_heads == 0 && c.inner == c.v_heads * c.state &&
-         c.full_attention_interval > 0 && c.rope_base > 0 && c.eps > 0;
+         c.full_attention_interval > 0 && c.hadamard_block_size >= 0 &&
+         c.rope_base > 0 && c.eps > 0;
 }
 
 /// Weight lookup for one layer: "blk.<i>.<suffix>".
@@ -161,6 +165,11 @@ InitStatus ReadQwen35Config(const gguf::File& file, Qwen35Config* config,
   if (!ReadKeys(file, overrides, kIntKeys, config) ||
       !ReadKeys(file, overrides, kFloatKeys, config))
     return InitStatus::kMissingKey;
+  // MTP (NextN) blocks sit at the end of block_count; the trunk excludes them.
+  if (config->nextn_layers < 0 || config->nextn_layers >= config->layers) {
+    return InitStatus::kMissingKey;
+  }
+  config->layers -= config->nextn_layers;
   // Derived defaults, as in llama.cpp: full RoPE when no dimension count.
   if (config->rope_dims == 0) config->rope_dims = config->head_dim;
   if (config->full_attention_interval == 0)
@@ -176,8 +185,11 @@ InitStatus ReadQwen35Config(const gguf::File& file, Qwen35Config* config,
 
 InitStatus Qwen35::Init(const gguf::File& file, backend::Backend& backend,
                         Allocator& allocator, int32_t max_context,
-                        int32_t max_batch, Span<const KvOverride> overrides) {
+                        int32_t max_batch, Span<const KvOverride> overrides,
+                        bool enable_mtp) {
   backend_ = &backend;
+  enable_mtp_ = enable_mtp;
+  has_mtp_ = false;
   if (!backend.Supports(backend::Feature::kRecurrent))
     return InitStatus::kUnsupportedBackend;
   const InitStatus read = ReadQwen35Config(file, &config_, overrides);
@@ -192,8 +204,44 @@ InitStatus Qwen35::Init(const gguf::File& file, backend::Backend& backend,
   if (layers_.empty()) return InitStatus::kOutOfMemory;
   InitStatus status = FindWeights(file);
   if (status == InitStatus::kOk) status = CheckShapes();
+  if (status == InitStatus::kOk && enable_mtp_ && config_.nextn_layers >= 1) {
+    has_mtp_ = FindMtpWeights(file);
+  }
   if (status == InitStatus::kOk) status = AllocateTensors(allocator);
   return status;
+}
+
+bool Qwen35::FindMtpWeights(const gguf::File& file) {
+  bool found = true;
+  const LayerWeights weight{file, config_.layers, found};
+  Layer& l = mtp_.block;
+  l = {};
+  l.full_attention = true;
+  l.attn_norm = weight("attn_norm.weight"_str);
+  l.q = weight("attn_q.weight"_str);
+  l.k = weight("attn_k.weight"_str);
+  l.v = weight("attn_v.weight"_str);
+  l.q_norm = weight("attn_q_norm.weight"_str);
+  l.k_norm = weight("attn_k_norm.weight"_str);
+  l.out = weight("attn_output.weight"_str);
+  l.ffn_norm = weight("post_attention_norm.weight"_str);
+  l.gate = weight("ffn_gate.weight"_str);
+  l.up = weight("ffn_up.weight"_str);
+  l.down = weight("ffn_down.weight"_str);
+  mtp_.eh_proj = weight("nextn.eh_proj.weight"_str);
+  mtp_.enorm = weight("nextn.enorm.weight"_str);
+  mtp_.hnorm = weight("nextn.hnorm.weight"_str);
+  mtp_.shared_head_norm = weight("nextn.shared_head_norm.weight"_str);
+  if (!found) return false;
+  const Qwen35Config& c = config_;
+  const int64_t q_width = c.heads * c.head_dim, kv = c.kv_heads * c.head_dim;
+  return Is(l.q, 2 * q_width, c.dim) && Is(l.k, kv, c.dim) &&
+         Is(l.v, kv, c.dim) && Is(l.out, c.dim, q_width) &&
+         l.q_norm.cols == c.head_dim && l.k_norm.cols == c.head_dim &&
+         Is(l.gate, c.ffn, c.dim) && Is(l.up, c.ffn, c.dim) &&
+         Is(l.down, c.dim, c.ffn) && Is(mtp_.eh_proj, c.dim, 2 * c.dim) &&
+         mtp_.enorm.cols == c.dim && mtp_.hnorm.cols == c.dim &&
+         mtp_.shared_head_norm.cols == c.dim;
 }
 
 InitStatus Qwen35::FindWeights(const gguf::File& file) {
@@ -269,6 +317,11 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
     ok = ok && t.valid();
     return t;
   };
+  const auto state_buf = [&](int64_t rows, int64_t cols) {
+    const Tensor t = b.AllocateState(rows, cols);
+    ok = ok && t.valid();
+    return t;
+  };
   const int64_t batch = max_batch_, q_width = c.heads * c.head_dim;
   x_ = tensor(batch, c.dim);
   ffn_hidden_ = tensor(batch, c.ffn);
@@ -299,7 +352,7 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
       kv_caches_[next_cache++] = l.values;
     } else {
       l.conv_state = tensor(c.conv_kernel - 1, c.conv_channels());
-      l.state = tensor(c.v_heads, c.state * c.state);
+      l.state = state_buf(c.v_heads, c.state * c.state);
     }
   }
   const int64_t conv_size = (c.conv_kernel - 1) * c.conv_channels();
@@ -311,6 +364,16 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
       AllocateSpan<float>(allocator, uint64_t(max_context_ * c.rope_dims));
   mrope_host_ = AllocateSpan<float>(allocator, uint64_t(batch * c.rope_dims));
   embed_host_ = AllocateSpan<float>(allocator, uint64_t(batch * c.dim));
+  if (has_mtp_) {
+    mtp_.block.keys = kv_cache(max_context_, c.kv_heads * c.head_dim);
+    mtp_.block.values = kv_cache(max_context_, c.kv_heads * c.head_dim);
+    mtp_e_ = tensor(1, c.dim);
+    mtp_h_ = tensor(1, c.dim);
+    mtp_normed_ = tensor(1, c.dim);
+    mtp_eh_ = tensor(1, 2 * c.dim);
+    mtp_host_ = AllocateSpan<float>(allocator, uint64_t(2 * c.dim));
+    if (mtp_host_.empty()) return InitStatus::kOutOfMemory;
+  }
   if (!ok || logits_host_.empty() || zeros_.empty() || table.empty() ||
       mrope_host_.empty() || embed_host_.empty())
     return InitStatus::kOutOfMemory;
@@ -320,6 +383,7 @@ InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
 }
 
 void Qwen35::ResetStates() {
+  mtp_pos_ = 0;
   for (const Layer& l : layers_) {
     if (l.full_attention) continue;  // KV rows are overwritten by position
     backend_->Upload(l.conv_state,
@@ -428,6 +492,11 @@ void Qwen35::GatedAttention(const Layer& l, int64_t n, int32_t first_position,
                                       float(1.0 / Sqrt(double(d)))};
   b.Attention(q_, n, l.keys, l.values, shape, first_position, attention_);
   b.SigmoidGate(attention_, n, {q_gate_, d, 2 * d}, d);
+  if (config_.hadamard_block_size > 0 &&
+      attention_.cols % config_.hadamard_block_size == 0) {
+    b.HadamardTransform(attention_, n, config_.hadamard_block_size, nullptr,
+                        attention_);
+  }
   b.Linear(l.out, {attention_}, n, Norm::None(), Output::kAdd, {x_});
 }
 
@@ -444,12 +513,22 @@ void Qwen35::DeltaNet(const Layer& l, int64_t n) {
   b.GatedDeltaNet(mixed_, alpha_, beta_, n, l.dt_bias, l.decay, shape, l.state,
                   delta_out_);
   b.GatedRmsNorm(delta_out_, n, NormOf(l.ssm_norm), config_.state, z_);
+  if (config_.hadamard_block_size > 0 &&
+      delta_out_.cols % config_.hadamard_block_size == 0) {
+    b.HadamardTransform(delta_out_, n, config_.hadamard_block_size, nullptr,
+                        delta_out_);
+  }
   b.Linear(l.ssm_out, {delta_out_}, n, Norm::None(), Output::kAdd, {x_});
 }
 
 void Qwen35::FeedForward(const Layer& l, int64_t n) {
   backend::Backend& b = *backend_;
   b.GateUp(l.gate, l.up, x_, n, NormOf(l.ffn_norm), ffn_hidden_);
+  if (config_.hadamard_block_size > 0 &&
+      config_.ffn % config_.hadamard_block_size == 0) {
+    b.HadamardTransform(ffn_hidden_, n, config_.hadamard_block_size, nullptr,
+                        ffn_hidden_);
+  }
   b.Linear(l.down, {ffn_hidden_}, n, Norm::None(), Output::kAdd, {x_});
 }
 
@@ -470,6 +549,9 @@ void Qwen35::Layers(int64_t n, int32_t first_position, backend::Tensor table,
     FeedForward(l, n);
   }
   last_row_ = int32_t(n - 1);
+  if (has_mtp_) {
+    backend_->CopyRowRange({x_, last_row_}, 1, {mtp_h_, 0});
+  }
 }
 
 bool Qwen35::ValidStart(int64_t n, int32_t first_position) const {
@@ -478,10 +560,86 @@ bool Qwen35::ValidStart(int64_t n, int32_t first_position) const {
          int64_t(first_position) + n <= max_context_;
 }
 
-int32_t Qwen35::Head() {
-  backend_->Linear(output_, {x_, last_row_}, 1, NormOf(output_norm_),
+int32_t Qwen35::HeadRow(int32_t row) {
+  backend_->Linear(output_, {x_, row}, 1, NormOf(output_norm_),
                    Output::kOverwrite, {logits_});
   return backend_->Argmax(logits_, 0);
+}
+
+int32_t Qwen35::Head() { return HeadRow(last_row_); }
+
+bool Qwen35::ForwardGreedyAll(Span<const int32_t> tokens,
+                              int32_t first_position,
+                              Span<int32_t> out_tokens) {
+  if (tokens.empty() || out_tokens.size != tokens.size ||
+      tokens.size > uint64_t(max_batch_) ||
+      !ValidStart(int64_t(tokens.size), first_position)) {
+    return false;
+  }
+  for (const int32_t token : tokens) {
+    if (token < 0 || token >= embed_.rows) return false;
+  }
+  if (first_position == 0) {
+    ResetStates();
+    rope_offset_ = 0;
+  }
+  Chunk(tokens, first_position);
+  next_position_ = first_position + int32_t(tokens.size);
+  for (uint64_t r = 0; r < tokens.size; ++r) {
+    out_tokens[r] = HeadRow(int32_t(r));
+  }
+  return true;
+}
+
+bool Qwen35::ForwardNoHead(Span<const int32_t> tokens, int32_t first_position) {
+  if (!ValidStart(int64_t(tokens.size), first_position)) return false;
+  for (const int32_t token : tokens) {
+    if (token < 0 || token >= embed_.rows) return false;
+  }
+  if (first_position == 0) {
+    ResetStates();
+    rope_offset_ = 0;
+  }
+  for (uint64_t done = 0; done < tokens.size;) {
+    const uint64_t left = tokens.size - done;
+    const uint64_t count =
+        left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
+    Chunk(tokens.Sub(done, count), first_position + int32_t(done));
+    done += count;
+  }
+  next_position_ = first_position + int32_t(tokens.size);
+  return true;
+}
+
+int32_t Qwen35::MtpDraft(int32_t next_token, int32_t position) {
+  if (!has_mtp_ || next_token < 0 || next_token >= embed_.rows ||
+      position < 0 || position >= max_context_) {
+    return kInvalidInput;
+  }
+  backend::Backend& b = *backend_;
+  const uint64_t dim = uint64_t(config_.dim);
+  // 1. Embed t_next -> mtp_e_, RMSNorm both: [enorm(e) | hnorm(h)] (enorm FIRST).
+  b.Embed(embed_, {&next_token, 1}, mtp_e_);
+  b.RmsNormRows(mtp_e_, 1, NormOf(mtp_.enorm), {mtp_normed_, 0});
+  b.Read(mtp_normed_, 0, mtp_host_.Sub(0, dim));
+  b.RmsNormRows(mtp_h_, 1, NormOf(mtp_.hnorm), {mtp_normed_, 0});
+  b.Read(mtp_normed_, 0, mtp_host_.Sub(dim, dim));
+  b.Upload(mtp_eh_, mtp_host_);
+  // 2. eh_proj([enorm(e) | hnorm(h)]) -> x_[0].
+  b.Linear(mtp_.eh_proj, {mtp_eh_}, 1, Norm::None(), Output::kOverwrite,
+           {x_, 0});
+  // 3. Full-attention + FFN MTP block: contiguous KV slot mtp_pos_ (avoids
+  //    attending over zero-filled earlier rows), RoPE at real `position`.
+  const int32_t kv_pos = mtp_pos_ < max_context_ ? mtp_pos_ : max_context_ - 1;
+  GatedAttention(mtp_.block, 1, kv_pos, rope_, position + rope_offset_);
+  FeedForward(mtp_.block, 1);
+  mtp_pos_ = kv_pos + 1;
+  // 4. Save updated hidden state for chained MTP drafts.
+  b.CopyRowRange({x_, 0}, 1, {mtp_h_, 0});
+  // 5. shared_head_norm -> shared output head -> argmax.
+  b.Linear(output_, {mtp_h_}, 1, NormOf(mtp_.shared_head_norm),
+           Output::kOverwrite, {logits_});
+  return b.Argmax(logits_, 0);
 }
 
 void Qwen35::FillImageRope(Span<const int32_t> positions, int64_t n,

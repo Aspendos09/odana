@@ -24,18 +24,13 @@
 
 #include "backend/backend.h"
 #include "base/bytes.h"
+#include "cpu/cpu_attention.h"
 #include "cpu/cpu_pmu.h"
 #include "cpu/cpu_pool.h"
 #include "cpu/cpu_select.h"
 #include "gguf/gguf.h"
 
 namespace odana::cpu {
-
-enum class KvFormat : uint8_t {
-  kFp32 = 0,
-  kFp16 = 1,
-  kQ8_0 = 2,
-};
 
 enum class ProfileKind : uint8_t {
   kMatmul,
@@ -121,6 +116,8 @@ class CpuFastBackend final : public backend::Backend {
   // backend::Backend interface.
   [[nodiscard]] backend::Tensor Allocate(int64_t rows, int64_t cols) override;
   [[nodiscard]] backend::Tensor AllocateKv(int64_t rows, int64_t cols) override;
+  [[nodiscard]] backend::Tensor AllocateState(int64_t rows,
+                                              int64_t cols) override;
   void Upload(backend::Tensor t, Span<const float> values) override;
   void UploadRows(backend::Tensor t, int64_t first_row,
                   Span<const float> values) override;
@@ -152,7 +149,10 @@ class CpuFastBackend final : public backend::Backend {
                  int32_t first_position, backend::Tensor out) override;
 
   [[nodiscard]] bool Supports(backend::Feature feature) const override {
-    return feature == backend::Feature::kRecurrent;
+    return feature == backend::Feature::kRecurrent ||
+           feature == backend::Feature::kVision ||
+           feature == backend::Feature::kQwen4 ||
+           feature == backend::Feature::kInkling;
   }
   void HeadNormRope(backend::Heads x, int64_t n, backend::Norm norm,
                     int64_t head_dim, int64_t rope_dims, backend::Tensor table,
@@ -172,6 +172,100 @@ class CpuFastBackend final : public backend::Backend {
                      backend::Tensor out) override;
   void GatedRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
                     int64_t head_dim, backend::Tensor z) override;
+  void RmsNormRows(backend::Tensor x, int64_t n, backend::Norm norm,
+                   backend::Rows out) override;
+  void HadamardTransform(backend::Tensor x, int64_t n, int64_t block_size,
+                         const backend::Weight* signs,
+                         backend::Tensor out) override;
+
+  // Feature::kVision (ARCHITECTURE 4.8).
+  void LayerNorm(backend::Tensor x, int64_t n, const backend::Weight& w,
+                 const backend::Weight& b, float eps,
+                 backend::Rows out) override;
+  void AddBias(backend::Rows y, int64_t n,
+               const backend::Weight& bias) override;
+  void AddScaled(backend::Tensor x, int64_t n, const backend::Weight& scale,
+                 backend::Rows y) override;
+  void Gelu(backend::Tensor x, int64_t n, backend::GeluKind kind) override;
+  void EmbedBlend(const backend::Weight& table, Span<const int32_t> index,
+                  Span<const float> weights, int64_t taps,
+                  backend::Tensor out) override;
+  void Rope(backend::Heads x, int64_t n, int64_t head_dim, int64_t rope_dims,
+            backend::Tensor table, int64_t table_first, backend::Rows out,
+            bool normal_pairs = false) override;
+  void FullAttention(backend::Heads q, backend::Heads k, backend::Heads v,
+                     int64_t n, const backend::AttentionShape& shape,
+                     backend::Tensor out) override;
+
+  // Feature::kQwen4 (ARCHITECTURE 4.10.1).
+  void CopyColumns(backend::Tensor src, int64_t n, int64_t first_col,
+                   backend::Tensor dst) override;
+  void HcNorm(backend::Tensor x, int64_t n, int64_t hc, backend::Norm norm,
+              backend::Tensor out) override;
+  void HcLowRank(backend::Tensor v, int64_t n, int64_t hc, backend::Tensor lo,
+                 backend::Tensor weights) override;
+  void HcMixMean(backend::Tensor xn, backend::Tensor gate, int64_t n,
+                 int64_t hc, backend::Tensor out) override;
+  void HcCombine(backend::Tensor res, backend::Tensor block,
+                 backend::Tensor weights, int64_t n, int64_t hc) override;
+  void PleGate(backend::Tensor key, backend::Tensor query,
+               backend::Tensor value, int64_t n, int64_t hc,
+               backend::Tensor out) override;
+  void DilatedConvSiluAdd(backend::Tensor x, int64_t n,
+                          const backend::Weight& kernel, int64_t dilation,
+                          backend::Tensor state, backend::Tensor add,
+                          backend::Tensor out) override;
+  void SigmoidGatedRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
+                           int64_t head_dim, backend::Tensor z) override;
+  void MoeSoftmaxFfn(backend::Tensor x, int64_t n,
+                     const backend::Weight& router, const backend::Weight& gate,
+                     const backend::Weight& up, const backend::Weight& down,
+                     int64_t used, backend::Output mode,
+                     backend::Rows out) override;
+  void ScaleRowsBySigmoid(backend::Tensor y, int64_t n,
+                          backend::Tensor s) override;
+  void IndexerPool(backend::Tensor raw, int64_t first_block, int64_t blocks,
+                   int64_t ratio, backend::Norm norm, int64_t rope_dims,
+                   backend::Tensor table, backend::Tensor pooled) override;
+  void QsaAttention(backend::Tensor q, int64_t n, backend::Tensor keys,
+                    backend::Tensor values, const backend::AttentionShape& shape,
+                    int32_t first_position, backend::Tensor index_q,
+                    backend::Tensor pooled, const backend::QsaShape& qsa,
+                    backend::Tensor out) override;
+
+  // Feature::kInkling (ARCHITECTURE 5.3.8).
+  void MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
+              const backend::Weight& router, const backend::Weight& probs_bias,
+              const backend::Weight& gate_up,
+              const backend::Weight& gate_up_scale, const backend::Weight& down,
+              const backend::Weight& down_scale,
+              const backend::MoeShape& shape, backend::Output mode,
+              backend::Rows out) override;
+  void DepthMix(backend::Tensor stack, int64_t blocks, int64_t stack_stride,
+                backend::Tensor cur, int64_t n, const backend::Weight& query,
+                float eps, backend::Tensor out, int64_t out_stride) override;
+  void ShortConv(backend::Tensor x, int64_t n, const backend::Weight& kernel,
+                 backend::Tensor dyn, int64_t head_size, backend::Tensor state,
+                 backend::Tensor residual, backend::Rows out) override;
+  void ClipQKV(backend::Tensor q, backend::Tensor r, backend::Tensor k,
+               backend::Tensor v, int64_t n, const backend::Weight& q_clip,
+               const backend::Weight& r_clip, const backend::ClipShape& shape,
+               int32_t first_position, backend::Tensor keys,
+               backend::Tensor values) override;
+  void RelAttention(backend::Tensor q, backend::Tensor r,
+                    backend::Tensor sinks, int64_t n, backend::Tensor keys,
+                    backend::Tensor values, const backend::Weight& rel_bias,
+                    const backend::RelAttentionShape& shape,
+                    int32_t first_position, backend::Tensor out) override;
+  void LoopControl(backend::Rows x, backend::Rows m, int64_t n,
+                   const backend::Weight& down, const backend::Weight& gain,
+                   const backend::Weight& forget, float eps,
+                   backend::Rows out) override;
+  void Softcap(backend::Tensor x, int64_t count, float cap) override;
+  void Clamp(backend::Tensor x, int64_t count, float lo, float hi) override;
+  void ElemBinary(backend::Tensor a, int64_t a_offset, backend::Tensor b,
+                  int64_t b_offset, int64_t count, uint32_t op,
+                  float scale_a = 1.0f, float scale_b = 1.0f) override;
 
  private:
   struct Buffer {
@@ -196,6 +290,8 @@ class CpuFastBackend final : public backend::Backend {
   }
   [[nodiscard]] const float* NormalizedRows(backend::Tensor x, int64_t first,
                                             int64_t n, backend::Norm norm);
+  void LoadKvRow(const Buffer& src, int64_t row, int64_t kv_head, int64_t d,
+                 float* dst) const;
   void StoreKvRow(Buffer& dst, int64_t row, const float* src, int64_t cols);
   void RecordProfile(const char* kernel, uint32_t type, int64_t rows,
                      int64_t cols, int64_t n, ProfileKind kind, double us,
@@ -208,6 +304,8 @@ class CpuFastBackend final : public backend::Backend {
   void MatmulDispatch(const backend::Weight& w, const float* input, int64_t n,
                       float* y, int64_t y_stride, backend::Output mode,
                       const char* op_tag, bool input_quantized = false);
+  void GemmRepacked(const backend::Weight& w, const void* strips, int64_t n,
+                    float* y, int64_t y_stride, bool add);
   void QuantizeInputFor(uint32_t type, const float* input, int64_t n,
                         int64_t cols);
 
@@ -215,6 +313,7 @@ class CpuFastBackend final : public backend::Backend {
   Bytes data_;
   CpuFacts facts_{};
   KvFormat kv_format_ = KvFormat::kFp16;
+  bool gdn_fp16_ = false;
   uint64_t avail_ram_before_repack_ = 0;
   CpuPool pool_;
   CpuPmu pmu_;
@@ -231,13 +330,13 @@ class CpuFastBackend final : public backend::Backend {
   std::vector<float> norm_scratch_;
   std::vector<float> gate_up_scratch_;
   std::vector<uint8_t> q8k_scratch_;   // BlockQ8K array on ARM64
-  std::vector<uint8_t> q8k_packed_;    // L2-hot [panel][b][4] BlockQ8K buffer
+  std::vector<uint8_t> q8k_packed_;    // PanelQ8K tiles [tile][block][panel]
   std::vector<uint8_t> q8_0_scratch_;  // Q8_0 array on ARM64
   // Per-thread scratch to avoid heap allocations inside ParallelFor.
   std::vector<std::vector<float>> thread_row_;
   std::vector<std::vector<float>> thread_scores_;
   std::vector<std::vector<float>> thread_kv_tmp_;
-  std::vector<std::vector<uint8_t>> thread_q_q8_;
+  std::vector<AttentionScratch> attention_scratch_;
 
   // Profiling & roofline state.
   bool profiling_ = false;

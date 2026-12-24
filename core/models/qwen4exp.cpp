@@ -343,8 +343,9 @@ InitStatus Qwen4::CheckShapes() const {
       ok = ok && Is(l.ple_key, wide, in) && Is(l.ple_value, c.dim, in) &&
            Is(l.ple_conv, wide, c.ple_conv) &&
            l.ple_norm_key.cols * l.ple_norm_key.rows == wide &&
-           ple_table_.cols == c.ple_dim && !ple_table_.bytes.empty();
-      for (int64_t h = 0; h < c.ple_heads(); ++h) {
+           (backend_->IsDryRun() ||
+            (ple_table_.cols == c.ple_dim && !ple_table_.bytes.empty()));
+      for (int64_t h = 0; !backend_->IsDryRun() && h < c.ple_heads(); ++h) {
         ok = ok && int64_t(c.offsets[h] + c.vocab_sizes[h]) <= ple_table_.rows;
       }
     }
@@ -415,7 +416,8 @@ InitStatus Qwen4::AllocateTensors(Allocator& allocator) {
   for (Layer& l : layers_) {
     if (l.recurrent) {
       l.conv_state = tensor(c.conv_kernel - 1, c.conv_channels());
-      l.state = tensor(c.v_heads, c.state * c.state);
+      l.state = b.AllocateState(c.v_heads, c.state * c.state);
+      ok = ok && l.state.valid();
       largest_state = Max(largest_state, Max(l.conv_state.size(), l.state.size()));
     } else {
       l.keys = kv_cache(max_context_, kv);
@@ -579,16 +581,19 @@ void Qwen4::Ple(const Layer& l, Span<const int32_t> tokens, int64_t n) {
     ple_window_[uint64_t(size++)] = ple_history_[i];
   for (int64_t r = 0; r < n; ++r) ple_window_[uint64_t(size++)] = tokens[uint64_t(r)];
   const int64_t base = ple_history_size_;
-  const int64_t row_bytes = quants::RowBytes(ple_table_.type, ple_table_.cols);
-  for (int64_t r = 0; r < n; ++r) {
-    PleRows(c, ple_window_.Sub(0, uint64_t(base + r + 1)), ple_rows_);
-    for (int64_t h = 0; h < heads; ++h) {
-      const int64_t row = ple_rows_[uint64_t(h)];
-      quants::Dequantize(
-          ple_table_.type,
-          ple_table_.bytes.Sub(uint64_t(row * row_bytes), uint64_t(row_bytes)),
-          ple_host_.Sub(uint64_t(r * width + h * c.ple_dim),
-                        uint64_t(c.ple_dim)));
+  if (!backend_->IsDryRun()) {
+    const int64_t row_bytes = quants::RowBytes(ple_table_.type, ple_table_.cols);
+    for (int64_t r = 0; r < n; ++r) {
+      PleRows(c, ple_window_.Sub(0, uint64_t(base + r + 1)), ple_rows_);
+      for (int64_t h = 0; h < heads; ++h) {
+        const int64_t row = ple_rows_[uint64_t(h)];
+        quants::Dequantize(
+            ple_table_.type,
+            ple_table_.bytes.Sub(uint64_t(row * row_bytes),
+                                 uint64_t(row_bytes)),
+            ple_host_.Sub(uint64_t(r * width + h * c.ple_dim),
+                          uint64_t(c.ple_dim)));
+      }
     }
   }
   // Keep the last ngram - 1 tokens for the next chunk.
@@ -718,12 +723,50 @@ bool Qwen4::ValidStart(int64_t n, int32_t first_position) const {
          int64_t(first_position) + n <= max_context_;
 }
 
-int32_t Qwen4::Head() {
+int32_t Qwen4::HeadRow(int32_t row) {
   backend::Backend& b = *backend_;
-  b.CopyRowRange({res_, last_row_}, 1, {head_res_, 0});
+  b.CopyRowRange({res_, row}, 1, {head_res_, 0});
   Mix(head_mix_, head_res_, 1);
   b.Linear(output_, {mixed_}, 1, Norm::None(), Output::kOverwrite, {logits_});
   return b.Argmax(logits_, 0);
+}
+
+int32_t Qwen4::Head() { return HeadRow(last_row_); }
+
+bool Qwen4::ForwardGreedyAll(Span<const int32_t> tokens, int32_t first_position,
+                             Span<int32_t> out_tokens) {
+  if (tokens.empty() || out_tokens.size != tokens.size ||
+      tokens.size > uint64_t(max_batch_) ||
+      !ValidStart(int64_t(tokens.size), first_position)) {
+    return false;
+  }
+  for (const int32_t token : tokens) {
+    if (token < 0 || token >= embed_.rows) return false;
+  }
+  if (first_position == 0) ResetStates();
+  Chunk(tokens, first_position);
+  next_position_ = first_position + int32_t(tokens.size);
+  for (uint64_t r = 0; r < tokens.size; ++r) {
+    out_tokens[r] = HeadRow(int32_t(r));
+  }
+  return true;
+}
+
+bool Qwen4::ForwardNoHead(Span<const int32_t> tokens, int32_t first_position) {
+  if (!ValidStart(int64_t(tokens.size), first_position)) return false;
+  for (const int32_t token : tokens) {
+    if (token < 0 || token >= embed_.rows) return false;
+  }
+  if (first_position == 0) ResetStates();
+  for (uint64_t done = 0; done < tokens.size;) {
+    const uint64_t left = tokens.size - done;
+    const uint64_t count =
+        left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
+    Chunk(tokens.Sub(done, count), first_position + int32_t(done));
+    done += count;
+  }
+  next_position_ = first_position + int32_t(tokens.size);
+  return true;
 }
 
 int32_t Qwen4::Forward(Span<const int32_t> tokens, int32_t first_position) {

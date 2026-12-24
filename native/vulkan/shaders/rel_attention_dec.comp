@@ -62,7 +62,7 @@ const uint kDP = kD / 2u;          // dim pairs (uints) per row
 const uint kHead4 = kD / 4u;       // vec4s per head
 const uint kNRel = 16u;            // relative-bias dims per head
 const uint kMaxGroup = 4u;
-const uint kMaxSlice = 1024u;      // keys per slice (LDS bound)
+layout(constant_id = 0) const uint kMaxSlice = 1024u;  // keys per slice (LDS bound)
 const uint kLanesPerKey = 4u;                         // 32 dims each
 const uint kKeysPerRound = kThreads / kLanesPerKey;   // 32
 const uint kWordsPerLane = kDP / kLanesPerKey;        // 16 (4 uvec4)

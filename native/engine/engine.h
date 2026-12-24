@@ -24,6 +24,7 @@
 #include "cpu/cpu_fast_backend.h"
 #include "engine/tokenizer.h"
 #include "gguf/gguf.h"
+#include "models/gemma4.h"
 #include "models/inkling2.h"
 #include "models/qwen3.h"
 #include "models/qwen35.h"
@@ -73,7 +74,8 @@ class Engine {
   /// override is an error naming the line or key, never ignored.
   [[nodiscard]] std::string Load(const char* path, bool use_vulkan = false,
                                  bool fast_math = false,
-                                 std::string overrides = {});
+                                 std::string overrides = {},
+                                 bool enable_mtp = false);
   [[nodiscard]] std::string backend_info() const { return backend_info_; }
   void EnableProfiling(bool enable) {
 #ifdef ODANA_WITH_VULKAN
@@ -156,6 +158,23 @@ class Engine {
     return model_->ChainStep(position);
   }
   [[nodiscard]] int32_t ChainWait() { return model_->ChainWait(); }
+  [[nodiscard]] bool ForwardGreedyAll(std::span<const int32_t> tokens,
+                                      int32_t first_position,
+                                      std::span<int32_t> out_tokens) {
+    return model_->ForwardGreedyAll({tokens.data(), tokens.size()},
+                                    first_position,
+                                    {out_tokens.data(), out_tokens.size()});
+  }
+  [[nodiscard]] bool ForwardNoHead(std::span<const int32_t> tokens,
+                                   int32_t first_position) {
+    return model_->ForwardNoHead({tokens.data(), tokens.size()},
+                                 first_position);
+  }
+  [[nodiscard]] bool HasMtp() const { return model_->HasMtp(); }
+  [[nodiscard]] int32_t MtpDraft(int32_t next_token, int32_t position) {
+    return model_->MtpDraft(next_token, position);
+  }
+  void ResetMtpCache(int32_t position) { model_->ResetMtpCache(position); }
   /// Vulkan host waits since ResetHostWaits: {waits, overlapped} (zeros on
   /// the CPU backend).
   [[nodiscard]] std::pair<int64_t, int64_t> HostWaits() const {
@@ -184,6 +203,13 @@ class Engine {
 #endif
     return 0;
   }
+  /// KV cache bytes spilled to host-visible coherent RAM (hybrid KV).
+  [[nodiscard]] int64_t kv_host_bytes() const {
+#ifdef ODANA_WITH_VULKAN
+    if (vk_backend_) return vk_backend_->kv_host_bytes();
+#endif
+    return 0;
+  }
   /// Positions the loaded model can hold (see Model::max_context).
   [[nodiscard]] int64_t max_context() const { return model_->max_context(); }
   [[nodiscard]] const std::string& architecture() const {
@@ -196,6 +222,11 @@ class Engine {
   [[nodiscard]] bool RestoreState(std::span<const uint8_t> src,
                                   int32_t position) {
     return model_->RestoreState({src.data(), src.size()}, position);
+  }
+  /// Model::SetLoopContrast (LoopCD, ARCHITECTURE 4.12).
+  [[nodiscard]] bool SetLoopContrast(models::LoopContrast mode, float omega,
+                                     float sure) {
+    return model_->SetLoopContrast(mode, omega, sure);
   }
   /// Model::ShiftState (ARCHITECTURE 4.12).
   [[nodiscard]] bool ShiftState(std::span<uint8_t> state, int64_t count) const {
@@ -242,10 +273,21 @@ class Engine {
   /// 4.10.1: the PLE table is read on the CPU); empty bytes when absent.
   [[nodiscard]] models::HostTable HostTensor(Str name) const;
 
+  /// Opens a safetensors file or directory (config.json / pack.json /
+  /// model.safetensors.index.json / *.safetensors + optional tokenizer.json)
+  /// and builds a gguf::File view backed by MappedFile shards.
+  [[nodiscard]] std::string LoadSafetensors(const std::string& path,
+                                            Bytes* out_tensor_data,
+                                            bool* out_tokenizer_loaded);
   MappedFile map_;
-  // Parts 2..N of a split model (index 0 is part 2).
+  // Parts 2..N of a split model (index 0 is part 2) or safetensors shards.
   std::vector<std::unique_ptr<MappedFile>> part_maps_;
   std::vector<gguf::File> part_files_;
+  // Synthetic GGUF metadata/tensor tables when loading safetensors.
+  std::string st_meta_buf_;
+  std::vector<std::string> st_mapped_names_;
+  std::vector<uint8_t> st_data_arena_;  // used only for multi-shard safetensors
+  bool st_loaded_ = false;
   std::string overrides_text_;     // owns the text overrides_ points into
   models::KvOverrides overrides_;  // parsed override-kv lines
   gguf::File file_;
@@ -258,6 +300,7 @@ class Engine {
   models::Qwen35 qwen35_;
   models::Inkling2 inkling2_;
   models::Qwen4 qwen4_;
+  models::Gemma4 gemma4_;
   models::Model* model_ = &qwen3_;  // the one Load chose (non-owning)
   int64_t hidden_ = 0;              // <arch>.embedding_length
   Tokenizer tokenizer_;

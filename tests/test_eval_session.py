@@ -184,3 +184,52 @@ def test_kv_rows_can_be_read_and_replaced(session, tmp_path):
             session.read_kv(tmp_path / "kv.bin", first, count)
     with pytest.raises(SessionError):
         session.write_kv(tmp_path / "kv.bin", CUT, rows)
+
+
+@pytest.mark.parametrize("mode", ["hidden", "logits"])
+def test_loop_contrast_matches_oracle(session, model, tmp_path, mode):  # noqa: F811
+    """Only single-token steps are contrasted; the prompt is read as always."""
+    omega = 0.5
+    session.contrast(mode, omega)
+    session.feed(TOKENS[:CUT])
+    session.save("cut")
+    got = _feed_rows(session, TOKENS[CUT:], tmp_path)
+    oracle = ref.Oracle(model.weights)
+    expected = oracle.forward(TOKENS, contrast=(mode, omega, CUT))[CUT:]
+    assert oracle.selection_margin > MIN_MARGIN
+    plain = ref.Oracle(model.weights).forward(TOKENS)[CUT:]
+    assert _error(plain, expected) > 100 * TOLERANCE, "the contrast must matter for this test to mean anything"
+    assert _error(got, expected) < TOLERANCE
+
+    # Greedy choices follow the contrasted row, and off is really off.
+    session.restore("cut")
+    session.feed(TOKENS[CUT : CUT + 1])
+    row = session.logits(tmp_path / "row.bin")
+    assert session.generate(max_tokens=1, temperature=0)["ids"] == [int(row.argmax())]
+    session.contrast("off")
+    session.restore("cut")
+    assert _error(_feed_rows(session, TOKENS[CUT:], tmp_path), plain) < TOLERANCE
+
+
+def test_sure_tokens_are_not_contrasted(session, model, tmp_path):  # noqa: F811
+    """The gate splits the rows; those behind a contrasted one show that its
+    second epilogue left no trace in the KV cache and the states."""
+    omega = 0.5
+    plain = ref.Oracle(model.weights).forward(TOKENS)[CUT:]
+    leads = np.sort([ref.lead(row) for row in plain])
+    middle = len(leads) // 2
+    sure = float(leads[middle - 1 : middle + 1].mean())
+    oracle = ref.Oracle(model.weights)
+    expected = oracle.forward(TOKENS, contrast=("logits", omega, CUT, sure))[CUT:]
+    assert oracle.selection_margin > MIN_MARGIN
+    kept = [bool((a == b).all()) for a, b in zip(plain, expected)]
+    assert any(kept) and not all(kept) and True in kept[kept.index(False) :], "a sure row must follow a contrasted one"
+    session.contrast("logits", omega, sure)
+    session.feed(TOKENS[:CUT])
+    assert _error(_feed_rows(session, TOKENS[CUT:], tmp_path), expected) < TOLERANCE
+
+
+def test_unknown_contrast_is_refused(session):
+    for mode, omega, sure in [("sideways", 0.5, 1), ("logits", -1.0, 1), ("logits", 0.5, -0.1)]:
+        with pytest.raises(SessionError):
+            session.contrast(mode, omega, sure)

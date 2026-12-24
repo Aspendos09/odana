@@ -44,6 +44,19 @@ static_assert(
         .variant == CpuVariant::kArm64NeonAttnF16);
 static_assert(Select({CpuOp::kDeltaNet, kTypeF32, 0, 128, 1, false}, kPi5)
                   .variant == CpuVariant::kArm64NeonDeltaNet);
+constexpr CpuFacts kX86Avx2{8, 4096, false, false, false, false, true, true, false};
+static_assert(Select({CpuOp::kLinear, kTypeQ4_K, 2560, 2560, 1, false}, kX86Avx2)
+                  .variant == CpuVariant::kX86Avx2Q4K);
+static_assert(Select({CpuOp::kLinear, kTypeQ5_K, 2560, 2560, 1, false}, kX86Avx2)
+                  .variant == CpuVariant::kX86Avx2Q5K);
+static_assert(Select({CpuOp::kLinear, kTypeQ6_K, 2560, 2560, 1, false}, kX86Avx2)
+                  .variant == CpuVariant::kX86Avx2Q6K);
+static_assert(Select({CpuOp::kLinear, kTypeQ8_0, 2560, 2560, 1, false}, kX86Avx2)
+                  .variant == CpuVariant::kX86Avx2Q8_0);
+static_assert(Select({CpuOp::kLinear, kTypeF32, 256, 256, 1, false}, kX86Avx2)
+                  .variant == CpuVariant::kX86Avx2F32);
+static_assert(Select({CpuOp::kLinear, kTypeF16, 256, 256, 1, false}, kX86Avx2)
+                  .variant == CpuVariant::kX86Avx2F16);
 
 }  // namespace
 
@@ -85,6 +98,20 @@ const char* VariantName(CpuVariant v) {
       return "arm64_neon_attn_f16";
     case CpuVariant::kArm64NeonDeltaNet:
       return "arm64_neon_deltanet";
+    case CpuVariant::kX86Avx2F32:
+      return "x86_avx2_f32";
+    case CpuVariant::kX86Avx2F16:
+      return "x86_avx2_f16";
+    case CpuVariant::kX86Avx2Q4K:
+      return "x86_avx2_q4k";
+    case CpuVariant::kX86Avx2Q5K:
+      return "x86_avx2_q5k";
+    case CpuVariant::kX86Avx2Q6K:
+      return "x86_avx2_q6k";
+    case CpuVariant::kX86Avx2Q8_0:
+      return "x86_avx2_q8_0";
+    case CpuVariant::kX86Avx2AttnF16:
+      return "x86_avx2_attn_f16";
     case CpuVariant::kGenericMt:
       return "generic_mt";
     case CpuVariant::kReferenceScalar:
@@ -129,6 +156,11 @@ CpuFacts DetectCpuFacts(int threads) {
   f.has_dotprod = (hwcap & HWCAP_ASIMDDP) != 0;
   f.has_fp16 = (hwcap & HWCAP_FPHP) != 0 && (hwcap & HWCAP_ASIMDHP) != 0;
 #endif
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  __builtin_cpu_init();
+  f.has_avx2 = __builtin_cpu_supports("avx2");
+  f.has_fma = __builtin_cpu_supports("fma");
+  f.has_avx512 = __builtin_cpu_supports("avx512f");
 #endif
   return f;
 }

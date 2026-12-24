@@ -196,6 +196,16 @@ constexpr uint32_t RelFaSharedBytes(uint32_t rows) {
 /// partials. 16.5 KB: above Vulkan's guaranteed 16 KB, and not a pure number
 /// (the slot-sum reuse fixes the size), so 16 KB devices use the split path.
 inline constexpr uint32_t kDecSharedBytes = kWord * (4 * 1024 + 4 * 32);
+// Decode attention key slice (attention_dec_f16 / rel_attention_dec spec 0).
+inline constexpr uint32_t kDefaultDecSlice = 1024;
+inline constexpr uint32_t kMinDecSlice = 1024;
+inline constexpr uint32_t kMaxDecSlice = 4096;
+constexpr bool DecSliceValid(uint32_t s) {
+  return s >= kMinDecSlice && s <= kMaxDecSlice && (s & (s - 1)) == 0;
+}
+constexpr uint32_t DecSharedBytes(uint32_t slice) {
+  return kWord * (4u * slice + 4u * 32u);
+}
 
 /// Threads per workgroup of the FP16 GEMM with `tile`.
 constexpr uint32_t GemmThreads(uint32_t tile) {
@@ -287,6 +297,8 @@ struct Tuning {
   uint32_t matvec_rows = kDefaultMatvecRows;
   /// FlashAttention query rows per workgroup (FaRowsValid).
   uint32_t fa_rows = kDefaultFaRows;
+  /// Decode attention slice size (DecSliceValid; spec constant 0).
+  uint32_t dec_slice = kDefaultDecSlice;
   /// Shared memory to assume per workgroup, bytes, when below the device's
   /// (0: the device's). Simulates small devices (16 KB: the Vulkan minimum,
   /// V3D) on a larger one; the defaults are then picked for that size.
@@ -385,7 +397,8 @@ constexpr bool TuningValid(const Tuning& t, const DeviceFacts& f) {
   if (!GemmTileValid(g)) return false;
   const MmqSpec m = MmqSpecOf(t);
   if (!MmqTileValid(m) || !MatvecRowsValid(t.matvec_rows) ||
-      !GemmTileValid(t.mulmm_tile) || !FaRowsValid(t.fa_rows)) {
+      !GemmTileValid(t.mulmm_tile) || !FaRowsValid(t.fa_rows) ||
+      !DecSliceValid(t.dec_slice)) {
     return false;
   }
   const uint32_t limit = f.max_workgroup_threads;
@@ -476,6 +489,10 @@ constexpr bool ApplyItem(const char* begin, const char* end, Tuning* t) {
   }
   if (Equals(key, key_end, "fa_rows")) {
     t->fa_rows = v;
+    return true;
+  }
+  if (Equals(key, key_end, "dec_slice")) {
+    t->dec_slice = v;
     return true;
   }
   if (Equals(key, key_end, "shared_limit")) {

@@ -7,7 +7,7 @@
 // element is read before the final pass writes it, by the same thread).
 //
 // Extending: a fused residual add would read a second input here.
-layout(local_size_x = 256) in;
+layout(local_size_x_id = 0, local_size_x = 256) in;
 
 layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
 layout(set = 0, binding = 1) readonly buffer BufW { float W[]; };
@@ -20,15 +20,14 @@ layout(push_constant) uniform PC {
   float eps;
 } pc;
 
-const uint kThreads = 256u;
-shared float s_sum[kThreads];
+shared float s_sum[256];
 
 /// Sum of v over the workgroup (all threads get it).
 float WorkgroupSum(float v) {
   uint tid = gl_LocalInvocationID.x;
   s_sum[tid] = v;
   barrier();
-  for (uint s = kThreads / 2u; s > 0u; s >>= 1u) {
+  for (uint s = gl_WorkGroupSize.x / 2u; s > 0u; s >>= 1u) {
     if (tid < s) s_sum[tid] += s_sum[tid + s];
     barrier();
   }
@@ -43,15 +42,15 @@ void main() {
   uint in_at = t * pc.cols;
   uint out_at = (pc.out_first + t) * pc.cols;
   float sum = 0.0;
-  for (uint i = tid; i < pc.cols; i += kThreads) sum += X[in_at + i];
+  for (uint i = tid; i < pc.cols; i += gl_WorkGroupSize.x) sum += X[in_at + i];
   float mean = WorkgroupSum(sum) / float(pc.cols);
   float sq = 0.0;
-  for (uint i = tid; i < pc.cols; i += kThreads) {
+  for (uint i = tid; i < pc.cols; i += gl_WorkGroupSize.x) {
     float d = X[in_at + i] - mean;
     sq += d * d;
   }
   float inv = inversesqrt(WorkgroupSum(sq) / float(pc.cols) + pc.eps);
-  for (uint i = tid; i < pc.cols; i += kThreads) {
+  for (uint i = tid; i < pc.cols; i += gl_WorkGroupSize.x) {
     Out[out_at + i] = (X[in_at + i] - mean) * inv * W[i] + B[i];
   }
 }

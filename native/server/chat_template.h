@@ -51,9 +51,9 @@ std::optional<std::string> RenderQwen35(
 /// the byte length of the static tools+system+effort prefix. history_bytes as
 /// for RenderQwen35: Inkling has no generation header, so it is the whole
 /// prompt.
-std::optional<std::string> RenderInkling2(const json::Value& request,
-                                          std::string* error,
-                                          size_t* prefix_bytes = nullptr,
-                                          size_t* history_bytes = nullptr);
+std::optional<std::string> RenderInkling2(
+    const json::Value& request, std::string* error,
+    size_t* prefix_bytes = nullptr, size_t* history_bytes = nullptr,
+    std::vector<std::string>* image_urls = nullptr);
 
 }  // namespace odana::server

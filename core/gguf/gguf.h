@@ -35,6 +35,7 @@
 #include "base/bytes.h"
 #include "base/heap.h"
 #include "gguf/ggml_types.h"
+#include "quants/codec.h"
 
 namespace odana::gguf {
 
@@ -198,6 +199,10 @@ struct TensorInfo {
   uint64_t offset;
   uint64_t nbytes;
   uint64_t info_offset;  // where this tensor info starts in the file
+  // Null for tensors read from the file. A model's layout rewrite (e.g.
+  // models/qwen35_layout) sets it for tensors it synthesizes: their name is
+  // then alias[0 .. name_size), not file bytes at name_offset.
+  const uint8_t* alias;
 };
 
 static_assert(__is_trivially_copyable(Kv) && __is_trivially_constructible(Kv));
@@ -377,17 +382,30 @@ constexpr bool ReadDims(Cursor& c, TensorInfo* t) {
 /// Reads a tensor's ggml type and offset; computes its size in bytes.
 constexpr bool ReadTypeAndOffset(Cursor& c, TensorInfo* t) {
   if (!c.Read(&t->type)) return false;
-  const GgmlTypeTraits* traits = TraitsOf(t->type);
-  if (traits == nullptr || traits->block_size == 0) {
-    return c.Fail(Status::kBadTensorType);
+  uint64_t block_size = 0;
+  uint64_t type_size = 0;
+  if (t->type >= 1000u) {
+    const quants::CodecTraits* ext = quants::CodecTraitsOf(t->type);
+    if (ext == nullptr || ext->block_values <= 0 || ext->block_bytes <= 0) {
+      return c.Fail(Status::kBadTensorType);
+    }
+    block_size = uint64_t(ext->block_values);
+    type_size = uint64_t(ext->block_bytes);
+  } else {
+    const GgmlTypeTraits* traits = TraitsOf(t->type);
+    if (traits == nullptr || traits->block_size == 0) {
+      return c.Fail(Status::kBadTensorType);
+    }
+    block_size = traits->block_size;
+    type_size = traits->type_size;
   }
-  if (t->dims[0] % traits->block_size != 0) {
+  if (uint64_t(t->dims[0]) % block_size != 0) {
     return c.Fail(Status::kRowNotBlockMultiple);
   }
   const uint64_t elements =
       uint64_t(t->dims[0]) * t->dims[1] * t->dims[2] * t->dims[3];
-  const uint64_t blocks = elements / traits->block_size;
-  if (!CheckedMul(blocks, traits->type_size, &t->nbytes)) {
+  const uint64_t blocks = elements / block_size;
+  if (!CheckedMul(blocks, type_size, &t->nbytes)) {
     return c.Fail(Status::kTensorTooLarge);
   }
   return c.Read(&t->offset);
@@ -535,6 +553,7 @@ constexpr Status ParseInto(Bytes bytes, uint64_t file_size, Span<Kv> kvs,
     const uint64_t start = c.pos;
     TensorInfo& t = tensors[i];
     t.info_offset = start;
+    t.alias = nullptr;
     if (!c.ReadString(&t.name_offset, &t.name_size)) {
       return detail::Fail(c, file, int64_t(i), start);
     }

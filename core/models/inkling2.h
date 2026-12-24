@@ -74,6 +74,11 @@ class Inkling2 final : public Model {
                                 int32_t max_context, int32_t max_batch);
   [[nodiscard]] int32_t Forward(Span<const int32_t> tokens,
                                 int32_t first_position) override;
+  [[nodiscard]] bool ForwardGreedyAll(Span<const int32_t> tokens,
+                                      int32_t first_position,
+                                      Span<int32_t> out_tokens) override;
+  [[nodiscard]] bool ForwardNoHead(Span<const int32_t> tokens,
+                                   int32_t first_position) override;
   [[nodiscard]] int32_t ForwardEmbeddings(const EmbeddingInput& input,
                                           int32_t first_position) override;
   [[nodiscard]] Span<const float> Logits() override;
@@ -90,6 +95,8 @@ class Inkling2 final : public Model {
   [[nodiscard]] bool SpliceState(Span<uint8_t> state,
                                  Span<const uint8_t> earlier, int64_t first,
                                  int64_t end) const override;
+  [[nodiscard]] bool SetLoopContrast(LoopContrast mode, float omega,
+                                     float sure) override;
   [[nodiscard]] int64_t KvRowBytes() const override;
   [[nodiscard]] bool SaveKvRows(int64_t first, int64_t count,
                                 Span<uint8_t> dst) override;
@@ -109,6 +116,7 @@ class Inkling2 final : public Model {
 
   static constexpr int kControllers = 4;  // Q, K, V, FFN (llama.cpp order)
   static constexpr int kMaxBlocks = 8;    // depth_mix states - 1
+  static constexpr int kStates = 4;       // convolution states of a Slot
 
   struct Layer {  // one physical layer; trivial for AllocateSpan
     bool sliding;
@@ -155,6 +163,27 @@ class Inkling2 final : public Model {
   /// One layer application on x_ (n rows); `messages` when pass > 0.
   void ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
                   bool messages);
+  /// The layers behind the loop core on x_ (n rows). keep: also stores what
+  /// EarlyExit needs to run them again for the same position (one row).
+  void Epilogue(int64_t n, int32_t first_position, bool keep);
+  /// ClipQKV for layer l: q_, r_ in place, k and v into slot s's caches.
+  void WriteKv(const Layer& l, const Slot& s, backend::Tensor k,
+               backend::Tensor v, int64_t n, int32_t first_position);
+  /// Copies the epilogue's convolution states to (keep) or from exit_states_;
+  /// after: the set taken behind the real epilogue, else the one before it.
+  void CopyExitStates(bool keep, bool after);
+  /// LoopCD, one row: keeps the first pass's stream and its blocks (from
+  /// first_block on).
+  void KeepFirstPass(int64_t first_block);
+  /// LoopCD kLogits, after the real step at `position`: epilogue and head on
+  /// the first pass's stream, logits into exit_logits_host_. The convolution
+  /// states and KV row `position` hold the real step's values again after it.
+  void EarlyExit(int32_t position);
+  /// h += omega * (h - h_1) on x_ and the core's blocks (from first_block on).
+  void ContrastHidden(int64_t first_block);
+  /// Fills logits_host_ with z + omega_a * (z - z_1), or with z when the model
+  /// is sure (contrast_sure_); its argmax.
+  [[nodiscard]] int32_t ContrastLogits(int32_t position);
   /// Pushes x_ rows as the next block of the stack.
   void PushBlock(int64_t n);
   [[nodiscard]] backend::Norm NormOf(const backend::Weight& w) const {
@@ -186,6 +215,18 @@ class Inkling2 final : public Model {
   backend::Tensor logits_{};  // one row: the last token (padded vocabulary)
   Span<float> logits_host_;
   Span<const float> zeros_;  // host zeros for the convolution states
+  // LoopCD: the first pass's stream (one row), its blocks (one row each) and
+  // their first index; per epilogue layer the K and V rows ClipQKV was given
+  // and the convolution states before and after the real step.
+  LoopContrast contrast_ = LoopContrast::kOff;
+  float contrast_omega_ = 0, contrast_sure_ = 1;
+  bool contrasting_ = false;  // this Forward is contrasted
+  bool contrasted_ = false;   // logits_host_ holds the last contrasted row
+  backend::Tensor exit_x_{}, exit_blocks_{};
+  int64_t exit_first_block_ = 0;
+  Span<backend::Tensor> exit_states_;  // 2 sets of kStates per epilogue layer
+  Span<backend::Tensor> exit_kv_;      // K, V per epilogue layer, one row each
+  Span<float> exit_logits_host_;
   int32_t last_row_ = 0;
   // Queued chained steps, oldest at chain_head_ (a ring of kMaxChain).
   backend::StepTicket chain_[kMaxChain] = {};

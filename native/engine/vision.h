@@ -26,8 +26,10 @@
 #include <vector>
 
 #include "backend/cpu_backend.h"
+#include "cpu/cpu_fast_backend.h"
 #include "engine/engine.h"
 #include "gguf/gguf.h"
+#include "models/gemma4_vision.h"
 #include "models/inkling2_vision.h"
 #include "models/qwen35_vision.h"
 #include "vision/image_prep.h"
@@ -43,7 +45,8 @@ class VisionEngine {
   [[nodiscard]] std::string Load(const char* path, bool use_vulkan = false,
                                  bool fast_math = false);
   [[nodiscard]] const models::Qwen35VisionConfig& config() const {
-    return is_inkling_ ? inkling2_.config() : encoder_.config();
+    return is_gemma4_ ? gemma4_.config()
+                      : (is_inkling_ ? inkling2_.config() : encoder_.config());
   }
   [[nodiscard]] int64_t EncodePatches(Span<const float> patches,
                                       int32_t grid_h, int32_t grid_w,
@@ -78,12 +81,15 @@ class VisionEngine {
   MappedFile map_;
   gguf::File file_;
   backend::CpuBackend cpu_backend_;
+  std::optional<cpu::CpuFastBackend> cpu_fast_backend_;
 #ifdef ODANA_WITH_VULKAN
   std::optional<vulkan::VkBackend> vk_backend_;
 #endif
   models::Qwen35Vision encoder_;
   models::Inkling2Vision inkling2_;
+  models::Gemma4Vision gemma4_;
   bool is_inkling_ = false;
+  bool is_gemma4_ = false;
   std::vector<uint8_t> resized_, scratch_;
   std::vector<float> patches_;
   vision::ImageSize last_grid_;
