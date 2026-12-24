@@ -826,3 +826,18 @@ Oturmayan koşu için doğal cevap "emin olduğum bir hata yok" demektir; bu, `N
    *Sınav:* `pressure:1500:4`, 8 temiz dosya ve görülen 4 hatalı dosya, 1 tohum, 8000 token. *Geçer:* temizlerin en az 6'sı `NONE` ile biter **ve** hatalıların
    en az 3'ünde doğru satır. *Beklenti:* bitirme sorunu çözülür, ama temiz dosyalarda model yine bir satır uydurur (10.7'de "yok"a hiç yönelmiyordu).
 
+### 10.9 AIME 75–89, hiç görülmemiş (25 Aralık 01.55; `m_unseen_aime.jsonl`)
+
+15 soru, 1 tohum, 16 bin token'a kadar; kural kayıtlar üzerinde.
+
+| | doğru | yanlış kapanış | token |
+|---|---|---|---|
+| kendisi bitirsin | 10/15 | – | %100 |
+| ortalama ≥ 0,99 (0,9 ile aynı), iki kez | **11/15** | 0 (biçim düzeltmesinden önce 1) | %85 (önce %80) |
+
+- Kazanılan: 85 (80, 6–7 bin token'da oturdu; model 16 binde hâlâ bitirmemişti). Kaybedilen yok. Düşünmeden doğru: 0/15, yani düşünme burada gerekli.
+- **Emin yanlış:** 89. soruda iki kez 1,00 güvenle 1023. AIME cevabı 0–999 arasıdır; yoklamanın biçim kalıbı (`\d+`) bunu elemiyordu, `\d{1,3}` yapıldı.
+  Bu düzeltme **sonuç görüldükten sonra** yapıldı; kural yarışmanın tanımından geliyor ama kazancı ayrıca sınanmadı. 89 düzeltmeyle açık kalıyor, doğruya dönmüyor.
+- 80 / 81 / 88 / 89 hiç oturmadı (güven 0,5–0,87): baştan başlatmanın / nöbetin asıl sınavı bunlar.
+- Tekrar ret: "bitirdim mi" (AUC 0,20) ve itiraz ettirme (14 emin yanlıştan 0'ı değişti).
+

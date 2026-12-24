@@ -141,6 +141,16 @@ def test_how_near_the_model_is_to_ending_by_itself(tmp_path):
     assert probes.chance_of_end(s, tmp_path / "row.bin") == pytest.approx(0.6, abs=1e-3)
 
 
+def test_an_answer_outside_the_contest_s_range_closes_nothing():
+    loader = pytest.importorskip("tools.thinking_notes.benchmarks.loader")
+    if not (loader.DEFAULT_DATA_DIR / "aime24.jsonl").exists():
+        pytest.skip("the questions are not in the repository")
+    task = loader.load_aime(loader.DEFAULT_DATA_DIR / "aime24.jsonl", prefix="aime24")[0]
+    rule = probes.Rule(0.9, 2)
+    assert not rule.ends([probes.Probe(500, "1023", [1.0]), probes.Probe(1000, "1023", [1.0])], task)  # 0 to 999
+    assert rule.ends([probes.Probe(500, "023", [1.0]), probes.Probe(1000, "023", [1.0])], task)
+
+
 def test_a_list_is_judged_by_its_whole_answer(tmp_path, monkeypatch):
     monkeypatch.setattr(probes, "chance_of_yes", lambda *a, **k: 0.2)
     monkeypatch.setattr(probes, "chance_of_end", lambda *a: 0.0)
