@@ -390,7 +390,27 @@ def test_a_loop_starts_again_too(tmp_path):
     assert row["restarts"] == 5 and "aaaaaaa" not in s.decode(s.context) and row["answer"] == "{} so"
 
 
-@pytest.mark.parametrize("text", ["tell:6:0.9:2:12", "sleep:append:keep-kv:15+probe:6:0.9:2:12"])
+def test_unsettled_thinking_waits_for_its_next_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr(drive, "TURNS", 2)
+    # One paragraph a turn. The first thinking settles in its second turn: its
+    # "42" from before still counts, the "7" of the other one does not.
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\nccccccc\n\n} so#", ["42}", "7}", "42}"])
+    row = drive.solve(s, SHORT, drive.parse_policy("turns:6:0.9:2:6"), limit=500, scratch=tmp_path / "row.bin")
+    assert (row["policy"], row["restarts"], row["answer"]) == ("turns:6:0.9:2:6", 1, "{} so")
+    context = s.decode(s.context)
+    assert "aaaaaaa\n\nccccccc\n\n" in context and "bbbbbbb" not in context
+
+
+def test_thinking_that_loops_loses_its_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr(drive, "TURNS", 2)
+    s = Probed("aaaaaaa\n\nbbbbbbb@ccccccc\n\nddddddd\n\n} so#", ["42}", "7}", "42}"])
+    row = drive.solve(s, SHORT, drive.parse_policy("turns:6:0.9:2:6"), limit=500, scratch=tmp_path / "row.bin")
+    # b is gone, c begins in its place, then a goes on.
+    assert row["restarts"] == 2 and row["answer"] == "{} so"
+    assert "aaaaaaa\n\nddddddd\n\n" in s.decode(s.context)
+
+
+@pytest.mark.parametrize("text", ["turns:6:0.9:2", "tell:6:0.9:2:12", "sleep:append:keep-kv:15+probe:6:0.9:2:12"])
 def test_only_a_plain_probe_can_start_again(text):
     with pytest.raises(argparse.ArgumentTypeError):
         drive.parse_policy(text)

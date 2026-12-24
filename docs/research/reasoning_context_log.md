@@ -735,4 +735,35 @@ token'ı başına 15 ms; bir kısa yoklama ~0,2 s, yani 500 token'da bir sorulun
    token; N = 3000: 4,00/4, 2880; başlatmasız: 3,33/4, 4017. N = 1000 erken: 6017 token.
    *Beklenti (25 Aralık 00.10, görülmeyen dosyaların yoklamaları daha yokken):* N = 3000 görülmeyen 4 dosyada başlatmasız kuraldan az olmayan doğru ve daha az token.
    Yanılma yolu: her tohum aynı yanlışta emin olursa başlatma işe yaramaz.
+   *Kuram:* bu, süresi rastgele olan bir algoritmayı yeniden başlatma sorunudur (Las Vegas). Süre dağılımı biliniyorsa sabit kesim en iyidir; bilinmiyorsa
+   Luby dizisi (1, 1, 2, 1, 1, 2, 4 … × birim) en iyiye logaritmik çarpan kadar yakındır (Luby, Sinclair, Zuckerman 1993
+   [[Ö]](https://cs.utexas.edu/~diz/Sub%20Websites/Research/optimal_speedup_of_las_vegas_algorithms.pdf)); kazanç ağır kuyruktan gelir. Kısa yoklama burada
+   "bitti mi" sınamasının yerini tutar. Dil modelinin düşünmesine uygulayanı bir aramada bulamadım. Farkı: Las Vegas'ta biten cevap doğrudur, bizde emin
+   cevap yanlış olabilir; bu yüzden yanlış kapatma ayrıca sayılmalı. TAAR ([2601.11940](https://arxiv.org/abs/2601.11940)) baştan değil, tuzağın başladığı
+   yerden yeniden başlatıyor ve bunun için eğitilmiş bir tanı modeli kullanıyor; başarısızlıkların %89'unda sonraki düşünme kök hatayı düzeltmiyor [Ö].
+
+7. **Nöbetleşe düşünme (`turns`).** Oturmayan düşünme atılmaz: KV'si ana belleğe alınır (~0,1 s), sıra başka tohuma geçer, hepsi birer tur dönünce ilki
+   kaldığı yerden sürer; ilk oturan cevap verir. Atıp başlatmanın zayıf yeri, kesimin kısa seçilmesidir; burada hiçbir düşünme boşa gitmez.
+   *Çevrimdışı hesap (görülen 4 dosya × 3 tohum):* 1000 / 1500 / 2000 / 3000 token'lık turlarda hep 4,00/4 dosya (3871 / 2913 / 2454 / 2880 token); atıp
+   başlatma 1000 ve 1500'de 3,33/4'e düşüyor, Luby dizisi de öyle. İki tohumun aynı cevapta oturmasını beklemek ("bağımsız teyit"): 3,00/4 ve 10174 token,
+   yanlış kapatma olmadığı sürece gereksiz. *Beklenti (00.20, ölçümden önce):* canlı koşuda görülmeyen dosyalarda `probe:500:0.9:2`den az olmayan doğru,
+   daha az token. Bir dil modelinin düşünmesinde bunu yapanı görmedim (arama dar: iki sorgu).
+
+### 10.5 Ek soruların sonucu: görülen veri (25 Aralık 00.10)
+
+12 hata avı ve 15 AIME (60–74) kaydı, her 500 token'da bir yoklama; satırlar `m_seen_bugs.jsonl`, `m_seen_aime.jsonl`, `m_audit.jsonl`. AUC: rastgele bir doğru
+yoklamanın puanının rastgele bir yanlışınkinden yüksek olma payı (0,5 = bilgi yok).
+
+| soru | hata avı (180 doğru / 59 yanlış) | AIME (65 / 80) | karar |
+|---|---|---|---|
+| kısa cevabın ortalama güveni (kuralın kullandığı) | **1,000** (0,997 / 0,619) | **1,000** (0,999 / 0,661) | kalır |
+| 1. "Bitirdim mi?" P(evet) | 0,513 | 0,167 (ters yönde) | **ret**: "evet" en çok düşünmenin **başında** çıkıyor |
+| 2. itiraz ettirip yeniden sorma | 180 doğrudan 0'ı değişti | 65 doğrudan 0'ı, emin 10 yanlıştan 0'ı değişti | **ret**: hiçbir şeyi ayırmıyor |
+| ThinkBrake: P(düşünmeyi bitir) paragraf sonunda | 0,494 | 0,523 | **ret**: her yerde ~0 |
+
+- Güven kademeli artmıyor, **sıçrıyor**: son yanlış yoklama 0,5–0,87, ilk doğru yoklama 0,97–1,00. Yoklama, modelin sonucu düşünmesine yazıp yazmadığını
+  okuyor gibi; bu yüzden aynı koşunun yoklamaları bağımsız kanıt değildir (180 yoklama = 10 koşu).
+- Liste cevapları (audit 41–43): o an verilen tam cevaptaki doğru madde sayısı 10 → 18 düzenli büyüyor, "bitirdim mi" bunu izlemiyor. Listeler için durma
+  kuralı hâlâ yok. "İki tam cevap aynı uzunlukta" kuralı 41 ve 42'de birer madde kaybettirirdi (17, 17 → 18).
+- 3. soru (P(NONE)) ancak temiz dosyalarla değerlendirilebilir; hatalı dosyalarda ≤ 0,01.
 

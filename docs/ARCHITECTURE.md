@@ -1793,6 +1793,7 @@ flowchart LR
 | `check:N` | `drive.py` | N token'da bir deneme cevabı yazılır; token başına ortalama en yüksek olasılık `SURE`'u geçerse cevap verilir, geçmezse deneme silinir ve düşünme sürer (DEER'in ölçütü) |
 | `probe:N:P:K` | `drive.py`, `probes.py` | **kısa** deneme cevabı: sonuca götüren sözleri çalıştırıcı besler (`\boxed{`, `LINE `), yalnız ardından gelen sonuç token'ları okunur. Son K cevap aynıysa ve her biri ortalama ≥ P ise düşünme kapanır. Katlayan bir kolun arkasına `+probe:N:P:K` olarak da eklenir |
 | `probe:N:P:K:R` | `drive.py` | aynısı, ama R token içinde oturmayan (ya da döngüye giren) düşünme atılır ve istem yeni tohumla baştan düşünülür; kalan bütçe R'den azsa son deneme sonuna kadar gider. Katlamayla birleşmez (atılan düşünmenin notu olmaz) |
+| `turns:N:P:K:Q` | `drive.py` | aynısı, ama Q token'da oturmayan düşünme atılmaz: KV'si saklanır, sıra başka tohumun düşünmesine geçer (`TURNS` tane), hepsi birer tur dönünce ilki kaldığı yerden sürer. İlk oturan cevap verir; döngüye giren atılır, yerine yenisi başlar |
 | `sleep-done` | `notes.py` | `sleep-cursor`, ama imleç satırının başını çalıştırıcı besler; not `next = none` diyorsa düşünme kapatılır ve cevap istenir ("devam ediyorum" denmez) |
 | `oracle-N` | `variants.py` | notsuz; sonuçların kendisini taşıyan cümlelerin KV'si kalır. Cümle seçen her yöntemin (1.3, 2.3, 3.1) tavanı |
 | `--refs` | `drive.py` | ekili hatalı dosyada düşünürken projenin öteki dosyalarındaki tanımlar `[REF]` ile gelir (E6b, gerçek proje) |
