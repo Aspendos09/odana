@@ -817,3 +817,12 @@ Hata avı dosyalarının temiz hâlleri, 8 dosya × 1 tohum. Doğru cevap `NONE`
 (`hard_key.json`) hatalı ve temiz hâlleri. *Geçer:* temizlerde en çok 1/10 yanlış kapanış. Canlı koşuların hepsi bundan sonra 0,99 ile.
 Oturmayan koşu için doğal cevap "emin olduğum bir hata yok" demektir; bu, `NONE`'u sormadan söylemenin yolu olabilir (otur ya da çekil).
 
+### 10.8 Uyku baskısı (`pressure`, sonuçtan önce yazıldı, 01.25)
+
+9. **Bitirme işaretine zamanla artan ek puan.** Paragraf başlarında düşünmeyi bitirme olasılığı 857 yoklamanın 833'ünde 5·10⁻⁷'den küçük, en çok 3·10⁻⁵: model hemen
+   hiç kendiliğinden bitirmiyor. Uykuda adenozin nasıl uyanık geçen süreyle birikirse, burada N token'dan sonra işaretin logitine 1000 token başına S
+   eklenir. Kapatmaktan farkı: durulacak yeri ve cevabı model seçer, `NONE` da diyebilir. Yakın iş: bütçe yönlendirme
+   ([2506.13752](https://arxiv.org/html/2506.13752v1), öğrenilen bir kestirici ile) [arama özeti]; işarete artan sabit ek puanı ölçen bulamadım (tek sorgu).
+   *Sınav:* `pressure:1500:4`, 8 temiz dosya ve görülen 4 hatalı dosya, 1 tohum, 8000 token. *Geçer:* temizlerin en az 6'sı `NONE` ile biter **ve** hatalıların
+   en az 3'ünde doğru satır. *Beklenti:* bitirme sorunu çözülür, ama temiz dosyalarda model yine bir satır uydurur (10.7'de "yok"a hiç yönelmiyordu).
+

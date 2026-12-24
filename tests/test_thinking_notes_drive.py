@@ -416,6 +416,23 @@ def test_only_a_plain_probe_can_start_again(text):
         drive.parse_policy(text)
 
 
+def test_pressure_to_end_grows_with_the_thinking():
+    s = Model("aaaaaaa\n\n" * 6 + "end|" + _pad(SAY) + "yes#")
+    policy = drive.parse_policy("pressure:18:100")
+    row = drive.solve(s, TASK, replace(policy, chunk=9), limit=500)
+    assert row["policy"] == "pressure:18:100" and row["solved"] == ["x"] and s.drops == []
+    pushed = [-c.get("penalty", 0) for c in s.calls]
+    # Nothing for 18 tokens, then 100 logits per 1000 tokens, and nothing for the answer.
+    assert pushed[:6] == pytest.approx([0, 0, 0, 0.9, 1.8, 2.7]) and pushed[-1] == 0
+    assert all(c["penalty_ids"] == [EM] for c in s.calls if c.get("penalty"))
+
+
+def test_pressure_has_a_ceiling():
+    s = Model("aaaaaaa\n\n" * 9 + "|" + _pad(SAY) + "yes#")
+    drive.solve(s, TASK, replace(drive.parse_policy("pressure:9:9000"), chunk=9), limit=500)
+    assert max(-c.get("penalty", 0) for c in s.calls) == drive.PRESSURE_MAX
+
+
 def test_tell_says_the_answer_once_before_it_closes(tmp_path):
     trials = ["42}"] * 4
     s = Probed("aaaaaaa\n\nbbbbbbb\n\nccc|" + _pad(SAY) + "{42}#", trials)

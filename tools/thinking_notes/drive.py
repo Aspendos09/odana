@@ -28,6 +28,8 @@ For each task and policy:
             TURNS thoughts (seeds) go on by turns of TURN tokens until one settles;
   tell:N:SURE:SAME  as probe, but the first time the model is only told what
             it already answers (probes.TELL) and may end by itself or object;
+  pressure:N:SLOPE  after N tokens the marker that ends the thinking gets SLOPE
+            logits more per 1000 tokens: the model still chooses where to end;
   close:N   the thinking is closed after N tokens and the answer asked for.
 The style sleep-done ends the thinking when its note says that nothing is left.
 A task's library and archived notes are fed into the thinking when a name comes
@@ -79,6 +81,8 @@ PENALTY_IDS = 30  # of the loop's first tokens
 PAUSE = "\n\nI stop for a moment and take stock of what I know and what is still missing. I go on only with what is missing.\n\n"
 SURE = 0.95  # DEER (2504.15895): mean of the best token's probability over a trial answer
 TRIAL_TOKENS = 80
+PRESSURE_STEP = 250  # tokens between two rises of the pressure to end
+PRESSURE_MAX = 20.0  # logits: the marker's probability at a paragraph end was about 1e-6, 14 logits below even (log 10.8)
 TURNS = 3  # thoughts going on by turns: as many seeds as the offline calculation had (log 10.4, idea 6)
 TABLE = "TABLE SO FAR\n{notes}\nNEW PART OF THE LOG\n{raw}"
 
@@ -96,10 +100,13 @@ class Policy:
     rule: probes.Rule | None = None
     tells: bool = False  # the rule first tells, then closes
     after: int = 0  # tokens an attempt may think without settling (0: no limit)
+    slope: float = 0  # pressure: logits per 1000 tokens
     keeps: bool = False  # such an attempt waits for its next turn instead of being thrown away
 
     @property
     def name(self) -> str:
+        if self.style == "pressure":
+            return f"pressure:{self.after}:{self.slope:g}"
         folding = f"{self.style}:{self.mode}:{self.arm}:{self.chunk}" if self.folds else f"{self.style}:{self.chunk}"
         probing = f"{'tell' if self.tells else 'turns' if self.keeps else 'probe'}:{self.every}:{self.rule.sure:g}:{self.rule.same}" + f":{self.after}" * bool(self.after) if self.every else ""
         return probing if self.style == "probe" else folding + f"+{probing}" * bool(probing)
@@ -396,6 +403,8 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             used = TONIC_TOKENS - hot
             most = min(most, stage - used % stage)
             drawn |= {"penalty": PENALTIES[used // stage], "penalty_ids": sorted(set(folder.circle[:PENALTY_IDS]))}
+        elif folding and policy.style == "pressure" and total > policy.after:
+            drawn |= {"penalty": -min(PRESSURE_MAX, policy.slope * (total - policy.after) / 1000), "penalty_ids": [end_thought]}
         elif hot:
             most = min(most, hot)
             drawn = {"temperature": TONIC_TEMPERATURE}
@@ -468,7 +477,7 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
         row |= {"asleep_tokens": folder.asleep_tokens, "asleep_peak": folder.asleep_peak, "again": worked_again(parts, folder.written)}
     if checks:
         row["checks"] = checks
-    if policy and policy.after:
+    if policy and policy.after and policy.every:
         row["restarts"] = restarts
     return row
 
@@ -537,13 +546,15 @@ def table(rows: list[dict]) -> str:
 
 
 def parse_policy(text: str) -> Policy | None:
-    """"full", close:TOKENS, pause:TOKENS, check:TOKENS, probe:TOKENS:SURE:SAME[:AFTER],
+    """"full", close:TOKENS, pause:TOKENS, check:TOKENS, pressure:TOKENS:SLOPE, probe:TOKENS:SURE:SAME[:AFTER],
     turns:TOKENS:SURE:SAME:TURN, tell:TOKENS:SURE:SAME or
     STYLE:MODE:ARM:CHUNK, this one also with "+probe:..." behind it."""
     if text == "full":
         return None
     if plain := re.fullmatch(r"(close|pause|check):(\d+)", text):
         return Policy(plain[1], "", "", int(plain[2]))
+    if pressed := re.fullmatch(r"pressure:([1-9]\d*):(\d+(?:\.\d+)?)", text):
+        return Policy("pressure", "", "", PRESSURE_STEP, after=int(pressed[1]), slope=float(pressed[2]))
     text, _, probing = text.partition("+") if not text.startswith(("probe:", "tell:", "turns:")) else ("", "", text)
     if probing:
         if not (asked := re.fullmatch(r"(?:probe|tell|turns):([1-9]\d*):([01]|0\.\d+):([1-9])(?::([1-9]\d*))?", probing)):
