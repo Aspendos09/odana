@@ -767,3 +767,53 @@ yoklamanın puanının rastgele bir yanlışınkinden yüksek olma payı (0,5 = 
   kuralı hâlâ yok. "İki tam cevap aynı uzunlukta" kuralı 41 ve 42'de birer madde kaybettirirdi (17, 17 → 18).
 - 3. soru (P(NONE)) ancak temiz dosyalarla değerlendirilebilir; hatalı dosyalarda ≤ 0,01.
 
+**Bilgi mi, yazı mı? (deney, sonuçtan önce yazıldı, 00.25.)** Güven sıçradığına göre yoklama belki modelin bildiğini değil, düşünmesine yazdığı sayıyı okuyor.
+Nedensel sınama: kuralın kapattığı yere kadarki kayıtlı düşünmede (a) cevabın her geçişi 7 fazlasıyla değiştirilir, (b) cevabı anan paragraflar çıkarılır,
+(c) yalnız son 300 token bırakılır; kısa cevap yeniden sorulur. Ayrıca düşünmesiz "şu cevap doğru mu?" sorusu gerçek ve değiştirilmiş cevapla sorulur.
+*Beklenti:* (a) çoğunlukla değiştirilmiş sayıyı ≥ 0,9 güvenle söyler; yani güven "karar verdi" demektir, "doğru" demek değildir. Bu çıkarsa, kuralın yanlış kapatmaya
+karşı kendi koruması yoktur ve temiz dosyalarda / zor sorularda ayrı bir denetim gerekir.
+
+### 10.6 Kural görülmeyen hata avında (25 Aralık 00.45; `m_unseen_bugs.jsonl`)
+
+4 dosya × 3 tohum, her biri 12 bin token'a kadar düşünüldü; kural kayıtlar üzerinde.
+
+| | doğru | yanlış | cevapsız | dosya başına token |
+|---|---|---|---|---|
+| düşünmeyi kendisi bitirsin | 3/12 | 0 | 9 | ~11 200 |
+| `probe:500:0.9:2` | **11/12** | **1** | 0 | 1386 |
+| nöbetleşe / baştan başlat, 1500–3000 token (hesap, tohum sıralarının ortalaması) | 4,00/4 dosya | 0 | 0 | 1359–1449 |
+| **hiç düşünmeden** kısa cevap (denetim) | **12/12** | 0 | 0 | 0 |
+
+- Beklenti (B) tuttu: kural görülmeyen dosyalarda da kazandırıyor ve kaybettirmiyor. Baştan başlatma (fikir 6) ve nöbet (7) beklentileri de hesapta tuttu.
+- **Ama bu küme kolaymış:** son satır, dördünün de düşünmeden bilindiğini gösteriyor (güven 0,80–0,92). Yani burada ölçülen, kuralın düşünmenin zararını
+  önlemesidir; "düşünme gerektiğinde de çalışıyor" iddiası 10.2'deki görülen dosyalara (düşünmeden 3/12) dayanıyor. Bu yüzden on yeni, daha ince hatalı
+  dosya hazırlandı (`hard_key.json`, sonuçlar görülmeden; satırlar temiz dosyalara tek tek yerleştirildi).
+- **İlk emin yanlış:** `timebase.py` tohum 1/3: düşünmeden 121 (doğru, 0,80) diyen model 2–3 bin token sonra 148'e geçti ve 1,00 güvenle orada kaldı. Güven
+  yanlışı ayırmadı (AUC 0,42), itiraz ettirme de (17'de 0 değişti). İki tohumun aynı cevapta oturması ayırırdı (4,00/4 dosya, 2948 token).
+
+8. **Taze göz (`fresh_look.py`, sonuçtan önce yazıldı, 00.55).** Uzun düşünmenin içinden sorulan her şey (güven, itiraz) o düşünmenin yazdığını tekrarlıyor.
+   Bu yüzden denetim dışarıdan yapılmalı: oturan aday satır, düşünme olmadan, yeni bir istemle sorulur; hem bütün dosyayla hem yalnız çevresindeki 60
+   satırla, bir de 800 token'lık kısa düşünmeyle. Sınama çiftli: aynı satırın hatalı ve temiz hâli (18 çift). *Geçer:* bir yolun AUC'si ≥ 0,85.
+   *Beklenti:* yalnız çevre + kısa düşünme en iyi, düşünmesiz bütün dosya en kötü.
+
+### 10.7 Hatasız dosyalar: kural 0,9 geçmedi, 0,99 aday (25 Aralık 01.20; `m_clean.jsonl`)
+
+Hata avı dosyalarının temiz hâlleri, 8 dosya × 1 tohum. Doğru cevap `NONE`.
+
+- **Kendisi bitirsin: 8'in 8'i 12 bin token'da kesildi, hiçbiri cevap vermedi.** Model "hata yok" sonucuna varıp bitiremiyor.
+- **`probe:500:0.9:2`: 8'in 3'ünde yanlış satırla kapanıyor** (`sensor_health` 288, `battery` 104, `bench` 130). Koşul ≤ 1/8 idi: **geçmedi.** Üç satırı
+  gözle okudum, gösterdikleri yerde açık bir hata görmedim (tam denetim değil).
+- 3. fikir (P(NONE)): hatasız dosyada da ≤ 0,03. **Ret.** `LINE ` diye başlayan yoklama "yok" diyemez, model de "yok"a yönelmiyor.
+- Ayrım yine güvende, ama uçta: gerçek hatalarda 1,00'de duruyor, bu üç uydurmada 0,91–0,99 arasında geziyor.
+
+| kural | hata avı, görülen 12 | hata avı, görülmeyen 12 | hatasız 8 (yanlış kapanan) | AIME 60–74 |
+|---|---|---|---|---|
+| ortalama ≥ 0,90, iki kez | 10 doğru, 0 yanlış, %34 token | 11, 1, %12 | **3** | 10 kapanış, 0 yanlış, %66 |
+| ortalama ≥ 0,98, iki kez | 10, 0, %36 | 11, 1, %16 | 2 | aynı |
+| **ortalama ≥ 0,99, iki kez** | 10, 0, %39 | 11, 1, %19 | **0** | aynı |
+| ortalama ≥ 0,995, iki kez | 10, 0, %41 | 10, 1, %23 | 0 | aynı |
+
+**Uyarı:** 0,99 bu tabloya bakılarak seçildi ve pay dar (0,98'de 2 yanlış, 0,995'te bir doğru eksik). Sınavı, seçimden sonra koşulacak on yeni dosyanın
+(`hard_key.json`) hatalı ve temiz hâlleri. *Geçer:* temizlerde en çok 1/10 yanlış kapanış. Canlı koşuların hepsi bundan sonra 0,99 ile.
+Oturmayan koşu için doğal cevap "emin olduğum bir hata yok" demektir; bu, `NONE`'u sormadan söylemenin yolu olabilir (otur ya da çekil).
+
