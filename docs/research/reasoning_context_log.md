@@ -340,7 +340,7 @@ adımında K'yi çift sayıya da eklemek. Kural notta doğru yazıyor; notun tek
 dalı hiç gösterilmiyor. Model sonra bir tutarsızlık görünce kesinleşmiş sonuçları baştan denetlemeye başladı, üçüncü notu
 bitirince de listeyi cevap sanıp eksik cevapla durdu.
 
-**Hipotez (sınanmadı):** örnek her dalı göstermeli ya da notla birlikte son çözülmüş birkaç parça ham olarak kalmalı.
+**Hipotez (sonradan sınandı, ilk yarısı çürüdü: 9.1):** örnek her dalı göstermeli ya da notla birlikte son çözülmüş birkaç parça ham olarak kalmalı.
 
 ### 5.12 4 yuvalı kapılı not, hata avında (05.56–06.06)
 
@@ -477,3 +477,142 @@ gerçekten erken geçiyor (karakter 2980).
 
 `logits` hızının %31 düşmesi, tasarım notundaki %3–4 tahmininden çok uzak: notun kapısı `p₁ − p₂` bilinmeden 1. geçişin çıkışını atlamayı
 varsayıyor; prototip bunu her token'da koşuyor. Sıcaklık 0'da herhangi bir küçük değişiklik de döngüyü bozabilir; dört tohumlu denetim bunun için.
+
+### 9.1 `long-71`, 5 tohum (23.32–01.22): dal kapsayan örnek yetmiyor
+
+| Yöntem | Tohum 0 / 1 / 2 / 3 / 4 | Ortalama | Cevapla biten | Ortalama süre (s) | Ortalama tepe |
+|---|---|---:|---:|---:|---:|
+| full | 99 / 0 / 99 / 99 / 46 | 68,6 | 4/5 | 423 | 32384 |
+| **scaffold-cases 4000** | 0 / 51 / 0 / 84 / 0 | **27,0** | 2/5 | 567 | 16435 |
+| scaffold-method 4000 | 13 / 0 / 0 / 0 / 55 | 13,6 | 2/5 | 493 | 15630 |
+
+**Kaldı:** koşul ortalama ≥ 95'ti. İki not kolu arasındaki 27'ye 14 farkı beş tohumla ayırt edilemez; tepe `full`'un yarısı, süre daha uzun.
+
+**Neden (her sonuç, kuralın yanlış okunmuş biçimiyle yeniden hesaplanarak sınandı).** Yanlışların çoğu tek hata: çift kalanı yarıya bölüp
+**üstüne** tek dalının sayısını da eklemek (`16 → 8; +43 → 51; +31 → 82`, doğrusu 39). Parçalarda işlenen sonuçlar:
+
+| Yöntem | Doğru | İki dalı birden uygulayan | Başka yanlış |
+|---|---:|---:|---:|
+| scaffold-cases | 718 | 259 (%26) | 31 |
+| scaffold-method | 642 | 156 (%19) | 18 |
+| full | 438 | 51 (%10) | 11 |
+
+- **Örnek hipotezi çürüdü.** `scaffold-cases` notları beş tohumda da R1 (iki kalan da tek) ile R2'yi (ilk kalan çift, `18 → 9; +76 = 85`)
+  gösteriyor, yani çift dalı doğru yazılmış; hata yine sürüyor. Tohum 1'de ve tohum 3'ün 1. notundan sonra iki örnek de baştan sona doğru,
+  sonraki parçalarda yine topluca yanlış var.
+- **Yan bulgu:** tohum 0, 2, 4'te ve tohum 3'ün ilk notunda R2 örneği başka bir hata taşıyor (ikinci adımda `+34` yerine `+23`: 134, doğrusu
+  145). Modelin seçtiği örnek denetlenmeden nota girince yanlışı da taşıyor.
+- **Hata yalnız katlamadan doğmuyor.** Tohum 1 ve 4'te daha ilk katlamadan önce var; `full` tohum 4'teki 54 yanlışın 53'ü de bu.
+- **Hata öbek öbek geliyor:** kimi parça baştan sona doğru, kimi parça yarısı yanlış. Olası açıklama (sınanmadı): model okuma biçimini parçanın
+  başında seçip sürdürüyor, her katlama da yeni bir seçim. 70 yazmaçta bu okuma sonucu değiştiriyor.
+- **İkinci sorun bitirememek:** sonuçlara güvenmeyip baştan hesaplıyor (`scaffold-cases` 318, `scaffold-method` 225 sonuç yeniden). `full`
+  tohum 1'de 100 değerin 100'ü doğruydu, ama denetlemeyi bırakıp cevabı yazmadı.
+
+**Düzeltme:** gece 00.02'deki ara okumada "bu hata neredeyse kayboldu (≈5/95)" denmişti. Yanlıştı: betik yalnız "bölmeden ekleme"yi arıyordu.
+
+### 9.2 İmleç ve güven yoklaması (01.22–02.02), dosya başına tek koşu, sınır 12000 token
+
+| Görev | full | sleep-cursor (hata avı 3000, audit 2000) | check:3000 (eşik 0,95) |
+|---|---|---|---|
+| gnss.py | 0/1, 218 s | 0/1, 305 s | 0/1, 217 s |
+| sensor_health.py | 0/1, 213 s | **1/1, 99 s** | 0/1, 209 s |
+| rtl_margin.py | 0/1, 209 s | **1/1, 257 s** | 0/1, 207 s |
+| flight.py | 0/1, 219 s | 0/1, 317 s | 0/1, 218 s |
+| audit-41 | 18/18, 75 s | 0/18, 240 s (sınır) | 16/18, 53 s |
+| audit-42 | 18/18, 94 s | 18/18, 95 s | 18/18, 54 s |
+| audit-43 | 18/18, 62 s | 0/18, 232 s (sınır) | 16/18, 52 s |
+
+**İki kol da kaldı.** `sleep-cursor` iki hatayı buldu, erken yanlış cevap vermedi, ama audit'in ikisini bitiremedi. `check` hata avında hiç
+durmadı, audit'te ise ikişer yanlış satırı bulmadan durdu.
+
+**Ham kayıttan:**
+- **İmleç yerini tutuyor, bitişi tetiklemiyor.** audit-41'in 2. notunda dokuz yanlışın dokuzu ve `CHECKED E90, next none (all entries checked)` var;
+  model yine baştan başlıyor, sonraki üç not bunun aynısı. audit-43'te de dokuz yanlış 2. notta tamam. Hata avında imleç satırı hiç
+  yazılmadı; notlar "fine" satırlarıyla ya da aynı satırın tekrarıyla doldu.
+- **Güven, "bitti mi"yi ölçmüyor.** audit'te eksik cevabın güveni 0,9995 ve 0,999. Hata avında doğru deneme cevapları 0,82–0,87, yanlışlar
+  0,73–0,76: 0,95 eşiği hiçbirini geçirmiyor.
+- **Cevap var, yazılmıyor.** 9000 token'daki deneme cevabı dört dosyanın **dördünde de** doğru (puanlayıcıyla), `full` ise 12000'de cevapsız
+  kalıp 0/4 alıyor. `sensor_health` ve `rtl_margin` daha 3000'de doğru.
+
+**Sonradan bulunan, sınanmamış iki kural** (aynı veriden çıktılar, bu veriyle doğrulanmış sayılmazlar):
+1. Not "kalan iş yok" diyorsa düşünmeyi kapat, cevabı iste. audit-41 ve 43'ü 2. nottan sonra bitirirdi.
+2. Art arda iki deneme cevabı aynı bulguyu veriyorsa kapat. `sensor_health` ve `rtl_margin` 6000'de biterdi; `gnss` (128 → 109 → 108) ve
+   `flight` (517 → 518 → 480) sürerdi. `flight`'taki 517/518 farkı kıl payı: satır toleransı olsaydı yanlış cevapla dururdu.
+
+### 9.3 Olay güdümlü katlama, AIME 2024'ün 60–74 numaralı 15 sorusu (02.02–03.08), sınır 16000 token, tek tohum
+
+| Kol | Doğru | Sınıra takılan / döngü | Toplam süre (s) | Toplam token | En büyük tepe |
+|---|---:|---|---:|---:|---:|
+| full | 11/15 | 3 / 1 | 1682 | 107857 | 16151 |
+| `scaffold-cases:append:splice:8000` | 11/15 | 4 / 0 | 1973 (+%17) | 121463 | 9431 |
+| **check:3000** (eşik 0,95) | **14/15** | 1 / 0 | **1473 (−%12)** | 91450 | 16151 |
+
+**Olay güdümlü katlama kaldı.** Hiç soru kaybettirmedi ama kazandırmadı da: `full`'un çözemediği 62, 63, 66, 73'ü o da çözemedi. Süre koşulu
+(en çok %5) tutmadı, tepe 1,7 kat düştü (koşul en az 2,5). Katlama 15 sorunun 6'sında gerçekleşti, ikisi doğru bitti (65, 70). Soru 62'deki
+döngüyü kesti, model yine sonuca varamadı.
+
+**Güven yoklaması burada iyi, ama 14'e 11 farkının tamamı ona yazılamaz.** Eşik dört soruda düşünmeyi kapattı (61, 62, 65, 70), dördü de doğru;
+65 ve 70 böylece 158 → 102 s ve 211 → 52 s sürdü. Kazanılan üç sorudan yalnız 62 (`full`'da döngü) erken kapanmayla geldi. 66 ve 73 kendiliğinden
+bitti: yoklamadan sonra örnekleme `full`'dan ayrılıyor, yani bunlar başka bir rastgele yol. Tek tohumla bu ikisi şans olabilir.
+Güven burada bitişi ayırdı, audit'te ayırmadı (9.2): tek sayılık cevapta "emin" olmak "bitti" demek, liste cevabında değil.
+
+### 9.4 LoopCD
+
+**a) Döngüye giren iki soru, sıcaklık 1, 4 tohum (03.08–03.21).** HumanEval+ 31 ve 40:
+
+| Kol | Doğru | Döngü | Toplam token | Toplam süre (s) | token/s |
+|---|---:|---:|---:|---:|---:|
+| full | 8/8 | 0 | 17894 | 278 | 64 |
+| `hidden:0.25` | 8/8 | 0 | 15389 | 239 | 64 |
+| `logits:0.5` | 8/8 | 0 | 12214 | 279 | 44 |
+
+**LoopCD'nin döngüyü çözdüğü gösterilemedi.** `full` da sıcaklık 1'de hiç döngüye girmiyor; 9'un başındaki 0/2 → 2/2 sonucu sıcaklık 0'a özgüydü ve
+herhangi bir küçük değişiklik de aynı işi görebilir. Token toplamı düşüyor (%14 ve %32), ama aynı koldaki tohumlar arasında 7 kata varan
+fark var (`full`, 744–5426): sekizer koşuyla bu azalma şanstan ayrılamaz. `logits`'te kazanç zaten yavaşlığa gidiyor, süre aynı.
+
+**b) Hatalı dört dosya (sınır 12000) ve AIME 60–74 (sınır 16000), tohum 0 (03.21–05.03).**
+
+| Kol | gnss | sensor_health | rtl_margin | flight | AIME | AIME süresi (s) |
+|---|---|---|---|---|---:|---:|
+| full | 0 | 0 | 0 | 0 | 11/15 | 1682 |
+| `hidden:0.25` | 0 | 1 (107 s) | 0 | 0 | 10/15 | 1858 |
+| `logits:0.5` | 1 (198 s) | 1 (218 s) | 1 (148 s) | 1 (261 s) | 12/15 | 2735 (+%63) |
+
+`logits` hata avında 4/4: cevaplar okundu, dördü de yerleştirilen hatayı doğru nedeniyle söylüyor. AIME'de fark yok sayılır (66 ve 73'ü kazandı,
+61'i kaybetti). `hidden` bir dosya kazandı, AIME'de 62'yi kazanıp 61 ve 70'i kaybetti; geçme koşulunu tutturmadı.
+
+**Plandan sapma (05.0x):** kuyruğun sonundaki `hidden` kolay soru denetimi ve AIME 75–89 durduruldu; yerine 4/4'ün şans olup olmadığı yeni
+tohumlarla (1, 2; iki kol da), sonra audit ve `logits` ile kolay sorular konuldu (`four2.sh`).
+
+**c) Tekrar: aynı dört dosya, tohum 0–2 (04.04–06.01).**
+
+| Kol | gnss | sensor_health | rtl_margin | flight | Toplam | Süre, 12 koşu (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| full | 0/3 | 0/3 | 1/3 | 0/3 | **1/12** | 2407 |
+| `logits:0.5` | 1/3 | 3/3 | 3/3 | 1/3 | **8/12** | 2652 (+%10) |
+
+Aynı dosya ve tohumda karşılaştırınca 7 kazanç, 0 kayıp. İlk 4/4 kısmen şanslıydı (yeni tohumlarda 4/8'e karşı 1/8), ama etki kaybolmadı;
+`sensor_health` ve `rtl_margin`'de her tohumda buldu. Kalan dört koşu sınırda cevapsız bitti, yanlış cevap yok. Hepsi tek model ve dört dosya.
+
+**d) Denetim: yalnız sıcaklığı düşürmek yetiyor mu? (06.07–06.45)** `logits` karşıtlığı dağılımı keskinleştirdiği için aynı dört dosya, tohum 0–2,
+LoopCD olmadan sıcaklık 0,6 ile koşuldu: **0/12** (11'i sınırda, biri döngüde). Kazanç düşük sıcaklıkla açıklanmıyor. (Yalnız 0,6 denendi.)
+
+**e) Zarar denetimi.** audit-41/42/43: `logits` 18/18, 18/18, 18/18 (süre 231 → 332 s). Kolay HumanEval+ (sıcaklık 0), 76 sorunun 32'si koştu:
+`full` 30/32, `logits` 32/32 (fark 11 ve döngüye giren 31), token 43638 → 34246, süre 709 → 761 s (+%7). Kayıp görülmedi; kalan 44 soru koşmadı.
+
+### 9.5 Gecenin kararı (07.00)
+
+| Deney | Karar | Dayanak |
+|---|---|---|
+| 1. dal kapsayan örnek | **kaldı** | 27/100, hedef 95; hata örnek varken de sürüyor |
+| 2a. imleç | **kaldı** | 2/4 hata, ama audit'in ikisi bitmedi; "iş kalmadı" yazıp baştan başlıyor |
+| 2b. güven yoklaması | hata avı ve audit'te **kaldı**, tek cevaplı soruda **aday** | 0/4 ve 16/18; AIME 14/15'e karşı 11, tek tohum |
+| 3. olay güdümlü katlama | **kaldı** | doğruluk eşit (11/15), süre +%17, tepe 1,7 kat |
+| 4a. LoopCD `hidden:0.25` | **kaldı** | AIME 10/15'e karşı 11; hata avında 1/4 |
+| 4b. LoopCD `logits:0.5` | **aday** | hata avında 8/12'ye karşı 1/12; sıcaklık 0,6 0/12; AIME 12'ye karşı 11 ama süre +%63 |
+
+Hiçbiri sunucuya alınmıyor. `logits` tepeyi not gibi küçültmüyor; düşünmenin sonuca varmasını sağlıyor ve **yalnız döngülü modellerde** var. Asıl hedef
+(modelden bağımsız yol) için en iyi ipucu 9.2'deki iki durma kuralı: cevap çoğu kez düşünmenin içinde hazır, model onu yazmıyor.
+
+**Sıradaki:** (1) durma kuralları, görülmemiş görevlerde; (2) `check` ile AIME, en az 3 tohum; (3) `logits` kullanılmamış dört hatalı dosyada (battery,
+timebase, bench, gate) ve prototip hızının iyileştirilmesi (64 → 44 token/s); (4) AIME 75–89 ve kolay soruların kalanı.

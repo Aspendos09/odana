@@ -324,7 +324,15 @@ tutulan (`keep-kv`, sıcaklık 0) ya da 32 audit bulgusundan tutulan. "Tam koşu
 **Ölçülmeyenler:** 2.3 (uzman radarı), 2.5 (negatif logit), dalların paralel koşma süresi, ikinci
 modelin CPU'da hızı, Q8/Q6 üst sınırı, gerçek projede `[REF]`, AIME'nin 10 sorusu, HumanEval+'ın 88 sorusu, `flight.py`'nin çoğu kolu, `package` görevi.
 
-**Sıradaki iş.** (1) Katlamadan sonraki yeni işi korumak: notun örneği her dalı göstersin; olmazsa son birkaç çözülmüş parça
+**Güncelleme, 2026-12-24 gecesi (log 9.1–9.5): dört deneyin hiçbiri sunucu koşulunu geçmedi, iki aday çıktı** [D].
+- Dal kapsayan örnek **kaldı**: `long-71`, 5 tohum ortalaması 27/100 (tek örnekli not 13,6; `full` 68,6). "Sebep eksik örnek" hipotezi çürüdü:
+  çift dalı notta doğru gösterilirken de model yarıya bölüp ayrıca K ekliyor; `full` da bir tohumda aynı hatayı yapıyor.
+- İmleçli not (hatalı dosya 2/4, audit 1/3) ve AIME'de olay güdümlü katlama (11/15, `full` 11/15, süre +%17) **kaldı**.
+- **Aday, modelden bağımsız:** güven eşiğiyle kapatma, yalnız tek cevaplı soruda (AIME 14/15'e karşı 11/15, tek tohum). Liste cevabında güven yanıltıyor.
+- **Aday, yalnız döngülü model:** LoopCD `logits:0.5`, hatalı dosyalarda 8/12'ye karşı 1/12; sıcaklığı 0,6'ya düşürmek 0/12. Token/s %31 düşük.
+- Hata avında doğru cevap çoğu kez 3000–9000 token'da hazır, model yazmıyor: sıradaki iş, uzunluğa değil işin bitmesine bakan durma kuralları.
+
+**Sıradaki iş (12-23'teki liste; güncel sıra log 9.5).** (1) Katlamadan sonraki yeni işi korumak: notun örneği her dalı göstersin; olmazsa son birkaç çözülmüş parça
 ham kalsın. `long` görevinde, en az 5 tohum; tek tohumla karar verilmez. (2) Audit ve hata avı için temiz kayıtları
 listelemeyen ama nerede kaldığını tutan not. (3) Not almanın kazancını "dur ve toparla"dan ayıran kol. (4) B2'yi zor
 sorularda ölçmek. (5) Döngüde not almayı daha çok döngülü soruda ölçmek: uzun görevden bağımsız, sunucuya en yakın aday. (1) geçmeden `native/server/chat_api.cpp`'ye dokunulmaz.
