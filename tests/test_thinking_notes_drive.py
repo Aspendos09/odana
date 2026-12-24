@@ -416,6 +416,47 @@ def test_only_a_plain_probe_can_start_again(text):
         drive.parse_policy(text)
 
 
+LOOKED = replace(SHORT, empty="NONE", look=lambda answer: f"is {answer} right?")
+
+
+def test_a_settled_answer_needs_a_fresh_look(tmp_path):
+    # 7 settles first, a look at it says no; the next thinking settles on 42.
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\nhm|ccccccc\n\nddddddd\n\noh|} so#", ["7}", "7}", "n", "42}", "42}", "y"])
+    row = drive.solve(s, LOOKED, drive.parse_policy("look:6:0.9:2:500"), limit=2000, scratch=tmp_path / "row.bin")
+    assert (row["policy"], row["restarts"], row["answer"]) == ("look:6:0.9:2:500", 1, "{} so")
+    assert [(text, round(yes)) for _, text, yes in row["looks"]] == [("7", 0), ("42", 1)]
+    asked = [r["messages"][0]["content"] for r in s.requests]
+    assert "is 7 right?" in asked and "is 42 right?" in asked
+    # The look left nothing behind in the thinking that goes on to answer.
+    context = s.decode(s.context)
+    ruled_out = probes.RULED_OUT.format(answers="{7}")
+    assert ruled_out + "ccccccc\n\nddddddd\n\n" in context and "oh" not in context and "hm" not in context
+    assert row["asleep_tokens"] >= len("hm") + len("oh")
+
+
+def test_a_refuted_answer_is_not_looked_at_again(tmp_path):
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\nhm|" + "ccccccc\n\n" * 9, ["7}", "7}", "n"] + ["7}"] * 9)
+    row = drive.solve(s, LOOKED, drive.parse_policy("look:6:0.9:2:500"), limit=54, scratch=tmp_path / "row.bin")
+    assert len(row["looks"]) == 1
+    # No answer passed: the runtime says so instead of the model.
+    assert row["finish"] == "max" and row["answer"] == "NONE"
+
+
+@pytest.mark.parametrize("text", ["look:6:0.9:2", "sleep:append:keep-kv:15+look:6:0.9:2:12"])
+def test_a_look_needs_to_know_when_to_start_again(text):
+    with pytest.raises(argparse.ArgumentTypeError):
+        drive.parse_policy(text)
+
+
+def test_a_planted_bug_is_looked_at_with_the_lines_around_it():
+    body = "\n".join(f"{i} code{i}" for i in range(1, 200))
+    task = tasks.planted_bug({"file": "a.py", "line": 100, "bug": "b", "code": "c", "names": "n"}, body)
+    question = task.look("100")
+    assert "100 code100" in question and f"{100 + tasks.LOOK_AROUND} " in question
+    assert "\n1 code1\n" not in question and "199 code199" not in question
+    assert task.look("4711") == ""  # no such line
+
+
 def test_pressure_to_end_grows_with_the_thinking():
     s = Model("aaaaaaa\n\n" * 6 + "end|" + _pad(SAY) + "yes#")
     policy = drive.parse_policy("pressure:18:100")

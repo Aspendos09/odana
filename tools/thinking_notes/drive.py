@@ -26,6 +26,9 @@ For each task and policy:
             another seed, as long as the limit leaves room for AFTER more;
   turns:N:SURE:SAME:TURN  thinking that has not settled is kept instead, and
             TURNS thoughts (seeds) go on by turns of TURN tokens until one settles;
+  look:N:SURE:SAME:AFTER  as probe:...:AFTER, but a settled answer must also
+            pass a fresh look (probes.fresh_look); one that does not is ruled out
+            and the thinking starts again. No answer passed: Task.empty;
   tell:N:SURE:SAME  as probe, but the first time the model is only told what
             it already answers (probes.TELL) and may end by itself or object;
   pressure:N:SLOPE  after N tokens the marker that ends the thinking gets SLOPE
@@ -100,6 +103,7 @@ class Policy:
     rule: probes.Rule | None = None
     tells: bool = False  # the rule first tells, then closes
     after: int = 0  # tokens an attempt may think without settling (0: no limit)
+    looks: bool = False  # a settled answer needs a fresh look
     slope: float = 0  # pressure: logits per 1000 tokens
     keeps: bool = False  # such an attempt waits for its next turn instead of being thrown away
 
@@ -108,7 +112,7 @@ class Policy:
         if self.style == "pressure":
             return f"pressure:{self.after}:{self.slope:g}"
         folding = f"{self.style}:{self.mode}:{self.arm}:{self.chunk}" if self.folds else f"{self.style}:{self.chunk}"
-        probing = f"{'tell' if self.tells else 'turns' if self.keeps else 'probe'}:{self.every}:{self.rule.sure:g}:{self.rule.same}" + f":{self.after}" * bool(self.after) if self.every else ""
+        probing = f"{'tell' if self.tells else 'look' if self.looks else 'turns' if self.keeps else 'probe'}:{self.every}:{self.rule.sure:g}:{self.rule.same}" + f":{self.after}" * bool(self.after) if self.every else ""
         return probing if self.style == "probe" else folding + f"+{probing}" * bool(probing)
 
     @property
@@ -281,6 +285,8 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
     scratch: a file for one row of logits (check, probe)."""
     if policy and policy.every and not task.probe:
         raise ValueError(f"{task.name} has no short answer to probe for")
+    if policy and policy.looks and not task.look:
+        raise ValueError(f"{task.name} says nothing to look at")
     speech = dialect.of(session)
     end_thought, end_reply = speech.stops(session)
     ban = speech.banned(session)
@@ -297,6 +303,7 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
     told: list[int] = []  # what "tell" fed
     since = 0  # tokens thought since the last short answer
     restarts = begun = 0  # begun: the total at which the present attempt, or its turn, began
+    looks: list[tuple[int, str, float]] = []  # tokens so far, a settled answer, P(yes) of the fresh look at it
     now, waiting = 0, {}  # turns: the present attempt, and the short answers of those that wait
     said, recalled, recalled_tokens = "", 0, 0  # said: the part without what was fed into it
     total = loops = turn = hot = 0  # hot: tokens still to be drawn warmer
@@ -330,9 +337,19 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             session.restore(f"turn{now}")
             short.extend(waiting.pop(now))
         else:
-            session.feed(head, restart=True)
+            lead, end, _ = task.probe
+            out = [f"{lead}{text}{end}".rstrip(":") for _, text, yes in looks if yes < 0.5]
+            session.feed(head + (session.tokenize(probes.RULED_OUT.format(answers=", ".join(out))) if out else []), restart=True)
             restarts += 1
         return True
+
+    def passes(text: str) -> bool:
+        """Whether a settled answer survives a fresh look; each is looked at once."""
+        if text not in [seen for _, seen, _ in looks]:
+            yes, tokens = probes.fresh_look(session, scratch, task.look(text))
+            looks.append((total, text, round(yes, 4)))
+            folder.asleep_tokens += tokens
+        return next(yes for _, seen, yes in looks if seen == text) >= 0.5
 
     def probe() -> None:
         nonlocal since
@@ -341,7 +358,9 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
         checks.append((total, round(short[-1].mean, 4), short[-1].text))
         folder.asleep_tokens += len(short[-1].sure)
         if policy.rule.ends(short, task):
-            if policy.tells and not told:
+            if policy.looks and not passes(short[-1].text):
+                again()
+            elif policy.tells and not told:
                 lead, end, _ = task.probe
                 told.extend(session.tokenize(probes.TELL.format(answer=f"{lead}{short[-1].text}{end}".rstrip(":"))))
                 session.feed(told)
@@ -468,6 +487,8 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             recalled += 1
             recalled_tokens += len(ids)
             peak = max(peak, reply["position"] + len(ids))
+    if policy and policy.looks and thinking and finish == "max":
+        answer = task.empty
     took = time.monotonic() - start
     parts.append(session.decode(part))
     row = {"task": task.name, "policy": policy.name if policy else "full", "seed": seed, "solved": task.judge(answer), "total": task.total,
@@ -479,6 +500,8 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
         row["checks"] = checks
     if policy and policy.after and policy.every:
         row["restarts"] = restarts
+    if looks:
+        row["looks"] = looks
     return row
 
 
@@ -547,7 +570,7 @@ def table(rows: list[dict]) -> str:
 
 def parse_policy(text: str) -> Policy | None:
     """"full", close:TOKENS, pause:TOKENS, check:TOKENS, pressure:TOKENS:SLOPE, probe:TOKENS:SURE:SAME[:AFTER],
-    turns:TOKENS:SURE:SAME:TURN, tell:TOKENS:SURE:SAME or
+    turns:TOKENS:SURE:SAME:TURN, look:TOKENS:SURE:SAME:AFTER, tell:TOKENS:SURE:SAME or
     STYLE:MODE:ARM:CHUNK, this one also with "+probe:..." behind it."""
     if text == "full":
         return None
@@ -555,17 +578,17 @@ def parse_policy(text: str) -> Policy | None:
         return Policy(plain[1], "", "", int(plain[2]))
     if pressed := re.fullmatch(r"pressure:([1-9]\d*):(\d+(?:\.\d+)?)", text):
         return Policy("pressure", "", "", PRESSURE_STEP, after=int(pressed[1]), slope=float(pressed[2]))
-    text, _, probing = text.partition("+") if not text.startswith(("probe:", "tell:", "turns:")) else ("", "", text)
+    text, _, probing = text.partition("+") if not text.startswith(("probe:", "tell:", "turns:", "look:")) else ("", "", text)
     if probing:
-        if not (asked := re.fullmatch(r"(?:probe|tell|turns):([1-9]\d*):([01]|0\.\d+):([1-9])(?::([1-9]\d*))?", probing)):
+        if not (asked := re.fullmatch(r"(?:probe|tell|turns|look):([1-9]\d*):([01]|0\.\d+):([1-9])(?::([1-9]\d*))?", probing)):
             raise argparse.ArgumentTypeError(f"{probing}: want probe:TOKENS:SURE:SAME[:AFTER], turns:TOKENS:SURE:SAME:TURN or tell:TOKENS:SURE:SAME")
         if asked[4] and (text or probing.startswith("tell")):
             raise argparse.ArgumentTypeError(f"{probing}: only a plain probe can start again")
-        if probing.startswith("turns") and not asked[4]:
-            raise argparse.ArgumentTypeError(f"{probing}: how long is a turn?")
+        if probing.startswith(("turns", "look")) and not asked[4]:
+            raise argparse.ArgumentTypeError(f"{probing}: after how many tokens does another thinking begin?")
         every, rule = int(asked[1]), probes.Rule(float(asked[2]), int(asked[3]))
         folding = parse_policy(text) if text else Policy("probe", "", "", every)
-        return replace(folding, every=every, rule=rule, tells=probing.startswith("tell"), after=int(asked[4] or 0), keeps=probing.startswith("turns"))
+        return replace(folding, every=every, rule=rule, tells=probing.startswith("tell"), after=int(asked[4] or 0), keeps=probing.startswith("turns"), looks=probing.startswith("look"))
     style, mode, arm, chunk = text.split(":")
     if arm.startswith("tail") and mode != "append":
         raise argparse.ArgumentTypeError(f"{text}: a tail needs the mode append")

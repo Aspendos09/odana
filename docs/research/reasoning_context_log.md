@@ -841,3 +841,32 @@ Oturmayan koşu için doğal cevap "emin olduğum bir hata yok" demektir; bu, `N
 - 80 / 81 / 88 / 89 hiç oturmadı (güven 0,5–0,87): baştan başlatmanın / nöbetin asıl sınavı bunlar.
 - Tekrar ret: "bitirdim mi" (AUC 0,20) ve itiraz ettirme (14 emin yanlıştan 0'ı değişti).
 
+### 10.10 Bilgi mi, yazı mı; ve taze göz (25 Aralık 02.35; `swap.jsonl`, `fresh.jsonl`)
+
+**Cevabı değiştirme deneyi (10.8'den önceki plan).** Kuralın kapattığı yere kadarki düşünmede cevabın her geçişi 7 kaydırıldı, kısa cevap yeniden soruldu:
+
+| | koşu | değiştirilmiş sayıyı söyledi | bunların ≥ 0,99 güvenli olanı | eskisinde kaldı |
+|---|---|---|---|---|
+| AIME | 10 | **10** | **10** | 0 |
+| hata avı, satır düşünmede yazılı | 16 | 7 | 2 | 9 |
+| hata avı, satır hiç yazılmamış | 6 | 0 | 0 | 6 |
+
+- Matematikte güven "yazdım" demek, "doğru" demek değil: beklenti tuttu. Hata avında beklenti **yanlış çıktı**: kod istemde durduğu için model çelişkiyi görüyor;
+  cevap ya eskisinde kalıyor ya da güveni 0,99'un altına iniyor (iki istisna: `flight`, `timebase`).
+- Cevabı anan paragraflar çıkarılınca: hata avında yazılı 16'nın 12'si aynı cevabı veriyor, AIME'de 10'un 3'ü. Emin yanlışta (`timebase` 148) ise doğru satıra
+  (121, 0,88) dönüyor; tek örnek.
+- Düşünmesiz "şu cevap doğru mu?": hata avında 8 dosyanın 8'inde doğruya daha çok "evet", AIME'de 10'da 5 (yazı tura).
+
+**Taze göz.** Aynı satırın hatalı ve temiz hâli, 8 çift (ince hatalı 10 çift koşuyor):
+
+| sorulan | AUC | hatalıya "evet" | temize "evet" |
+|---|---|---|---|
+| bütün dosya, düşünmesiz | 0,156 | 0/8 | 5/8 |
+| çevredeki 60 satır, düşünmesiz | 0,672 | 2/8 | 1/8 |
+| **çevredeki 60 satır + en çok 800 token düşünme** | **1,000** | **8/8** | **0/8** |
+
+Koşul (≥ 0,85) geçildi, beklenen sıra çıktı. 16 bakışın 11'i 800 token'da daha düşünüyordu, cevapları yine doğruydu: kısa ve dar soru, uzun düşünmenin
+veremediği hükmü veriyor. `look:N:P:K:R` bunu kurala bağlıyor: oturan cevap taze gözden geçmezse elenir, düşünme "şunu eledim" cümlesiyle baştan başlar.
+*Beklenti (koşulardan önce):* 8 + 10 temiz dosyada en çok 2 yanlış satır (0,9 eşiğinde 3/8 idi), ince hatalı 10 dosyada `probe:500:0.99:2`den az olmayan doğru.
+Risk: çift sınavında sorulan satır hep gerçek hata satırıydı; modelin kendi uydurduğu adaylar daha inandırıcı olabilir.
+

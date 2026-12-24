@@ -82,6 +82,9 @@ class Task:
     # expression). None: the answer has no short form.
     probe: tuple[str, str, str] | None = None
     empty: str = ""  # the whole answer when there is nothing to report
+    # A question about a proposed short answer that needs no more than what it
+    # is about, "" when there is no such place (probes.fresh_look).
+    look: Callable[[str], str] | None = None
 
 
 def right(solved: list[str]) -> list[str]:
@@ -374,7 +377,22 @@ def project_library(root: Path, but: str) -> dict[str, tuple[str, str]]:
     return {k: v for k, v in found.items() if k not in twice and ("_" in k or not k.islower()) and v[1].count("\n") < LIBRARY_LINES}
 
 
+LOOK_AROUND = 30  # lines before and after the one in question: a function, mostly
+LOOK = (
+    "A reviewer claims that line {line} of `{name}` contains a bug: a wrong operator, unit, index, sign or condition that makes the result wrong. "
+    "The code may just as well be correct; half of such claims are false.\n\n{body}\n\nLine {line} is:\n{text}\n\nIs the claim true? Answer with yes or no only."
+)
+
+
 def planted_bug(bug: dict, body: str) -> Task:
     """bug: a key entry of score.py; body: the file with line numbers."""
+    lines = body.split("\n")
+
+    def look(answer: str) -> str:
+        at = int(answer) - 1
+        if not 0 <= at < len(lines):
+            return ""
+        return LOOK.format(line=answer, name=bug["file"], body="\n".join(lines[max(0, at - LOOK_AROUND) : at + LOOK_AROUND + 1]), text=lines[at])
+
     return Task(bug["file"], ex.TASK.format(name=bug["file"], body=body), 1, 800,
-                lambda answer: ["bug"] if score.found(answer, bug) else [], probe=("LINE ", ":", r"\d+"), empty="NONE")
+                lambda answer: ["bug"] if score.found(answer, bug) else [], probe=("LINE ", ":", r"\d+"), empty="NONE", look=look)

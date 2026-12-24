@@ -44,6 +44,9 @@ TELL = "\n\nI am sure enough now: {answer}. More thinking would only check it ag
 # questions are read from one row of logits.
 DONE = "\n\nHave I now finished everything the task asks for, with nothing left to check? Yes or no:"
 YES, NO = (" Yes", " yes", "Yes", "yes"), (" No", " no", "No", "no")
+# Opens the next thinking after fresh looks said no.
+RULED_OUT = "I already checked {answers} separately and ruled it out, so I look for something else.\n\n"
+LOOK_TOKENS = 800  # thinking of a fresh look: 11 of the 16 looks of log 10.10 were still thinking there, and right
 SETTLED = 0.8  # below this an answer is not worth a doubt: no wrong one was above 0.87 (log 10.2)
 MARK = 512  # tokens a question and its answer may take (Session.mark); Inkling's rings give this many for free
 PROBE_TOKENS = 16  # guard: a line number or an integer takes 1 to 4
@@ -91,8 +94,13 @@ def chance_of_yes(session, scratch: Path, question: str, yes: tuple[str, ...] = 
     is back where it was after it."""
     session.mark(MARK)
     session.feed(session.tokenize(question))
-    row = np.exp(ex.log_softmax(session.logits(scratch)[None])[0])
+    chance = _yes(session, scratch, yes, no)
     session.rewind()
+    return chance
+
+
+def _yes(session, scratch: Path, yes: tuple[str, ...] = YES, no: tuple[str, ...] = NO) -> float:
+    row = np.exp(ex.log_softmax(session.logits(scratch)[None])[0])
     told, denied = (float(sum(row[i] for i in {session.tokenize(w)[0] for w in words})) for words in (yes, no))
     return told / (told + denied)
 
@@ -110,6 +118,23 @@ def challenge(session, scratch: Path, task: tasks.Task, probe: Probe) -> Probe:
     again = ask(session, scratch, task, probe.at)
     session.rewind()
     return again
+
+
+def fresh_look(session, scratch: Path, question: str) -> tuple[float, int]:
+    """P(yes) of a question of Task.look, thought about briefly in a context of
+    its own, and the tokens that took. What a long thinking has written makes
+    every question inside it agree (log 10.5, 10.9), so this one does not see
+    it. The session is back where it was."""
+    if not question:
+        return 0.0, 0
+    speech = dialect.of(session)
+    session.save("look")
+    session.feed(session.tokenize(speech.thinking(session, question)), restart=True)
+    ids = session.generate(LOOK_TOKENS, temperature=0, stop_ids=speech.stops(session), ban_ids=speech.banned(session))["ids"]
+    session.feed(session.tokenize(speech.answer_open))
+    chance = _yes(session, scratch)
+    session.restore("look")
+    return chance, len(ids)
 
 
 @dataclass(frozen=True)
