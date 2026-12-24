@@ -90,6 +90,11 @@ class Inkling2 final : public Model {
   [[nodiscard]] bool SaveState(Span<uint8_t> dst) override;
   [[nodiscard]] bool RestoreState(Span<const uint8_t> src,
                                   int32_t position) override;
+  /// A ring holds window + batch rows: that many tokens past a mark overwrite
+  /// only rows its window no longer sees.
+  [[nodiscard]] int64_t MaxRewind() const override { return max_batch_; }
+  [[nodiscard]] bool Mark(int index) override;
+  [[nodiscard]] bool Rewind(int index, int32_t position) override;
   [[nodiscard]] bool ShiftState(Span<uint8_t> state,
                                 int64_t count) const override;
   [[nodiscard]] bool SpliceState(Span<uint8_t> state,
@@ -153,6 +158,8 @@ class Inkling2 final : public Model {
   template <class Fn>
   bool VisitStateTensors(Fn&& fn) const;
   void ResetStates();
+  /// Copies every convolution state to (keep) or from mark `index`.
+  void CopyMark(int index, bool keep);
   /// Embeds tokens (or, when tokens is empty, one row from the device
   /// token) and runs all layer applications on n rows.
   void Chunk(Span<const int32_t> tokens, int64_t n, int32_t first_position);
@@ -227,6 +234,9 @@ class Inkling2 final : public Model {
   Span<backend::Tensor> exit_states_;  // 2 sets of kStates per epilogue layer
   Span<backend::Tensor> exit_kv_;      // K, V per epilogue layer, one row each
   Span<float> exit_logits_host_;
+  // Convolution states of kMarks marks, slot after slot: K and V states
+  // (kv_cols wide) and attention and FFN states (dim wide).
+  backend::Tensor mark_kv_{}, mark_dim_{};
   int32_t last_row_ = 0;
   // Queued chained steps, oldest at chain_head_ (a ring of kMaxChain).
   backend::StepTicket chain_[kMaxChain] = {};

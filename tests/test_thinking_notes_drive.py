@@ -6,12 +6,13 @@ Extending: a new way of accumulating notes is a case of test_folder_contexts.
 
 import argparse
 from argparse import Namespace
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from tests.test_thinking_notes import FakeSession
-from tools.thinking_notes import drive, notes, replay, tasks
+from tools.thinking_notes import drive, notes, probes, replay, tasks
 from tools.thinking_notes import experiment as ex
 
 EM, ER = ord("|"), ord("#")
@@ -227,6 +228,19 @@ def test_an_unknown_file_is_refused(tmp_path):
         drive.chosen_tasks(args)
 
 
+def test_a_part_of_a_benchmark_can_be_chosen():
+    loader = pytest.importorskip("tools.thinking_notes.benchmarks.loader")
+    if not (loader.DEFAULT_DATA_DIR / "aime24.jsonl").exists():
+        pytest.skip("the questions are not in the repository")
+
+    def names(*bench):
+        args = Namespace(generate=[], key=None, tasks=None, files=None, humaneval=[], bench=list(bench))
+        return [t.name for t in drive.chosen_tasks(args)]
+
+    everything = names("aime24")
+    assert names("aime24:15") == everything[:15] and names("aime24:15-30") == everything[15:30] and len(everything) == 30
+
+
 def test_a_style_keeps_its_own_closing_words_in_whole_runs():
     s = Model("aaaaaaa\n\nb|" + _pad(SAY) + "yes#", asleep=["NOTE"])
     drive.solve(s, TASK, drive.Policy("sleep-status", "append", "keep-kv", chunk=6), limit=500)
@@ -324,11 +338,80 @@ def test_check_stops_only_when_the_trial_answer_is_sure(tmp_path):
     assert row["asleep_tokens"] == 2 * len("yes")
 
 
+SHORT = replace(TASK, judge=lambda answer: ["x"] if answer.startswith("{42}") else [], probe=("{", "}", r"\d+"))
+
+
+class Probed(Sure):
+    """Each trial is one text, read token by token and always sure."""
+
+    def __init__(self, script, trials, asleep=()):
+        Model.__init__(self, script, asleep)
+        self.trials = iter(trials)
+
+    def logits(self, path):
+        if getattr(self, "trial", None) is None:
+            self.trial = iter(next(self.trials))
+        row = np.zeros(128, dtype=np.float32)
+        row[ord(next(self.trial))] = 50.0
+        return row
+
+
+def test_probe_ends_the_thinking_once_two_short_answers_agree(tmp_path):
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\nccccccc\n\n} because#", ["7}", "42}", "42}"])
+    row = drive.solve(s, SHORT, drive.parse_policy("probe:6:0.9:2"), limit=500, scratch=tmp_path / "row.bin")
+    assert (row["policy"], row["solved"], row["finish"]) == ("probe:6:0.9:2", [], "stop")
+    assert [text for _, _, text in row["checks"]] == ["7", "42", "42"] and s.drops == []
+    # The thinking was closed with the words that lead to the short answer.
+    assert row["answer"] == "{} because" and s.decode(s.context).count("{") == 1
+
+
+def test_tell_says_the_answer_once_before_it_closes(tmp_path):
+    trials = ["42}"] * 4
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\nccc|" + _pad(SAY) + "{42}#", trials)
+    row = drive.solve(s, SHORT, drive.parse_policy("tell:6:0.9:2"), limit=500, scratch=tmp_path / "row.bin")
+    told = probes.TELL.format(answer="{42}")
+    assert row["policy"] == "tell:6:0.9:2" and row["solved"] == ["x"] and row["answer"] == "{42}"  # it ended by itself
+    assert s.decode(s.context).count(told) == 1 and "bbbbbbb\n\n" + told + "ccc" in s.decode(s.context)
+    # A model that thinks on regardless is closed once the rule holds again.
+    s = Probed("aaaaaaa\n\n" * 4 + "} so#", trials)
+    row = drive.solve(s, SHORT, drive.parse_policy("tell:6:0.9:2"), limit=500, scratch=tmp_path / "row.bin")
+    assert row["answer"] == "{} so" and s.decode(s.context).count(told) == 1 and len(row["checks"]) == 4
+
+
+def test_probe_and_folding_keep_their_own_distances(tmp_path):
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\nccc|" + _pad(SAY) + "{42}#", ["1}", "2}"], asleep=["NOTE1"])
+    row = drive.solve(s, SHORT, drive.parse_policy("sleep:append:keep-kv:15+probe:6:0.9:2"), limit=500, scratch=tmp_path / "row.bin")
+    assert row["policy"] == "sleep:append:keep-kv:15+probe:6:0.9:2" and row["solved"] == ["x"]
+    assert len(row["checks"]) == 2 and row["folds"] == 1
+    context = s.decode(s.context)
+    assert "aaaaaaa" not in context and "bbbbbbb" not in context and "NOTE1" in context
+
+
+def test_probe_needs_a_task_with_a_short_answer():
+    with pytest.raises(ValueError, match="short"):
+        drive.solve(Model("a|yes#"), TASK, drive.parse_policy("probe:6:0.9:2"), limit=50)
+
+
+@pytest.mark.parametrize(("note", "done"), [
+    (" E90, next = none (all checked)\nAnomalies: E7", True),
+    (" E43, next = E44\nAnomalies: next none", False),  # only the cursor line counts
+])
+def test_a_note_with_nothing_left_ends_the_thinking(note, done):
+    s = Model("aaaaaaa\n\n" + ("yes#" if done else "bbb|" + _pad(SAY) + "yes#"), asleep=[note])
+    row = drive.solve(s, TASK, drive.parse_policy("sleep-done:append:keep-kv:6"), limit=500)
+    context = s.decode(s.context)
+    assert row["solved"] == ["x"] and row["notes"] == [notes.OPENINGS["sleep-done"] + note]
+    assert (notes.DONE_CLOSE in context) == done and (notes.SCAFFOLD_CLOSE in context) != done
+    assert "aaaaaaa" not in context
+
+
 def test_a_contrast_names_its_rows():
-    assert drive.parse_contrast("logits:0.5") == ("logits", 0.5)
-    assert drive.row_name(None, bare=False, contrast=("logits", 0.5)) == "full+logits-0.5"
+    assert drive.parse_contrast("logits:0.5") == ("logits", 0.5, 1.0)
+    assert drive.parse_contrast("logits:0.5:0.9") == ("logits", 0.5, 0.9)
+    assert drive.row_name(None, bare=False, contrast=("logits", 0.5, 1.0)) == "full+logits-0.5"
+    assert drive.row_name(None, bare=False, contrast=("logits", 0.5, 0.9)) == "full+logits-0.5-0.9"
     close = drive.parse_policy("close:3000")
     assert drive.row_name(close, bare=True, contrast=None) == "close:3000-bare"
-    for wrong in ("logits", "off:1", "hidden:x", "hidden:-1"):
+    for wrong in ("logits", "off:1", "hidden:x", "hidden:-1", "hidden:0.25:0.9", "logits:0.5:x"):
         with pytest.raises(argparse.ArgumentTypeError):
             drive.parse_contrast(wrong)

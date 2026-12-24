@@ -101,6 +101,50 @@ def test_restore_after_drop_is_exact(session, tmp_path):
     np.testing.assert_array_equal(_feed_rows(session, TOKENS[CUT:], tmp_path), first)
 
 
+@pytest.mark.parametrize("within", [4, len(TOKENS) - CUT, 4096], ids=["ring", "a-few", "copied"])
+def test_rewind_brings_back_the_exact_state(session, tmp_path, within):
+    """within: 4 fits behind the window of every ring here, 4096 of none (the
+    session then keeps a copy). Marks nest."""
+    after = TOKENS[CUT:][:within]
+    session.feed(TOKENS[:CUT])
+    before = session.logits(tmp_path / "row.bin")
+    session.mark(within)
+    first = _feed_rows(session, after, tmp_path)
+    assert session.rewind() == CUT
+    np.testing.assert_array_equal(session.logits(tmp_path / "row.bin"), before)
+    session.mark(within)
+    session.feed(after[:1])
+    session.mark(within - 1)
+    session.feed(after[1:3])
+    assert session.rewind() == CUT + 1
+    np.testing.assert_array_equal(_feed_rows(session, after[1:], tmp_path), first[1:])
+    assert session.rewind() == CUT
+    np.testing.assert_array_equal(_feed_rows(session, after, tmp_path), first)
+
+
+@pytest.mark.parametrize("change", ["restart", "restore", "drop", "write_kv", "too far"])
+def test_a_mark_ends_when_what_it_needs_is_gone(session, tmp_path, change):
+    session.feed(TOKENS[:4])
+    session.save("other")
+    session.feed(TOKENS[4:CUT])
+    session.save("full")
+    session.mark(2)
+    if change == "restart":
+        session.feed(TOKENS[:2], restart=True)
+    elif change == "drop":
+        session.drop(FIRST, 2)
+    elif change == "write_kv":
+        session.read_kv(tmp_path / "kv.bin", 0, 2)
+        session.write_kv(tmp_path / "kv.bin", 0, np.fromfile(tmp_path / "kv.bin", dtype=np.uint8))
+    elif change == "restore":
+        session.restore("other")
+    else:
+        session.feed(TOKENS[CUT : CUT + 3])
+    with pytest.raises(SessionError, match="no mark"):
+        session.rewind()
+    assert session.restore("full") == CUT
+
+
 def test_generate_is_greedy_and_stops(session, model):  # noqa: F811
     session.feed(TOKENS[:CUT])
     session.save("cut")

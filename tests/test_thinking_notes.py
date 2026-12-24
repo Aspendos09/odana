@@ -31,13 +31,23 @@ class FakeSession:
     """Context as a list; logits depend on the context's sum only."""
 
     def __init__(self):
-        self.context, self.slots, self.drops = [], {}, []
+        self.context, self.slots, self.drops, self.marks = [], {}, [], []
 
     def feed(self, ids, restart=False):
         self.context = ([] if restart else self.context) + list(ids)
 
     def save(self, slot):
         self.slots[slot] = list(self.context)
+
+    def mark(self, within):
+        self.marks.append((list(self.context), within))
+
+    def rewind(self):
+        # Subclasses keep per-trial state that going back resets.
+        before, within = self.marks.pop()
+        assert len(self.context) - len(before) <= within, "fed more than the mark allows"
+        self.slots["mark"] = before
+        self.restore("mark")
 
     def restore(self, slot):
         self.context = list(self.slots[slot])

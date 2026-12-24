@@ -1791,10 +1791,31 @@ flowchart LR
 | `allergy` | `drive.py` | `tonic` gibi geri sarar, ısıtmak yerine döngüdeki token'lara 128 token boyunca sönen logit cezası verir (2.5) |
 | `sleep-cursor` | `notes.py` | `sleep-hunt`, önce tek satır `Cursor: checked_up_to = X, next = Y`; temiz kayıtlar listelenmez |
 | `check:N` | `drive.py` | N token'da bir deneme cevabı yazılır; token başına ortalama en yüksek olasılık `SURE`'u geçerse cevap verilir, geçmezse deneme silinir ve düşünme sürer (DEER'in ölçütü) |
+| `probe:N:P:K` | `drive.py`, `probes.py` | **kısa** deneme cevabı: sonuca götüren sözleri çalıştırıcı besler (`\boxed{`, `LINE `), yalnız ardından gelen sonuç token'ları okunur. Son K cevap aynıysa ve her biri ortalama ≥ P ise düşünme kapanır. Katlayan bir kolun arkasına `+probe:N:P:K` olarak da eklenir |
+| `sleep-done` | `notes.py` | `sleep-cursor`, ama imleç satırının başını çalıştırıcı besler; not `next = none` diyorsa düşünme kapatılır ve cevap istenir ("devam ediyorum" denmez) |
 | `oracle-N` | `variants.py` | notsuz; sonuçların kendisini taşıyan cümlelerin KV'si kalır. Cümle seçen her yöntemin (1.3, 2.3, 3.1) tavanı |
 | `--refs` | `drive.py` | ekili hatalı dosyada düşünürken projenin öteki dosyalarındaki tanımlar `[REF]` ile gelir (E6b, gerçek proje) |
 | `refeed` | `drive.py` | her modelde çalışan katlama: present kısmın başındaki yedeğe dönülür, not metni yeniden okutulur. Konum kaydırma ve pencere birleştirme istemez (RoPE, özyinelemeli durum, kayan pencere fark etmez) |
 | lehçe | `dialect.py` | düşünmenin nasıl açılıp kapandığı: Inkling mesajları, `<think>` etiketleri (Qwen, Bonsai), Gemma kanalları. Model adına göre değil, sözlükte tek token olan işarete göre seçilir |
+
+**Ucuz geri dönüş (`Model::Mark` / `Rewind`, oturumda `mark {within}` / `rewind`).** Yoklama birkaç token işleyip geri alır. `save` bunun
+için pahalıdır: bütün KV satırları, kayan pencere halkaları ve ~270 ayrı okuma ana belleğe gider. Oysa halka `pencere + yığın` satırdır:
+`p` konumundan sonra en çok `yığın` token yazılırsa ezilen satırlar `p`'nin penceresinin dışındadır, global satırlar da yerindedir.
+Saklanması gereken yalnız konvolüsyon durumlarıdır (yuva başına 4 × 3 satır); onlar da ekran kartında, tek tensöre kopyalanır, ana belleğe
+gidiş yok. İşaretler yığındır (iç içe en çok `kMarks`); `within`'i aşan, ya da öncesindeki satırları değişen işaret unutulur. Bunu vermeyen
+model ya da daha uzun `within` için oturum `SaveState` kopyasına döner (yine KV satırsız).
+
+**Kısa deneme cevabı (`probes.py`).** Serbest deneme cevabının güveni kelime seçimini de ölçer ve türetme yazan cevap sınır
+içinde sonuca varmaz; bu yüzden görev, cevabının en kısa biçimini verir (`Task.probe`: giriş, bitiş, geçerli cevabın deseni).
+Liste cevaplarının (audit) kısa biçimi yoktur, yoklama onları reddeder. Aynı program kayıtlı düşünmeyi yeniden oynatır (prefill)
+ve her durma kuralının o koşuda ne kazandıracağını hesaplar: kural seçmek için yeniden düşündürmek gerekmez.
+
+```mermaid
+flowchart LR
+  T["düşünme, N token"] --> S["save"] --> L["giriş beslenir:<br/>LINE , \boxed{"] --> A["1-4 token, açgözlü"]
+  A -->|"son K cevap aynı ve emin"| C["düşünmeyi kapat,<br/>aynı girişle cevap"]
+  A -->|"değil"| R["restore, düşünmeye devam"] --> T
+```
 
 ```mermaid
 flowchart LR

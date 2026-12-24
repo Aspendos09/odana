@@ -616,3 +616,103 @@ Hiçbiri sunucuya alınmıyor. `logits` tepeyi not gibi küçültmüyor; düşü
 
 **Sıradaki:** (1) durma kuralları, görülmemiş görevlerde; (2) `check` ile AIME, en az 3 tohum; (3) `logits` kullanılmamış dört hatalı dosyada (battery,
 timebase, bench, gate) ve prototip hızının iyileştirilmesi (64 → 44 token/s); (4) AIME 75–89 ve kolay soruların kalanı.
+
+## 10. Eleştiri turu (2026-12-24 akşamı)
+
+Sahibin 9. bölüme eleştirisi madde madde ham kayıtta ve kodda sınandı, tutanlar düzeltilip yeniden ölçülüyor. Koşullar sonuçlardan **önce** yazıldı
+(22.05).
+
+| İddia | Bulgu |
+|---|---|
+| Yavaşlığın sebebi atlanan marj kapısı | **Yarısı.** Kapı eksikti, ama asıl kayıp 1. geçişin çıkışı değil, ana bellekte 200 bin logit üstünde seri `double Exp` döngüsüydü (10.1) |
+| Kararlı token payı %80–85 | **Hayır.** Bir AIME düşünmesinin 300 token'ında `p₁ − p₂ ≤ 0,90` payı %42 |
+| Süre cezası kalkar | **AIME'de hayır:** `logits` 120306 token üretti, `full` 107857. 60 token/s'de bile 2005 s, `full` 1682 s (+%19). Hata avında evet: 109499'a karşı 140953 token |
+| Zincirli adımın kapanması yavaşlattı | **Hayır:** zincir yalnız sıcaklık 0'da var, bu koşular sıcaklık 1'de; `full` de zincirsizdi |
+| Güven 80 token'lık düz metinden ölçüldü | **Doğru, etkisi sanılandan büyük.** AIME'deki 23 denemenin 10'u 80 token'da hiç sonuç yazmamış; düşünmeyi kapatan 4 denemenin ikisi (61, 65) bunlardan. 14/15 bu hâliyle DEER'in kanıtı değil |
+| Doğru ve yanlış denemeler çakışmıyor | **Puanlayıcıya göre doğru** (9 doğru ≥ 0,820, 3 yanlış ≤ 0,762; dört dosya). Biri yalnız satır toleransıyla doğru: `gnss` 6153'te 109. satırdaki **başka** bir sorunu söylüyor |
+| Not "bitti" derken "devam ediyorum" beslendi | **Doğru** (`SCAFFOLD_CLOSE`) |
+| Hata avında imleç satırı hiç zorlanmadı | **Doğru** |
+| `splice` döngü dışında kullanıldı | **Doğru**, sahibin önerisinden sapmaydı (öneri: yalnız döngüde `splice`) |
+| `scaffold-cases` matematiğe uymaz | Makul; ama 8K katlamada dal kapsayan örnek `deep_forensic...` 4'teki öneriydi |
+| +%1,3 süre kazancı ölçülmüştü | **Hayır:** Monte-Carlo benzetimi, ve +%1,3 kazanç değil **yavaşlama** |
+| 2,5 kat koşulu bu düzende imkânsız | **Doğru:** 8000'lik parça + sınır 16000 ile en çok ~2 kat. Kararı değiştirmiyor, süre koşulu da kalmıştı |
+
+**Yeni deneyler ve geçme koşulları**
+
+| Deney | Veri | Geçme koşulu |
+|---|---|---|
+| A. kapılı LoopCD `logits:0.5:0.9` | hatalı 8 dosya (dördü **hiç kullanılmamış**: battery, timebase, bench, gate) × tohum 0–2; AIME 60–89 | görülmemiş dosyalarda `full`'a karşı net ≥ +4/12; toplam süre `full`'dan uzun değil; AIME'de kayıp yok |
+| B. kısa yoklama | kural **görülmüş** kayıtlarda seçilir (`full`, 12 hata avı + AIME 60–74), görülmemişlerde sınanır (4 yeni dosya × 3 tohum, AIME 75–89) | kaybettiğinden çok kazandırır, token azalır |
+| C. `sleep-done` | audit-41…46, 4 hatalı dosya | audit 18/18, süre `full`'dan uzun değil |
+| D. birleşik kol: `sleep:append:keep-kv:8000` (yalnız döngüde `splice`) + B'nin kuralı | AIME 2024, 30 soru | doğruluk ≥ `full`, süre en çok +%5, ortalama tepe daha düşük |
+
+### 10.1 LoopCD'nin hızı
+
+Inkling `Q2_K_XL`, Q8 KV, 6000 token bağlam, sıcaklık 1, dönüşümlü turlar, `odana_eval5.exe`. Karşılaştırma kapalıyken 64,8 token/s.
+
+| | Her token | Kapı 0,95 | Kapı 0,90 | Kapı 0,80 | Hiç karşılaştırma yok (kapı 0) |
+|---|---:|---:|---:|---:|---:|
+| yalnız kapı | 44,7 | 48,1 | 48,5 | 49,1 | 52,0 |
+| + hızlı üstel (`ExpNonPositive`) | 53,4 | 58,0 | **58,4** | 59,4 | 63,7 |
+
+Token başına ek süre 6,9 ms'den 1,7 ms'ye indi. Döngü ~3,6 ms, kapı ~1,6 ms kazandırdı; kalan defter tutma ~0,3 ms. `ω = 0` ile her token'da ikinci koşu
+yapıldığında metin (128 token, sıcaklık 0) karşılaştırmasızla aynı: KV satırı ve durumlar iz bırakmadan geri geliyor.
+
+### 10.2 Kısa yoklama, görülmüş kayıtlar: kural seçimi (22.02–22.15)
+
+Kayıtlı `full` düşünmeleri yeniden oynatıldı, her 500 token'da yalnız `LINE ` ya da `\boxed{` ardından gelen sonuç soruldu (`p_seen_bugs.jsonl`,
+`p_seen_aime.jsonl`). "Kuralla": düşünme orada kapatılsaydı verilecek cevap.
+
+| Kural (güven, art arda aynı) | Hata avı, 12 koşu | Düşünülen token | AIME 60–74 | Düşünülen token |
+|---|---:|---:|---:|---:|
+| kuralsız (`full`) | 1/12 | %100 | 11/15 | %100 |
+| yalnız art arda 2 aynı | 7/12 (1 kayıp) | %12 | 10/15 (2 kayıp) | %30 |
+| 0,95, tek cevap | 10/12 | %30 | 12/15 | %59 |
+| **0,90, art arda 2** | **10/12, kayıp 0** | **%34** | **12/15, kayıp 0** | **%66** |
+
+- **Sinyal ayırıyor:** yanlış cevapların güveni en çok 0,79 (hata avı) ve 0,87 (AIME), yerleşmiş doğru cevaplarınki 0,96–1,00.
+- **`gnss` ve `flight` kabiliyet körlüğü değil:** `gnss` üç tohumda da doğru satıra varıyor (563, 5829 ve 6535. token), `flight` birinde (1129. token). `full` hiçbirinde
+  cevabı yazmadı. 2. sınıf arıza sanılan şey burada da "cevap var, yazılmıyor".
+- Kalan iki `flight` koşusunda güven hiç 0,73'ü geçmedi; kural orada susuyor.
+
+**Seçilen kural: `probe:500:0.9:2`.** Bu veriden seçildiği için bu tablo kanıt sayılmaz; kanıt görülmemiş veridedir. Sonuçlar görülmeden eklenen iki denetim:
+1. *Düşünmeden* aynı soru (0. token). Emin ve doğruysa düşünmenin payı yoktur.
+2. *Hatasız* dosya: aynı sekiz dosyanın özgün hâli (ekili satır dışında aynı). `LINE ` girişi modele "hata yok" deme yolu bırakmıyor; kural burada
+   kapatırsa uydurma bulgu üretir. Koşul: en çok 1/8 dosyada kapatma.
+
+### 10.3 Literatür: aynı kuralı başkaları nasıl buldu (gece, 23.40)
+
+Tam metinleri okundu (bir kısmı özet düzeyinde; [Ö] = yalnız özetlenmiş bölümden).
+
+| Çalışma | Kural | Bizim için anlamı |
+|---|---|---|
+| [2609.09989](https://arxiv.org/html/2609.09989) *Stable Answers, Unfinished Reasoning* | yalnız "art arda aynı cevap", 64 token'da bir | **Tehlikeli:** MATH500'de %90,7 → %50,5; güven eşiği (DEER) aynı deneyde 0,33 puan kayıpla %28 token kazandırıyor [Ö]. Bizde de kayıp veren kurallar yalnız eşiksiz olanlar |
+| [2605.17672](https://arxiv.org/html/2605.17672) *PUMA* | tekrar algılayıcı + 2 aynı cevap + güven > 0,98 | en yakın kural; güven kapısı çıkarılınca 6,5 puan kayıp [Ö]. Bizde 0,90 ile 0,99 aynı sonucu veriyor |
+| [2604.04930](https://arxiv.org/html/2604.04930) *CoDE-Stop* | güven ≥ 0,90–0,95 ya da güven gidişatının bozulması | kararsız kalan koşular (bizde `flight`, AIME 63, 73) için ikinci bir çıkış yolu |
+| [2509.26522](https://arxiv.org/html/2509.26522v1) *EAT* | `</think>` sonrası entropinin oynaklığı | cevabın biçimini gerektirmiyor; çözülemeyen sorular bütçeyi bitiriyor [Ö] |
+| [2611.00166](https://arxiv.org/html/2611.00166) derleme ve denetim | 10 yöntem | zorla kapatılan model cevapta düşünmeyi sürdürebiliyor; kapatınca görünen cevapta "Wait" aranmalı |
+| [2603.05488](https://arxiv.org/html/2603.05488) *Reasoning Theater* | iç durumdan okunan cevap | kolay soruda düşünmenin çoğu "gösteri", zor soruda gerçek |
+
+**Boşluk:** okunanların hiçbiri (a) cevabı liste olan görevi, (b) "bulunacak bir şey yok" durumunu, (c) düşünmesini hiç bitirmeyen modeli ölçmüyor. Üçü de bizim
+asıl sorunumuz.
+
+### 10.4 Kendi fikirlerimiz: beklentiler (sonuçlar görülmeden, 23.45)
+
+Hepsi 10.2'deki gibi kayıtlı düşünme üstünde, aynı yerlerde sorulur (`probes.py --more`), yani yeniden düşünme gerektirmez.
+
+1. **"Bitirdim mi?" sorusu (`done`).** Cevap biçimi gerektirmez, listeye de uyar: düşünmenin içine tek evet/hayır sorusu, yalnız P(evet) okunur.
+   *Geçer:* audit'te tarama bitmeden düşük, bittikten sonra yüksek; hata avında doğru cevap yerleşince yükselir.
+2. **İtiraz sınaması (`doubt`).** "X yanlış olabilir, en güçlü itirazı ciddiye alayım" cümlesinden sonra aynı kısa soru. *Geçer:* emin ama yanlış cevapları
+   düşürür, doğruları düşürmez. Eldeki veride emin ve yanlış hiç yok; asıl sınavı hatasız dosyalar.
+3. **"Yok" payı (`none`).** Cevabın ilk token'ında `NONE`'a karşı `LINE`. *Geçer:* hatasız dosyada yüksek, hatalıda düşük; kısa yoklamanın kör noktasını kapatır.
+4. **Söyle, kapatma (`tell`).** Kural tutunca düşünmeyi kesmek yerine modele kendi cevabını söylemek ("artık eminim: ...; cevabı yazıyorum") ve kendisinin
+   bitirmesini beklemek. Yanlışsa itiraz edebilir, birden çok bulgu varsa hepsini yazabilir. Ancak canlı koşuyla ölçülür.
+
+**10.3'e ek (00.00).** [2609.03633](https://arxiv.org/html/2609.03633): düşünme zorla kapatılınca model cevabın içinde düşünmeye devam ediyor (yeniden kapatma işareti
+%16–34; kendi kapattığında %0). Cevabın başını beslemek bunu %0,1'e indiriyor [Ö]: kısa yoklamanın girişi (`LINE `, `\boxed{`) kapatırken de beslendiği için bu
+yoldayız. [2510.00546](https://arxiv.org/html/2510.00546) *ThinkBrake*: cümle sonlarında düşünme bitirme işaretinin payına bakıyor; `--more` artık bunu da (`end`)
+yazıyor. İkisi de "kesmek yerine söylemek" (fikir 4) seçeneğini ölçmemiş.
+
+**Yoklamanın bedeli (ölçüldü, `odana_eval7.exe`, ~6K bağlam).** Yer imi: `save` + `restore` 113 ms → `mark` + `rewind` 0,7 ms. 8 token'lık giriş 129 ms, sonuç
+token'ı başına 15 ms; bir kısa yoklama ~0,2 s, yani 500 token'da bir sorulunca ~%2,5. Kayıtlı düşünmeyi yeniden oynatmanın süresi ise önişlemede (~620 token/s).
+

@@ -77,6 +77,11 @@ class Task:
     library: dict[str, tuple[str, str]] = field(default_factory=dict)
     # Whether an answer passes the examples in the prompt; None if there are none.
     visible: Callable[[str], bool | None] | None = None
+    # The shortest form of the answer (probes.py): the text that leads to it,
+    # what ends it, and what a real answer between them looks like (a regular
+    # expression). None: the answer has no short form.
+    probe: tuple[str, str, str] | None = None
+    empty: str = ""  # the whole answer when there is nothing to report
 
 
 def right(solved: list[str]) -> list[str]:
@@ -372,4 +377,4 @@ def project_library(root: Path, but: str) -> dict[str, tuple[str, str]]:
 def planted_bug(bug: dict, body: str) -> Task:
     """bug: a key entry of score.py; body: the file with line numbers."""
     return Task(bug["file"], ex.TASK.format(name=bug["file"], body=body), 1, 800,
-                lambda answer: ["bug"] if score.found(answer, bug) else [])
+                lambda answer: ["bug"] if score.found(answer, bug) else [], probe=("LINE ", ":", r"\d+"), empty="NONE")

@@ -12,6 +12,9 @@
 //             penalty_ids, break_after, break_on}
 //       -> {ids, text, finish, stop_id, position, ms}
 //   save {slot} / restore {slot} / forget {slot} -> {position}
+//   mark {within} / rewind -> {position}   back to the last mark (they nest)
+//       after at most `within` more tokens; much cheaper than save (no
+//       full-attention rows, and on the device where the model can)
 //   drop {first, count, window_from} -> {position, ms}
 //       window_from: "" or a slot saved at `first` (DropPositions' earlier)
 //   contrast {mode, omega, sure} -> {position} LoopCD for later single tokens;
@@ -91,6 +94,12 @@ class Session {
     std::vector<uint8_t> kv;  // full-attention rows [0, position)
     std::vector<int32_t> generated;
   };
+  /// A place to come back to while its rows are still in the cache.
+  struct Marked {
+    Snapshot at;         // without kv; state empty when the model holds it
+    int64_t within = 0;  // tokens that may follow
+    int device = -1;     // Model::Mark's index, -1: `at` holds the state
+  };
 
   static Value Object() {
     Value v;
@@ -165,6 +174,8 @@ class Session {
     const Clock::time_point start = Clock::now();
     if (op == "feed") error = Feed(request);
     if (op == "save") error = Save(TextOf(request, "slot"));
+    if (op == "mark") error = Mark(int64_t(NumberOf(request, "within", 0)));
+    if (op == "rewind") error = Rewind();
     if (op == "restore") error = Restore(TextOf(request, "slot"));
     if (op == "forget") {
       error = slots_.erase(TextOf(request, "slot")) ? "" : "no such slot";
@@ -208,6 +219,7 @@ class Session {
       return "context full";
     }
     if (at == 0) generated_.clear();
+    ForgetMarks(at);
     return Advance(ids, at) ? "" : "forward failed";
   }
 
@@ -216,6 +228,9 @@ class Session {
     greedy_ = engine_.Forward(ids, at);
     if (greedy_ < 0) return false;
     position_ = at + int32_t(ids.size());
+    std::erase_if(marks_, [this](const Marked& m) {
+      return position_ - m.at.position > m.within;
+    });
     const auto row = engine_.Logits();
     logits_.assign(row.begin(), row.end());
     return true;
@@ -297,6 +312,50 @@ class Session {
     return "";
   }
 
+  /// Drops the marks that rely on cached rows from position `from` on: those
+  /// rows are about to be replaced.
+  void ForgetMarks(int32_t from) {
+    std::erase_if(marks_,
+                  [&](const Marked& m) { return m.at.position > from; });
+  }
+
+  std::string Mark(int64_t within) {
+    if (position_ == 0) return "nothing fed yet";
+    Marked m{{position_, greedy_, logits_, {}, {}, generated_}, within};
+    for (int i = 0; i < engine::Engine::kMarks; ++i) {
+      const bool taken =
+          std::ranges::find(marks_, i, &Marked::device) != marks_.end();
+      if (m.device >= 0 || taken || within > engine_.MaxRewind()) continue;
+      if (engine_.Mark(i)) m.device = i;
+    }
+    if (m.device < 0) {
+      m.at.state.resize(size_t(engine_.StateBytes()));
+      if (!engine_.SaveState(m.at.state)) return "mark failed";
+    }
+    marks_.push_back(std::move(m));
+    return "";
+  }
+
+  std::string Rewind() {
+    if (marks_.empty()) return "no mark";
+    Marked m = std::move(marks_.back());
+    marks_.pop_back();
+    if (m.device >= 0 ? !engine_.Rewind(m.device, m.at.position)
+                      : !engine_.RestoreState(m.at.state, m.at.position)) {
+      return "rewind failed";
+    }
+    Return(m.at);
+    return "";
+  }
+
+  /// The session's own part of going back to a snapshot.
+  void Return(const Snapshot& s) {
+    position_ = s.position;
+    greedy_ = s.greedy;
+    logits_ = s.logits;
+    generated_ = s.generated;
+  }
+
   std::string Save(const std::string& slot) {
     Snapshot s{position_, greedy_, logits_, {}, {}, generated_};
     s.state.resize(size_t(engine_.StateBytes()));
@@ -313,14 +372,12 @@ class Session {
     const auto it = slots_.find(slot);
     if (it == slots_.end()) return "no such slot";
     const Snapshot& s = it->second;
+    ForgetMarks(0);
     if (!engine_.RestoreKvRows(0, s.position, s.kv) ||
         !engine_.RestoreState(s.state, s.position)) {
       return "restore failed";
     }
-    position_ = s.position;
-    greedy_ = s.greedy;
-    logits_ = s.logits;
-    generated_ = s.generated;
+    Return(s);
     return "";
   }
 
@@ -336,6 +393,7 @@ class Session {
       }
       earlier = it->second.state;
     }
+    ForgetMarks(first);
     if (!engine::DropPositions(engine_, first, count, position_, earlier)) {
       return "drop refused";
     }
@@ -405,6 +463,7 @@ class Session {
     const int64_t first = int64_t(NumberOf(request, "first", -1));
     const int64_t count = int64_t(rows.size()) / row;
     if (!Holds(first, count)) return "no such rows";
+    ForgetMarks(int32_t(first));
     return engine_.RestoreKvRows(first, count, rows) ? "" : "write_kv failed";
   }
 
@@ -414,6 +473,7 @@ class Session {
   std::vector<float> logits_;       // row after the last token
   std::vector<int32_t> generated_;  // for loop detection
   std::map<std::string, Snapshot> slots_;
+  std::vector<Marked> marks_;  // the innermost last
 };
 
 }  // namespace odana::eval

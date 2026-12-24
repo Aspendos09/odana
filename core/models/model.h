@@ -69,6 +69,20 @@ class Model {
     (void)position;
     return src.empty();
   }
+  /// Marks are places to come back to without leaving the device: Mark(i) keeps
+  /// what later tokens would overwrite, Rewind(i, p) returns to position p, the
+  /// one Mark(i) was called at. In between at most MaxRewind() tokens, and no
+  /// row before p replaced. i < kMarks; false when unsupported (MaxRewind 0).
+  static constexpr int kMarks = 2;
+  [[nodiscard]] virtual int64_t MaxRewind() const { return 0; }
+  [[nodiscard]] virtual bool Mark(int index) {
+    (void)index;
+    return false;
+  }
+  [[nodiscard]] virtual bool Rewind(int index, int32_t position) {
+    (void)index, (void)position;
+    return false;
+  }
   /// Rewrites a SaveState snapshot in place so that every position p becomes
   /// p - count (count >= 0): what DropPositions needs after rows moved back
   /// (ARCHITECTURE 4.12). Host only. False (snapshot untouched) when the

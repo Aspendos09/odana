@@ -223,6 +223,13 @@ class Engine {
                                   int32_t position) {
     return model_->RestoreState({src.data(), src.size()}, position);
   }
+  /// Model::Mark and Rewind (ARCHITECTURE 4.12).
+  static constexpr int kMarks = models::Model::kMarks;
+  [[nodiscard]] int64_t MaxRewind() const { return model_->MaxRewind(); }
+  [[nodiscard]] bool Mark(int index) { return model_->Mark(index); }
+  [[nodiscard]] bool Rewind(int index, int32_t position) {
+    return model_->Rewind(index, position);
+  }
   /// Model::SetLoopContrast (LoopCD, ARCHITECTURE 4.12).
   [[nodiscard]] bool SetLoopContrast(models::LoopContrast mode, float omega,
                                      float sure) {

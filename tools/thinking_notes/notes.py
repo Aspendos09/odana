@@ -16,6 +16,7 @@ Leaves to others: what is dropped afterwards (experiment.enter_arm).
 Extending: a new style is a function and an entry in STYLES.
 """
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -302,9 +303,21 @@ MERGE = (  # branches.midflight: a shared state, not an answer
     "that holds, even if only one log has it; what was ruled out and why; where the logs contradict each other; the next "
     "step. Do not continue the work.\n\n=== TASK\n{prompt}\n=== LOGS\n{raw}\n=== END OF LOGS"
 )
+# audit-41's second note held all nine errors and "next none", and the model
+# still started over: SCAFFOLD_CLOSE tells it to go on (2026-12-24).
+DONE_CLOSE = "End of notes. Nothing is left to check, so I give the final answer now.\n\n"
+# Words the reply starts with: left to itself the model wrote no cursor line in
+# any bug hunt.
+OPENINGS = {"sleep-done": "Cursor: checked_up_to ="}
+NOTHING_LEFT = re.compile(r"\bnext\s*[:=]?\s*none\b", re.I)
 CLOSES = {"sleep-status": STATUS_CLOSE, "sleep-method": FINAL_CLOSE}  # templates that do not end with SCAFFOLD_CLOSE
-TEMPLATES = {"sleep-status": SLEEP_STATUS, "sleep": SLEEP, "sleep-hunt": SLEEP_HUNT, "sleep-cursor": SLEEP_CURSOR, "sleep-diff": SLEEP_DIFF, "judge": JUDGE,
+TEMPLATES = {"sleep-done": SLEEP_CURSOR, "sleep-status": SLEEP_STATUS, "sleep": SLEEP, "sleep-hunt": SLEEP_HUNT, "sleep-cursor": SLEEP_CURSOR, "sleep-diff": SLEEP_DIFF, "judge": JUDGE,
              "sleep-method": SLEEP_METHOD, "sleep-diff-method": SLEEP_DIFF_METHOD, "sleep-slots": SLEEP_SLOTS, "merge": MERGE}
+
+
+def finished(style: str, text: str) -> bool:
+    """Whether a note with a cursor line (OPENINGS) says that nothing is left."""
+    return style in OPENINGS and bool(NOTHING_LEFT.search(text.split("\n")[0]))
 
 
 def asleep(session, template: str, prompt: str, raw: str, limit: int = SLEEP_TOKENS) -> dict:
@@ -312,10 +325,11 @@ def asleep(session, template: str, prompt: str, raw: str, limit: int = SLEEP_TOK
     session at slot "raw". {"text", "finish", "tokens", "peak" (its context)}"""
     content = TEMPLATES[template].format(prompt=prompt, raw=raw)
     speech = dialect.of(session)
-    session.feed(session.tokenize(speech.plain(session, content)), restart=True)
+    opening = OPENINGS.get(template, "")
+    session.feed(session.tokenize(speech.plain(session, content) + opening), restart=True)
     reply = session.generate(limit, temperature=0, stop_ids=speech.stops(session), ban_ids=speech.banned(session))
     session.restore("raw")
-    return {"text": reply["text"], "finish": reply["finish"], "tokens": len(reply["ids"]), "peak": reply["position"]}
+    return {"text": opening + reply["text"], "finish": reply["finish"], "tokens": len(reply["ids"]), "peak": reply["position"]}
 
 
 def _sleeper(template: str):
@@ -333,7 +347,7 @@ def _sleeper(template: str):
 STYLES = {
     "free": free, "scaffold": scaffold, "questions": questions, "questions-wide": questions_wide, "slots": slots,
     "surprise": surprise, "backward": backward, "wager": wager, "sponge": sponge,
-    "sleep": _sleeper("sleep"), "sleep-hunt": _sleeper("sleep-hunt"), "sleep-cursor": _sleeper("sleep-cursor"),
+    "sleep": _sleeper("sleep"), "sleep-hunt": _sleeper("sleep-hunt"), "sleep-cursor": _sleeper("sleep-cursor"), "sleep-done": _sleeper("sleep-done"),
     "sleep-status": _sleeper("sleep-status"), "scaffold-status": scaffold_status, "scaffold-final": scaffold_final,
     "scaffold-method": scaffold_method, "scaffold-cases": scaffold_cases, "sleep-method": _sleeper("sleep-method"),
 }

@@ -114,6 +114,16 @@ class Session:
     def save(self, slot: str) -> int:
         return self._call("save", slot=slot)["position"]
 
+    def mark(self, within: int) -> int:
+        """A cheap place to come back to with rewind() after at most `within`
+        more tokens. Marks nest. One is gone when more tokens were fed or rows
+        before it replaced (restart, restore, drop, write_kv)."""
+        return self._call("mark", within=within)["position"]
+
+    def rewind(self) -> int:
+        """Back to the last mark, which is used up."""
+        return self._call("rewind")["position"]
+
     def restore(self, slot: str) -> int:
         return self._call("restore", slot=slot)["position"]
 
@@ -127,10 +137,12 @@ class Session:
         window instead of the dropped range's last tokens."""
         return self._call("drop", first=first, count=count, window_from=window_from)["position"]
 
-    def contrast(self, mode: str, omega: float = 0.0) -> None:
+    def contrast(self, mode: str, omega: float = 0.0, sure: float = 1.0) -> None:
         """Contrasts loop passes from the next generated token on (LoopCD):
-        mode "hidden", "logits" or "off". Refused by a model without a loop."""
-        self._call("contrast", mode=mode, omega=omega)
+        mode "hidden", "logits" or "off"; sure: "logits" leaves a token alone
+        when its two best probabilities are further apart than this (1: never).
+        Refused by a model without a loop."""
+        self._call("contrast", mode=mode, omega=omega, sure=sure)
 
     def logits(self, path: Path) -> np.ndarray:
         """The last token's logits (float32), passed through a file."""

@@ -290,6 +290,9 @@ InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
     slot.attn_state = tensor(c.conv - 1, c.dim);
     slot.ffn_state = tensor(c.conv - 1, c.dim);
   }
+  const int64_t mark_rows = kMarks * c.applications() * 2 * (c.conv - 1);
+  mark_kv_ = tensor(mark_rows, kv_cols);
+  mark_dim_ = tensor(mark_rows, c.dim);
   exit_x_ = tensor(1, c.dim);
   exit_blocks_ = tensor(kMaxBlocks, c.dim);
   const uint64_t epilogue = uint64_t(c.layers - c.loop_end);
@@ -357,6 +360,43 @@ bool Inkling2::SaveState(Span<uint8_t> dst) {
     return true;
   });
   return ok && off == dst.size;
+}
+
+void Inkling2::CopyMark(int index, bool keep) {
+  const int64_t rows = config_.conv - 1;
+  int64_t at = index * config_.applications() * 2 * rows;
+  const auto copy = [&](backend::Tensor own, backend::Tensor marks) {
+    if (keep) {
+      backend_->CopyRows(own, rows, {marks, at});
+    } else {
+      backend_->CopyRowRange({marks, at}, rows, {own, 0});
+    }
+  };
+  for (const Slot& s : slots_) {
+    copy(s.k_state, mark_kv_);
+    copy(s.attn_state, mark_dim_);
+    at += rows;
+    copy(s.v_state, mark_kv_);
+    copy(s.ffn_state, mark_dim_);
+    at += rows;
+  }
+}
+
+bool Inkling2::Mark(int index) {
+  if (index < 0 || index >= kMarks) return false;
+  CopyMark(index, true);
+  return true;
+}
+
+bool Inkling2::Rewind(int index, int32_t position) {
+  if (index < 0 || index >= kMarks || position < 0 ||
+      position > next_position_) {
+    return false;
+  }
+  CopyMark(index, false);
+  next_position_ = position;
+  chain_head_ = chain_count_ = 0;
+  return true;
 }
 
 int64_t Inkling2::KvRowBytes() const {
