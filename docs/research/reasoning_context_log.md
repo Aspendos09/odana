@@ -1031,7 +1031,7 @@ Temiz dosya koşulu (≤ 2) şimdi tutuyor, bedeli iki hata. Bu dosyaların bir 
 | audit | 41 | 42 | 43 | 44 | 45 | 46 |
 |---|---|---|---|---|---|---|
 | `sleep-done:append:keep-kv:2000` | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | **13/18** |
-| düz düşünme | 18 | 18 | 18 | koşulmadı | koşulmadı | koşulmadı |
+| düz düşünme | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 |
 
 - İmleçli eski not (log 9) 41–43'te 1/3 kalmıştı; şimdi 3/3. Bağlamın tepesi 4,0–4,6 bin (düz 5,6–7,3 bin), token yakın.
 - 46'nın kaybı durma kuralından değil: not dokuz yanlış maddeyi de bulmuş, ama `EXPECTED x -> SAW y` satırlarından cevaba beşinde `x`, dördünde `y`
