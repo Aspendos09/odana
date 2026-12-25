@@ -890,3 +890,31 @@ daha 8 dosyada aşıldı: **geçmedi.** Bildirilen üç satırı koddan okudum (
 "Temiz" dosyalar hatasız olduğu kanıtlanmış dosyalar değil, yalnız ekilen hatayı taşımayanlar; koşulu yine de değiştirmiyorum. Üç bakış da 800 token'da bitmeden
 kesilmişti; bakış uzayınca kararın dönüp dönmediği `look_more.py` ile ölçülüyor.
 
+### 10.12 On ince hatalı dosya ve temiz hâlleri (25 Aralık 04.05; `y_hard.jsonl`, `y_hard_clean.jsonl`, `y_look_clean.jsonl`)
+
+Canlı koşu, 1 tohum; hatalı dosyalar 12 bin, temizler 8 bin token sınırıyla. Doğru = ekilen satır (±1).
+
+| 10 ince hatalı dosya | doğru | başka satır | cevapsız / `NONE` |
+|---|---|---|---|
+| `probe:500:0.99:2` | 4 | 1 | 5 |
+| `look:500:0.9:2:3000` | **7** | 1 | 2 |
+
+- Beklenti (look, probe 0,99'dan az doğru bulmaz) tuttu. Kazanç eşikten ve baştan başlatmadan: 0,99'a hiç çıkmayan ama 0,9'da oturan üç doğru
+  (`airdata`, `hover_thrust`, `power`) taze gözle kabul edildi. Taze göz bu on dosyada hiçbir adayı elemedi.
+- Tek "başka satır" (`estimator` 38) iki kuralda da aynı, temiz dosyada da çıkıyor (aşağıda).
+
+**Temiz dosyalar, `look`: 18'in 12'si `NONE`, 6'sı satır bildirdi. Koşul ≤ 2 idi: açık ara geçmedi.** Altısını da koddan okudum (benim yargım):
+
+| satır | yargı |
+|---|---|
+| `recover/timebase.py:83` | haklı, küçük: açıkça verilen 0 saniyelik kaydırma "verilmemiş" sayılıyor |
+| `detectors/estimator.py:38` | haklı görünüyor: yorum "heading ... bilgilendirme düzeyinde kalır" diyor, tablo `hdg_test_ratio`yu kritik olabilir yapıyor |
+| `compare/gate.py:132` | tartışmalı: "1.10 or later" / "1.9+" metin tutarsızlığı |
+| `detectors/actuators.py:281` | yanlış: gaz için de aynı en az süre isteniyor, bu bir tasarım seçimi |
+| `detectors/motors.py:131` | yanlış: yalnız son kanalın varlığına bakılması pratikte hata değil |
+| `flight.py:517` | yanlış: kod doğru, model cevabında kendisi de söylüyor |
+
+- **Çift sınavındaki 18/18 canlıya taşınmadı.** Yazdığım risk gerçekleşti: modelin kendi bulduğu aday, rastgele temiz satırdan çok daha inandırıcı. Elenen
+  yalnız `battery` 104. Taze göz "bu satır rastgele mi" sorusunu çözüyor, "bu itiraz önemli mi" sorusunu çözmüyor.
+- `NONE` ilk kez güvenilir biçimde çıkıyor (12/18; modelin kendisi 8'de 0). Bu, taze gözden çok "oturmayan = emin olduğum bir şey yok" kuralının işi.
+
