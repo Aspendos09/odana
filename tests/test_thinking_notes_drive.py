@@ -416,6 +416,13 @@ def test_only_a_plain_probe_can_start_again(text):
         drive.parse_policy(text)
 
 
+def test_an_answer_the_runtime_asked_for_has_a_guard(tmp_path):
+    # Closed thinking goes on inside the answer (2609.03633): it may not eat the rest of the limit.
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\n} but wait" + "x" * 900 + "#", ["42}", "42}"])
+    row = drive.solve(s, replace(SHORT, answer_max=20), drive.parse_policy("probe:6:0.9:2"), limit=500, scratch=tmp_path / "row.bin")
+    assert row["finish"] == "answer" and row["tokens"] == 18 + 20 and row["answer"].startswith("{} but wait")
+
+
 LOOKED = replace(SHORT, empty="NONE", look=lambda answer: f"is {answer} right?")
 
 

@@ -857,16 +857,36 @@ Oturmayan koşu için doğal cevap "emin olduğum bir hata yok" demektir; bu, `N
   (121, 0,88) dönüyor; tek örnek.
 - Düşünmesiz "şu cevap doğru mu?": hata avında 8 dosyanın 8'inde doğruya daha çok "evet", AIME'de 10'da 5 (yazı tura).
 
-**Taze göz.** Aynı satırın hatalı ve temiz hâli, 8 çift (ince hatalı 10 çift koşuyor):
+**Taze göz.** Aynı satırın hatalı ve temiz hâli, 18 çift (10'u bu gece yerleştirilen ince hatalar):
 
-| sorulan | AUC | hatalıya "evet" | temize "evet" |
+| sorulan | AUC | hatalıya ortalama P(evet) | temize |
 |---|---|---|---|
-| bütün dosya, düşünmesiz | 0,156 | 0/8 | 5/8 |
-| çevredeki 60 satır, düşünmesiz | 0,672 | 2/8 | 1/8 |
-| **çevredeki 60 satır + en çok 800 token düşünme** | **1,000** | **8/8** | **0/8** |
+| bütün dosya, düşünmesiz | 0,269 | 0,37 | 0,54 |
+| çevredeki 60 satır, düşünmesiz | 0,610 | 0,19 | 0,12 |
+| **çevredeki 60 satır + en çok 800 token düşünme** | **1,000** (18/18 çift) | **0,995** (en az 0,92) | **0,05** (hiçbiri ≥ 0,5 değil) |
 
-Koşul (≥ 0,85) geçildi, beklenen sıra çıktı. 16 bakışın 11'i 800 token'da daha düşünüyordu, cevapları yine doğruydu: kısa ve dar soru, uzun düşünmenin
+Koşul (≥ 0,85) geçildi, beklenen sıra çıktı. İlk 16 bakışın 11'i 800 token'da daha düşünüyordu, cevapları yine doğruydu: kısa ve dar soru, uzun düşünmenin
 veremediği hükmü veriyor. `look:N:P:K:R` bunu kurala bağlıyor: oturan cevap taze gözden geçmezse elenir, düşünme "şunu eledim" cümlesiyle baştan başlar.
 *Beklenti (koşulardan önce):* 8 + 10 temiz dosyada en çok 2 yanlış satır (0,9 eşiğinde 3/8 idi), ince hatalı 10 dosyada `probe:500:0.99:2`den az olmayan doğru.
 Risk: çift sınavında sorulan satır hep gerçek hata satırıydı; modelin kendi uydurduğu adaylar daha inandırıcı olabilir.
+
+10. **Pencereyle okuma (`scan.py`, sonuçtan önce yazıldı, 02.50).** Dar ve kısa soru bu kadar isabetliyse dosya uzun uzun düşünülmeden okunabilir: 60 satırlık
+    pencereler (10 satır örtüşme), her biri kendi bağlamında en çok 800 token düşünme, bulunan satıra taze göz. Bağlam dosya boyundan bağımsız ~2K token kalır,
+    birden çok hata bulunabilir ve "yok" doğal bir cevaptır. *Sınav:* 18 hatalı dosyanın bütün pencereleri, temiz hâllerinden yalnız hatanın olduğu
+    pencereler. *Geçer:* hataların ≥ %80'i bulunur ve taze gözden geçen yanlış satır pencere başına ≤ %5. *Beklenti:* bulma payı taze gözden düşük olur (soru
+    "bu satır mı" değil "hangi satır"), dosya başına token `look`tan fazla. Dosyalar arası bağ isteyen hataları kaçırır.
+
+### 10.11 Taze gözlü kural canlıda: 8 temiz dosya (25 Aralık 02.55; `y_look_clean.jsonl`)
+
+`look:500:0.9:2:3000`, 8000 token, 1 tohum: 5 dosya `NONE` (doğru), 3 dosya satır bildirdi; `battery` 104'ü taze göz eledi (0,00). Koşul (18 temiz dosyada ≤ 2)
+daha 8 dosyada aşıldı: **geçmedi.** Bildirilen üç satırı koddan okudum (benim yargım, ikinci göz yok):
+
+| satır | P(evet) | yargı |
+|---|---|---|
+| `recover/timebase.py:83` | 1,00 | haklı, küçük: `not all(s[3] ...)` açıkça verilen 0 saniyelik kaydırmayı verilmemiş sayıp reddediyor |
+| `compare/gate.py:132` | 1,00 | tartışmalı: metin "1.10 or later" diyor, komşu metinler "1.9+" |
+| `flight.py:517` | 1,00 | **yanlış**: kod doğru; model cevabında bunu kendisi de yazıyor, sonra başka satırlara geçiyor |
+
+"Temiz" dosyalar hatasız olduğu kanıtlanmış dosyalar değil, yalnız ekilen hatayı taşımayanlar; koşulu yine de değiştirmiyorum. Üç bakış da 800 token'da bitmeden
+kesilmişti; bakış uzayınca kararın dönüp dönmediği `look_more.py` ile ölçülüyor.
 

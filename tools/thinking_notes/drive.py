@@ -38,6 +38,7 @@ The style sleep-done ends the thinking when its note says that nothing is left.
 A task's library and archived notes are fed into the thinking when a name comes
 up (recall.py), unless --no-recall.
 
+An answer the runtime asked for ends as "answer" after Task.answer_max tokens.
 A run that takes longer than --seconds ends as "time"; an engine that stops
 answering is killed, the run is written as "hang" and the next one gets a new
 engine, so one question never blocks a night's queue.
@@ -308,15 +309,17 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
     said, recalled, recalled_tokens = "", 0, 0  # said: the part without what was fed into it
     total = loops = turn = hot = 0  # hot: tokens still to be drawn warmer
     peak, answer, thinking, finish = len(head), "", True, ""
+    guard = limit  # where an answer that close() asked for ends at the latest: some go on thinking in it
 
     def close(short_form: bool = False) -> None:
         """Ends the thinking; short_form: with the words that lead to the result."""
-        nonlocal thinking, answer
+        nonlocal thinking, answer, guard
         ids = session.tokenize(probes.closing(session, task) if short_form else speech.answer_open)
         session.feed(ids)
         part.extend(ids)
         thinking = False
         answer = task.probe[0] if short_form else ""
+        guard = total + task.answer_max
 
     def again(looped: bool = False) -> bool:
         """Leaves the present thinking for another attempt: the next one that
@@ -403,9 +406,9 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
 
     while not finish:
         folding = folder is not None and thinking
-        room = limit - total
+        room = min(limit, guard) - total
         if room <= 0:
-            finish = "max"
+            finish = "max" if total >= limit else "answer"
             break
         if time.monotonic() - start > seconds:
             finish = "time"
