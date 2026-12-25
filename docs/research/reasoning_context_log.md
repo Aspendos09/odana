@@ -980,3 +980,21 @@ Koşul (≥ 8/10 ve ≤ 1/8) geçti. Kaçırılan: `hover_thrust` 320 (3000'de b
 tamamını yiyor: "hayır" pahalı (~50 s). `look` politikası artık bu kuralla çalışıyor. Sınır: "yanlış aday" etiketleri benim kod okumam, tek model, tek
 çekirdek (sıcaklık 0).
 
+### 10.16 Önce tahmin, sonra bakış (fikir 11; 25 Aralık 05.55; `guess.jsonl`)
+
+Uzun düşünme yok: düşünmeden en olası üç satır, her birine taze göz (kendisi biten "evet"), 3000 token'a kadar.
+
+| | doğru | başka satır | "yok" |
+|---|---|---|---|
+| 18 ekili hata (10 ince + 8 eski) | **12** | **0** | 6 |
+| 8 temiz dosya | **8** | **0** | – |
+
+- Koşul: hatalıda ≥ 14 (**geçmedi**, 12), temizde ≤ 3/18 (8/8 temiz, kalan 10 temiz dosya sıraya sığmadı). Yani **isabet çok iyi, bulma eksik**.
+- Uzun düşünmenin bulamadığı iki hatayı buldu (`stats` 86, `estimator` 286); onun bulduğu `gnss` 108, `hover_thrust` 320, `motors` 145'i kaçırdı. Hata ilk
+  üç tahminde 18'in 15'inde vardı (`gnss`, `flight`, `actuators` yok); üçü bakışta elendi ya da bitmedi (320, 145, `rtl_margin` 168 tahmini).
+- Bağlam hiçbir an istem + 3K token'ı geçmiyor; not almaya, katlamaya gerek kalmıyor. "Yok" demek pahalı: üç bakış × 3000 token, ~2 dk.
+- Boşa giden: komşu tahminler (144 / 145, 128 / 129) aynı pencereye iki kez bakıyor. Aralarında en az ~5 satır istemek daha çok yer gezdirir (denenmedi).
+- **Sıradaki doğal birleşim (denenmedi):** önce bu; "yok" çıkarsa elenen satırları söyleyip `look` ile düşünmek. İki yöntemin kaçırdıkları ayrı: ince on
+  dosyada birleşimleri 9/10 (kaçan yalnız `actuators`).
+- Sınır: yalnız Inkling, 1 deneme, tek satırlık yerel hatalar; hata türlerini istemde sayıyoruz ("operatör, birim, dizin, işaret, koşul").
+
