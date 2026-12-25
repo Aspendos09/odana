@@ -946,3 +946,23 @@ dosyanın tamamında düşünmeden doğru: görülen 1/4, görülmeyen 4/4, ince
     bakılır; kendisi biten ilk "evet" cevaptır, yoksa `NONE`. Uzun düşünme hiç yok, bağlam istem + 3K'yı geçmez. *Geçer:* 18 hatalı dosyada ≥ 14 doğru ve
     18 temizde ≤ 3 bildirim. *Beklenti:* ilk üçte bulunma ~15/18, bakış bunların birkaçını kaçırır; token `look`tan az.
 
+### 10.14 Gerçek `unified` kol: AIME 2024, 30 soru (25 Aralık 05.10; `y_aime.jsonl`, `x3_aime.jsonl`)
+
+Eleştirinin 3. isteği. Kol: `sleep:append:keep-kv:8000+probe:500:0.99:2`: genel kısa not, 8000 token'da bir katlama, KV yerinde kalır (yalnız döngüde kesip
+ekleme), 500 token'da bir kısa yoklama. 16 bin token sınırı, 1 tohum, Inkling. Eski "birleşik" satırı ayrı deneylerin toplamıydı; bu tek koşudur.
+
+| | düz düşünme (`full`) | birleşik |
+|---|---|---|
+| doğru | 21/30 | **25/30** |
+| üretilen token (uyku ve yoklama dahil) | 237 063 | **157 454** (−%34) |
+| süre | 3691 s | **2507 s** (−%32) |
+| bağlamın tepesi, ortalama / en çok | 8065 / 16 504 | **4274 / 9104** |
+| bitmeyen (sınır ya da döngü) | 9 | 4 |
+
+- Kazanılan 62, 66, 73, 80; kaybedilen yok. İşaret sınaması 4–0: p = 0,125, **tek tohumla kanıt değil**. Dört kazançtan üçü (62, 66, 80) hiç katlanmadan
+  bitti, yani yoklamadan ya da örneklemenin farklı gitmesinden (aynı tohum, ama üretim başka yerlerde bölünüyor). Kural `full` kayıtları üstünde 23/30
+  veriyordu; 25'in ikisi bu yüzden örnekleme farkı sayılmalı.
+- Notun payı küçük: 6 soruda birer katlama oldu, ikisi (65, 73) doğru bitti. Hiç döngü olmadı, döngüde kesme sınanmadı.
+- Bağlam yarıya indi: çoğu soruda not almaktan değil, zamanında durmaktan.
+- Kalan: 63, 81, 85, 88 oturmadı; 89 yanlış.
+
