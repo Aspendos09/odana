@@ -966,3 +966,17 @@ ekleme), 500 token'da bir kısa yoklama. 16 bin token sınırı, 1 tohum, Inklin
 - Bağlam yarıya indi: çoğu soruda not almaktan değil, zamanında durmaktan.
 - Kalan: 63, 81, 85, 88 oturmadı; 89 yanlış.
 
+### 10.15 "Kendisi biten evet" ayrı satırlarda: geçti (25 Aralık 05.16; `look_held.jsonl`)
+
+10.13'te bulunan kural, orada kullanılmayan 18 satırda:
+
+| | gerçek hata (10) kabul | yanlış aday (8) kabul |
+|---|---|---|
+| yalnız "evet", 800 token | 10 | 2 |
+| yalnız "evet", 3000 token | 10 | **4** |
+| **"evet" ve bakış kendisi bitti (≤ 3000 token)** | **9** | **0** |
+
+Koşul (≥ 8/10 ve ≤ 1/8) geçti. Kaçırılan: `hover_thrust` 320 (3000'de bitmedi). Doğru bakışlar kısa (160–1532 token), yanlış adaylar ise çoğunlukla bütçenin
+tamamını yiyor: "hayır" pahalı (~50 s). `look` politikası artık bu kuralla çalışıyor. Sınır: "yanlış aday" etiketleri benim kod okumam, tek model, tek
+çekirdek (sıcaklık 0).
+

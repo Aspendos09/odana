@@ -441,6 +441,14 @@ def test_a_settled_answer_needs_a_fresh_look(tmp_path):
     assert row["asleep_tokens"] >= len("hm") + len("oh")
 
 
+def test_a_look_that_cannot_end_is_a_no(tmp_path, monkeypatch):
+    # Inkling ends by itself when it found something, and not when it did not (log 10.13).
+    monkeypatch.setattr(probes, "LOOK_TOKENS", 5)
+    s = Probed("aaaaaaa\n\nbbbbbbb\n\nhmmmmccccccc\n\nddddddd\n\noh|} so#", ["7}", "7}", "42}", "42}", "y"])  # it is not even asked
+    row = drive.solve(s, LOOKED, drive.parse_policy("look:6:0.9:2:500"), limit=2000, scratch=tmp_path / "row.bin")
+    assert [(text, round(yes)) for _, text, yes in row["looks"]] == [("7", 0), ("42", 1)] and row["answer"] == "{} so"
+
+
 def test_a_refuted_answer_is_not_looked_at_again(tmp_path):
     s = Probed("aaaaaaa\n\nbbbbbbb\n\nhm|" + "ccccccc\n\n" * 9, ["7}", "7}", "n"] + ["7}"] * 9)
     row = drive.solve(s, LOOKED, drive.parse_policy("look:6:0.9:2:500"), limit=54, scratch=tmp_path / "row.bin")

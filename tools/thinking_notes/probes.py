@@ -46,7 +46,7 @@ DONE = "\n\nHave I now finished everything the task asks for, with nothing left 
 YES, NO = (" Yes", " yes", "Yes", "yes"), (" No", " no", "No", "no")
 # Opens the next thinking after fresh looks said no.
 RULED_OUT = "I already checked {answers} separately and ruled it out, so I look for something else.\n\n"
-LOOK_TOKENS = 800  # thinking of a fresh look: 11 of the 16 looks of log 10.10 were still thinking there, and right
+LOOK_TOKENS = 3000  # thinking of a fresh look; the true ones of log 10.13 ended after 58 to 2807
 SETTLED = 0.8  # below this an answer is not worth a doubt: no wrong one was above 0.87 (log 10.2)
 MARK = 512  # tokens a question and its answer may take (Session.mark); Inkling's rings give this many for free
 PROBE_TOKENS = 16  # guard: a line number or an integer takes 1 to 4
@@ -122,7 +122,9 @@ def challenge(session, scratch: Path, task: tasks.Task, probe: Probe) -> Probe:
 
 def fresh_look(session, scratch: Path, question: str) -> tuple[float, int]:
     """P(yes) of a question of Task.look, thought about briefly in a context of
-    its own, and the tokens that took. What a long thinking has written makes
+    its own, and the tokens that took. 0 when that thinking did not end by
+    itself: on lines held out, yes alone let 4 of 8 wrong claims pass, yes from
+    a thinking that ended none, and 9 of 10 true ones (log 10.15). What a long thinking has written makes
     every question inside it agree (log 10.5, 10.9), so this one does not see
     it. The session is back where it was."""
     if not question:
@@ -130,11 +132,13 @@ def fresh_look(session, scratch: Path, question: str) -> tuple[float, int]:
     speech = dialect.of(session)
     session.save("look")
     session.feed(session.tokenize(speech.thinking(session, question)), restart=True)
-    ids = session.generate(LOOK_TOKENS, temperature=0, stop_ids=speech.stops(session), ban_ids=speech.banned(session))["ids"]
-    session.feed(session.tokenize(speech.answer_open))
-    chance = _yes(session, scratch)
+    reply = session.generate(LOOK_TOKENS, temperature=0, stop_ids=speech.stops(session), ban_ids=speech.banned(session))
+    chance = 0.0
+    if reply["finish"] == "stop":
+        session.feed(session.tokenize(speech.answer_open))
+        chance = _yes(session, scratch)
     session.restore("look")
-    return chance, len(ids)
+    return chance, len(reply["ids"])
 
 
 @dataclass(frozen=True)
