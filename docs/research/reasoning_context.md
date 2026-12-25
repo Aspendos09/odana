@@ -332,6 +332,19 @@ modelin CPU'da hızı, Q8/Q6 üst sınırı, gerçek projede `[REF]`, AIME'nin 1
 - **Aday, yalnız döngülü model:** LoopCD `logits:0.5`, hatalı dosyalarda 8/12'ye karşı 1/12; sıcaklığı 0,6'ya düşürmek 0/12. Token/s %31 düşük.
 - Hata avında doğru cevap çoğu kez 3000–9000 token'da hazır, model yazmıyor: sıradaki iş, uzunluğa değil işin bitmesine bakan durma kuralları.
 
+**Güncelleme, 2026-12-25 gecesi (log 10): durma kuralları ölçüldü, sunucuya hâlâ bir şey girmedi** [D; hepsi Inkling 2 Mini].
+- **Birleşik kol** (kısa not + KV yerinde + kısa cevap yoklaması): AIME 2024'ün 30 sorusunda 25'e karşı 21, token −%34, bağlamın tepesi yarı; tek tohum, p = 0,125.
+- **Kısa cevap yoklaması** (`probe`): modelden yalnız sonuç istenir, iki kez aynı ve emin ise düşünme kapanır. Hata avında görülen 12 koşuda 1 → 10, görülmeyen
+  12 koşuda 3 → 11 doğru. Ama temiz dosyada satır uyduruyor (0,9 eşiğinde 3/8) ve matematikte güven "yazdım" demek: düşünmedeki cevap gizlice
+  değiştirilince 10'da 10'unda yeni sayıyı 1,00 güvenle söyledi.
+- **Taze göz:** oturan satır ayrı, küçük bir bağlamda yeniden sorulur; bakış kendiliğinden biter ve "evet" derse kabul. Ayrılmış 18 satırda 10 hatanın 9'u kabul,
+  8 yanlış adayın 0'ı. Qwen3.5-4B'de (800 token) ayırmadı.
+- **Önce tahmin, sonra bakış:** uzun düşünme yok, düşünmeden en olası üç satıra taze göz. 18 hatada 12 doğru, 0 yanlış; 8 temiz dosyada 8 "yok". Bağlam hiç dolmuyor.
+- **Eşikli LoopCD** (yalnız döngülü model; emin token'da ikinci geçiş yok): görülen hata avında 8/12'ye karşı 1/12, eşiksizle aynı; model düşünmeyi kendisi bitiriyor. 54 token/s (eşiksiz ~45, kapalı ~59–65).
+- **"Bitti" diyen not** (`sleep-done`): altı audit'in beşi 18/18, biri 13/18; bağlamın tepesi 4,0–4,8 bin.
+- **Desen:** bu model "buldum" deyince durabiliyor, "yok" deyince duramıyor. Bitirememek bir cevap olarak okunabilir.
+- Elenenler: "bitirdim mi?" sorusu, itiraz ettirme, bitirme olasılığını izleme, P(NONE).
+
 **Sıradaki iş (12-23'teki liste; güncel sıra log 9.5).** (1) Katlamadan sonraki yeni işi korumak: notun örneği her dalı göstersin; olmazsa son birkaç çözülmüş parça
 ham kalsın. `long` görevinde, en az 5 tohum; tek tohumla karar verilmez. (2) Audit ve hata avı için temiz kayıtları
 listelemeyen ama nerede kaldığını tutan not. (3) Not almanın kazancını "dur ve toparla"dan ayıran kol. (4) B2'yi zor

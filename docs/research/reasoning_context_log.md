@@ -998,3 +998,42 @@ Uzun düşünme yok: düşünmeden en olası üç satır, her birine taze göz (
   dosyada birleşimleri 9/10 (kaçan yalnız `actuators`).
 - Sınır: yalnız Inkling, 1 deneme, tek satırlık yerel hatalar; hata türlerini istemde sayıyoruz ("operatör, birim, dizin, işaret, koşul").
 
+### 10.17 `look` yeni bakış kuralıyla canlıda (25 Aralık 06.35; `y_look2_clean.jsonl`, `y_look2.jsonl`)
+
+Yalnız kararı değişebilecek koşular yinelendi (10.12'de bakış yapılan ya da satır bildiren temiz dosyalar; bakışı 800 token'da kesilen ya da yanlış elenen
+hatalı dosyalar). Ötekiler aynı tohumla aynı yoldan gider, 10.12'deki sonuçlarıyla sayıldı.
+
+| `look:500:0.9:2:3000` | bakış 800 token, bitmesi şart değil | bakış ≤ 3000 token, **kendisi bitmeli** |
+|---|---|---|
+| 18 temiz dosyada bildirim | 6 | **2** (`timebase` 83, `estimator` 38: ikisi de kodda gerçek tutarsızlık görünüyor) |
+| ince hatalı 10 dosyada doğru | 7 | 5 (`hover_thrust`, `motors` kaybedildi) |
+| görülen 4 dosyada doğru | 2 | 3 (`rtl_margin` geri geldi) |
+
+Temiz dosya koşulu (≤ 2) şimdi tutuyor, bedeli iki hata. Bu dosyaların bir kısmı kuralın bulunduğu veri olduğundan bağımsız kanıt 10.15'teki 18 satırdır.
+"Önce tahmin, sonra bakış" (10.16) aynı on ince dosyada 7 doğru, 0 yanlış; dosya başına düşünme de az: ikisi yarışırsa o önde.
+
+### 10.18 Eşikli LoopCD ve "bitti" diyen not (25 Aralık 07.12; `y_seen_bugs.jsonl`, `y_audit.jsonl`)
+
+**Eşikli LoopCD (eleştirinin 1. isteği), `logits:0.5:0.9`,** görülen 4 hatalı dosya × 3 tohum, 12 bin token:
+
+| | doğru | kendisi bitirdi | token | koşulardaki hız |
+|---|---|---|---|---|
+| düz | 1/12 | 1 | 140 953 | 58,6 token/s |
+| LoopCD, eşiksiz (log 9) | 8/12 | – | 109 499 | 44,7 (10.1'deki ölçüm) |
+| **LoopCD, eşik 0,9** | **8/12** | 8 | 112 830 | 54,3 |
+
+- Eşik kazancı koruyor: ikinci geçiş yalnız emin olunmayan token'larda yapılıyor. Durma kuralından farkı: model düşünmeyi **kendisi** bitiriyor. Bitirdiği 8
+  koşunun 8'i doğru; bitiremediği 4 koşu `gnss` ve `flight`in 1. ve 2. tohumları. `flight` 1. tohumu (0) buldu, orada yoklama hiç oturmamıştı.
+- Ölçülmedi: temiz dosyalar, görülmeyen dosyalar, AIME, `probe` ile birlikte. Yalnız döngülü modellerde var.
+
+**`sleep-done` (2. isteğin ikinci yarısı):** not "yapılacak kalmadı" deyince çalıştırıcı düşünmeyi kapatır, devam kalıbı eklenmez.
+
+| audit | 41 | 42 | 43 | 44 | 45 | 46 |
+|---|---|---|---|---|---|---|
+| `sleep-done:append:keep-kv:2000` | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | **13/18** |
+| düz düşünme | 18 | 18 | 18 | koşulmadı | koşulmadı | koşulmadı |
+
+- İmleçli eski not (log 9) 41–43'te 1/3 kalmıştı; şimdi 3/3. Bağlamın tepesi 4,0–4,6 bin (düz 5,6–7,3 bin), token yakın.
+- 46'nın kaybı durma kuralından değil: not dokuz yanlış maddeyi de bulmuş, ama `EXPECTED x -> SAW y` satırlarından cevaba beşinde `x`, dördünde `y`
+  yazılmış. Not biçimi "cevaba hangisi yazılacak"ı söylemiyor; düzeltmesi tek satır, denenmedi.
+
