@@ -918,3 +918,31 @@ Canlı koşu, 1 tohum; hatalı dosyalar 12 bin, temizler 8 bin token sınırıyl
   yalnız `battery` 104. Taze göz "bu satır rastgele mi" sorusunu çözüyor, "bu itiraz önemli mi" sorusunu çözmüyor.
 - `NONE` ilk kez güvenilir biçimde çıkıyor (12/18; modelin kendisi 8'de 0). Bu, taze gözden çok "oturmayan = emin olduğum bir şey yok" kuralının işi.
 
+### 10.13 Bakış uzayınca: "bitirebildi mi" (25 Aralık 04.20; `look_more.jsonl`)
+
+Görülen 4 dosyada `look` canlıda 2/4 (0,9'luk yoklama kayıtlarda 10/12 idi): `rtl_margin` 167 gerçek hata olduğu hâlde **elendi** (0,00). Çift sınavında aynı
+satır 1,00 almıştı; tek fark istemdeki bir satır fazla koddu. 800 token'da kesilen hüküm kırılgan. 19 satırda bakış uzatıldı, P(evet):
+
+| | 800 token | 1600 | 3000 | 3000 içinde kendisi bitirdi |
+|---|---|---|---|---|
+| ekilen hata (8), "evet" | 7 | 7 | 7 | **7** |
+| yanlış aday (9), "evet" | 2 | 1 | 1 | **1** |
+| tartışmalı / haklı aday (2), "evet" | 2 | 2 | 2 | 1 (`timebase` 83, haklı olan) |
+
+- **Hata varsa bakış kendiliğinden bitiyor (170–2807 token), yoksa 3000 token'da bile bitmiyor.** 10.7'deki desenin aynısı: model "buldum" ile durabiliyor,
+  "yok" ile duramıyor. Demek ki bitirememek bir cevaptır. Yanlış bitirenin tek örneği `timebase` 148 (58 token, P = 0,88).
+- *Yeni kural (veriye bakılarak bulundu, kanıt değil):* bakış 3000 token içinde kendisi biter **ve** "evet" der.
+- *Sınav (sonuçtan önce yazıldı):* bu tabloda olmayan 10 ekilen hata ve modelin temiz dosyalarda söylediği 8 başka satır (`look_held.py`).
+  *Geçer:* hataların en az 8/10'u kabul, yanlış adayların en çok 1/8'i kabul.
+
+**Denetim: ince hatalı on dosya düşünmeden (`zero_hard.jsonl`).** İlk kısa cevap, tek token düşünmeden, 10'da **7** doğru (±1 satır), güven 0,56–0,91.
+`look` da 7/10 bulmuştu. Yani bu kümede de düşünme çoğunlukla cevabı **bulmuyor**, güveni 0,7'den 1,0'a çıkarıyor; "zor küme" adı abartılıydı. 18 hatalı
+dosyanın tamamında düşünmeden doğru: görülen 1/4, görülmeyen 4/4, ince 7/10.
+
+**Taze göz ikinci ailede çalışmadı (Qwen3.5-4B, `fresh_qwen4b.jsonl`).** Aynı 18 çift, 800 token: hiçbir bakış bitmedi, P(evet) hatalıda da temizde de
+0,01–0,39; ayrım yok. Yöntem şimdilik Inkling'e özgü sayılmalı; Qwen'in kendi bitiş uzunluğuyla (binlerce token) sınanmadı.
+
+11. **Önce tahmin, sonra bakış (`guess.py`, sonuçtan önce yazıldı, 04.30).** Düşünmeden en olası üç satır alınır; her birine taze gözle, 3000 token'a kadar
+    bakılır; kendisi biten ilk "evet" cevaptır, yoksa `NONE`. Uzun düşünme hiç yok, bağlam istem + 3K'yı geçmez. *Geçer:* 18 hatalı dosyada ≥ 14 doğru ve
+    18 temizde ≤ 3 bildirim. *Beklenti:* ilk üçte bulunma ~15/18, bakış bunların birkaçını kaçırır; token `look`tan az.
+
