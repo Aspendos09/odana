@@ -998,6 +998,24 @@ Uzun düşünme yok: düşünmeden en olası üç satır, her birine taze göz (
   dosyada birleşimleri 9/10 (kaçan yalnız `actuators`).
 - Sınır: yalnız Inkling, 1 deneme, tek satırlık yerel hatalar; hata türlerini istemde sayıyoruz ("operatör, birim, dizin, işaret, koşul").
 
+---
+
+## 11. Gece Boyu Beyaz-Kutu / İleri-Uç Araştırma Maratonu (2026-12-26)
+
+Önceki gecenin tam test takımı denetlendi (`949 passed, 1 failed, 19 errors`), kök nedenler düzeltildi (`tools/prune_zig_cache.py`, `native/engine/policy.cpp`, `native/engine/engine.cpp`, `native/eval_session.h`, `tools/thinking_notes/{probes.py,benchmarks/judges.py,benchmarks/metrics.py}`) ve yeni C++ kancaları (`early_logits`, `mid_logits`, süreç-içi `token_stats`, `LoopContrast::kAitken`, kapalı-çevrim PID `thermostat`) ile `Exp 1–10` koşuldu.
+
+- **Öne çıkan kanıtlar:**
+  - `lcd-0.5-0.9` (`Exp 10` güvenlik kapısı): görülmemiş hatalarda **`4/4` (`−%34,3` token)** vs `full 2/4`; HumanEval+’da **`11/12 base, 10/12 plus` (`−%9,9` token, 0 regresyon)**; “temiz” `ulogdoctor` dosyalarında **4 gerçek gizli hata / uyuşmazlık** yakaladı (`recover/timebase.py:83`, `detectors/battery.py:104/316`, `detectors/rtl_margin.py:96`, `analysis/bench.py:130`).
+  - `pass1-jsd+loop` (görülmemiş `aime25-0..14`): **`12/15 (%80,0)`** vs `full 9/15 (%60,0)`, **0 regresyon**, **`−%16,1` token** (`p=0,2475`, `n=15`).
+  - Qwen3.5-4B çapraz-aile (`Exp 9A`): `probe-p3` **`4/10 (%40,0)`** vs `full 0/10` (`−%20,1` token, `−%18,6` süre).
+  - Kör Maskeli Doğrulama (`Exp 7/7B`): `swap_probe` Inkling `0,53 → 0,96/0,97`, Qwen3.5-4B `0,50 → 0,96/0,89`; doğal `aime24-89` **1 350×** düşüş.
+  - Elenen negatifler: `hdamp-2.0` (`0/9`), `soft KV` (`0/100`), `aitken` (`0/9`, +%18 yavaş), `fork-tournament` (`5/15`), sürekli açık `thermostat` (AIME 2025 `17/30`).
+- **Final test doğrulaması:** Hedefli paket **`150 passed in 310.50s`**, `ruff check` **`All checks passed!`**.
+- **Tam rapor ve devam belgeleri:**
+  - Deney günlüğü & *prior-art* denetimi: [overnight_bleeding_edge_20261226.md](file:///home/aspendos/claude_zone/odana/docs/research/overnight_bleeding_edge_20261226.md)
+  - Faz-2 evrensel V&V + dense-looping spike planı: [phase2_vv_frontier_plan_20261226.md](file:///home/aspendos/claude_zone/odana/docs/research/phase2_vv_frontier_plan_20261226.md)
+  - Yan kazanım (*spin-off*) mühendislik raporu: [spinoff_engineering_report_20261226.md](file:///home/aspendos/claude_zone/odana/docs/research/spinoff_engineering_report_20261226.md)
+
 ### 10.17 `look` yeni bakış kuralıyla canlıda (25 Aralık 06.35; `y_look2_clean.jsonl`, `y_look2.jsonl`)
 
 Yalnız kararı değişebilecek koşular yinelendi (10.12'de bakış yapılan ya da satır bildiren temiz dosyalar; bakışı 800 token'da kesilen ya da yanlış elenen
