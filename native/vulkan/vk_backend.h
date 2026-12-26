@@ -31,7 +31,6 @@
 #include <tuple>
 #include <utility>
 #include <vector>
-#include <vector>
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
@@ -260,6 +259,8 @@ class VkBackend final : public backend::Backend {
   [[nodiscard]] backend::Tensor Allocate(int64_t rows, int64_t cols) override;
   /// FP16 cache in --fast (half_kv from the start), else Allocate.
   [[nodiscard]] backend::Tensor AllocateKv(int64_t rows, int64_t cols) override;
+  [[nodiscard]] backend::Tensor AllocateKv(int64_t rows, int64_t cols,
+                                           backend::KvSlotSpec spec) override;
   /// Device bytes of all tensors (activations, caches; not weights).
   [[nodiscard]] int64_t tensor_bytes() const { return tensor_bytes_; }
   void Upload(backend::Tensor t, Span<const float> values) override;
@@ -524,7 +525,8 @@ class VkBackend final : public backend::Backend {
   void MoeSplitPrompt(const InputBinding& in, int64_t n,
                       const backend::Weight& gate, const backend::Weight& up,
                       const backend::Weight& down, int64_t experts,
-                      int64_t used, backend::Output mode, backend::Rows out);
+                      int64_t used, backend::Output mode, backend::Rows out,
+                      bool use_f16);
   ///First memory type in type_bits with all `want` flags and none of
   /// `avoid`; UINT32_MAX when none.
   [[nodiscard]] uint32_t FindMemoryType(uint32_t type_bits,
@@ -540,7 +542,7 @@ class VkBackend final : public backend::Backend {
   /// src in a new host-visible, non-device-local buffer (WeightPlace::kHost).
   [[nodiscard]] std::optional<VkBufferAlloc> UploadBytesHost(
       std::span<const std::byte> src);
-  void EnsureStaging(VkDeviceSize size);
+  bool EnsureStaging(VkDeviceSize size);
   /// Grows readback_ (device -> host copies: Read, ReadRows, ReadBytes) to at
   /// least size bytes. Prefers HOST_CACHED memory: the CPU reads uncached
   /// (write-combined) memory at ~170 MB/s on the RX 6700 XT, which made one
@@ -566,7 +568,7 @@ class VkBackend final : public backend::Backend {
                           int32_t first_position, backend::Tensor out);
   void EnsureGateScratch(VkDeviceSize bytes);
   void EnsureQ8Scratch(VkDeviceSize bytes);
-  void EnsureQ8Shadow(VkDeviceSize bytes);
+  bool EnsureQ8Shadow(VkDeviceSize bytes);
   /// gate_up_q4k_dp4a block counters: `count` zeroed uints.
   [[nodiscard]] VkBuffer GateUpCounters(int64_t count);
   void EnsureVScratch(VkDeviceSize bytes);
@@ -749,12 +751,13 @@ class VkBackend final : public backend::Backend {
   /// True when the --fast prompt attention runs as attention_fa_f16
   /// (ARCHITECTURE 5.3.4): FP16 math, n > 1, head_dim 128, 64 % group == 0,
   /// and ODANA_VK_ATTN is not "serial".
-  bool UseFlashAttention(const backend::AttentionShape& shape, int64_t n) const;
-  /// True when one-token --fast decode attention runs as attention_dec_f16
+  bool UseFlashAttention(const backend::AttentionShape& shape, int64_t n,
+                         TensorRecord::KvFormat kv_fmt) const;
+  /// True when one-token --fast decode attention runs as attention_dec_*
   /// (ARCHITECTURE 5.3.5): FP16 math, n == 1, head_dim 128, group <= 4,
   /// and ODANA_VK_ATTN is not "serial".
-  bool UseDecodeAttention(const backend::AttentionShape& shape,
-                          int64_t n) const;
+  bool UseDecodeAttention(const backend::AttentionShape& shape, int64_t n,
+                          TensorRecord::KvFormat kv_fmt) const;
   /// Records attention_fa_{f16,kv8,turbo} over bufs = {Q, K, V, out}.
   void DispatchFlashAttention(std::span<const VkBuffer> bufs,
                               const backend::AttentionShape& shape, int64_t n,
@@ -840,7 +843,8 @@ class VkBackend final : public backend::Backend {
   uint64_t submit_serial_ = 0;
   // Device token ring (ARCHITECTURE 5.3.10): argmax_final writes slot
   // token_serial_ % kTokenRing; EmbedFromDevice reads last_token_slot_.
-  static constexpr uint32_t kTokenRing = 4;
+  // Must be >= kCmdRing so chained submits cannot overwrite an in-flight slot.
+  static constexpr uint32_t kTokenRing = kCmdRing;
   uint64_t token_serial_ = 0;
   uint32_t last_token_slot_ = 0;
   HostWaits host_waits_{};

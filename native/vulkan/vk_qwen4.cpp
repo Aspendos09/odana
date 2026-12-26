@@ -164,8 +164,10 @@ void VkBackend::SigmoidGatedRmsNorm(backend::Tensor x, int64_t n,
   // Same kernel as GatedRmsNorm (sigmoid instead of SiLU), so it also
   // writes the Q8_1 form of x for the next matvec: see q8_shadow_key_.
   constexpr int64_t kQ8Block = 32;
-  const bool writes_q8 = head_dim % kQ8Block == 0 && x.cols % kQ8Block == 0;
-  EnsureQ8Shadow(VkDeviceSize(n * (x.cols / kQ8Block) * 9) * sizeof(uint32_t));
+  const bool writes_q8 =
+      head_dim % kQ8Block == 0 && x.cols % kQ8Block == 0 &&
+      EnsureQ8Shadow(VkDeviceSize(n * (x.cols / kQ8Block) * 9) *
+                     sizeof(uint32_t));
   const std::array<VkBuffer, 4> bufs = {
       tensors_[x.id].buf.handle(), weights_[norm.weight.index].buf.handle(),
       tensors_[z.id].buf.handle(), q8_shadow_.handle()};
@@ -205,7 +207,7 @@ void VkBackend::MoeSplitPrompt(const InputBinding& in, int64_t n,
                                const backend::Weight& up,
                                const backend::Weight& down, int64_t experts,
                                int64_t used, backend::Output mode,
-                               backend::Rows out) {
+                               backend::Rows out, bool use_f16) {
   const int64_t ff = gate.rows / experts;
   const int64_t rows = down.rows / experts;
   const int64_t entries = n * used;
@@ -229,8 +231,8 @@ void VkBackend::MoeSplitPrompt(const InputBinding& in, int64_t n,
                    1);
   }
   const backend::MoeShape shape{experts, used, ff, 1.0f, 0.0f, 0.0f};
-  // --fast: FP16 tiles in shared memory (FP32 accumulation), as MoePrompt.
-  const bool f16 = fast_math_ && has_fp16_;
+  // Honor selector choice (kMoeMmF16 vs kMoeMmF32) instead of forcing FP16.
+  const bool f16 = use_f16 && has_fp16_;
   const auto& proj_pipes = f16 ? p_moe_mm_proj_f16_ : p_moe_mm_proj_;
   const auto& down_pipes = f16 ? p_moe_mm_split_down_f16_ : p_moe_mm_split_down_;
   // Gate pass writes H = gate_e x; the up pass H = silu(H) * up_e x.
@@ -330,7 +332,8 @@ void VkBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
   // Prompt: expert weights once per tile.
   if (moe_choice.variant == Variant::kMoeMmF16 ||
       moe_choice.variant == Variant::kMoeMmF32) {
-    MoeSplitPrompt(in, n, gate, up, down, experts, used, mode, out);
+    MoeSplitPrompt(in, n, gate, up, down, experts, used, mode, out,
+                   moe_choice.variant == Variant::kMoeMmF16);
     ++tensors_[moe_h_.id].version;
     ++tensors_[out.tensor.id].version;
     return;
@@ -401,6 +404,12 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
     return;
   }
   const auto kv_fmt = tensors_[keys.id].kv_fmt;
+  if (kv_fmt != tensors_[values.id].kv_fmt) {
+    std::fprintf(stderr,
+                 "vulkan: QsaAttention keys/values kv_fmt mismatch (%d vs %d)\n",
+                 int(kv_fmt), int(tensors_[values.id].kv_fmt));
+    std::abort();
+  }
   OpKey qsa_key{};
   qsa_key.op = Op::kQsaAttention;
   qsa_key.layout = kv_fmt == TensorRecord::KvFormat::kTurbo4
@@ -536,6 +545,13 @@ void VkBackend::QsaDecodeAttention(backend::Tensor q, backend::Tensor keys,
   const int64_t count = qsa.top_blocks * qsa.ratio + (p + 1 - visible * qsa.ratio);
   // A copy, not a reference: allocating scratch below grows tensors_.
   const TensorRecord::KvFormat kv_fmt = tensors_[keys.id].kv_fmt;
+  if (kv_fmt != tensors_[values.id].kv_fmt) {
+    std::fprintf(
+        stderr,
+        "vulkan: QsaDecodeAttention keys/values kv_fmt mismatch (%d vs %d)\n",
+        int(kv_fmt), int(tensors_[values.id].kv_fmt));
+    std::abort();
+  }
   const VkDeviceSize row_bytes =
       KvRowBytes(kv_fmt == TensorRecord::KvFormat::kF16,
                  kv_fmt == TensorRecord::KvFormat::kQ8, keys.cols);
@@ -546,6 +562,12 @@ void VkBackend::QsaDecodeAttention(backend::Tensor q, backend::Tensor keys,
     if (t.valid() && t.rows >= max_positions &&
         tensors_[t.id].kv_fmt == kv_fmt && t.cols == keys.cols) {
       return;
+    }
+    if (t.id != 0 && t.id < tensors_.size()) {
+      if (recording_) Flush();
+      ClearDescCache();
+      tensor_bytes_ -= int64_t(tensors_[t.id].buf.size());
+      tensors_[t.id].buf.Reset();
     }
     t = AllocateBytes(max_positions, keys.cols,
                       row_bytes * VkDeviceSize(max_positions), kv_fmt);

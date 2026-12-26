@@ -655,7 +655,12 @@ bool VkBackend::CreateDevice() {
   qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
   qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
   qpci.queryCount = uint32_t(stamp_kinds_.size() * 2);
-  fns_.vkCreateQueryPool(device_, &qpci, nullptr, &query_pool_);
+  if (fns_.vkCreateQueryPool(device_, &qpci, nullptr, &query_pool_) !=
+      VK_SUCCESS) {
+    query_pool_ = VK_NULL_HANDLE;
+    profiling_ = false;
+    std::fprintf(stderr, "vulkan: vkCreateQueryPool failed; profiling off\n");
+  }
   return true;
 }
 
@@ -736,8 +741,10 @@ std::optional<VkBufferAlloc> VkBackend::CreateBuffer(
   return VkBufferAlloc(&fns_, device_, handle, memory, alloc_size, mapped);
 }
 
-void VkBackend::EnsureStaging(VkDeviceSize size) {
-  if (staging_.size() >= size) return;
+bool VkBackend::EnsureStaging(VkDeviceSize size) {
+  if (staging_.size() >= size && staging_.mapped().data() != nullptr) {
+    return true;
+  }
   if (recording_) Flush();
   auto buf = CreateBuffer(
       size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -745,6 +752,7 @@ void VkBackend::EnsureStaging(VkDeviceSize size) {
           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
       true);
   if (buf) staging_ = std::move(*buf);
+  return staging_.size() >= size && staging_.mapped().data() != nullptr;
 }
 
 void VkBackend::EnsureReadback(VkDeviceSize size) {
@@ -823,14 +831,15 @@ void VkBackend::EnsureVScratch(VkDeviceSize bytes) {
   if (buf) v_scratch_ = std::move(*buf);
 }
 
-void VkBackend::EnsureQ8Shadow(VkDeviceSize bytes) {
-  if (q8_shadow_.size() >= bytes) return;
+bool VkBackend::EnsureQ8Shadow(VkDeviceSize bytes) {
+  if (q8_shadow_.size() >= bytes) return true;
   if (recording_) Flush();  // as in EnsureQ8Scratch
   ClearDescCache();
   auto buf = CreateBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
   if (buf) q8_shadow_ = std::move(*buf);
   q8_shadow_key_.valid = false;
+  return q8_shadow_.size() >= bytes;
 }
 
 std::optional<VkBufferAlloc> VkBackend::UploadBytes(
@@ -851,7 +860,7 @@ std::optional<VkBufferAlloc> VkBackend::UploadBytes(
   auto dst =
       CreateBuffer(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
   if (!dst) return std::nullopt;
-  EnsureStaging(size);
+  if (!EnsureStaging(size)) return std::nullopt;
   std::memcpy(staging_.mapped().data(), src.data(), src.size());
   BeginCmd();
   const VkBufferCopy region{0, 0, size};
@@ -1188,7 +1197,10 @@ void VkBackend::BeginCmd() {
   VkCommandBufferBeginInfo bi{};
   bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  fns_.vkBeginCommandBuffer(cmd_, &bi);
+  if (fns_.vkBeginCommandBuffer(cmd_, &bi) != VK_SUCCESS) {
+    std::fprintf(stderr, "vulkan: vkBeginCommandBuffer failed\n");
+    std::abort();
+  }
   barriers_since_submit_ = 0;
   if (host_timing_.on)
     host_timing_.record_start = std::chrono::steady_clock::now();
@@ -1254,8 +1266,14 @@ void VkBackend::SubmitCurrent() {
   touched_.clear();
   using Clock = std::chrono::steady_clock;
   const Clock::time_point t0 = Clock::now();
-  fns_.vkEndCommandBuffer(cmd_);
-  fns_.vkResetFences(device_, 1, &fence_);
+  if (fns_.vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
+    std::fprintf(stderr, "vulkan: vkEndCommandBuffer failed\n");
+    std::abort();
+  }
+  if (fns_.vkResetFences(device_, 1, &fence_) != VK_SUCCESS) {
+    std::fprintf(stderr, "vulkan: vkResetFences failed\n");
+    std::abort();
+  }
   VkSubmitInfo si{};
   si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   si.commandBufferCount = 1;
@@ -1302,7 +1320,11 @@ void VkBackend::NextCmdSlot() {
   cmd_slot_ = (cmd_slot_ + 1) % kCmdRing;
   if (in_flight_[cmd_slot_]) {
     WaitFence(cmd_slot_);
-    fns_.vkResetCommandPool(device_, cmd_pools_[cmd_slot_], 0);
+    if (fns_.vkResetCommandPool(device_, cmd_pools_[cmd_slot_], 0) !=
+        VK_SUCCESS) {
+      std::fprintf(stderr, "vulkan: vkResetCommandPool failed\n");
+      std::abort();
+    }
     in_flight_[cmd_slot_] = false;
   }
   cmd_pool_ = cmd_pools_[cmd_slot_];
@@ -1376,7 +1398,10 @@ void VkBackend::Flush() {
   }
   for (int i = 0; i < kCmdRing; ++i) {
     if (!in_flight_[i]) continue;
-    fns_.vkResetCommandPool(device_, cmd_pools_[i], 0);
+    if (fns_.vkResetCommandPool(device_, cmd_pools_[i], 0) != VK_SUCCESS) {
+      std::fprintf(stderr, "vulkan: vkResetCommandPool failed\n");
+      std::abort();
+    }
     in_flight_[i] = false;
   }
   recording_ = false;
@@ -1448,7 +1473,11 @@ VkDescriptorSet VkBackend::BindBuffers(const VkPipelineObj& p,
   dsai.descriptorSetCount = 1;
   dsai.pSetLayouts = &layout;
   VkDescriptorSet set = VK_NULL_HANDLE;
-  fns_.vkAllocateDescriptorSets(device_, &dsai, &set);
+  if (fns_.vkAllocateDescriptorSets(device_, &dsai, &set) != VK_SUCCESS ||
+      set == VK_NULL_HANDLE) {
+    std::fprintf(stderr, "vulkan: vkAllocateDescriptorSets failed\n");
+    std::abort();
+  }
 
   std::array<VkDescriptorBufferInfo, kMaxBindings> infos{};
   std::array<VkWriteDescriptorSet, kMaxBindings> writes{};
@@ -1479,6 +1508,11 @@ backend::Tensor VkBackend::Allocate(int64_t rows, int64_t cols) {
 }
 
 backend::Tensor VkBackend::AllocateKv(int64_t rows, int64_t cols) {
+  return AllocateKv(rows, cols, backend::KvSlotSpec{kv_alloc_index_ / 2});
+}
+
+backend::Tensor VkBackend::AllocateKv(int64_t rows, int64_t cols,
+                                      backend::KvSlotSpec spec) {
   VkDeviceSize bytes = VkDeviceSize(rows * cols) * sizeof(float);
   TensorRecord::KvFormat fmt = TensorRecord::KvFormat::kF32;
   if (fast_math_) {
@@ -1503,18 +1537,20 @@ backend::Tensor VkBackend::AllocateKv(int64_t rows, int64_t cols) {
       fmt = TensorRecord::KvFormat::kF16;
     }
   }
-  const int32_t layer_idx = kv_alloc_index_ / 2;
-  ++kv_alloc_index_;
+  const int32_t layer_idx = spec.layer >= 0 ? spec.layer : kv_alloc_index_ / 2;
   const bool by_layer = kv_gpu_layers_ >= 0 && layer_idx >= kv_gpu_layers_;
   const bool by_budget =
       kv_vram_budget_ >= 0 && kv_vram_bytes_ + int64_t(bytes) > kv_vram_budget_;
   const bool host_kv = by_layer || by_budget;
+  const backend::Tensor t = AllocateBytes(rows, cols, bytes, fmt, host_kv);
+  if (!t.valid()) return t;
+  ++kv_alloc_index_;
   if (host_kv) {
     kv_host_bytes_ += int64_t(bytes);
   } else {
     kv_vram_bytes_ += int64_t(bytes);
   }
-  return AllocateBytes(rows, cols, bytes, fmt, host_kv);
+  return t;
 }
 
 backend::Tensor VkBackend::AllocateBytes(int64_t rows, int64_t cols,
@@ -1552,14 +1588,14 @@ void VkBackend::Upload(backend::Tensor t, Span<const float> values) {
 
 void VkBackend::UploadRows(backend::Tensor t, int64_t first_row,
                            Span<const float> values) {
-  if (values.empty()) return;
+  if (values.empty() || t.id == 0 || t.id >= tensors_.size()) return;
   if (first_row < 0 ||
       uint64_t(first_row * t.cols) + values.size > uint64_t(t.size())) {
     return;
   }
   const VkDeviceSize bytes = VkDeviceSize(values.size) * sizeof(float);
   const VkDeviceSize offset = VkDeviceSize(first_row * t.cols) * sizeof(float);
-  EnsureStaging(bytes);
+  if (!EnsureStaging(bytes)) return;
   Flush();  // recorded copies may still read the staging buffer
   std::memcpy(staging_.mapped().data(), values.data, size_t(bytes));
   BeginCmd();
@@ -1577,8 +1613,8 @@ void VkBackend::Read(backend::Tensor t, int64_t row, Span<float> out) {
 
 void VkBackend::ReadRows(backend::Tensor t, int64_t first_row, int64_t rows,
                          Span<float> out) {
-  if (rows <= 0 || first_row < 0 || first_row + rows > t.rows ||
-      out.size != uint64_t(rows * t.cols)) {
+  if (t.id == 0 || t.id >= tensors_.size() || rows <= 0 || first_row < 0 ||
+      first_row + rows > t.rows || out.size != uint64_t(rows * t.cols)) {
     return;
   }
   const VkDeviceSize bytes = VkDeviceSize(out.size) * sizeof(float);
@@ -1665,6 +1701,7 @@ uint32_t VkBackend::RecordArgmaxPartials(backend::Tensor t, int64_t row) {
 
 int32_t VkBackend::Argmax(backend::Tensor t, int64_t row) {
   const uint32_t groups = RecordArgmaxPartials(t, row);
+  HostReadBarrier();
   Flush();
   struct ArgmaxPair {
     float val;
@@ -1745,6 +1782,11 @@ backend::StepTicket VkBackend::SubmitStep() {
 }
 
 int32_t VkBackend::WaitToken(backend::StepTicket ticket) {
+  if (ticket.cmd_slot >= kCmdRing || ticket.token_slot >= kTokenRing) {
+    std::fprintf(stderr, "vulkan: WaitToken invalid ticket (%u, %u)\n",
+                 ticket.cmd_slot, ticket.token_slot);
+    std::abort();
+  }
   const int slot = int(ticket.cmd_slot);
   if (ticket.serial != 0 && in_flight_[slot] &&
       slot_serial_[slot] == ticket.serial) {
@@ -1762,6 +1804,13 @@ int32_t VkBackend::WaitToken(backend::StepTicket ticket) {
 
 void VkBackend::EnsureScratch(backend::Tensor& t, int64_t rows, int64_t cols) {
   if (t.valid() && t.rows * t.cols >= rows * cols) return;
+  if (t.id != 0 && t.id < tensors_.size()) {
+    // Recorded commands may still reference the old scratch buffer.
+    if (recording_) Flush();
+    ClearDescCache();
+    tensor_bytes_ -= int64_t(tensors_[t.id].buf.size());
+    tensors_[t.id].buf.Reset();
+  }
   t = Allocate(rows, cols);
 }
 

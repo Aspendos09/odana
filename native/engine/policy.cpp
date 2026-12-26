@@ -4,12 +4,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
 
+#include "engine/runtime_config.h"
 #include "models/gguf_lookup.h"
 
 namespace odana::engine {
@@ -24,16 +27,7 @@ Str StringKv(const gguf::File& file, Str key) {
 }
 
 int64_t BlockIndexOf(std::string_view name, std::string_view* rest) {
-  constexpr std::string_view kPrefix = "blk.";
-  if (!name.starts_with(kPrefix)) return -1;
-  int64_t idx = 0;
-  size_t at = kPrefix.size();
-  for (; at < name.size() && name[at] >= '0' && name[at] <= '9'; ++at) {
-    idx = idx * 10 + (name[at] - '0');
-  }
-  if (at == kPrefix.size() || at >= name.size() || name[at] != '.') return -1;
-  *rest = name.substr(at + 1);
-  return idx;
+  return ParseBlockIndex(name, rest);
 }
 
 std::string Lower(std::string_view s) {
@@ -73,16 +67,7 @@ std::string NormalizeFormat(std::string_view cell) {
 }
 
 bool ParseDoubleDecimal(std::string_view s, double* out) {
-  std::string buf(Trim(s));
-  // docs/quality.md uses Turkish decimal comma (e.g. "0,0033").
-  for (char& ch : buf) {
-    if (ch == ',') ch = '.';
-  }
-  char* end = nullptr;
-  const double v = std::strtod(buf.c_str(), &end);
-  if (end == buf.c_str() || *end != '\0') return false;
-  *out = v;
-  return true;
+  return ParseDecimalC(s, out);
 }
 
 // Compiled-in mirror of verified KL < 0.01 rows in docs/quality.md.
@@ -123,7 +108,9 @@ bool QualityTable::LoadFromMarkdown(std::string_view text) {
     }
     if (cells.size() < 4) continue;
     double kl = 0.0;
-    if (!ParseDoubleDecimal(cells[3], &kl)) continue;  // header / separator
+    if (!ParseDoubleDecimal(cells[3], &kl) || !std::isfinite(kl) || kl < 0.0) {
+      continue;  // header / separator / invalid KL
+    }
     entries.push_back({std::string(cells[0]), NormalizeFormat(cells[1]), kl});
   }
   return !entries.empty();
@@ -135,12 +122,14 @@ void QualityTable::LoadDefaults() {
 
 void QualityTable::LoadFromEnvOrDefaults() {
   if (const char* path = std::getenv("ODANA_QUALITY_FILE"); path && path[0]) {
+    entries.clear();
     std::ifstream in(path);
     if (in) {
       std::ostringstream ss;
       ss << in.rdbuf();
-      if (LoadFromMarkdown(ss.str())) return;
+      (void)LoadFromMarkdown(ss.str());
     }
+    return;  // Fail closed when an explicit quality file is specified.
   }
   LoadDefaults();
 }
@@ -269,9 +258,7 @@ ModelProperties ExtractModelProperties(const gguf::File& file,
   // Classify tensors into non-expert vs per-block MoE experts.
   for (uint64_t i = 0; i < file.tensors.size; ++i) {
     const gguf::TensorInfo& t = file.tensors[i];
-    const std::string_view name(
-        reinterpret_cast<const char*>(file.bytes.data + t.name_offset),
-        size_t(t.name_size));
+    const std::string_view name = TensorName(file, t);
     if (p.host_only_embedding && name == "token_embd.weight") continue;
     std::string_view rest;
     const int64_t block = BlockIndexOf(name, &rest);
@@ -293,10 +280,15 @@ ModelProperties ExtractModelProperties(const gguf::File& file,
 
 int64_t EstimateContextBytes(const ModelProperties& props, int64_t context,
                              double kv_bytes_per_value) {
+  if (context <= 0) return 0;
   const double per_tok =
       double(props.kv_values_per_token) * kv_bytes_per_value +
       double(props.extra_context_bytes_per_token);
-  return int64_t(per_tok * double(context));
+  const double total = per_tok * double(context);
+  if (!std::isfinite(total) || total <= 0.0) return 0;
+  constexpr double kMaxI64 = 9.223372036854774784e18;  // largest exact double < INT64_MAX
+  if (total >= kMaxI64) return std::numeric_limits<int64_t>::max();
+  return int64_t(total);
 }
 
 EnginePolicy ComputePolicy(const ModelProperties& props,
@@ -320,12 +312,14 @@ EnginePolicy ComputePolicy(const ModelProperties& props,
   if (free_vram_bytes > 0) {
     const int64_t kv_room =
         free_vram_bytes - props.non_expert_bytes - kPolicyActivationReserveBytes;
-    if (pol.context_bytes > kv_room && host_ram_bytes > 0) {
+    // Only spill KV to host RAM when the non-expert weights themselves fit in
+    // VRAM (kv_room >= 0).
+    if (kv_room >= 0 && pol.context_bytes > kv_room && host_ram_bytes > 0) {
       constexpr int64_t kHostReserveBytes = int64_t(2) << 30;  // 2 GiB OS margin
-      const int64_t overflow = pol.context_bytes - std::max<int64_t>(0, kv_room);
+      const int64_t overflow = pol.context_bytes - kv_room;
       if (host_ram_bytes - kHostReserveBytes >= overflow) {
         pol.hybrid_kv = true;
-        pol.kv_vram_budget_bytes = std::max<int64_t>(0, kv_room);
+        pol.kv_vram_budget_bytes = kv_room;
       }
     }
   }

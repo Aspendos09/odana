@@ -63,6 +63,8 @@ class MappedFile {
 #ifdef _WIN32
   uintptr_t file_handle_ = 0;
   uintptr_t map_handle_ = 0;
+#else
+  void* mapping_ = nullptr;
 #endif
 };
 

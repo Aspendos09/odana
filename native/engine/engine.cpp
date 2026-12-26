@@ -2,6 +2,7 @@
 
 #include "engine/engine.h"
 #include "engine/policy.h"
+#include "engine/runtime_config.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -51,28 +52,20 @@ std::string Text(Str s) { return {s.data, s.size}; }
 /// Block number of a "blk.<i>.<rest>" tensor name and its rest; -1 for other
 /// names.
 int64_t BlockOf(std::string_view name, std::string_view* rest) {
-  constexpr std::string_view kPrefix = "blk.";
-  if (!name.starts_with(kPrefix)) return -1;
-  int64_t block = 0;
-  size_t at = kPrefix.size();
-  for (; at < name.size() && name[at] >= '0' && name[at] <= '9'; ++at) {
-    block = block * 10 + (name[at] - '0');
-  }
-  if (at == kPrefix.size() || at >= name.size() || name[at] != '.') return -1;
-  *rest = name.substr(at + 1);
-  return block;
+  return ParseBlockIndex(name, rest);
 }
 
 /// Where each weight goes on Vulkan (ARCHITECTURE 4.10.1 decision 1):
-/// blocks past the trunk (nextn_predict_layers MTP blocks, never run) are
-/// skipped; MoE expert tensors ("ffn_*_exps") of blocks >= moe_gpu_layers
-/// go to host memory (moe_gpu_layers < 0: all on the device);
+/// blocks past the trunk (nextn_predict_layers MTP blocks) are skipped unless
+/// keep_mtp is true; MoE expert tensors ("ffn_*_exps") of blocks >=
+/// moe_gpu_layers go to host memory (moe_gpu_layers < 0: all on the device);
 /// skip_embedding: token_embd is only read on the host (Qwen4: Embed reads
 /// the mapped file). *host_layers: how many blocks have experts in host
 /// memory.
 std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file, Str arch,
                                               int64_t moe_gpu_layers,
                                               bool skip_embedding,
+                                              bool keep_mtp,
                                               int64_t* host_layers) {
   const auto key = [&](const char* suffix) {
     return std::string(arch.data, arch.size) + "." + suffix;
@@ -89,9 +82,7 @@ std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file, Str arch,
   std::vector<bool> host_block;
   for (uint64_t i = 0; i < file.tensors.size; ++i) {
     const gguf::TensorInfo& t = file.tensors[i];
-    const std::string_view name(
-        reinterpret_cast<const char*>(file.bytes.data + t.name_offset),
-        size_t(t.name_size));
+    const std::string_view name = TensorName(file, t);
     if (skip_embedding && name == "token_embd.weight") {
       places[i] = vulkan::WeightPlace::kSkip;
       continue;
@@ -99,7 +90,7 @@ std::vector<vulkan::WeightPlace> WeightPlaces(const gguf::File& file, Str arch,
     std::string_view rest;
     const int64_t block = BlockOf(name, &rest);
     if (block < 0) continue;
-    if (block >= trunk && trunk > 0) {
+    if (!keep_mtp && block >= trunk && trunk > 0) {
       places[i] = vulkan::WeightPlace::kSkip;
     } else if (moe_gpu_layers >= 0 && block >= moe_gpu_layers &&
                rest.starts_with("ffn_") && rest.ends_with("_exps.weight")) {
@@ -142,8 +133,8 @@ MappedFile::~MappedFile() {
   if (map_handle_ != 0) CloseHandle(reinterpret_cast<HANDLE>(map_handle_));
   if (file_handle_ != 0) CloseHandle(reinterpret_cast<HANDLE>(file_handle_));
 #else
-  if (bytes_.data != nullptr) {
-    munmap(const_cast<uint8_t*>(bytes_.data), size_t(bytes_.size));
+  if (mapping_ != nullptr) {
+    munmap(mapping_, static_cast<size_t>(bytes_.size));
   }
 #endif
 }
@@ -189,6 +180,7 @@ bool MappedFile::Open(const char* path) {
     (void)madvise(map, size_t(st.st_size), MADV_HUGEPAGE);
   }
 #endif
+  mapping_ = map;
   bytes_ = {static_cast<const uint8_t*>(map), uint64_t(st.st_size)};
   return true;
 #endif
@@ -208,6 +200,9 @@ std::string Engine::OpenSplitParts(const std::string& path) {
   for (int part = 2; part <= int(count); ++part) {
     std::string name = path;
     std::string number = std::to_string(part);
+    if (number.size() > kNumberDigits) {
+      return "split model: part index out of range (" + number + ")";
+    }
     number.insert(0, kNumberDigits - number.size(), '0');
     name.replace(at + 1, kNumberDigits, number);
     auto map = std::make_unique<MappedFile>();
@@ -256,11 +251,13 @@ std::string ReadSmallTextFile(const std::filesystem::path& p) {
 }
 
 void AppendLeU64(std::string* buf, uint64_t v) {
-  buf->append(reinterpret_cast<const char*>(&v), sizeof(v));
+  uint8_t bytes[8];
+  StoreLe<uint64_t>(bytes, v);
+  for (uint8_t b : bytes) buf->push_back(char(b));
 }
 
 void AppendLeF64(std::string* buf, double v) {
-  buf->append(reinterpret_cast<const char*>(&v), sizeof(v));
+  AppendLeU64(buf, BitCast<uint64_t>(v));
 }
 
 }  // namespace
@@ -444,6 +441,22 @@ std::string Engine::LoadSafetensors(const std::string& path,
 
 std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
                          std::string overrides, bool enable_mtp) {
+  // Reset any state from a prior Load() attempt so reload/error paths stay clean.
+  model_ = nullptr;
+  architecture_.clear();
+  backend_info_.clear();
+  hidden_ = {};
+  part_maps_.clear();
+  part_files_.clear();
+  st_mapped_names_.clear();
+  st_data_arena_.clear();
+  st_loaded_ = false;
+  file_ = {};
+#ifdef ODANA_WITH_VULKAN
+  vk_backend_.reset();
+#endif
+  cpu_fast_backend_.reset();
+
   overrides_text_ = std::move(overrides);
   if (std::string err = ParseOverrides(); !err.empty()) return err;
   std::error_code ec;
@@ -489,33 +502,37 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     vk_backend_.emplace();
     // Property-based policy (ARCHITECTURE 16.6): no model-name branches.
     // Quality-gated defaults come from docs/quality.md (KL < 0.01).
+    // Resolve ODANA_VK_FAST=1 before ComputePolicy so VRAM, hybrid KV, and
+    // Q8 KV default budgeting match the active backend mode.
+    const bool effective_fast = fast_math || EnvFlag("ODANA_VK_FAST");
     const Str arch = Architecture(file_);
     const ModelProperties props = ExtractModelProperties(file_, path);
     QualityTable quality;
     quality.LoadFromEnvOrDefaults();
-    int32_t req_ctx =
-        fast_math ? kMaxContextVulkanFast : kMaxContextVulkanExact;
-    if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
-      req_ctx = std::max(1, std::atoi(env));
-    }
+    const int32_t default_ctx =
+        effective_fast ? kMaxContextVulkanFast : kMaxContextVulkanExact;
+    const int32_t req_ctx = int32_t(
+        EnvIntStrict("ODANA_MAX_CONTEXT", default_ctx, 1, 1 << 22));
     const EnginePolicy initial_pol =
-        ComputePolicy(props, 0, fast_math, req_ctx, quality,
+        ComputePolicy(props, 0, effective_fast, req_ctx, quality,
                       int64_t(cpu::ReadAvailableRamBytes()));
-    const char* kv_gpu_env = std::getenv("ODANA_KV_GPU_LAYERS");
-    if (kv_gpu_env != nullptr) {
-      vk_backend_->SetKvGpuLayers(std::max(0, std::atoi(kv_gpu_env)));
+    const int64_t kv_gpu_env_val =
+        EnvIntStrict("ODANA_KV_GPU_LAYERS", -1, 0, 1 << 16);
+    if (kv_gpu_env_val >= 0) {
+      vk_backend_->SetKvGpuLayers(int32_t(kv_gpu_env_val));
     }
-    const char* moe_env = std::getenv("ODANA_MOE_GPU_LAYERS");
+    const int64_t moe_env_val =
+        EnvIntStrict("ODANA_MOE_GPU_LAYERS", -1, 0, 1 << 16);
     const auto place = [&](int64_t free_bytes) {
       int64_t moe_gpu_layers = -1, host_layers = 0;
       const EnginePolicy pol =
-          ComputePolicy(props, free_bytes, fast_math, req_ctx, quality,
+          ComputePolicy(props, free_bytes, effective_fast, req_ctx, quality,
                         int64_t(cpu::ReadAvailableRamBytes()));
-      if (kv_gpu_env == nullptr && pol.hybrid_kv) {
+      if (kv_gpu_env_val < 0 && pol.hybrid_kv) {
         vk_backend_->SetKvVramBudget(pol.kv_vram_budget_bytes);
       }
-      if (moe_env != nullptr) {
-        moe_gpu_layers = std::max(0, std::atoi(moe_env));
+      if (moe_env_val >= 0) {
+        moe_gpu_layers = moe_env_val;
       } else if (props.has_moe_experts) {
         moe_gpu_layers = pol.moe_gpu_layers;
         std::fprintf(stderr,
@@ -531,7 +548,7 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
       }
       std::vector<vulkan::WeightPlace> places =
           WeightPlaces(file_, arch, moe_gpu_layers, props.host_only_embedding,
-                       &host_layers);
+                       enable_mtp, &host_layers);
       if (host_layers > 0) {
         std::fprintf(stderr, "experts in host memory: %lld layers\n",
                      static_cast<long long>(host_layers));
@@ -540,7 +557,7 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     };
     vk_backend_->SetKvQ8Default(initial_pol.kv_q8_default);
     const std::string err =
-        vk_backend_->Init(file_, tensor_data, fast_math, place);
+        vk_backend_->Init(file_, tensor_data, effective_fast, place);
     if (!err.empty()) {
       vk_backend_.reset();
       return "Vulkan: " + err;
@@ -571,13 +588,12 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
     cpu_backend_.Attach(file_, tensor_data, Heap());
     backend_info_ = "cpu";
   }
-  if (const char* env = std::getenv("ODANA_MAX_CONTEXT")) {
-    max_context = std::max(1, std::atoi(env));
-  }
+  max_context = int32_t(
+      EnvIntStrict("ODANA_MAX_CONTEXT", max_context, 1, 1 << 22));
   // Tests: small prompt chunks exercise chunk boundaries and ring caches.
-  if (const char* env = std::getenv("ODANA_MAX_BATCH")) {
-    max_batch = std::max(1, std::min(max_batch, std::atoi(env)));
-  }
+  const int64_t env_batch =
+      EnvIntStrict("ODANA_MAX_BATCH", max_batch, 1, max_batch);
+  max_batch = int32_t(env_batch);
   const Str arch = Architecture(file_);
   architecture_.assign(arch.data, arch.size);
   models::InitStatus init = models::InitStatus::kOk;

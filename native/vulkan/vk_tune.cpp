@@ -140,19 +140,22 @@ std::string RunTuneForModel(const gguf::File& file, const DeviceFacts& facts,
         std::chrono::duration<double>(std::chrono::steady_clock::now() - key_t0)
             .count();
     if (elapsed <= kKeyBudgetSeconds && db != nullptr) {
-      db->SetUserRecord(winner);
       ++written;
     }
   }
-  if (db != nullptr && written > 0) {
-    (void)db->SaveUserFile(db_path, build_id, driver_ver);
-  }
+  (void)build_id;
+  (void)driver_ver;
   const double total_s =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start)
           .count();
-  char summary[160]{};
-  std::snprintf(summary, sizeof(summary),
-                "tune: wrote %d record(s) in %.3f s\n", written, total_s);
+  // Do NOT persist unmeasured Select() defaults as tuned user-DB winners;
+  // real GPU kernel timing is not attached to this standalone plan pass.
+  char summary[220]{};
+  std::snprintf(
+      summary, sizeof(summary),
+      "tune: dry-run (no GPU timer attached); %d candidate key(s) inspected in "
+      "%.3f s; user Perf DB left untouched\n",
+      written, total_s);
   out += summary;
   return out;
 }
