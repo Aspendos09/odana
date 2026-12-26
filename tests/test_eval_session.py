@@ -277,3 +277,120 @@ def test_unknown_contrast_is_refused(session):
     for mode, omega, sure in [("sideways", 0.5, 1), ("logits", -1.0, 1), ("logits", 0.5, -0.1)]:
         with pytest.raises(SessionError):
             session.contrast(mode, omega, sure)
+
+
+def test_refused_drop_and_negative_within_preserve_marks(session, tmp_path):
+    session.feed(TOKENS[:CUT])
+    before = session.logits(tmp_path / "row.bin")
+    session.mark(2)
+    with pytest.raises(SessionError, match="negative"):
+        session.mark(-1)
+    with pytest.raises(SessionError):
+        session.drop(-1, 2)
+    session.feed(TOKENS[CUT : CUT + 1])
+    assert session.rewind() == CUT
+    np.testing.assert_array_equal(session.logits(tmp_path / "row.bin"), before)
+
+
+def test_early_logits_matches_first_pass_oracle(session, model, tmp_path):  # noqa: F811
+    """omega=0, sure=1 leaves Pass-3 logits untouched and exposes Pass-1 logits."""
+    session.contrast("logits", 0.0, 1.0)
+    session.feed(TOKENS[:CUT])
+    session.feed(TOKENS[CUT : CUT + 1])
+    got3 = session.logits(tmp_path / "p3.bin")
+    got1 = session.early_logits(tmp_path / "p1.bin")
+
+    oracle = ref.Oracle(model.weights)
+    expected3 = oracle.forward(TOKENS[: CUT + 1], contrast=("logits", 0.0, CUT, 1.0))[-1]
+    expected1 = oracle.early_logits[-1]
+    plain3 = ref.Oracle(model.weights).forward(TOKENS[: CUT + 1])[-1]
+    assert _error(got3, plain3) < TOLERANCE
+    assert _error(got3, expected3) < TOLERANCE
+    assert _error(got1, expected1) < TOLERANCE
+    assert _error(got1, got3) > 100 * TOLERANCE, "Pass-1 and Pass-3 must differ"
+
+
+def test_token_stats_matches_numpy_softmax(session, tmp_path):
+    session.contrast("logits", 0.0, 1.0)
+    session.feed(TOKENS[:CUT])
+    session.feed(TOKENS[CUT : CUT + 1])
+    z3 = session.logits(tmp_path / "p3.bin").astype(np.float64)
+    z1 = session.early_logits(tmp_path / "p1.bin").astype(np.float64)
+    target = TOKENS[CUT + 1]
+
+    def sm(z):
+        e = np.exp(z - z.max())
+        return e / e.sum()
+
+    p3, p1 = sm(z3), sm(z1)
+    m = 0.5 * (p1 + p3)
+    nz1, nz3 = p1 > 0, p3 > 0
+    exp_jsd = 0.5 * float(np.sum(p1[nz1] * np.log(p1[nz1] / m[nz1])) + np.sum(p3[nz3] * np.log(p3[nz3] / m[nz3])))
+    exp_ent = float(-np.sum(p3[nz3] * np.log(p3[nz3])))
+    sorted_p3 = np.sort(p3)
+
+    stats = session.token_stats([target], restart=False)
+    assert len(stats["lp"]) == 1 and len(stats["early_lp"]) == 1
+    assert stats["lp"][0] == pytest.approx(float(np.log(p3[target])), abs=1e-5)
+    assert stats["early_lp"][0] == pytest.approx(float(np.log(p1[target])), abs=1e-5)
+    assert stats["delta_p"][0] == pytest.approx(float(p3[target] - p1[target]), abs=1e-5)
+    assert stats["ent"][0] == pytest.approx(exp_ent, abs=1e-5)
+    assert stats["top1"][0] == pytest.approx(float(sorted_p3[-1]), abs=1e-5)
+    assert stats["margin"][0] == pytest.approx(float(sorted_p3[-1] - sorted_p3[-2]), abs=1e-5)
+    assert stats["jsd"][0] == pytest.approx(exp_jsd, abs=1e-5)
+    assert stats["flip"][0] == int(p1.argmax() != p3.argmax())
+
+
+def test_aitken_contrast_matches_numpy_reference(session, model, tmp_path):  # noqa: F811
+    """omega=0, sure=1 exposes Pass-1, Pass-2, Pass-3 without modifying Pass-3;
+    omega=0.5 matches sign-aware acceleration + clamped Aitken damping."""
+    seq = TOKENS[: CUT + 1]
+    z1_ref, z2_ref, z3_ref = ref.Oracle(model.weights).forward(seq, return_passes=True)
+
+    # Diagnostic mode (omega=0, sure=1)
+    session.contrast("aitken", 0.0, 1.0)
+    session.feed(TOKENS[:CUT])
+    session.save("cut")
+    session.feed(TOKENS[CUT : CUT + 1])
+    got1 = session.early_logits(tmp_path / "a1.bin")
+    got2 = session.mid_logits(tmp_path / "a2.bin")
+    got3 = session.logits(tmp_path / "a3.bin")
+    assert _error(got1, z1_ref) < TOLERANCE
+    assert _error(got2, z2_ref) < TOLERANCE
+    assert _error(got3, z3_ref) < TOLERANCE
+    assert _error(got1, got2) > 100 * TOLERANCE
+    assert _error(got2, got3) > 100 * TOLERANCE
+
+    # Active Aitken mode (omega=0.5, sure=1.0)
+    omega = 0.5
+    lead = ref.lead(z3_ref)
+    w_eff = omega * (1.0 - lead)
+    d1 = z2_ref - z1_ref
+    d2 = z3_ref - z2_ref
+    expected = z3_ref.copy()
+    aligned = (d1 * d2) > 0
+    osc = (d1 * d2) < 0
+    expected[aligned] = z3_ref[aligned] + w_eff * d2[aligned]
+    z_star = z3_ref[osc] - (d2[osc] ** 2) / (d2[osc] - d1[osc])
+    z_star = np.clip(z_star, np.minimum(z2_ref[osc], z3_ref[osc]), np.maximum(z2_ref[osc], z3_ref[osc]))
+    expected[osc] = z3_ref[osc] + w_eff * (z_star - z3_ref[osc])
+    assert np.any(aligned) and np.any(osc), "tiny model must exercise both branches"
+
+    session.contrast("aitken", omega, 1.0)
+    session.restore("cut")
+    session.feed(TOKENS[CUT : CUT + 1])
+    got_aitken = session.logits(tmp_path / "aitken.bin")
+    assert _error(got_aitken, expected) < TOLERANCE
+
+
+def test_thermostat_adapts_temperature_and_repels_low_entropy_rut(session):
+    session.feed(TOKENS[:CUT])
+    rep = session.generate(
+        max_tokens=8, temperature=1.0, seed=0,
+        target_ent=1.5, ent_kp=0.5, temp_min=0.3, temp_max=1.35,
+        repel_low=10.0, repel_after=1, repel_pen=2.0,
+    )
+    assert len(rep["ids"]) == 8
+    assert "ent_mean" in rep and "temp_mean" in rep and "repel_steps" in rep
+    assert 0.3 <= rep["temp_mean"] <= 1.35
+    assert rep["repel_steps"] >= 7

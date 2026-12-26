@@ -295,14 +295,18 @@ InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
   mark_dim_ = tensor(mark_rows, c.dim);
   exit_x_ = tensor(1, c.dim);
   exit_blocks_ = tensor(kMaxBlocks, c.dim);
+  mid_x_ = tensor(1, c.dim);
+  mid_blocks_ = tensor(kMaxBlocks, c.dim);
   const uint64_t epilogue = uint64_t(c.layers - c.loop_end);
   exit_states_ =
       AllocateSpan<backend::Tensor>(allocator, 2 * epilogue * kStates);
   exit_kv_ = AllocateSpan<backend::Tensor>(allocator, 2 * epilogue);
   exit_logits_host_ =
       AllocateSpan<float>(allocator, uint64_t(c.vocab_unpadded));
+  mid_logits_host_ =
+      AllocateSpan<float>(allocator, uint64_t(c.vocab_unpadded));
   if ((epilogue > 0 && (exit_states_.empty() || exit_kv_.empty())) ||
-      exit_logits_host_.empty()) {
+      exit_logits_host_.empty() || mid_logits_host_.empty()) {
     return InitStatus::kOutOfMemory;
   }
   for (uint64_t i = 0; i < exit_states_.size; ++i) {
@@ -396,6 +400,7 @@ bool Inkling2::Rewind(int index, int32_t position) {
   CopyMark(index, false);
   next_position_ = position;
   chain_head_ = chain_count_ = 0;
+  early_valid_ = mid_valid_ = false;
   return true;
 }
 
@@ -433,6 +438,7 @@ bool Inkling2::RestoreState(Span<const uint8_t> src, int32_t position) {
   });
   if (!ok || off != src.size) return false;
   next_position_ = position;
+  early_valid_ = mid_valid_ = false;
   return true;
 }
 
@@ -512,18 +518,19 @@ void Inkling2::CopyExitStates(bool keep, bool after) {
   }
 }
 
-void Inkling2::KeepFirstPass(int64_t first_block) {
+void Inkling2::KeepPassTo(backend::Tensor x_dst, backend::Tensor blocks_dst,
+                          int64_t first_block) {
   exit_first_block_ = first_block;
-  backend_->CopyRows(x_, 1, {exit_x_});
+  backend_->CopyRows(x_, 1, {x_dst});
   for (int64_t j = first_block; j < blocks_; ++j) {
-    backend_->CopyRowRange({stack_, j * max_batch_}, 1, {exit_blocks_, j});
+    backend_->CopyRowRange({stack_, j * max_batch_}, 1, {blocks_dst, j});
   }
 }
 
-void Inkling2::EarlyExit(int32_t position) {
+void Inkling2::RunEarlyExit(backend::Tensor x_src, backend::Tensor blocks_src,
+                            Span<float> dst, int32_t position) {
   backend::Backend& b = *backend_;
   const Inkling2Config& c = config_;
-  CopyExitStates(true, true);
   CopyExitStates(false, false);
   // Every pass pushes the same blocks, and the epilogue only appends to them.
   blocks_ = exit_first_block_;
@@ -531,20 +538,30 @@ void Inkling2::EarlyExit(int32_t position) {
     blocks_ += i % c.block_size == 0;
   }
   for (int64_t j = exit_first_block_; j < blocks_; ++j) {
-    b.CopyRowRange({exit_blocks_, j}, 1, {stack_, j * max_batch_});
+    b.CopyRowRange({blocks_src, j}, 1, {stack_, j * max_batch_});
   }
-  b.CopyRows(exit_x_, 1, {x_});
+  b.CopyRows(x_src, 1, {x_});
   Epilogue(1, position, false);
   Head();
-  b.Read({logits_.id, 1, c.vocab_unpadded}, 0, exit_logits_host_);
+  b.Read({logits_.id, 1, c.vocab_unpadded}, 0, dst);
+}
+
+void Inkling2::RestoreAfterEarlyExit(int32_t position) {
   CopyExitStates(false, true);
   // The caches' format is the backend's: writing the real rows again works for
   // all of them, and gives the same bytes (same op, same input).
-  for (int64_t i = c.loop_end; i < c.layers; ++i) {
-    const uint64_t kv = uint64_t(2 * (i - c.loop_end));
+  for (int64_t i = config_.loop_end; i < config_.layers; ++i) {
+    const uint64_t kv = uint64_t(2 * (i - config_.loop_end));
     WriteKv(layers_[uint64_t(i)], slots_[uint64_t(i)], exit_kv_[kv],
             exit_kv_[kv + 1], 1, position);
   }
+}
+
+void Inkling2::EarlyExit(int32_t position) {
+  CopyExitStates(true, true);
+  RunEarlyExit(exit_x_, exit_blocks_, exit_logits_host_, position);
+  early_valid_ = true;
+  RestoreAfterEarlyExit(position);
 }
 
 void Inkling2::ContrastHidden(int64_t first_block) {
@@ -592,6 +609,81 @@ int32_t Inkling2::ContrastLogits(int32_t position) {
   top = 0;
   for (uint64_t i = 0; i < logits_host_.size; ++i) {
     logits_host_[i] += omega * (logits_host_[i] - exit_logits_host_[i]);
+    if (logits_host_[i] > logits_host_[uint64_t(top)]) top = int32_t(i);
+  }
+  return top;
+}
+
+int32_t Inkling2::ContrastAitken(int32_t position) {
+  backend_->Read({logits_.id, 1, config_.vocab_unpadded}, 0, logits_host_);
+  contrasted_ = true;
+  float best = logits_host_[0], second = -__builtin_inff();
+  int32_t top = 0;
+  for (uint64_t i = 1; i < logits_host_.size; ++i) {
+    const float z = logits_host_[i];
+    if (z > best) {
+      second = best;
+      best = z;
+      top = int32_t(i);
+    } else if (z > second) {
+      second = z;
+    }
+  }
+  double sums[kSumLanes] = {};
+  uint64_t at = 0;
+  for (; at + kSumLanes <= logits_host_.size; at += kSumLanes) {
+    for (uint64_t j = 0; j < kSumLanes; ++j) {
+      sums[j] += double(ExpNonPositive(logits_host_[at + j] - best));
+    }
+  }
+  double total = 0;
+  for (; at < logits_host_.size; ++at) {
+    total += double(ExpNonPositive(logits_host_[at] - best));
+  }
+  for (const double sum : sums) total += sum;
+  const double lead = (1 - Exp(double(second - best))) / total;
+  if (contrast_sure_ < 1.0f && lead > double(contrast_sure_)) return top;
+
+  CopyExitStates(true, true);
+  RunEarlyExit(exit_x_, exit_blocks_, exit_logits_host_, position);
+  early_valid_ = true;
+  if (config_.loop_count >= 3) {
+    RunEarlyExit(mid_x_, mid_blocks_, mid_logits_host_, position);
+    mid_valid_ = true;
+  } else {
+    for (uint64_t i = 0; i < exit_logits_host_.size; ++i) {
+      mid_logits_host_[i] = exit_logits_host_[i];
+    }
+    mid_valid_ = true;
+  }
+  RestoreAfterEarlyExit(position);
+
+  if (contrast_omega_ == 0.0f) return top;
+  const double w_eff = double(contrast_omega_) * (1.0 - lead);
+  const double damp = (contrast_omega_ < 1.0f ? double(contrast_omega_) : 1.0) *
+                      (1.0 - lead);
+  top = 0;
+  for (uint64_t i = 0; i < logits_host_.size; ++i) {
+    const double z1 = double(exit_logits_host_[i]);
+    const double z2 = double(mid_logits_host_[i]);
+    const double z3 = double(logits_host_[i]);
+    const double d1 = z2 - z1;
+    const double d2 = z3 - z2;
+    double out = z3;
+    if (d1 * d2 > 0.0) {
+      // Monotone direction across passes: extrapolate forward.
+      out = z3 + w_eff * d2;
+    } else if (d1 * d2 < 0.0) {
+      // Fixed-point oscillation: clamped Aitken delta-squared damping.
+      const double denom = d2 - d1;
+      double z_star = z3 - (d2 * d2) / denom;
+      const double lo = z2 < z3 ? z2 : z3;
+      const double hi = z2 > z3 ? z2 : z3;
+      if (z_star < lo) z_star = lo;
+      if (z_star > hi) z_star = hi;
+      out = z3 + damp * (z_star - z3);
+    }
+    logits_host_[i] = float(out);
     if (logits_host_[i] > logits_host_[uint64_t(top)]) top = int32_t(i);
   }
   return top;
@@ -773,13 +865,19 @@ void Inkling2::Layers(int64_t n, int32_t first_position) {
           pass == 0 ? i : c.layers + (pass - 1) * core + (i - c.loop_start);
       ApplyLayer({i, slot, pass}, n, first_position, pass > 0);
     }
-    if (contrasting_ && pass == 0) KeepFirstPass(prelude_blocks);
+    if (contrasting_ && pass == 0) {
+      KeepPassTo(exit_x_, exit_blocks_, prelude_blocks);
+    }
+    if (contrasting_ && contrast_ == LoopContrast::kAitken && pass == 1) {
+      KeepPassTo(mid_x_, mid_blocks_, prelude_blocks);
+    }
   }
   if (contrasting_ && contrast_ == LoopContrast::kHidden) {
     ContrastHidden(prelude_blocks);
   }
   Epilogue(n, first_position,
-           contrasting_ && contrast_ == LoopContrast::kLogits);
+           contrasting_ && (contrast_ == LoopContrast::kLogits ||
+                            contrast_ == LoopContrast::kAitken));
   last_row_ = int32_t(n - 1);
 }
 
@@ -793,6 +891,7 @@ int32_t Inkling2::Forward(Span<const int32_t> tokens, int32_t first_position) {
     if (token < 0 || token >= config_.vocab_unpadded) return kInvalidInput;
   }
   if (first_position == 0) ResetStates();
+  early_valid_ = mid_valid_ = false;
   contrasting_ = contrast_ != LoopContrast::kOff && tokens.size == 1;
   for (uint64_t done = 0; done < tokens.size;) {
     const uint64_t left = tokens.size - done;
@@ -806,8 +905,10 @@ int32_t Inkling2::Forward(Span<const int32_t> tokens, int32_t first_position) {
   chain_head_ = chain_count_ = 0;  // a Forward ends any chain
   Head();
   const bool logits = contrasting_ && contrast_ == LoopContrast::kLogits;
+  const bool aitken = contrasting_ && contrast_ == LoopContrast::kAitken;
   contrasting_ = false;
   if (logits) return ContrastLogits(first_position);
+  if (aitken) return ContrastAitken(first_position);
   backend::Backend& b = *backend_;
   const backend::Tensor row{logits_.id, 1, config_.vocab_unpadded};
   if (b.Supports(backend::Feature::kDeviceTokens)) {
@@ -828,6 +929,7 @@ int32_t Inkling2::ForwardEmbeddings(const EmbeddingInput& input,
     return kInvalidInput;
   }
   if (first_position == 0) ResetStates();
+  early_valid_ = mid_valid_ = false;
   for (int64_t done = 0; done < n;) {
     const int64_t count = n - done < max_batch_ ? n - done : max_batch_;
     backend_->UploadRows(
@@ -873,6 +975,7 @@ bool Inkling2::ForwardGreedyAll(Span<const int32_t> tokens,
     if (token < 0 || token >= config_.vocab_unpadded) return false;
   }
   if (first_position == 0) ResetStates();
+  early_valid_ = mid_valid_ = false;
   Chunk(tokens, int64_t(tokens.size), first_position);
   next_position_ = first_position + int32_t(tokens.size);
   chain_head_ = chain_count_ = 0;
@@ -902,6 +1005,7 @@ bool Inkling2::ForwardNoHead(Span<const int32_t> tokens,
     if (token < 0 || token >= config_.vocab_unpadded) return false;
   }
   if (first_position == 0) ResetStates();
+  early_valid_ = mid_valid_ = false;
   for (uint64_t done = 0; done < tokens.size;) {
     const uint64_t left = tokens.size - done;
     const uint64_t count =
@@ -948,6 +1052,16 @@ Span<const float> Inkling2::Logits() {
   if (contrasted_) return logits_host_;
   backend_->Read({logits_.id, 1, config_.vocab_unpadded}, 0, logits_host_);
   return logits_host_;
+}
+
+Span<const float> Inkling2::EarlyLogits() const {
+  if (!early_valid_) return {};
+  return {exit_logits_host_.data, exit_logits_host_.size};
+}
+
+Span<const float> Inkling2::MidLogits() const {
+  if (!mid_valid_) return {};
+  return {mid_logits_host_.data, mid_logits_host_.size};
 }
 
 }  // namespace odana::models

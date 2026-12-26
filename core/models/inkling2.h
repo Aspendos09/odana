@@ -82,6 +82,8 @@ class Inkling2 final : public Model {
   [[nodiscard]] int32_t ForwardEmbeddings(const EmbeddingInput& input,
                                           int32_t first_position) override;
   [[nodiscard]] Span<const float> Logits() override;
+  [[nodiscard]] Span<const float> EarlyLogits() const override;
+  [[nodiscard]] Span<const float> MidLogits() const override;
   [[nodiscard]] int64_t vocab() const override {
     return config_.vocab_unpadded;
   }
@@ -179,9 +181,15 @@ class Inkling2 final : public Model {
   /// Copies the epilogue's convolution states to (keep) or from exit_states_;
   /// after: the set taken behind the real epilogue, else the one before it.
   void CopyExitStates(bool keep, bool after);
-  /// LoopCD, one row: keeps the first pass's stream and its blocks (from
+  /// LoopCD, one row: keeps a loop pass's stream and its blocks (from
   /// first_block on).
-  void KeepFirstPass(int64_t first_block);
+  void KeepPassTo(backend::Tensor x_dst, backend::Tensor blocks_dst,
+                  int64_t first_block);
+  /// Runs epilogue and head from a saved pass's stream into dst (leaves the
+  /// caller to restore real epilogue states/KV via RestoreAfterEarlyExit).
+  void RunEarlyExit(backend::Tensor x_src, backend::Tensor blocks_src,
+                    Span<float> dst, int32_t position);
+  void RestoreAfterEarlyExit(int32_t position);
   /// LoopCD kLogits, after the real step at `position`: epilogue and head on
   /// the first pass's stream, logits into exit_logits_host_. The convolution
   /// states and KV row `position` hold the real step's values again after it.
@@ -191,6 +199,10 @@ class Inkling2 final : public Model {
   /// Fills logits_host_ with z + omega_a * (z - z_1), or with z when the model
   /// is sure (contrast_sure_); its argmax.
   [[nodiscard]] int32_t ContrastLogits(int32_t position);
+  /// 3-pass sign-aware Aitken acceleration (aligned) / clamped fixed-point
+  /// damping (oscillating); fills exit_logits_host_ (p1) & mid_logits_host_
+  /// (p2).
+  [[nodiscard]] int32_t ContrastAitken(int32_t position);
   /// Pushes x_ rows as the next block of the stack.
   void PushBlock(int64_t n);
   [[nodiscard]] backend::Norm NormOf(const backend::Weight& w) const {
@@ -229,11 +241,15 @@ class Inkling2 final : public Model {
   float contrast_omega_ = 0, contrast_sure_ = 1;
   bool contrasting_ = false;  // this Forward is contrasted
   bool contrasted_ = false;   // logits_host_ holds the last contrasted row
+  bool early_valid_ = false;  // exit_logits_host_ matches the last Forward
+  bool mid_valid_ = false;    // mid_logits_host_ matches the last Forward
   backend::Tensor exit_x_{}, exit_blocks_{};
+  backend::Tensor mid_x_{}, mid_blocks_{};
   int64_t exit_first_block_ = 0;
   Span<backend::Tensor> exit_states_;  // 2 sets of kStates per epilogue layer
   Span<backend::Tensor> exit_kv_;      // K, V per epilogue layer, one row each
   Span<float> exit_logits_host_;
+  Span<float> mid_logits_host_;
   // Convolution states of kMarks marks, slot after slot: K and V states
   // (kv_cols wide) and attention and FFN states (dim wide).
   backend::Tensor mark_kv_{}, mark_dim_{};

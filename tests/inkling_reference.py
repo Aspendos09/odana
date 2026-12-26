@@ -241,6 +241,7 @@ class Oracle:
             return self.coda(moved[0], list(moved[1:]), positions)
         logits = self.coda(last[0], last[1], positions)
         out = logits.copy()
+        self.early_logits = np.full_like(logits, np.nan)
         for t in range(at, len(positions)):
             if lead(logits[t]) > sure:
                 continue
@@ -248,11 +249,12 @@ class Oracle:
             early = streams[1][:, : t + 1].copy()
             early[:, t] = streams[0][:, t]
             z1 = self.coda(early[0], list(early[1:]), positions[: t + 1])[t]
+            self.early_logits[t] = z1
             out[t] = logits[t] + omega * (1 - lead(logits[t])) * (logits[t] - z1)
         return out
 
     def forward(self, tokens: list[int], drop: tuple[int, int, int] | None = None,
-                contrast: tuple | None = None) -> np.ndarray:
+                contrast: tuple | None = None, return_passes: bool = False) -> np.ndarray:
         """Logits [len(tokens), VOCAB_UNPADDED] after each position. drop =
         (at, first, count): after the first `at` tokens, positions
         [first, first + count) are forgotten and later ones move back.
@@ -266,6 +268,7 @@ class Oracle:
         for i in range(m.LOOP_START):
             cur = self.layer(i, cur, blocks, positions)
         prelude, prelude_blocks = cur, list(blocks)
+        first = second = None
         for pass_index in range(m.LOOP_COUNT):
             bank = bank_out = None
             if pass_index > 0:
@@ -279,6 +282,21 @@ class Oracle:
                 cur = self.layer(i, cur, blocks, positions, messages)
             if pass_index == 0:
                 first = cur, list(blocks)
+            elif pass_index == 1:
+                second = cur, list(blocks)
+        if return_passes:
+            streams = [np.stack([a, *b]) for (a, b) in (first, second, (cur, blocks))]
+            t = len(positions) - 1
+            z3 = self.coda(cur, blocks, positions)[t]
+            e1 = streams[2].copy()
+            e1[:, t] = streams[0][:, t]
+            e2 = streams[2].copy()
+            e2[:, t] = streams[1][:, t]
+            return (
+                self.coda(e1[0], list(e1[1:]), positions)[t],
+                self.coda(e2[0], list(e2[1:]), positions)[t],
+                z3,
+            )
         if contrast is not None:
             return self.contrasted(first, (cur, blocks), positions, *contrast)
         return self.coda(cur, blocks, positions)

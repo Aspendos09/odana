@@ -101,15 +101,21 @@ class Session:
 
     def generate(self, max_tokens: int, temperature: float = 1.0, seed: int = 0,
                  stop_ids: list[int] = (), break_after: int = 0, break_on: str = "\n\n",
-                 ban_ids: list[int] = (), penalty: float = 0, penalty_ids: list[int] = ()) -> dict:
+                 ban_ids: list[int] = (), penalty: float = 0, penalty_ids: list[int] = (),
+                 target_ent: float = 0.0, ent_kp: float = 0.6, temp_min: float = 0.3,
+                 temp_max: float = 1.35, repel_low: float = 0.0, repel_after: int = 32,
+                 repel_pen: float = 1.5) -> dict:
         """Samples and feeds tokens. {"ids", "text", "finish", "stop_id",
         "position", "ms"}; finish is stop (a stop id, not fed), break (first
         token with break_on in its text once break_after tokens exist, 0 =
         off), loop, context or max. ban_ids are never chosen; penalty is taken
-        off the logits of penalty_ids."""
+        off the logits of penalty_ids. When target_ent > 0 or repel_low > 0,
+        runs the closed-loop entropy PID thermostat and anti-attractor repulsion."""
         return self._call("generate", max_tokens=max_tokens, temperature=temperature, seed=seed,
                           stop_ids=list(stop_ids), break_after=break_after, break_on=break_on,
-                          ban_ids=list(ban_ids), penalty=penalty, penalty_ids=list(penalty_ids))
+                          ban_ids=list(ban_ids), penalty=penalty, penalty_ids=list(penalty_ids),
+                          target_ent=target_ent, ent_kp=ent_kp, temp_min=temp_min, temp_max=temp_max,
+                          repel_low=repel_low, repel_after=repel_after, repel_pen=repel_pen)
 
     def save(self, slot: str) -> int:
         return self._call("save", slot=slot)["position"]
@@ -148,6 +154,25 @@ class Session:
         """The last token's logits (float32), passed through a file."""
         self._call("logits", path=self._convert(path))
         return np.fromfile(path, dtype="<f4")
+
+    def early_logits(self, path: Path) -> np.ndarray:
+        """First-pass (early-exit) logits (float32) from the last contrasted
+        single-token step (LoopCD mode 'logits' or 'aitken')."""
+        self._call("early_logits", path=self._convert(path))
+        return np.fromfile(path, dtype="<f4")
+
+    def mid_logits(self, path: Path) -> np.ndarray:
+        """Second-pass (mid-exit) logits (float32) from the last contrasted
+        single-token step (LoopCD mode 'aitken')."""
+        self._call("mid_logits", path=self._convert(path))
+        return np.fromfile(path, dtype="<f4")
+
+    def token_stats(self, ids: list[int], restart: bool = False) -> dict:
+        """Feeds `ids` one by one inside C++ and returns per-token Pass-3
+        stats (lp, ent, top1, margin) and, when EarlyLogits is active, Pass-1
+        vs Pass-3 stats (early_lp, delta_p, jsd, flip). Scores ids[1:] when
+        restart=True or sequence was empty, else all of ids."""
+        return self._call("token_stats", ids=ids, restart=restart)
 
     def read_kv(self, path: Path, first: int, count: int) -> np.ndarray:
         """Raw bytes of the full-attention rows [first, first + count), passed

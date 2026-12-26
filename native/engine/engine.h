@@ -195,6 +195,14 @@ class Engine {
     const Span<const float> logits = model_->Logits();
     return {logits.data, logits.size};
   }
+  [[nodiscard]] std::span<const float> EarlyLogits() const {
+    const Span<const float> logits = model_->EarlyLogits();
+    return {logits.data, logits.size};
+  }
+  [[nodiscard]] std::span<const float> MidLogits() const {
+    const Span<const float> logits = model_->MidLogits();
+    return {logits.data, logits.size};
+  }
   [[nodiscard]] int64_t vocab() const { return model_->vocab(); }
   /// Device bytes of the backend's tensors (Vulkan; 0 on the CPU backend).
   [[nodiscard]] int64_t tensor_bytes() const {

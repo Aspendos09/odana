@@ -45,14 +45,21 @@ struct EmbeddingInput {
 };
 
 /// What a looped model contrasts while it decodes (LoopCD, ARCHITECTURE 4.12):
-/// the stream after the last loop pass, or the logits, against the first pass.
-enum class LoopContrast : uint8_t { kOff, kHidden, kLogits };
+/// the stream after the last loop pass, the logits, or 3-pass sign-aware
+/// Aitken acceleration/damping against passes 1 and 2.
+enum class LoopContrast : uint8_t { kOff, kHidden, kLogits, kAitken };
 
 class Model {
  public:
   [[nodiscard]] virtual int32_t Forward(Span<const int32_t> tokens,
                                         int32_t first_position) = 0;
   [[nodiscard]] virtual Span<const float> Logits() = 0;
+  /// First-pass (early-exit) logits from the last single-token Forward when
+  /// LoopCD kLogits/kAitken ran EarlyExit; empty otherwise.
+  [[nodiscard]] virtual Span<const float> EarlyLogits() const { return {}; }
+  /// Second-pass (mid-exit) logits from the last single-token Forward when
+  /// LoopCD kAitken ran EarlyExit; empty otherwise.
+  [[nodiscard]] virtual Span<const float> MidLogits() const { return {}; }
   [[nodiscard]] virtual int64_t vocab() const = 0;
   /// Positions the model can hold (the smaller of the engine's limit and the
   /// trained context); Forward refuses positions at or past it.
