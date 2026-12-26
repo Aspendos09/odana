@@ -88,8 +88,8 @@ def load_math(path: Path, levels: tuple[int, ...] = (5,), limit: int = 0) -> lis
         row = json.loads(line)
         lvl = row.get("level")
         if levels and lvl is not None:
-            lvl_num = int(str(lvl).replace("Level", "").strip())
-            if lvl_num not in levels:
+            raw_lvl = str(lvl).replace("Level", "").strip()
+            if not raw_lvl.isdigit() or int(raw_lvl) not in levels:
                 continue
         pid = row.get("unique_id", row.get("id", idx))
         expected = str(row["answer"]).strip()
@@ -101,6 +101,8 @@ def load_math(path: Path, levels: tuple[int, ...] = (5,), limit: int = 0) -> lis
                 total=1,
                 answer_max=256,
                 judge=lambda ans, exp=expected: judges.judge_math(ans, exp),
+                values={"answer": expected},
+                probe=("\\boxed{", "}", r".+"),
             )
         )
         if limit > 0 and len(out) >= limit:
@@ -118,6 +120,8 @@ def load_mcq(path: Path, prefix: str = "mcq", limit: int = 0) -> list[tasks.Task
         row = json.loads(line)
         pid = row.get("id", row.get("question_id", idx))
         opts = row["options"]
+        if not opts or len(opts) > len(letters):
+            continue
         opt_lines = "\n".join(f"{letters[i]}. {opt}" for i, opt in enumerate(opts))
         expected = str(row["answer"]).strip().upper()
         choices = letters[: len(opts)]
@@ -129,6 +133,8 @@ def load_mcq(path: Path, prefix: str = "mcq", limit: int = 0) -> list[tasks.Task
                 total=1,
                 answer_max=128,
                 judge=lambda ans, exp=expected, ch=choices: judges.judge_mcq(ans, exp, choices=ch),
+                values={"answer": expected},
+                probe=("\\boxed{", "}", rf"[{choices}]"),
             )
         )
         if limit > 0 and len(out) >= limit:

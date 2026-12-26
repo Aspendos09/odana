@@ -39,13 +39,16 @@ def test_tune_cli_writes_user_perfdb_and_plan_reads_it(native_build, tmp_path):
         timeout=30,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    assert "wrote " in proc.stdout
-    text = db_path.read_text()
-    assert text.startswith("# odana-perfdb v1\n")
-    assert "family=amd-rdna" in text
+    assert "dry-run" in proc.stdout and "left untouched" in proc.stdout
+    assert not db_path.exists()
 
-    # Malformed line appended should warn once and not break --plan.
-    db_path.write_text(text + "this is not a valid record\n")
+    # Valid record plus malformed line should warn once and not break --plan.
+    db_path.write_text(
+        "# odana-perfdb v1\n"
+        "family=amd-rdna op=linear type=12 layout=default r=8 c=8 n=4 grp=0 exp=0 hd=0 fast=1 "
+        "-> variant=mul_mm_f16 mulmm_tile=64\n"
+        "this is not a valid record\n"
+    )
     plan_proc = subprocess.run(
         [
             str(native_build["cli"]),

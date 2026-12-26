@@ -33,8 +33,9 @@ from tests.test_server_http import (  # noqa: F401 (native, model, reference are
     reference,
 )
 
-# Longest wait for an idle save: the 2 s idle delay plus a tiny model's write.
+# Longest wait for an idle save: short idle delay (100 ms in tests) + write.
 SAVE_TIMEOUT_S = 20
+TEST_IDLE_ENV = {"ODANA_IDLE_DELAY_MS": "100"}
 MB = 1 << 20
 
 
@@ -62,7 +63,7 @@ def _assert_fresh(reply: dict, messages: list[dict], reference) -> None:  # noqa
 
 def _saved_main_chat(native, model, folder: Path) -> int:  # noqa: F811
     """Runs _MAIN1, waits for its save, kills the server; returns the prompt size."""
-    proc, url = _start_server(native, model, "--cache-disk", str(folder))
+    proc, url = _start_server(native, model, "--cache-disk", str(folder), env=TEST_IDLE_ENV)
     try:
         prompt = _ask(url, _MAIN1)["usage"]["prompt_tokens"]
         _wait_saved(folder, 1)
@@ -75,7 +76,7 @@ def _saved_main_chat(native, model, folder: Path) -> int:  # noqa: F811
 def test_chat_resumes_after_the_server_was_killed(native, model, reference, tmp_path):  # noqa: F811
     folder = tmp_path / "chats"
     prompt = _saved_main_chat(native, model, folder)
-    proc, url = _start_server(native, model, "--cache-disk", str(folder))
+    proc, url = _start_server(native, model, "--cache-disk", str(folder), env=TEST_IDLE_ENV)
     try:
         reply = _ask(url, _MAIN2)
     finally:
@@ -90,7 +91,7 @@ def test_next_turn_appends_to_the_saved_chat(native, model, tmp_path):  # noqa: 
     """Only the new turn's rows are written: the first turn's row files stay
     untouched. The chat keeps its last two resume points, not one per turn."""
     folder = tmp_path / "chats"
-    proc, url = _start_server(native, model, "--cache-disk", str(folder))
+    proc, url = _start_server(native, model, "--cache-disk", str(folder), env=TEST_IDLE_ENV)
     try:
         _ask(url, _MAIN1)
         _wait_saved(folder, 1)
@@ -119,7 +120,7 @@ def test_summarized_chat_resumes_after_the_server_was_killed(native, model, refe
     resume (both resume points are stored)."""
     folder = tmp_path / "chats"
     chat = _long_chat("Family", 20)
-    proc, url = _start_server(native, model, "--cache-disk", str(folder))
+    proc, url = _start_server(native, model, "--cache-disk", str(folder), env=TEST_IDLE_ENV)
     try:
         size = _ask(url, chat)["usage"]["prompt_tokens"]
         _ask(url, _next_turn(chat, "Summarize this chat in one sentence"))
@@ -129,7 +130,7 @@ def test_summarized_chat_resumes_after_the_server_was_killed(native, model, refe
         proc.kill()
         proc.communicate(timeout=10)
     messages = _next_turn(chat, "Go on")
-    proc, url = _start_server(native, model, "--cache-disk", str(folder))
+    proc, url = _start_server(native, model, "--cache-disk", str(folder), env=TEST_IDLE_ENV)
     try:
         reply = _ask(url, messages)
     finally:
@@ -163,7 +164,7 @@ def test_damaged_files_fall_back_to_a_fresh_prefill(native, model, reference, tm
     data = bytearray(rows.read_bytes())
     data[len(data) // 2] ^= 0xFF  # right size, wrong content
     rows.write_bytes(data)
-    proc, url = _start_server(native, model, "--cache-disk", str(folder))
+    proc, url = _start_server(native, model, "--cache-disk", str(folder), env=TEST_IDLE_ENV)
     try:
         reply = _ask(url, _MAIN2)
     finally:
@@ -177,7 +178,7 @@ def test_size_limit_deletes_the_oldest_chat(native, model, tmp_path):  # noqa: F
     """A ~1000-token chat takes ~1 MB here; 3 MB hold two, not four."""
     folder = tmp_path / "chats"
     limit = ("--cache-disk", str(folder), "--cache-disk-mb", "3")
-    proc, url = _start_server(native, model, *limit)
+    proc, url = _start_server(native, model, *limit, env=TEST_IDLE_ENV)
     try:
         saved_at, sizes, chats = 0.0, [], [_long_chat(f"Agent{i}", 30) for i in range(4)]
         for chat in chats:
@@ -188,7 +189,7 @@ def test_size_limit_deletes_the_oldest_chat(native, model, tmp_path):  # noqa: F
         proc.kill()
         proc.communicate(timeout=10)
     assert sum(p.stat().st_size for p in folder.iterdir()) <= 3 * MB
-    proc, url = _start_server(native, model, *limit)
+    proc, url = _start_server(native, model, *limit, env=TEST_IDLE_ENV)
     try:
         newest = _ask(url, _next_turn(chats[3], "Go on"))
         assert _cached(newest) >= sizes[3] - _GEN_HEADER_MAX_TOKENS

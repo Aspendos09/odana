@@ -33,6 +33,7 @@ Extending: another model is another golden file and a parametrize entry; the
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 
@@ -42,9 +43,10 @@ import pytest
 REAL_MODEL = Path.home() / "models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf"
 GOLDEN = Path(__file__).parent / "golden/qwen35-4b-q4km.json"
 # Set from the CPU-engine measurement against this golden file.
-KL_TOLERANCE = float("inf")  # MEASURING
-PROB_TOLERANCE = float("inf")  # MEASURING
-TIE_MARGIN = float("inf")  # MEASURING
+# While None (uncalibrated), the test skips instead of silently passing.
+KL_TOLERANCE: float | None = None
+PROB_TOLERANCE: float | None = None
+TIE_MARGIN: float | None = None
 INIT_UNSUPPORTED_BACKEND = 4  # models::InitStatus::kUnsupportedBackend
 
 
@@ -151,6 +153,13 @@ def top_kl(theirs: np.ndarray, ours: np.ndarray) -> float:
 @pytest.mark.real_models
 @pytest.mark.parametrize("name", selected_prompts())
 def test_matches_llama_cpp_golden(engine, name):
+    if (
+        KL_TOLERANCE is None
+        or PROB_TOLERANCE is None
+        or TIE_MARGIN is None
+        or not all(math.isfinite(x) for x in (KL_TOLERANCE, PROB_TOLERANCE, TIE_MARGIN))
+    ):
+        pytest.skip("golden tolerances are not yet calibrated from measurement")
     case = golden()["prompts"][name]
     positions = case["positions"]
     limit = os.environ.get("ODANA_GOLDEN_TOKENS")

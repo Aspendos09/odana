@@ -277,7 +277,10 @@ def modules(seed: int, shown: bool = False) -> Task:
 
     def judge(answer: str) -> list[str]:
         named = re.findall(r"(C\d+)\s*=\s*(\d+)", answer)
-        return [name if str(values.get(name)) == value else f"false {name}" for name, value in named]
+        seen: dict[str, str] = {}
+        for name, value in named:
+            seen[name] = value
+        return [name if str(values.get(name)) == value else f"false {name}" for name, value in seen.items()]
 
     where = " and follow below" if shown else "; a definition may appear as a [REF] block while you think"
     prompt = MODULES.format(where=where, main="\n".join(main), rest="".join(files) if shown else "")
@@ -308,7 +311,13 @@ def passes_examples(prompt: str, answer: str) -> bool | None:
     examples = doctest.DocTestParser().get_examples(prompt.replace('"""', "\n").replace("'''", "\n"))
     if not examples:
         return None
-    checks = "\n".join(f"assert ({e.source.strip()}) == ({e.want.strip()})" for e in examples)
+    checks = "\n".join(
+        f"assert ({e.source.strip()}) == ({e.want.strip()})"
+        for e in examples
+        if e.want.strip()
+    )
+    if not checks:
+        return None
     with tempfile.TemporaryDirectory() as folder:
         try:
             done = subprocess.run([sys.executable, "-I", "-c", f"{code_of(answer)}\n{checks}"], cwd=folder, capture_output=True, timeout=EXAMPLES_S)

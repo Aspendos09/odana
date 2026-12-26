@@ -197,7 +197,7 @@ class Rule:
     def ends(self, history: list[Probe], task: tasks.Task) -> bool:
         last = history[-self.same :]
         return (len(last) == self.same and len({p.text for p in last}) == 1 and bool(re.fullmatch(task.probe[2], last[-1].text))
-                and min(p.mean for p in last) >= self.sure)
+                and min(p.answer_mean for p in last) >= self.sure)
 
 
 @dataclass(frozen=True)

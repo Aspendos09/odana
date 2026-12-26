@@ -14,18 +14,71 @@ import argparse
 import base64
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = REPO / "dist"
+DEFAULT_VK_INC = REPO / ".zig-cache" / "vk_inc"
 DEFAULT_ZIG = Path.home() / ".local/opt/zig-x86_64-linux-0.17.1/zig"
 DEFAULT_GLSLANG = Path.home() / ".local/opt/glslang-16.7.0/bin/glslangValidator"
 PROBE_DIR = REPO / "probe"
 PROBE_PAGE = "index.html"
 PROBE_OUTPUT = "probe.html"
 WEB_DIR = REPO / "web"
+
+# In-process session cache so pytest modules share one Zig build per (step, arch)
+# while still getting distinct output paths (isolated ctypes/dlopen globals).
+_SESSION_BUILDS: dict[tuple[str, str | None], dict[str, Path]] = {}
+
+
+def clear_session_cache() -> None:
+    """Clears the in-process build memoization cache."""
+    _SESSION_BUILDS.clear()
+
+
+def _materialize_cached(
+    cached: dict[str, Path], out_dir: Path
+) -> dict[str, Path] | None:
+    """Links (or copies) cached outputs into out_dir; None if any file vanished."""
+    if not cached or not all(p.is_file() for p in cached.values()):
+        return None
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result: dict[str, Path] = {}
+    for key, src in cached.items():
+        dst = out_dir / src.name
+        if dst.resolve() == src.resolve():
+            result[key] = dst
+            continue
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+        result[key] = dst
+    return result
+
+
+def _build_cached(
+    key: tuple[str, str | None],
+    out_dir: Path,
+    builder,
+) -> dict[str, Path]:
+    """Builds once per process for `key` (opt out with ODANA_BUILD_CACHE=0)."""
+    use_cache = os.environ.get("ODANA_BUILD_CACHE", "1") != "0"
+    if use_cache and key in _SESSION_BUILDS:
+        mat = _materialize_cached(_SESSION_BUILDS[key], out_dir)
+        if mat is not None:
+            return mat
+        _SESSION_BUILDS.pop(key, None)
+    paths = builder()
+    if use_cache:
+        _SESSION_BUILDS[key] = {k: p.resolve() for k, p in paths.items()}
+    return paths
 
 SCRIPT_TAG = re.compile(
     r'<script(?P<before>[^>]*?)\s+src="(?P<src>[^"]+)"(?P<after>[^>]*)></script>'
@@ -66,6 +119,8 @@ def _ensure_vk_inc(out_dir: Path) -> Path:
     vk_inc.mkdir(parents=True, exist_ok=True)
     for sub in ("vulkan", "vk_video"):
         link = vk_inc / sub
+        if link.is_symlink() and not link.exists():
+            link.unlink()
         if not link.exists() and Path(f"/usr/include/{sub}").exists():
             link.symlink_to(f"/usr/include/{sub}")
     return vk_inc
@@ -90,14 +145,22 @@ def _zig_build(step: str, out_dir: Path, extra: list[str] | None = None) -> None
 
 def build_kernels(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     out = Path(out_dir)
-    _zig_build("kernels", out)
-    return {"simd": out / "q4_simd.wasm", "relaxed": out / "q4_relaxed.wasm"}
+
+    def _run() -> dict[str, Path]:
+        _zig_build("kernels", out)
+        return {"simd": out / "q4_simd.wasm", "relaxed": out / "q4_relaxed.wasm"}
+
+    return _build_cached(("kernels", None), out, _run)
 
 
 def build_core(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     out = Path(out_dir)
-    _zig_build("core", out)
-    return {"wasm": out / "odana_core.wasm", "native": out / "libodana_core.so"}
+
+    def _run() -> dict[str, Path]:
+        _zig_build("core", out)
+        return {"wasm": out / "odana_core.wasm", "native": out / "libodana_core.so"}
+
+    return _build_cached(("core", None), out, _run)
 
 
 def build_native(
@@ -105,12 +168,16 @@ def build_native(
 ) -> dict[str, Path]:
     """Linux CPU engine; `arch` (e.g. "aarch64") cross-compiles."""
     out = Path(out_dir)
-    _zig_build("native", out, _arch_args(arch))
-    return {
-        "lib": out / "libodana.so",
-        "cli": out / "odana",
-        "server": out / "odana_server",
-    }
+
+    def _run() -> dict[str, Path]:
+        _zig_build("native", out, _arch_args(arch))
+        return {
+            "lib": out / "libodana.so",
+            "cli": out / "odana",
+            "server": out / "odana_server",
+        }
+
+    return _build_cached(("native", arch), out, _run)
 
 
 def build_vulkan(
@@ -118,30 +185,40 @@ def build_vulkan(
 ) -> dict[str, Path]:
     """Linux Vulkan engine; `arch` (e.g. "aarch64") cross-compiles."""
     out = Path(out_dir)
-    glslang = find_glslang()
-    vk_inc = _ensure_vk_inc(out)
-    _zig_build(
-        "vulkan", out, [f"-Dglslang={glslang}", f"-Dvk-inc={vk_inc}", *_arch_args(arch)]
-    )
-    return {
-        "lib": out / "libodana_vk.so",
-        "cli": out / "odana_vk",
-        "kernel_check": out / "odana_kernel_check",
-        "eval": out / "odana_eval",
-    }
+
+    def _run() -> dict[str, Path]:
+        glslang = find_glslang()
+        vk_inc = _ensure_vk_inc(DEFAULT_VK_INC.parent)
+        _zig_build(
+            "vulkan",
+            out,
+            [f"-Dglslang={glslang}", f"-Dvk-inc={vk_inc}", *_arch_args(arch)],
+        )
+        return {
+            "lib": out / "libodana_vk.so",
+            "cli": out / "odana_vk",
+            "kernel_check": out / "odana_kernel_check",
+            "eval": out / "odana_eval",
+        }
+
+    return _build_cached(("vulkan", arch), out, _run)
 
 
 def build_vulkan_win(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     out = Path(out_dir)
-    glslang = find_glslang()
-    vk_inc = _ensure_vk_inc(out)
-    _zig_build("vulkan-win", out, [f"-Dglslang={glslang}", f"-Dvk-inc={vk_inc}"])
-    return {
-        "cli": out / "odana_vk.exe",
-        "server": out / "odana_server.exe",
-        "kernel_check": out / "odana_kernel_check.exe",
-        "eval": out / "odana_eval.exe",
-    }
+
+    def _run() -> dict[str, Path]:
+        glslang = find_glslang()
+        vk_inc = _ensure_vk_inc(DEFAULT_VK_INC.parent)
+        _zig_build("vulkan-win", out, [f"-Dglslang={glslang}", f"-Dvk-inc={vk_inc}"])
+        return {
+            "cli": out / "odana_vk.exe",
+            "server": out / "odana_server.exe",
+            "kernel_check": out / "odana_kernel_check.exe",
+            "eval": out / "odana_eval.exe",
+        }
+
+    return _build_cached(("vulkan-win", None), out, _run)
 
 
 def inline_text(path: Path) -> str:
@@ -171,11 +248,15 @@ def inline_page(html: str, source_dir: Path, wasm_dir: Path) -> str:
 
 def build_web(out_dir: Path = DEFAULT_OUT) -> dict[str, Path]:
     out = Path(out_dir)
-    _zig_build("web", out)
-    demo = out / "engine_demo.html"
-    html = (WEB_DIR / "demo.html").read_text(encoding="utf-8")
-    demo.write_text(inline_page(html, WEB_DIR, out), encoding="utf-8")
-    return {"wasm": out / "odana_engine.wasm", "demo": demo}
+
+    def _run() -> dict[str, Path]:
+        _zig_build("web", out)
+        demo = out / "engine_demo.html"
+        html = (WEB_DIR / "demo.html").read_text(encoding="utf-8")
+        demo.write_text(inline_page(html, WEB_DIR, out), encoding="utf-8")
+        return {"wasm": out / "odana_engine.wasm", "demo": demo}
+
+    return _build_cached(("web", None), out, _run)
 
 
 def build_probe(out_dir: Path = DEFAULT_OUT) -> Path:

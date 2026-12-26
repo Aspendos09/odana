@@ -94,3 +94,36 @@ def test_policy_places_moe_experts_by_vram(native_build, tmp_path):
     # Tight free VRAM (only reserve + small space) -> spills experts to host (>= 0).
     pol_small = _policy(native_build["lib"], q4, 513 * 1024 * 1024, 1, 4096)
     assert pol_small["moe_gpu_layers"] >= 0
+
+
+def test_policy_rejects_negative_or_nonfinite_kl(native_build, tmp_path, monkeypatch):
+    q35 = tiny_qwen35.write(tmp_path / "Qwen3.5-4B-Q4_K_M.gguf")
+    for bad_kl in ("-0,001", "nan", "inf", "-inf", "abc"):
+        qfile = tmp_path / f"kl_{bad_kl.replace(',', '_')}.md"
+        qfile.write_text(
+            "| Model | Format | Prompt | KL |\n"
+            "|---|---|---|---|\n"
+            f"| Qwen3.5-4B-Q4_K_M | `--fast`, Q8_0 KV | 20 token | {bad_kl} |\n"
+        )
+        monkeypatch.setenv("ODANA_QUALITY_FILE", str(qfile))
+        pol = _policy(native_build["lib"], q35, 12e9, 1, 4096)
+        assert pol["kv_q8"] == 0, f"expected negative/nonfinite KL {bad_kl!r} rejected"
+
+
+def test_policy_turkish_decimal_independent_of_locale(native_build, tmp_path, monkeypatch):
+    import locale
+
+    q35 = tiny_qwen35.write(tmp_path / "Qwen3.5-4B-Q4_K_M.gguf")
+    old = locale.setlocale(locale.LC_NUMERIC)
+    try:
+        try:
+            locale.setlocale(locale.LC_NUMERIC, "tr_TR.UTF-8")
+        except locale.Error:
+            try:
+                locale.setlocale(locale.LC_NUMERIC, "de_DE.UTF-8")
+            except locale.Error:
+                locale.setlocale(locale.LC_NUMERIC, "C")
+        pol = _policy(native_build["lib"], q35, 12e9, 1, 4096)
+        assert pol["kv_q8"] == 1
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, old)

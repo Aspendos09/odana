@@ -86,7 +86,11 @@ def server(native, model):
         pytest.fail("server exited: " + "".join(lines))
     yield f"http://127.0.0.1:{port}"
     proc.terminate()
-    proc.wait(timeout=10)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def _get(url: str) -> dict:
@@ -632,19 +636,44 @@ def _metrics(text: str) -> dict:
     return out
 
 
-def _start_server(native, model, *flags):
+def _start_server(native, model, *flags, env=None):
     """A fresh server with stdout piped; returns (process, chat completions URL)
     once it listens."""
+    import os
+
     port = _free_port()
+    proc_env = None
+    if env is not None:
+        proc_env = dict(os.environ)
+        proc_env.update(env)
     proc = subprocess.Popen(
         [str(native["server"]), str(model), "--port", str(port), *flags],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=proc_env,
     )
-    for line in proc.stdout:
-        if READY_LINE in line:
-            break
+    deadline = time.monotonic() + START_TIMEOUT_S
+    lines = []
+    try:
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            lines.append(line)
+            if READY_LINE in line:
+                break
+        else:
+            proc.kill()
+            proc.communicate(timeout=5)
+            pytest.fail("server did not start: " + "".join(lines))
+        if proc.poll() is not None:
+            pytest.fail("server exited: " + "".join(lines))
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        raise
     return proc, f"http://127.0.0.1:{port}/v1/chat/completions"
 
 

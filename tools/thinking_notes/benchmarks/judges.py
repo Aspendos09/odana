@@ -7,7 +7,9 @@ Supported benchmark types:
   - Code (HumanEval+ / LiveCodeBench): isolated Python subprocess test execution
 """
 
+import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,8 +53,10 @@ def extract_aime_int(answer: str) -> int | None:
             val = int(raw)
             return val if 0 <= val <= 999 else None
         return None
-    # Fallback: last standalone 1-3 digit integer in the answer (allow trailing period, reject decimals/signs)
-    nums = re.findall(r"(?<![.\d-])\b(\d{1,3})\b(?!(?:\.\d|\d))", answer)
+    # Fallback: last standalone 1-3 digit integer (reject numbers with commas/decimals/signs).
+    if re.search(r"\b\d{1,3}(?:,\d{3})+\b", answer):
+        return None
+    nums = re.findall(r"(?<![.\d,-])\b(\d{1,3})\b(?!(?:\.\d|\d|,))", answer)
     if nums:
         return int(nums[-1])
     return None
@@ -91,7 +95,7 @@ def _try_sympy_equal(a: str, b: str) -> bool:
 
         ea, eb = parse_latex(a), parse_latex(b)
         return bool(sympy.simplify(ea - eb) == 0)
-    except Exception:
+    except (ImportError, SyntaxError, TypeError, ValueError, AttributeError):
         return False
 
 
@@ -154,14 +158,24 @@ def judge_code(answer: str, test_code: str, timeout: float = 5.0) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="odana_eval_") as tmp:
         path = Path(tmp) / "solution_test.py"
         path.write_text(script, encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(path)],
+            cwd=tmp,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=(os.name != "nt"),
+        )
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", str(path)],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            proc.communicate(timeout=timeout)
             return ["pass"] if proc.returncode == 0 else []
         except subprocess.TimeoutExpired:
+            if os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
+            proc.communicate()
             return []

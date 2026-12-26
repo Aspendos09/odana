@@ -41,10 +41,22 @@ def detect_regressions(
     candidate: dict[tuple[str, str], float],
     threshold: float = 0.01,
 ) -> list[dict[str, object]]:
-    """Returns regressions where (candidate - baseline) / baseline < -threshold."""
+    """Returns regressions where (candidate - baseline) / baseline < -threshold
+    or a baseline metric is missing from candidate."""
     regressions: list[dict[str, object]] = []
     for key, base_tps in sorted(baseline.items()):
-        if key not in candidate or base_tps <= 0:
+        if base_tps <= 0:
+            continue
+        if key not in candidate:
+            regressions.append(
+                {
+                    "model": key[0],
+                    "metric": key[1],
+                    "baseline": base_tps,
+                    "candidate": 0.0,
+                    "rel_change": -1.0,
+                }
+            )
             continue
         cand_tps = candidate[key]
         rel = (cand_tps - base_tps) / base_tps
@@ -85,7 +97,10 @@ def run_bench(
     if vulkan:
         cmd.append("--vulkan")
     cmd.extend(["--fast", "--bench", "--depth", str(depth)])
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"bench timed out after {timeout_s}s: {cmd}") from exc
     if res.returncode != 0:
         raise RuntimeError(f"bench failed ({res.returncode}): {res.stderr}")
     return parse_bench_output(res.stdout + "\n" + res.stderr)
@@ -136,10 +151,14 @@ def main(argv: list[str] | None = None) -> int:
         base_map: dict[tuple[str, str], float] = {}
         cand_map: dict[tuple[str, str], float] = {}
         records: list[dict[str, object]] = []
-        for model in args.models:
-            # Alternating A/B order reduces thermal drift bias.
-            b_rows = run_bench(base_exe, model, args.depth, vulkan)
-            c_rows = run_bench(cand_exe, model, args.depth, vulkan)
+        for idx, model in enumerate(args.models):
+            # Alternating A/B order across models reduces thermal drift bias.
+            if idx % 2 == 0:
+                b_rows = run_bench(base_exe, model, args.depth, vulkan)
+                c_rows = run_bench(cand_exe, model, args.depth, vulkan)
+            else:
+                c_rows = run_bench(cand_exe, model, args.depth, vulkan)
+                b_rows = run_bench(base_exe, model, args.depth, vulkan)
             for row in b_rows:
                 metric = str(row["metric"])
                 base_map[(model.name, metric)] = float(row["tok_s"])

@@ -21,7 +21,7 @@ PYTEST_OPTS=(-q -rfE -p no:cacheprovider)
 # Lines of the summary printed to stdout (failures first, then the counts).
 SUMMARY_LINES=40
 
-mkdir -p "$log_dir"
+mkdir -p "$log_dir" || exit 2
 log="$log_dir/$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
 cd "$repo" || exit 2
 if [ "$#" -eq 0 ]; then set -- tests/; fi
@@ -30,7 +30,7 @@ if [ "$#" -eq 0 ]; then set -- tests/; fi
 status=$?
 ln -sf "$log" "$log_dir/latest.log"
 
-grep -E '^(FAILED|ERROR) |[0-9]+ (passed|failed|error|errors|skipped)|no tests ran' "$log" |
+grep -E '^(FAILED|ERROR) |[0-9]+ (passed|failed|error|errors|skipped)|no tests ran|ImportError|ModuleNotFoundError|SyntaxError|INTERNALERROR|Traceback' "$log" |
   tail -n "$SUMMARY_LINES"
 echo "log: $log"
 exit "$status"

@@ -36,6 +36,7 @@ only need a prompt and a scoring function.
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -224,7 +225,16 @@ def open_session(evaluator: Path, model: Path, context: int, kv_q8: bool = True,
     """odana_eval --session on the GPU with room for `context` tokens; KV rows
     in Q8 blocks or, for experiments that compute with them, plain FP16."""
     convert = windows_path if evaluator.suffix == ".exe" else str
-    env = {"ODANA_MAX_CONTEXT": str(context), "ODANA_KV_Q8": str(int(kv_q8)), "WSLENV": "ODANA_MAX_CONTEXT:ODANA_KV_Q8"}
+    prev_wslenv = os.environ.get("WSLENV", "")
+    wslenv_parts = [p for p in prev_wslenv.split(":") if p]
+    for name in ("ODANA_MAX_CONTEXT", "ODANA_KV_Q8"):
+        if name not in wslenv_parts:
+            wslenv_parts.append(name)
+    env = {
+        "ODANA_MAX_CONTEXT": str(context),
+        "ODANA_KV_Q8": str(int(kv_q8)),
+        "WSLENV": ":".join(wslenv_parts),
+    }
     return Session([str(evaluator), convert(model), "--session", "--vulkan", "--fast"], env, convert, patience)
 
 

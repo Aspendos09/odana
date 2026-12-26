@@ -431,7 +431,7 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             most = min(most, hot)
             drawn = {"temperature": TONIC_TEMPERATURE}
         asked = {"max_tokens": min(most, step) if looking else most, "break_after": max(1, left) if chunk else 0}
-        if turn == 0 and shared and shared["asked"] == asked:
+        if turn == 0 and shared and shared["asked"] == asked and shared.get("drawn") == drawn:
             session.restore("shared")
             reply = shared["reply"]
             start -= shared["seconds"]
@@ -439,7 +439,7 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             began = time.monotonic()
             reply = session.generate(**asked, **drawn, seed=seed * 1000 + turn, stop_ids=[end_thought, end_reply], ban_ids=ban)
             if turn == 0 and shared is not None and not looking:
-                shared |= {"asked": asked, "reply": reply, "seconds": time.monotonic() - began}
+                shared |= {"asked": asked, "drawn": dict(drawn), "reply": reply, "seconds": time.monotonic() - began}
                 session.save("shared")
         turn += 1
         hot = max(0, hot - len(reply["ids"]))
@@ -469,7 +469,8 @@ def solve(session, task: tasks.Task, policy: Policy | None, limit: int, effort: 
             finish = "stop"
         elif reply["finish"] == "loop":
             loops += 1
-            if not folding or loops > MAX_LOOPS and not policy.after:
+            restarts_on_loop = policy is not None and policy.style == "probe" and bool(policy.after)
+            if not folding or policy.style == "pressure" or (loops > MAX_LOOPS and not restarts_on_loop):
                 finish = "loop"
             else:
                 fold(looped=True)
@@ -583,7 +584,7 @@ def parse_policy(text: str) -> Policy | None:
         return Policy("pressure", "", "", PRESSURE_STEP, after=int(pressed[1]), slope=float(pressed[2]))
     text, _, probing = text.partition("+") if not text.startswith(("probe:", "tell:", "turns:", "look:")) else ("", "", text)
     if probing:
-        if not (asked := re.fullmatch(r"(?:probe|tell|turns|look):([1-9]\d*):([01]|0\.\d+):([1-9])(?::([1-9]\d*))?", probing)):
+        if not (asked := re.fullmatch(r"(?:probe|tell|turns|look):([1-9]\d*):([01](?:\.0+)?|0\.\d+):([1-9])(?::([1-9]\d*))?", probing)):
             raise argparse.ArgumentTypeError(f"{probing}: want probe:TOKENS:SURE:SAME[:AFTER], turns:TOKENS:SURE:SAME:TURN or tell:TOKENS:SURE:SAME")
         if asked[4] and (text or probing.startswith("tell")):
             raise argparse.ArgumentTypeError(f"{probing}: only a plain probe can start again")
@@ -648,10 +649,14 @@ def chosen_tasks(args) -> list[tasks.Task]:
         from tools.thinking_notes.benchmarks import loader  # only needed here
 
         name, _, count = name.partition(":")
-        since, _, until = count.partition("-") if "-" in count else ("0", "", count or "0")
+        if "-" in count:
+            since, _, until = count.partition("-")
+            since_s, until_s = since or "0", until or "0"
+        else:
+            since_s, until_s = "0", count or "0"
         load = {"aime24": loader.load_aime, "aime25": loader.load_aime, "math500": loader.load_math, "mmlu_pro_stem": loader.load_mcq}[name]
         prefix = {} if name == "math500" else {"prefix": name}
-        todo += load(loader.DEFAULT_DATA_DIR / f"{name}.jsonl", limit=int(until), **prefix)[int(since) :]
+        todo += load(loader.DEFAULT_DATA_DIR / f"{name}.jsonl", limit=int(until_s), **prefix)[int(since_s) :]
     if args.key:
         bugs = json.loads(args.key.read_text(encoding="utf-8"))
         if unknown := set(args.files or ()) - {b["file"] for b in bugs}:

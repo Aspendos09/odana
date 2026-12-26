@@ -106,7 +106,7 @@ def main() -> None:
     ap.add_argument("--midflight", type=int, metavar="TOKENS", help="merge the unfinished branches; one goes on for at most TOKENS")
     ap.add_argument("--fold", type=drive.parse_policy, help="midflight: how the last thought is folded (drive.py's policy)")
     args = ap.parse_args()
-    policy = f"midflight:{args.count}x{args.each}+{args.midflight}" if args.midflight else f"branches:{args.count}x{args.each}"
+    policy = f"midflight:{args.count}x{args.each}+{args.midflight}" + (f"+{args.fold.name}" if args.fold else "") if args.midflight else f"branches:{args.count}x{args.each}"
     rows = drive.read_rows(args.out)
     done = {(r["task"], r["policy"], r["seed"]) for r in rows}
     with ex.open_session(args.eval, args.model, args.context) as session:
@@ -124,7 +124,7 @@ def main() -> None:
                     print(f"  {row['task']} {row['policy']} solved {len(tasks.right(row['solved']))}/{row['total']} {row['finish']} tokens {row['tokens']}"
                           f" s {row['seconds']} peak {row['peak']}", flush=True)
                     continue
-                print(f"  {row['task']} judge {len(row['solved'])}/{row['total']} each {[len(b['solved']) for b in row['branches']]}"
+                print(f"  {row['task']} judge {len(tasks.right(row['solved']))}/{row['total']} each {[len(tasks.right(b['solved'])) for b in row['branches']]}"
                       f" verified {row['verified']} tokens {row['tokens']} s {row['seconds']}", flush=True)
     print(drive.table(rows))
 

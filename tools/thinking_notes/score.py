@@ -51,7 +51,10 @@ def summary(rows: list[dict], key: list[dict]) -> dict[str, dict]:
         if row["arm"] is None:
             continue
         noted = 0 if row["arm"] in WITHOUT_NOTE else row["note"]
-        kept = row["context"] - prompt[row["file"], row["seed"]]
+        base_prompt = prompt.get((row["file"], row["seed"]))
+        if base_prompt is None or row["file"] not in bugs:
+            continue
+        kept = row["context"] - base_prompt
         for a in row["answers"]:
             how = found(a["answer"], bugs[row["file"]])
             s = arms.setdefault(row["arm"], dict.fromkeys(

@@ -167,12 +167,19 @@ class Session:
         self._call("mid_logits", path=self._convert(path))
         return np.fromfile(path, dtype="<f4")
 
-    def token_stats(self, ids: list[int], restart: bool = False) -> dict:
-        """Feeds `ids` one by one inside C++ and returns per-token Pass-3
-        stats (lp, ent, top1, margin) and, when EarlyLogits is active, Pass-1
-        vs Pass-3 stats (early_lp, delta_p, jsd, flip). Scores ids[1:] when
-        restart=True or sequence was empty, else all of ids."""
-        return self._call("token_stats", ids=ids, restart=restart)
+    def topk_logits(self, k: int = 16) -> dict:
+        """In-process top-k logits: {"ids", "values", "position", "ms"}."""
+        return self._call("topk_logits", k=int(k))
+
+    def choice_probs(self, ids: list[int]) -> dict:
+        """In-process softmax probabilities & logprobs for candidate token ids."""
+        return self._call("choice_probs", ids=list(ids))
+
+    def token_stats(self, ids: list[int], restart: bool = False, score_from: int = 0) -> dict:
+        """Feeds `ids` inside C++ (batch-prefilling ids[:score_from]) and returns
+        per-token Pass-3 stats (lp, ent, top1, margin) and, when EarlyLogits is
+        active, Pass-1 vs Pass-3 stats (early_lp, delta_p, jsd, flip)."""
+        return self._call("token_stats", ids=ids, restart=restart, score_from=int(score_from))
 
     def read_kv(self, path: Path, first: int, count: int) -> np.ndarray:
         """Raw bytes of the full-attention rows [first, first + count), passed

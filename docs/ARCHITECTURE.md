@@ -3420,3 +3420,46 @@ flowchart LR
 - **Test:** her codec için Python'da üretilen küçük sentetik paket; gerçek dosyada birkaç satır yayıncının koduyla
   karşılaştırılır (tam açma yok).
 - **Sıra:** safetensors kaynağı → eşleme tablosu → codec'ler (CPU, sonra Vulkan) → tokenizer → `--plan` sıfır fallback.
+
+---
+
+## 17. Birleştirilmiş Kod Sağlamlaştırma ve Modüler Sınırlar (2026-12-26)
+
+Bu bölüm, `docs/research/codebase_audit_refactor_20261226.md` raporundaki bulguların mimari karşılıklarını, **hibrit ağ cluster computing** hazırlığını ve **katı ham pointer yasağını** tanımlar.
+
+```mermaid
+flowchart LR
+    CLI["odana_server / odana_eval"] --> RC["RuntimeConfig<br/>(native/engine/runtime_config.h)"]
+    CLI --> ENG["Engine"]
+    ENG --> BE["Backend (KvSlotSpec)"]
+    CLI --> DC["DecodeController<br/>(saf C++20, GPU-bağımsız, std::span)"]
+    DC --> SAMP["Sampler"]
+    DC --> LOOP["DetectRepetitionLoop"]
+```
+
+### 17.1 `RuntimeConfig` (`native/engine/runtime_config.h`)
+- Dağınık `std::getenv` + `std::atoi`/`std::strtod` çağrıları yerine tek, locale-bağımsız, katı ayrıştırma katmanı (`ParseDecimalC`, `ParseInt64Strict`, `EnvIntStrict`, `EnvFlag`, `ParseBlockIndex`, `TensorName`).
+- `tr_TR.UTF-8` gibi virgül ondalıklı locale’lerde kalite politikasının sessizce sıfırlanmasını engeller.
+- Çözümlenen yapılandırma (ör. `effective_fast = fast_math || EnvFlag("ODANA_VK_FAST")`) politika hesabından **önce** aşağıya açıkça geçirilir.
+
+### 17.2 `DecodeController` (`native/server/decode_controller.{h,cpp}`)
+- `chat_api.cpp` ve `eval_session.h` içindeki yinelenmiş decode döngülerini tek **saf C++20, GPU-bağımsız, ham pointersız** modülde birleştirir.
+- Girdi yalnız `std::span<const float>` (logit satırı) ve `std::span<const int32_t>` (üretilen geçmiş); Vulkan, HTTP veya dosya I/O bağımlılığı yoktur. Bu sayede ilerideki **hibrit ağ cluster** mimarisinde koordinatör ve kenar düğümler aynı kontrolcüyü doğrudan çalıştırabilir.
+- Özellikler: `SamplingParams`, opsiyonel `DRY` (n-gram tekrar sönümleme), `min_p`, stall-kapılı PID entropi termostatı (histerezisli), sıralı vektör tabanlı tekrar itmesi (`std::map` yok), 16 şeritli SIMD `EntropyOf`.
+- Kapalıyken (varsayılan) **sıfır ek maliyetli ve bit-özdeş** geçiş sağlar.
+
+### 17.3 `KvSlotSpec` (`core/backend/backend.h`)
+- Kırılgan `kv_alloc_index_ / 2` sayacı yerine geriye uyumlu `AllocateKv(rows, cols, KvSlotSpec)` aşırı yüklemesi eklenir; katman türü (`full` / `sliding`), katman indeksi ve rol (`K`/`V`) arka uca açıkça bildirilir.
+
+### 17.4 Hibrit Ağ Cluster ve Dar IPC İlkeleri
+- Model durum/KV serileştirmesi daima açık Little-Endian (`StoreLe<T>` / `LoadLe<T>`, `core/base/bytes.h`) kullanır.
+- `core/` ve `native/engine/` gizli process-geneli durum tutmaz (`Engine::Load` yeniden yüklemede tüm durumu sıfırlar).
+- `eval_session.h` tam-vocab (~600 KB) logit satırlarını diske/ağa dökmek yerine tembel kopya, süreç-içi `topk_logits`, `choice_probs` ve `score_from` destekler.
+- `http.cpp` soket timeout’ları, `O(N)` başlık tarama, ölümcül `accept` hata yönetimi ve `501 chunked` reddi ile tek asılı eş tarafından kilitlenemez.
+
+### 17.5 Katı Ham Pointer Yasağı
+- **Varsayılan:** proje genelinde ham pointer aritmetiği, ham sahip pointer (`new`/`delete`/`malloc`/`free`/`posix_memalign`), ham `(T*, size_t)` API, serileştirme/bayt görünümü için `reinterpret_cast` ve `const_cast` **yasaktır**.
+- **İzinli tek iki dar istisna sınıfı:**
+  1. Büyük performans farkı yaratan **izole sıcak çekirdekler**: `native/cpu/cpu_kernels_{arm64,x86}.cpp`, `native/cpu/cpu_gemm_arm64.cpp` ve `core/quants/dequant.cpp` iç blok döngüleri (`Span`/`std::span` sınırları arkasında, performans gerekçesi yorumuyla).
+  2. **Kaçınılmaz C / OS / FFI / allocator dikiş noktaları**: `core/base/bytes.h`, `core/base/heap.cpp`, `extern "C"` köprüleri (`core/gguf/gguf_c_api.cpp`, `native/c_api.cpp`, `core/wasm/`), OS dosya/mmap/soket/dlopen sarmalayıcıları ve `native/vulkan/` Vulkan C API çağrıları.
+- `tests/test_build_hygiene.py` bu yasağı statik olarak denetler.

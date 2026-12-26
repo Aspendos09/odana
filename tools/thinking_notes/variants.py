@@ -342,7 +342,7 @@ def run_kv(session, task: tasks.Task, thinking: str, args, scratch: Path) -> lis
             small = fold_rows(rows, len(raw), args.rows, how)
             seconds = round(time.monotonic() - start, 2)
             session.restore("raw")
-            if how != "weighted":
+            if how != "weighted" and len(raw) > args.rows:
                 session.drop(head + args.rows, len(raw) - args.rows)
             session.write_kv(scratch, head, small)
             record(f"{how}-{args.rows}", cut, args.rows, seconds=seconds)
@@ -411,7 +411,7 @@ def run_chain(session, task: tasks.Task, thinking: str, args, scratch: Path) -> 
     for mode in CHAIN:
         session.restore("prompt")
         sizes = chain(session, mode, head, parts)
-        record(mode, ends[-1], sum(sizes) if mode == "append" else sizes[-1], sizes=sizes)
+        record(mode, ends[-1], sum(sizes) if mode == "append" else (sizes[-1] if sizes else 0), sizes=sizes)
     return record.rows
 
 

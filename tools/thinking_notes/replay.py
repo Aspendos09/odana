@@ -169,7 +169,7 @@ def kept(rows: list[dict]) -> dict[str, tuple[int, int]]:
     """Per context: (known items answered right, known items asked), summed over
     answers and cuts; known: right in every `full` answer at that cut."""
     known = {(r["task"], r["cut"]): set.intersection(*(set(a["solved"]) for a in r["answers"]))
-             for r in rows if r["arm"] == "full"}
+             for r in rows if r["arm"] == "full" and r.get("answers")}
     out: dict[str, tuple[int, int]] = {}
     for r in rows:
         # The prompt alone does not depend on the cut: compare it at every cut.
@@ -188,6 +188,8 @@ def table(rows: list[dict]) -> str:
     for name, (right, asked) in kept(rows).items():
         own = [r for r in rows if _name(r) == name]
         count = [len(a["solved"]) for r in own for a in r["answers"]]
+        if not own or not count:
+            continue
         lines.append(f"{name:20s} kept {right:3d}/{asked:3d} = {right / max(asked, 1):4.0%}  right/answer {sum(count) / len(count):5.2f}"
                      f"  note {sum(r['note'] for r in own) / len(own):5.0f}")
     return "\n".join(lines)

@@ -144,14 +144,19 @@ def prune_cache(
                     removed_o = True
 
     # Evicting from o/ leaves h/ manifests pointing to deleted generated headers
-    # (e.g. vk_shaders.h); clear h/ contents (keeping the dir itself, which zig
-    # expects to exist) whenever o/ is pruned.
+    # (e.g. vk_shaders.h); clear only h/ entries older than min_age_seconds
+    # (keeping the dir itself, which zig expects to exist) so an active or
+    # parallel `zig build` is never disturbed.
     h_dir = cache_dir / "h"
     if removed_o and h_dir.is_dir():
         try:
             with os.scandir(h_dir) as it:
                 for de in it:
-                    remove_entry(Path(de.path))
+                    p = Path(de.path)
+                    _size, mtime = entry_size_and_mtime(p)
+                    if mtime != 0.0 and (now - mtime) < min_age_seconds:
+                        continue
+                    remove_entry(p)
         except OSError:
             pass
 
