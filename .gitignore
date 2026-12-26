@@ -10,3 +10,5 @@ __pycache__/
 .pytest_cache/
 # Model files never live in this repo (they belong to their publishers)
 *.gguf
+# Scratch scripts & one-off experiments
+scratch/
