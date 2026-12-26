@@ -169,3 +169,68 @@ def test_a_challenge_asks_again_after_a_doubt(tmp_path):
     again = probes.challenge(s, tmp_path / "row.bin", TASK, first)
     assert (again.at, again.text) == (7, "41") and s.decode(s.context) == "HEAD"
     assert "42" in probes.DOUBT.format(answer=first.text)
+
+
+def test_probe_answer_mean_excludes_closing_delimiter():
+    p = probes.Probe(10, "42", [0.80, 1.00])
+    assert p.mean == pytest.approx(0.90)
+    assert p.answer_mean == pytest.approx(0.80)
+    empty = probes.Probe(0, "", [])
+    assert empty.mean == 0.0 and empty.answer_mean == 0.0
+
+
+def test_yes_with_mass_ignores_shared_leading_token_and_zero_mass(tmp_path):
+    class SharedPrefix(Scripted):
+        def tokenize(self, text):
+            if text in (" Yes", " No"):
+                return [ord(" "), ord(text[1])]
+            return [ord(c) for c in text]
+
+        def logits(self, path):
+            row = np.full(128, -50.0, dtype=np.float32)
+            row[ord(" ")] = 10.0  # shared first token must be excluded
+            row[ord("N")] = 9.0
+            row[ord("Y")] = 0.0
+            return row
+
+    s = SharedPrefix([])
+    prob, mass = probes._yes_with_mass(s, tmp_path / "row.bin", (" Yes", "Yes"), (" No", "No"))
+    assert prob < 0.01 and mass > 0.0
+
+    # Zero probability mass (e.g. NaN or only shared tokens) returns (0.0, 0.0) without dividing by zero.
+    class OnlyShared(Scripted):
+        def tokenize(self, text):
+            return [ord(" ")]
+
+    prob2, mass2 = probes._yes_with_mass(OnlyShared([]), tmp_path / "row.bin", (" Yes",), (" No",))
+    assert (prob2, mass2) == (0.0, 0.0)
+
+
+def test_fresh_look_ignores_end_reply_and_forgets_slot(tmp_path):
+    class Tracking(Asked):
+        def __init__(self, stop_id):
+            super().__init__([], {"": 0.9})
+            self.stop_id = stop_id
+            self.forgotten = []
+
+        def generate(self, max_tokens, **kwargs):
+            return {"ids": [1, 2], "text": "ok", "finish": "stop", "stop_id": self.stop_id, "position": len(self.context) + 2}
+
+        def forget(self, slot):
+            self.forgotten.append(slot)
+            self.slots.pop(slot, None)
+
+        def logits(self, path):
+            row = np.full(128, -30.0, dtype=np.float32)
+            row[ord("Y")], row[ord("N")] = np.log(0.9), np.log(0.1)
+            return row
+
+    s_end_reply = Tracking(stop_id=ord("#"))  # end_reply, NOT end_thought
+    s_end_reply.feed(s_end_reply.tokenize("HEAD"), restart=True)
+    chance, toks = probes.fresh_look(s_end_reply, tmp_path / "row.bin", "Is line 1 a bug?")
+    assert chance == 0.0 and toks == 2 and s_end_reply.forgotten == ["look"]
+
+    s_end_thought = Tracking(stop_id=ord("|"))  # end_thought
+    s_end_thought.feed(s_end_thought.tokenize("HEAD"), restart=True)
+    chance2, _ = probes.fresh_look(s_end_thought, tmp_path / "row.bin", "Is line 1 a bug?")
+    assert chance2 == pytest.approx(0.9, abs=1e-4) and s_end_thought.forgotten == ["look"]

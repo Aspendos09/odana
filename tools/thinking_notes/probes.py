@@ -65,7 +65,17 @@ class Probe:
 
     @property
     def mean(self) -> float:
-        return sum(self.sure) / len(self.sure)
+        return sum(self.sure) / len(self.sure) if self.sure else 0.0
+
+    @property
+    def answer_mean(self) -> float:
+        """Mean probability of answer tokens without the closing delimiter
+        (e.g. ':' or '}'), whose near-1.0 probability inflates `mean` on
+        short single-token answers."""
+        if self.text and len(self.sure) > 1:
+            body = self.sure[:-1]
+            return sum(body) / len(body)
+        return self.mean
 
 
 def closing(session, task: tasks.Task) -> str:
@@ -99,10 +109,37 @@ def chance_of_yes(session, scratch: Path, question: str, yes: tuple[str, ...] = 
     return chance
 
 
-def _yes(session, scratch: Path, yes: tuple[str, ...] = YES, no: tuple[str, ...] = NO) -> float:
+def _first_ids(session, words: tuple[str, ...]) -> set[int]:
+    out = set()
+    for w in words:
+        toks = session.tokenize(w)
+        if toks:
+            out.add(toks[0])
+    return out
+
+
+def _yes_with_mass(session, scratch: Path, yes: tuple[str, ...] = YES, no: tuple[str, ...] = NO) -> tuple[float, float]:
+    """(P(yes) / (P(yes) + P(no)), P(yes) + P(no)). Drops any token ID shared by
+    both sides (e.g. a leading space when a tokenizer splits ' Yes' and ' No')
+    and guards against zero probability mass."""
+    yes_ids = _first_ids(session, yes)
+    no_ids = _first_ids(session, no)
+    shared = yes_ids & no_ids
+    yes_ids -= shared
+    no_ids -= shared
+    if not yes_ids and not no_ids:
+        return 0.0, 0.0
     row = np.exp(ex.log_softmax(session.logits(scratch)[None])[0])
-    told, denied = (float(sum(row[i] for i in {session.tokenize(w)[0] for w in words})) for words in (yes, no))
-    return told / (told + denied)
+    told = float(sum(row[i] for i in yes_ids))
+    denied = float(sum(row[i] for i in no_ids))
+    mass = told + denied
+    if not np.isfinite(mass) or mass <= 0.0:
+        return 0.0, 0.0
+    return told / mass, mass
+
+
+def _yes(session, scratch: Path, yes: tuple[str, ...] = YES, no: tuple[str, ...] = NO) -> float:
+    return _yes_with_mass(session, scratch, yes, no)[0]
 
 
 def chance_of_end(session, scratch: Path) -> float:
@@ -111,10 +148,14 @@ def chance_of_end(session, scratch: Path) -> float:
     return float(np.exp(row[session.tokenize(dialect.of(session).end_thought)[0]]))
 
 
-def challenge(session, scratch: Path, task: tasks.Task, probe: Probe) -> Probe:
-    """The short answer again after a doubt about `probe`'s."""
-    session.mark(MARK)
+def challenge(session, scratch: Path, task: tasks.Task, probe: Probe, think_tokens: int = 0) -> Probe:
+    """The short answer again after a doubt about `probe`'s. think_tokens > 0
+    lets the model actually reason through the objection before answering."""
+    session.mark(MARK + think_tokens)
     session.feed(session.tokenize(DOUBT.format(answer=probe.text)))
+    if think_tokens > 0:
+        speech = dialect.of(session)
+        session.generate(think_tokens, temperature=0, stop_ids=speech.stops(session), ban_ids=speech.banned(session))
     again = ask(session, scratch, task, probe.at)
     session.rewind()
     return again
@@ -123,22 +164,29 @@ def challenge(session, scratch: Path, task: tasks.Task, probe: Probe) -> Probe:
 def fresh_look(session, scratch: Path, question: str) -> tuple[float, int]:
     """P(yes) of a question of Task.look, thought about briefly in a context of
     its own, and the tokens that took. 0 when that thinking did not end by
-    itself: on lines held out, yes alone let 4 of 8 wrong claims pass, yes from
-    a thinking that ended none, and 9 of 10 true ones (log 10.15). What a long thinking has written makes
-    every question inside it agree (log 10.5, 10.9), so this one does not see
-    it. The session is back where it was."""
+    itself (on `end_thought`, not `end_reply`): on lines held out, yes alone let
+    4 of 8 wrong claims pass, yes from a thinking that ended none, and 9 of 10
+    true ones (log 10.15). What a long thinking has written makes every
+    question inside it agree (log 10.5, 10.9), so this one does not see it.
+    The session is back where it was and the temporary KV slot is freed."""
     if not question:
         return 0.0, 0
     speech = dialect.of(session)
+    stops = speech.stops(session)
+    end_thought = stops[0]
     session.save("look")
-    session.feed(session.tokenize(speech.thinking(session, question)), restart=True)
-    reply = session.generate(LOOK_TOKENS, temperature=0, stop_ids=speech.stops(session), ban_ids=speech.banned(session))
-    chance = 0.0
-    if reply["finish"] == "stop":
-        session.feed(session.tokenize(speech.answer_open))
-        chance = _yes(session, scratch)
-    session.restore("look")
-    return chance, len(reply["ids"])
+    try:
+        session.feed(session.tokenize(speech.thinking(session, question)), restart=True)
+        reply = session.generate(LOOK_TOKENS, temperature=0, stop_ids=stops, ban_ids=speech.banned(session))
+        chance = 0.0
+        if reply["finish"] == "stop" and reply["stop_id"] == end_thought:
+            session.feed(session.tokenize(speech.answer_open))
+            chance = _yes(session, scratch)
+        return chance, len(reply["ids"])
+    finally:
+        session.restore("look")
+        if hasattr(session, "forget"):
+            session.forget("look")
 
 
 @dataclass(frozen=True)
@@ -227,10 +275,11 @@ def replay(session, scratch: Path, task: tasks.Task, thinking: str, every: int, 
 
 
 def report(rows: list[dict], known: dict[str, tasks.Task]) -> str:
-    """Per kind of task: every rule of RULES."""
+    """Per kind of task (full Task.probe tuple): every rule of RULES."""
     lines = []
-    for lead in sorted({known[r["task"]].probe[0] for r in rows}):
-        own = [r for r in rows if known[r["task"]].probe[0] == lead]
+    for key in sorted({known[r["task"]].probe for r in rows}):
+        own = [r for r in rows if known[r["task"]].probe == key]
+        lead = key[0]
         runs, early = [], []
         for r in own:
             asked = [(Probe(*p), ok) for p, ok in zip(r["probes"], r["right"])]
