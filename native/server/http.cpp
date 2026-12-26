@@ -3,8 +3,12 @@
 
 #include "server/http.h"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
+
+#include "engine/runtime_config.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -14,6 +18,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -24,9 +29,35 @@ namespace {
 constexpr size_t kMaxRequestBytes = size_t(64) << 20;
 constexpr size_t kReadChunk = 64 * 1024;
 constexpr int kListenBacklog = 16;
+constexpr int kSocketTimeoutMs = 30000;  // prevents a stalled peer locking up
 // Quiet time before idle work: an agent's next request usually follows its
 // tool call within this, and then nothing needs to be interrupted.
 constexpr int kIdleDelayMs = 2000;
+
+int IdleDelayMs() {
+  return int(engine::EnvIntStrict("ODANA_IDLE_DELAY_MS", kIdleDelayMs, 10, 60000));
+}
+
+void SetSocketTimeouts(intptr_t s, int timeout_ms);
+
+bool ParseContentLengthStrict(std::string_view raw, size_t* out) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+    raw.remove_suffix(1);
+  }
+  if (raw.empty()) return false;
+  size_t value = 0;
+  for (char ch : raw) {
+    if (ch < '0' || ch > '9') return false;
+    const size_t digit = size_t(ch - '0');
+    if (value > (kMaxRequestBytes - digit) / 10) return false;
+    value = value * 10 + digit;
+  }
+  *out = value;
+  return true;
+}
 
 #ifdef _WIN32
 using SockHandle = SOCKET;
@@ -46,6 +77,20 @@ long SockSend(intptr_t s, const char* data, size_t n) {
   return send(SockHandle(s), data, int(n), 0);
 #else
   return send(int(s), data, n, MSG_NOSIGNAL);
+#endif
+}
+
+void SetSocketTimeouts(intptr_t s, int timeout_ms) {
+#ifdef _WIN32
+  DWORD tv = DWORD(timeout_ms);
+  setsockopt(SockHandle(s), SOL_SOCKET, SO_RCVTIMEO,
+             reinterpret_cast<const char*>(&tv), sizeof(tv));
+  setsockopt(SockHandle(s), SOL_SOCKET, SO_SNDTIMEO,
+             reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+  timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+  setsockopt(int(s), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(int(s), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
 }
 
@@ -86,6 +131,8 @@ const char* Reason(int status) {
       return "Payload Too Large";
     case 500:
       return "Internal Server Error";
+    case 501:
+      return "Not Implemented";
     case 503:
       return "Service Unavailable";
     default:
@@ -198,24 +245,35 @@ std::string Server::Listen(const std::string& host, uint16_t port) {
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
   if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+    SockClose(listener_);
+    listener_ = -1;
     return "bad host address: " + host;
   }
   if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    SockClose(listener_);
+    listener_ = -1;
     return "cannot bind " + host + ":" + std::to_string(port);
   }
-  if (listen(s, kListenBacklog) != 0) return "listen() failed";
+  if (listen(s, kListenBacklog) != 0) {
+    SockClose(listener_);
+    listener_ = -1;
+    return "listen() failed";
+  }
   return "";
 }
 
 bool Server::ReadRequest(intptr_t client, Request* request) {
+  SetSocketTimeouts(client, kSocketTimeoutMs);
   std::string data;
   size_t header_end = std::string::npos;
+  size_t scan_from = 0;
   char chunk[kReadChunk];
   while (header_end == std::string::npos) {
     const long n = SockRecv(client, chunk, sizeof(chunk));
     if (n <= 0) return false;
     data.append(chunk, size_t(n));
-    header_end = data.find("\r\n\r\n");
+    header_end = data.find("\r\n\r\n", scan_from);
+    scan_from = data.size() > 3 ? data.size() - 3 : 0;
     if (data.size() > kMaxRequestBytes) return false;
   }
   // Request line: METHOD SP PATH SP VERSION.
@@ -234,16 +292,31 @@ bool Server::ReadRequest(intptr_t client, Request* request) {
   request->path = std::string(path);
 
   size_t content_length = 0;
+  bool seen_content_length = false;
+  bool chunked = false;
   for (size_t pos = line_end + 2; pos < header_end;) {
     const size_t end = data.find("\r\n", pos);
     const std::string_view header(data.data() + pos, end - pos);
     const size_t colon = header.find(':');
-    if (colon != std::string_view::npos &&
-        SameName(header.substr(0, colon), "content-length")) {
-      content_length = size_t(std::strtoull(
-          std::string(header.substr(colon + 1)).c_str(), nullptr, 10));
+    if (colon != std::string_view::npos) {
+      const std::string_view name = header.substr(0, colon);
+      const std::string_view val = header.substr(colon + 1);
+      if (SameName(name, "content-length")) {
+        size_t parsed_len = 0;
+        if (!ParseContentLengthStrict(val, &parsed_len)) return false;
+        if (seen_content_length && parsed_len != content_length) return false;
+        content_length = parsed_len;
+        seen_content_length = true;
+      } else if (SameName(name, "transfer-encoding") &&
+                 val.find("chunked") != std::string_view::npos) {
+        chunked = true;
+      }
     }
     pos = end + 2;
+  }
+  if (chunked) {
+    request->method = "__CHUNKED__";
+    return true;
   }
   if (content_length > kMaxRequestBytes) return false;
   request->body = data.substr(header_end + 4);
@@ -258,21 +331,34 @@ bool Server::ReadRequest(intptr_t client, Request* request) {
 
 void Server::Serve(const Handler& handler, const IdleWork& idle) {
   bool idle_pending = false;  // set by each request
+  const int idle_delay_ms = IdleDelayMs();
   for (;;) {
-    if (idle && idle_pending && !Readable(listener_, kIdleDelayMs)) {
+    if (idle && idle_pending && !Readable(listener_, idle_delay_ms)) {
       while ((idle_pending = idle()) && !Readable(listener_, 0)) {
       }
     }
     const auto client = accept(SockHandle(listener_), nullptr, nullptr);
 #ifdef _WIN32
-    if (client == INVALID_SOCKET) continue;
+    if (client == INVALID_SOCKET) {
+      const int err = WSAGetLastError();
+      if (err == WSAEINVAL || err == WSAENOTSOCK || err == WSAEMFILE) break;
+      continue;
+    }
 #else
-    if (client < 0) continue;
+    if (client < 0) {
+      if (errno == EBADF || errno == EINVAL || errno == EMFILE ||
+          errno == ENFILE) {
+        break;
+      }
+      continue;
+    }
 #endif
     Request request;
     Responder responder{intptr_t(client)};
     if (!ReadRequest(intptr_t(client), &request)) {
       responder.Send(400, "text/plain", "malformed request");
+    } else if (request.method == "__CHUNKED__") {
+      responder.Send(501, "text/plain", "chunked transfer not supported");
     } else if (request.method == "OPTIONS") {
       responder.Send(204, "", "");
     } else {

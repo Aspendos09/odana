@@ -234,6 +234,11 @@ class ChatApi {
   /// Forgets consumed_ and the checkpoints whose tokens hold pseudo id `id`:
   /// the id may later name a different image.
   void ForgetImage(int32_t id);
+  /// Runs one speculative decode step (n-gram or MTP), filling spec_queue.
+  /// Returns false if speculative decoding fell back to normal Engine::Step.
+  bool RunSpeculativeStep(int32_t token, int64_t budget, int64_t generated,
+                          std::vector<int32_t>* spec_queue,
+                          std::vector<uint8_t>* spec_saved_state);
   /// Feeds prompt[start, end) at position start: token runs through
   /// Forward, pseudo-id runs (whole images) through ForwardEmbeddings.
   /// The greedy token after the last one, or -1.

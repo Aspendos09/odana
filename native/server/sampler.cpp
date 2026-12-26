@@ -68,27 +68,32 @@ constexpr size_t kLanes = 16;
 constexpr size_t kDrawBlock = 512;
 static_assert(kDrawBlock % kLanes == 0);
 
-/// First index of the largest logit.
+/// First index of the largest logit (0 on empty or all-NaN rows).
 int32_t Argmax(std::span<const float> logits) {
+  if (logits.empty()) return 0;
   std::array<float, kLanes> lanes;
-  lanes.fill(logits.empty() ? 0.0f : logits[0]);
+  lanes.fill(-std::numeric_limits<float>::infinity());
   size_t i = 0;
   for (; i + kLanes <= logits.size(); i += kLanes) {
     for (size_t j = 0; j < kLanes; ++j) {
       const float l = logits[i + j];
-      lanes[j] = l > lanes[j] ? l : lanes[j];
+      if (l > lanes[j]) lanes[j] = l;
     }
   }
   float best = *std::max_element(lanes.begin(), lanes.end());
-  for (; i < logits.size(); ++i) best = std::max(best, logits[i]);
+  for (; i < logits.size(); ++i) {
+    if (logits[i] > best) best = logits[i];
+  }
   const auto at = std::find(logits.begin(), logits.end(), best);
   return at == logits.end() ? 0 : int32_t(at - logits.begin());
 }
 
-/// Normalizes probs[0..n) to sum 1.
-void Normalize(std::vector<double>& probs) {
+/// Normalizes probs[0..n) to sum 1; false when sum is non-positive/non-finite.
+bool Normalize(std::vector<double>& probs) {
   double sum = std::accumulate(probs.begin(), probs.end(), 0.0);
+  if (!(sum > 0.0) || !std::isfinite(sum)) return false;
   for (double& p : probs) p /= sum;
+  return true;
 }
 
 }  // namespace
@@ -177,8 +182,10 @@ double Sampler::Candidates(std::span<const float> logits,
   // The logit window: the softmax sum over all of it, and the ids the chain
   // can keep (min_p's cut, else the whole window).
   const double window_floor = double(best) - kLogitWindow;
+  const bool use_min_p =
+      params.min_p > 0.0f && params.min_p <= 1.0f && std::isfinite(params.min_p);
   const double keep_floor =
-      params.min_p > 0.0f
+      use_min_p
           ? std::max(
                 window_floor,
                 double(best) + std::log(double(params.min_p)) - kMinPCutSlack)
@@ -224,6 +231,7 @@ int32_t Sampler::DrawRow(std::span<const float> logits,
   // partial sum per block; the draw walks the blocks, then one block's tokens.
   const float floor = best - kLogitWindow;
   const float inv_temperature = 1.0f / params.temperature;
+  if (!std::isfinite(inv_temperature)) return Argmax(logits);
   weights_.resize(logits.size());
   block_sums_.clear();
   // Weights and a block's sum in float, the sum over blocks in double (2e5
@@ -290,7 +298,8 @@ std::span<const float> Sampler::ApplyPenalties(
     while (j < window_.size() && window_[j] == id) ++j;
     const float count = float(j - i);
     float& l = penalized_[size_t(id)];
-    if (params.repeat_penalty != 1.0f) {
+    if (params.repeat_penalty != 1.0f && params.repeat_penalty > 0.0f &&
+        std::isfinite(params.repeat_penalty)) {
       l = l <= 0.0f ? l * params.repeat_penalty : l / params.repeat_penalty;
     }
     l -= count * params.frequency_penalty + params.presence_penalty;
@@ -307,10 +316,16 @@ int32_t Sampler::Sample(std::span<const float> logits,
 int32_t Sampler::Sample(std::span<const float> raw_logits,
                         const SamplingParams& params,
                         std::span<const int32_t> history) {
+  if (raw_logits.empty()) return 0;
   const std::span<const float> logits =
       ApplyPenalties(raw_logits, params, history);
-  if (params.temperature <= 0.0f || params.top_k == 1) return Argmax(logits);
-  const float best = logits[size_t(Argmax(logits))];
+  if (!std::isfinite(params.temperature) || params.temperature <= 1e-30f ||
+      params.top_k == 1) {
+    return Argmax(logits);
+  }
+  const int32_t best_id = Argmax(logits);
+  const float best = logits[size_t(best_id)];
+  if (!std::isfinite(best)) return best_id;
   // No filter at all: the draw needs no candidate list and no order (sorting
   // a ~200K window cost ~23 ms per token).
   if (params.top_k <= 0 && !NeedsOrder(params)) {
@@ -319,6 +334,7 @@ int32_t Sampler::Sample(std::span<const float> raw_logits,
   // Candidates, best first (ties by id, like a stable sort), and the softmax
   // sum at temperature 1 they are normalized by.
   const double sum = Candidates(logits, params, best);
+  if (ids_.empty() || !(sum > 0.0) || !std::isfinite(sum)) return best_id;
   // Softmax at temperature 1 for the top_p / min_p filters.
   probs_.resize(ids_.size());
   for (size_t i = 0; i < ids_.size(); ++i)
@@ -334,7 +350,8 @@ int32_t Sampler::Sample(std::span<const float> raw_logits,
       }
     }
   }
-  if (params.min_p > 0.0f) {  // probs are sorted: cut at the first too small
+  if (params.min_p > 0.0f && params.min_p <= 1.0f &&
+      std::isfinite(params.min_p)) {  // probs are sorted: cut too small
     const double floor = double(params.min_p) * probs_[0];
     size_t keep = 1;
     while (keep < n && probs_[keep] >= floor) ++keep;
@@ -346,7 +363,7 @@ int32_t Sampler::Sample(std::span<const float> raw_logits,
   for (size_t i = 0; i < n; ++i)
     probs_[i] = std::exp((double(logits[size_t(ids_[i])]) - top) /
                          double(params.temperature));
-  Normalize(probs_);
+  if (!Normalize(probs_)) return ids_[0];
   double u = Uniform();
   for (size_t i = 0; i < n; ++i) {
     u -= probs_[i];

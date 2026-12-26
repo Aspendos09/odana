@@ -183,7 +183,13 @@ std::optional<RangeSpec> ParseSedRange(std::string_view cmd) {
 std::optional<int64_t> NumberField(const Value& obj, std::string_view key) {
   const Value* v = obj.Find(key);
   if (!v || v->kind != Kind::kNumber) return std::nullopt;
-  return v->is_integer ? v->integer : int64_t(v->number);
+  if (v->is_integer) return v->integer;
+  if (!std::isfinite(v->number) ||
+      v->number < double(std::numeric_limits<int64_t>::min()) ||
+      v->number >= 9223372036854775808.0) {
+    return std::nullopt;
+  }
+  return int64_t(v->number);
 }
 
 std::optional<RangeSpec> ExtractRangeSpec(std::string_view name,
@@ -236,9 +242,11 @@ bool RangesOverlap(const RangeSpec& a, const RangeSpec& b) {
   const int64_t inter_start = std::max(a.start, b.start);
   const int64_t inter_end = std::min(a.end, b.end);
   if (inter_end < inter_start) return false;
-  const int64_t inter = inter_end - inter_start + 1;
-  const int64_t uni = (a.end - a.start + 1) + (b.end - b.start + 1) - inter;
-  return uni > 0 && (double(inter) / double(uni)) >= kRangeOverlapThreshold;
+  const double inter = double(inter_end) - double(inter_start) + 1.0;
+  const double len_a = double(a.end) - double(a.start) + 1.0;
+  const double len_b = double(b.end) - double(b.start) + 1.0;
+  const double uni = len_a + len_b - inter;
+  return uni > 0.0 && (inter / uni) >= kRangeOverlapThreshold;
 }
 
 bool CallsMatch(const CallInfo& a, const CallInfo& b) {

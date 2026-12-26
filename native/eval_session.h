@@ -9,24 +9,21 @@
 //   render {request} -> {text}          the Inkling prompt of a chat request
 //   feed {ids, restart} -> {position, ms}
 //   generate {max_tokens, temperature, seed, stop_ids, ban_ids, penalty,
-//             penalty_ids, break_after, break_on}
+//             penalty_ids, break_after, break_on, target_ent, ent_kp, ent_ki,
+//             ent_hysteresis, temp_min, temp_max, repel_low, repel_after,
+//             repel_pen, dry_multiplier, dry_base, dry_allowed_length}
 //       -> {ids, text, finish, stop_id, position, ms}
 //   save {slot} / restore {slot} / forget {slot} -> {position}
 //   mark {within} / rewind -> {position}   back to the last mark (they nest)
-//       after at most `within` more tokens; much cheaper than save (no
-//       full-attention rows, and on the device where the model can)
 //   drop {first, count, window_from} -> {position, ms}
-//       window_from: "" or a slot saved at `first` (DropPositions' earlier)
-//   contrast {mode, omega, sure} -> {position} LoopCD for later single tokens;
-//       mode: hidden, logits or off (Model::SetLoopContrast)
-//   logits {path} -> {position}         float32 row of the last token
-//   early_logits {path} -> {position}   first-pass float32 row (LoopCD logits)
-//   mid_logits {path} -> {position}     second-pass float32 row (Aitken)
-//   token_stats {ids, restart} -> {position, ms, lp, ent, top1, margin,
-//                                  early_lp, delta_p, jsd, flip}
+//   contrast {mode, omega, sure} -> {position}
+//   logits {path} / early_logits {path} / mid_logits {path} -> {position}
+//   topk_logits {k} -> {ids, values, position, ms}
+//   choice_probs {ids} -> {probs, logprobs, position, ms}
+//   token_stats {ids, restart, score_from} -> {position, ms, lp, ent, top1,
+//                                              margin, early_lp, delta_p,
+//                                              jsd, flip}
 //   read_kv {path, first, count} / write_kv {path, first} -> {position, ms}
-//       raw full-attention rows (Model::SaveKvRows layout) to / from a file;
-//       write_kv takes the count from the file's size
 // Every token in a generate reply has been fed; a stop id has not.
 //
 // Leaves to others: what to feed and compare (tools/thinking_notes), chat
@@ -37,22 +34,25 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
 #include <iostream>
-#include <iterator>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "base/bytes.h"
 #include "engine/drop_positions.h"
 #include "engine/engine.h"
 #include "server/chat_template.h"
+#include "server/decode_controller.h"
 #include "server/json.h"
 #include "server/sampler.h"
 
@@ -89,6 +89,8 @@ class Session {
   using Value = server::json::Value;
   using Kind = server::json::Kind;
   using Clock = std::chrono::steady_clock;
+
+  static constexpr size_t kLanes = 16;
 
   /// Everything a branch needs to continue exactly where it was saved.
   struct Snapshot {
@@ -136,12 +138,14 @@ class Session {
   static Value Doubles(const std::vector<double>& xs) {
     Value v;
     v.kind = Kind::kArray;
+    v.items.reserve(xs.size());
     for (const double x : xs) v.items.push_back(Double(x));
     return v;
   }
   static Value Ids(const std::vector<int32_t>& ids) {
     Value v;
     v.kind = Kind::kArray;
+    v.items.reserve(ids.size());
     for (const int32_t id : ids) v.items.push_back(Number(id));
     return v;
   }
@@ -155,23 +159,65 @@ class Session {
   }
   static double NumberOf(const Value& request, const char* key, double none) {
     const Value* v = request.Find(key);
-    return v && v->kind == Kind::kNumber ? v->number : none;
+    return v && v->kind == Kind::kNumber && std::isfinite(v->number)
+               ? v->number
+               : none;
+  }
+  static bool ToInt64(const Value& v, int64_t* out) {
+    if (v.kind != Kind::kNumber) return false;
+    if (v.is_integer) {
+      *out = v.integer;
+      return true;
+    }
+    if (!std::isfinite(v.number) ||
+        v.number < double(std::numeric_limits<int64_t>::min()) ||
+        v.number >= 9223372036854775808.0) {
+      return false;
+    }
+    *out = int64_t(v.number);
+    return true;
+  }
+  static int64_t IntOf(const Value& request, const char* key, int64_t none) {
+    const Value* v = request.Find(key);
+    int64_t out = none;
+    return v && ToInt64(*v, &out) ? out : none;
   }
   static std::string TextOf(const Value& request, const char* key) {
     const Value* v = request.Find(key);
     return v && v->IsString() ? v->text : std::string();
   }
-  static std::vector<int32_t> IdsOf(const Value& request, const char* key) {
-    std::vector<int32_t> ids;
-    if (const Value* v = request.Find(key); v && v->IsArray()) {
-      for (const Value& item : v->items) ids.push_back(int32_t(item.number));
+  static bool ParseIds(const Value& request, const char* key,
+                       std::vector<int32_t>* out, bool required = false) {
+    out->clear();
+    const Value* v = request.Find(key);
+    if (!v) return !required;
+    if (!v->IsArray()) return false;
+    out->reserve(v->items.size());
+    for (const Value& item : v->items) {
+      int64_t id = 0;
+      if (!ToInt64(item, &id) ||
+          id < std::numeric_limits<int32_t>::min() ||
+          id > std::numeric_limits<int32_t>::max()) {
+        out->clear();
+        return false;
+      }
+      out->push_back(int32_t(id));
     }
-    return ids;
+    return true;
   }
   static int64_t MsSince(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() -
                                                                  start)
         .count();
+  }
+
+  /// Drops cached logits so callers cannot observe stale probabilities after
+  /// state edits (Drop, WriteKv, failed Restore).
+  void InvalidateLogits() {
+    greedy_ = -1;
+    logits_.clear();
+    early_logits_.clear();
+    mid_logits_.clear();
   }
 
   /// Runs one request, filling reply; the reason when refused, else "".
@@ -183,17 +229,21 @@ class Session {
       return "";
     }
     if (op == "decode") {
-      Put(reply, "text", Text(Decode(IdsOf(request, "ids"))));
+      std::vector<int32_t> ids;
+      if (!ParseIds(request, "ids", &ids)) return "bad ids";
+      Put(reply, "text", Text(Decode(ids)));
       return "";
     }
     if (op == "render") return Render(request, reply);
     if (op == "generate") return Generate(request, reply);
     if (op == "token_stats") return TokenStats(request, reply);
+    if (op == "topk_logits") return TopKLogits(request, reply);
+    if (op == "choice_probs") return ChoiceProbs(request, reply);
     std::string error = "unknown op: " + op;
     const Clock::time_point start = Clock::now();
     if (op == "feed") error = Feed(request);
     if (op == "save") error = Save(TextOf(request, "slot"));
-    if (op == "mark") error = Mark(int64_t(NumberOf(request, "within", 0)));
+    if (op == "mark") error = Mark(IntOf(request, "within", 0));
     if (op == "rewind") error = Rewind();
     if (op == "restore") error = Restore(TextOf(request, "slot"));
     if (op == "forget") {
@@ -229,7 +279,8 @@ class Session {
   }
 
   std::string Feed(const Value& request) {
-    const std::vector<int32_t> ids = IdsOf(request, "ids");
+    std::vector<int32_t> ids;
+    if (!ParseIds(request, "ids", &ids, true)) return "bad ids";
     const Value* restart = request.Find("restart");
     const int32_t at = restart && restart->boolean ? 0 : position_;
     const auto valid = [&](int32_t id) {
@@ -256,39 +307,31 @@ class Session {
     const auto row = engine_.Logits();
     logits_.assign(row.begin(), row.end());
     const auto early = engine_.EarlyLogits();
-    early_logits_.assign(early.begin(), early.end());
+    if (early.empty()) {
+      early_logits_.clear();
+    } else {
+      early_logits_.assign(early.begin(), early.end());
+    }
     const auto mid = engine_.MidLogits();
-    mid_logits_.assign(mid.begin(), mid.end());
+    if (mid.empty()) {
+      mid_logits_.clear();
+    } else {
+      mid_logits_.assign(mid.begin(), mid.end());
+    }
     return true;
   }
 
-  /// The next token from the current logits; ban_ids are never chosen and
-  /// `penalty` (logits) is taken off penalty_ids (the kept logits stay as
-  /// computed).
-  int32_t Choose(server::Sampler& sampler, const server::SamplingParams& params,
-                 const std::vector<int32_t>& ban_ids,
-                 const std::vector<int32_t>& penalty_ids, float penalty) const {
-    const bool greedy = params.temperature <= 0;
-    if (ban_ids.empty() && penalty_ids.empty()) {
-      return greedy ? greedy_ : sampler.Sample(logits_, params);
-    }
-    std::vector<float> row = logits_;
-    for (const int32_t id : penalty_ids) row[size_t(id)] -= penalty;
-    for (const int32_t id : ban_ids) {
-      row[size_t(id)] = -std::numeric_limits<float>::infinity();
-    }
-    return greedy ? int32_t(std::ranges::max_element(row) - row.begin())
-                  : sampler.Sample(row, params);
-  }
-
   std::string Generate(const Value& request, Value& reply) {
-    if (position_ == 0) return "nothing fed yet";
+    if (position_ == 0 || logits_.empty()) return "nothing fed yet";
     const Clock::time_point start = Clock::now();
-    const int64_t max_tokens = int64_t(NumberOf(request, "max_tokens", 1));
-    const int64_t break_after = int64_t(NumberOf(request, "break_after", 0));
-    const std::vector<int32_t> stop_ids = IdsOf(request, "stop_ids");
-    const std::vector<int32_t> ban_ids = IdsOf(request, "ban_ids");
-    const std::vector<int32_t> penalty_ids = IdsOf(request, "penalty_ids");
+    const int64_t max_tokens = IntOf(request, "max_tokens", 1);
+    const int64_t break_after = IntOf(request, "break_after", 0);
+    std::vector<int32_t> stop_ids, ban_ids, penalty_ids;
+    if (!ParseIds(request, "stop_ids", &stop_ids)) return "bad stop_ids";
+    if (!ParseIds(request, "ban_ids", &ban_ids)) return "bad ban_ids";
+    if (!ParseIds(request, "penalty_ids", &penalty_ids)) {
+      return "bad penalty_ids";
+    }
     const float penalty = float(NumberOf(request, "penalty", 0));
     const auto known = [this](int32_t id) {
       return id >= 0 && size_t(id) < logits_.size();
@@ -297,23 +340,29 @@ class Session {
     if (!std::ranges::all_of(penalty_ids, known)) return "bad penalty_ids";
     std::string break_on = TextOf(request, "break_on");
     if (break_on.empty()) break_on = "\n\n";
-    server::SamplingParams params;
-    params.temperature = float(NumberOf(request, "temperature", 1));
-    server::Sampler sampler(uint64_t(NumberOf(request, "seed", 0)));
 
-    const float target_ent = float(NumberOf(request, "target_ent", 0));
-    const float ent_kp = float(NumberOf(request, "ent_kp", 0.6));
-    const float temp_min = float(NumberOf(request, "temp_min", 0.3));
-    const float temp_max = float(NumberOf(request, "temp_max", 1.35));
-    const float repel_low = float(NumberOf(request, "repel_low", 0));
-    const int64_t repel_after = int64_t(NumberOf(request, "repel_after", 32));
-    const float repel_pen = float(NumberOf(request, "repel_pen", 1.5));
-    const bool use_thermostat = target_ent > 0.0f || repel_low > 0.0f;
-    const float base_temp = params.temperature;
-    double ema_ent = 0.0, ent_sum = 0.0, temp_sum = 0.0;
-    int64_t ent_count = 0, low_streak = 0, repel_steps = 0;
+    server::DecodeConfig cfg{};
+    cfg.sampling.temperature = float(NumberOf(request, "temperature", 1));
+    cfg.sampling.top_k = int32_t(IntOf(request, "top_k", 0));
+    cfg.sampling.top_p = float(NumberOf(request, "top_p", 1));
+    cfg.sampling.min_p = float(NumberOf(request, "min_p", 0));
+    cfg.target_ent = float(NumberOf(request, "target_ent", 0));
+    cfg.ent_kp = float(NumberOf(request, "ent_kp", 0.6));
+    cfg.ent_ki = float(NumberOf(request, "ent_ki", 0.0));
+    cfg.ent_hysteresis = float(NumberOf(request, "ent_hysteresis", 0.0));
+    cfg.temp_min = float(NumberOf(request, "temp_min", 0.3));
+    cfg.temp_max = float(NumberOf(request, "temp_max", 1.35));
+    cfg.repel_low = float(NumberOf(request, "repel_low", 0));
+    cfg.repel_after = IntOf(request, "repel_after", 32);
+    cfg.repel_pen = float(NumberOf(request, "repel_pen", 1.5));
+    cfg.dry_multiplier = float(NumberOf(request, "dry_multiplier", 0.0));
+    cfg.dry_base = float(NumberOf(request, "dry_base", 1.75));
+    cfg.dry_allowed_length = int32_t(IntOf(request, "dry_allowed_length", 2));
+    server::DecodeController controller(cfg);
+    server::Sampler sampler(uint64_t(IntOf(request, "seed", 0)));
 
     std::vector<int32_t> ids;
+    std::string tail;  // rolling tail for multi-token break_on matching
     std::string finish = "max";
     int32_t stop_id = -1;
     while (int64_t(ids.size()) < max_tokens) {
@@ -321,41 +370,8 @@ class Session {
         finish = "context";
         break;
       }
-      const std::vector<int32_t>* step_pen_ids = &penalty_ids;
-      float step_pen = penalty;
-      std::vector<int32_t> rep_ids;
-      if (use_thermostat && !logits_.empty()) {
-        const double h = EntropyOf(logits_);
-        ema_ent = ent_count == 0 ? h : (0.9 * ema_ent + 0.1 * h);
-        ++ent_count;
-        ent_sum += h;
-        if (target_ent > 0.0f) {
-          const float t =
-              base_temp + ent_kp * float(double(target_ent) - ema_ent);
-          params.temperature = std::clamp(t, temp_min, temp_max);
-        }
-        temp_sum += double(params.temperature);
-        if (repel_low > 0.0f) {
-          low_streak = ema_ent < double(repel_low) ? low_streak + 1 : 0;
-          if (low_streak >= repel_after) {
-            ++repel_steps;
-            rep_ids = penalty_ids;
-            const size_t win_start =
-                generated_.size() > 64 ? generated_.size() - 64 : 0;
-            std::map<int32_t, int> counts;
-            for (size_t k = win_start; k < generated_.size(); ++k) {
-              ++counts[generated_[k]];
-            }
-            for (const auto& [tok, cnt] : counts) {
-              if (cnt >= 3 && known(tok)) rep_ids.push_back(tok);
-            }
-            step_pen_ids = &rep_ids;
-            step_pen = std::max(penalty, repel_pen);
-          }
-        }
-      }
-      const int32_t token =
-          Choose(sampler, params, ban_ids, *step_pen_ids, step_pen);
+      const int32_t token = controller.Step(
+          sampler, logits_, greedy_, generated_, ban_ids, penalty_ids, penalty);
       if (std::ranges::find(stop_ids, token) != stop_ids.end()) {
         finish = "stop";
         stop_id = token;
@@ -368,11 +384,17 @@ class Session {
         finish = "loop";
         break;
       }
-      if (break_after > 0 && int64_t(ids.size()) >= break_after &&
-          engine_.tokenizer().Decode(token).find(break_on) !=
-              std::string::npos) {
-        finish = "break";
-        break;
+      if (break_after > 0) {
+        tail += engine_.tokenizer().Decode(token);
+        if (int64_t(ids.size()) >= break_after &&
+            tail.find(break_on) != std::string::npos) {
+          finish = "break";
+          break;
+        }
+        const size_t keep = break_on.size() > 1 ? break_on.size() - 1 : 0;
+        if (tail.size() > keep * 4 + 64) {
+          tail.erase(0, tail.size() - keep);
+        }
       }
     }
     Put(reply, "ids", Ids(ids));
@@ -381,16 +403,15 @@ class Session {
     Put(reply, "stop_id", Number(stop_id));
     Put(reply, "position", Number(position_));
     Put(reply, "ms", Number(MsSince(start)));
-    if (use_thermostat && ent_count > 0) {
-      Put(reply, "ent_mean", Double(ent_sum / double(ent_count)));
-      Put(reply, "temp_mean", Double(temp_sum / double(ent_count)));
-      Put(reply, "repel_steps", Number(repel_steps));
+    if (controller.tracks_entropy() && controller.stats().ent_count > 0) {
+      Put(reply, "ent_mean", Double(controller.stats().ent_mean()));
+      Put(reply, "temp_mean", Double(controller.stats().temp_mean()));
+      Put(reply, "repel_steps", Number(controller.stats().repel_steps));
     }
     return "";
   }
 
-  /// Drops the marks that rely on cached rows from position `from` on: those
-  /// rows are about to be replaced.
+  /// Drops the marks that rely on cached rows from position `from` on.
   void ForgetMarks(int32_t from) {
     std::erase_if(marks_,
                   [&](const Marked& m) { return m.at.position > from; });
@@ -407,7 +428,9 @@ class Session {
       if (engine_.Mark(i)) m.device = i;
     }
     if (m.device < 0) {
-      m.at.state.resize(size_t(engine_.StateBytes()));
+      const int64_t sb = engine_.StateBytes();
+      if (sb < 0) return "mark failed";
+      m.at.state.resize(size_t(sb));
       if (!engine_.SaveState(m.at.state)) return "mark failed";
     }
     marks_.push_back(std::move(m));
@@ -427,7 +450,6 @@ class Session {
     return "";
   }
 
-  /// The session's own part of going back to a snapshot.
   void Return(const Snapshot& s) {
     position_ = s.position;
     greedy_ = s.greedy;
@@ -438,9 +460,16 @@ class Session {
   }
 
   std::string Save(const std::string& slot) {
+    const int64_t sb = engine_.StateBytes();
+    const int64_t rb = engine_.KvRowBytes();
+    uint64_t kv_bytes = 0;
+    if (sb < 0 || rb < 0 ||
+        !CheckedMul(uint64_t(position_), uint64_t(rb), &kv_bytes)) {
+      return "save failed";
+    }
     Snapshot s{position_, greedy_, logits_, {}, {}, generated_};
-    s.state.resize(size_t(engine_.StateBytes()));
-    s.kv.resize(size_t(position_ * engine_.KvRowBytes()));
+    s.state.resize(size_t(sb));
+    s.kv.resize(size_t(kv_bytes));
     if (!engine_.SaveState(s.state) ||
         !engine_.SaveKvRows(0, position_, s.kv)) {
       return "save failed";
@@ -455,6 +484,7 @@ class Session {
     const Snapshot& s = it->second;
     if (!engine_.RestoreKvRows(0, s.position, s.kv) ||
         !engine_.RestoreState(s.state, s.position)) {
+      InvalidateLogits();
       return "restore failed";
     }
     ForgetMarks(0);
@@ -463,8 +493,8 @@ class Session {
   }
 
   std::string Drop(const Value& request) {
-    const int32_t count = int32_t(NumberOf(request, "count", 0));
-    const int32_t first = int32_t(NumberOf(request, "first", -1));
+    const int32_t count = int32_t(IntOf(request, "count", 0));
+    const int32_t first = int32_t(IntOf(request, "first", -1));
     std::span<const uint8_t> earlier;
     if (const std::string slot = TextOf(request, "window_from");
         !slot.empty()) {
@@ -479,6 +509,7 @@ class Session {
     }
     ForgetMarks(first);
     position_ -= count;
+    InvalidateLogits();
     return "";
   }
 
@@ -502,41 +533,104 @@ class Session {
                : "no loop to contrast, or a bad omega or sure";
   }
 
+  static std::string WriteFloatFile(const std::string& path,
+                                    const std::vector<float>& values) {
+    return WriteFile(path, std::as_bytes(std::span<const float>(values)));
+  }
+
   std::string WriteLogits(const std::string& path) const {
-    return WriteFile(path, {reinterpret_cast<const uint8_t*>(logits_.data()),
-                            logits_.size() * sizeof(float)});
+    return WriteFloatFile(path, logits_);
   }
 
   std::string WriteEarlyLogits(const std::string& path) const {
     if (early_logits_.empty()) return "no early logits";
-    return WriteFile(path,
-                     {reinterpret_cast<const uint8_t*>(early_logits_.data()),
-                      early_logits_.size() * sizeof(float)});
+    return WriteFloatFile(path, early_logits_);
   }
 
   std::string WriteMidLogits(const std::string& path) const {
     if (mid_logits_.empty()) return "no mid logits";
-    return WriteFile(path,
-                     {reinterpret_cast<const uint8_t*>(mid_logits_.data()),
-                      mid_logits_.size() * sizeof(float)});
+    return WriteFloatFile(path, mid_logits_);
   }
 
-  static double EntropyOf(const std::vector<float>& z) {
-    if (z.empty()) return 0.0;
-    float mx = z[0];
-    for (size_t v = 1; v < z.size(); ++v) {
-      if (z[v] > mx) mx = z[v];
+  /// In-process top-k logits (avoids writing full-vocab rows to disk).
+  std::string TopKLogits(const Value& request, Value& reply) const {
+    if (logits_.empty()) return "nothing fed yet";
+    const Clock::time_point start = Clock::now();
+    const int64_t k_req = IntOf(request, "k", 16);
+    if (k_req <= 0) return "bad k";
+    const size_t k = std::min(size_t(k_req), logits_.size());
+    std::vector<int32_t> order(logits_.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + ptrdiff_t(k), order.end(),
+                      [&](int32_t a, int32_t b) {
+                        return logits_[size_t(a)] > logits_[size_t(b)] ||
+                               (logits_[size_t(a)] == logits_[size_t(b)] &&
+                                a < b);
+                      });
+    order.resize(k);
+    std::vector<double> values;
+    values.reserve(k);
+    for (const int32_t id : order) values.push_back(double(logits_[size_t(id)]));
+    Put(reply, "ids", Ids(order));
+    Put(reply, "values", Doubles(values));
+    Put(reply, "position", Number(position_));
+    Put(reply, "ms", Number(MsSince(start)));
+    return "";
+  }
+
+  /// In-process softmax probabilities & logprobs for candidate token ids.
+  std::string ChoiceProbs(const Value& request, Value& reply) const {
+    if (logits_.empty()) return "nothing fed yet";
+    const Clock::time_point start = Clock::now();
+    std::vector<int32_t> ids;
+    if (!ParseIds(request, "ids", &ids, true) || ids.empty()) return "bad ids";
+    for (const int32_t id : ids) {
+      if (id < 0 || size_t(id) >= logits_.size()) return "bad ids";
     }
-    double sum = 0.0;
-    for (size_t v = 0; v < z.size(); ++v) sum += std::exp(double(z[v] - mx));
-    const double lse = std::log(sum);
-    double h = 0.0;
-    for (size_t v = 0; v < z.size(); ++v) {
-      const double lp = double(z[v] - mx) - lse;
-      const double p = std::exp(lp);
-      if (p > 0.0) h -= p * lp;
+    const double lse = LogSumExp16(logits_);
+    if (!std::isfinite(lse)) return "non-finite logits";
+    std::vector<double> probs, logprobs;
+    probs.reserve(ids.size());
+    logprobs.reserve(ids.size());
+    for (const int32_t id : ids) {
+      const double lp = double(logits_[size_t(id)]) - lse;
+      logprobs.push_back(lp);
+      probs.push_back(std::exp(lp));
     }
-    return h;
+    Put(reply, "probs", Doubles(probs));
+    Put(reply, "logprobs", Doubles(logprobs));
+    Put(reply, "position", Number(position_));
+    Put(reply, "ms", Number(MsSince(start)));
+    return "";
+  }
+
+  /// 16-lane SIMD-friendly log-sum-exp over a logit row.
+  static double LogSumExp16(std::span<const float> z) {
+    std::array<float, kLanes> max_lanes;
+    max_lanes.fill(-std::numeric_limits<float>::infinity());
+    size_t i = 0;
+    for (; i + kLanes <= z.size(); i += kLanes) {
+      for (size_t j = 0; j < kLanes; ++j) {
+        if (z[i + j] > max_lanes[j]) max_lanes[j] = z[i + j];
+      }
+    }
+    float mx = *std::max_element(max_lanes.begin(), max_lanes.end());
+    for (; i < z.size(); ++i) {
+      if (z[i] > mx) mx = z[i];
+    }
+    if (!std::isfinite(mx)) return std::numeric_limits<double>::quiet_NaN();
+    std::array<double, kLanes> sum_lanes{};
+    i = 0;
+    for (; i + kLanes <= z.size(); i += kLanes) {
+      for (size_t j = 0; j < kLanes; ++j) {
+        sum_lanes[j] += std::exp(double(z[i + j] - mx));
+      }
+    }
+    double sum = std::accumulate(sum_lanes.begin(), sum_lanes.end(), 0.0);
+    for (; i < z.size(); ++i) sum += std::exp(double(z[i] - mx));
+    return (sum > 0.0 && std::isfinite(sum))
+               ? double(mx) + std::log(sum)
+               : std::numeric_limits<double>::quiet_NaN();
   }
 
   /// Softmax summary of logits row `z` and optional first-pass row `z1`.
@@ -561,18 +655,11 @@ class Session {
         second3 = z[v];
       }
     }
-    double sum3 = 0.0;
-    for (size_t v = 0; v < n; ++v) sum3 += std::exp(double(z[v] - max3));
-    const double lse3 = std::log(sum3);
-    double h3 = 0.0;
-    for (size_t v = 0; v < n; ++v) {
-      const double log_p = double(z[v] - max3) - lse3;
-      const double p = std::exp(log_p);
-      if (p > 0.0) h3 -= p * log_p;
-    }
-    const double lp3 = double(z[size_t(target)] - max3) - lse3;
-    const double p3_top = std::exp(double(max3 - max3) - lse3);
-    const double p3_sec = std::exp(double(second3 - max3) - lse3);
+    const double lse_abs3 = LogSumExp16(z);
+    const double h3 = server::EntropyOf(z);
+    const double lp3 = double(z[size_t(target)]) - lse_abs3;
+    const double p3_top = std::exp(double(max3) - lse_abs3);
+    const double p3_sec = std::exp(double(second3) - lse_abs3);
     lp.push_back(lp3);
     ent.push_back(h3);
     top1.push_back(p3_top);
@@ -587,18 +674,22 @@ class Session {
           argmax1 = v;
         }
       }
-      double sum1 = 0.0;
-      for (size_t v = 0; v < n; ++v) sum1 += std::exp(double(z1[v] - max1));
-      const double lse1 = std::log(sum1);
-      const double lp1 = double(z1[size_t(target)] - max1) - lse1;
-      double div = 0.0;
-      for (size_t v = 0; v < n; ++v) {
-        const double p1 = std::exp(double(z1[v] - max1) - lse1);
-        const double p3 = std::exp(double(z[v] - max3) - lse3);
+      const double lse_abs1 = LogSumExp16(z1);
+      const double lp1 = double(z1[size_t(target)]) - lse_abs1;
+      std::array<double, kLanes> div_lanes{};
+      size_t v = 0;
+      const auto acc_jsd = [&](size_t idx, double& acc) {
+        const double p1 = std::exp(double(z1[idx]) - lse_abs1);
+        const double p3 = std::exp(double(z[idx]) - lse_abs3);
         const double m = 0.5 * (p1 + p3);
-        if (p1 > 0.0) div += p1 * std::log(p1 / m);
-        if (p3 > 0.0) div += p3 * std::log(p3 / m);
+        if (p1 > 0.0) acc += p1 * std::log(p1 / m);
+        if (p3 > 0.0) acc += p3 * std::log(p3 / m);
+      };
+      for (; v + kLanes <= n; v += kLanes) {
+        for (size_t j = 0; j < kLanes; ++j) acc_jsd(v + j, div_lanes[j]);
       }
+      double div = std::accumulate(div_lanes.begin(), div_lanes.end(), 0.0);
+      for (; v < n; ++v) acc_jsd(v, div);
       early_lp.push_back(lp1);
       delta_p.push_back(std::exp(lp3) - std::exp(lp1));
       jsd.push_back(0.5 * div);
@@ -608,7 +699,8 @@ class Session {
 
   std::string TokenStats(const Value& request, Value& reply) {
     const Clock::time_point start = Clock::now();
-    const std::vector<int32_t> ids = IdsOf(request, "ids");
+    std::vector<int32_t> ids;
+    if (!ParseIds(request, "ids", &ids, true)) return "bad ids";
     const Value* restart = request.Find("restart");
     const int32_t start_at = restart && restart->boolean ? 0 : position_;
     const auto valid = [&](int32_t id) {
@@ -618,11 +710,27 @@ class Session {
     if (int64_t(start_at) + int64_t(ids.size()) > engine_.max_context()) {
       return "context full";
     }
+    const int64_t score_from =
+        std::clamp<int64_t>(IntOf(request, "score_from", 0), 0,
+                            int64_t(ids.size()));
     std::vector<double> lp, ent, top1, margin, early_lp, delta_p, jsd;
     std::vector<int32_t> flip;
     bool did_reset = false;
     int32_t at = start_at;
-    for (size_t i = 0; i < ids.size(); ++i) {
+    size_t i = 0;
+    // Batch-prefill prefix tokens before score_from in one forward call.
+    if (score_from > 0) {
+      const std::span<const int32_t> prefix(ids.data(), size_t(score_from));
+      if (!Advance(prefix, at)) return "forward failed";
+      if (at == 0) {
+        generated_.clear();
+        ForgetMarks(0);
+        did_reset = true;
+      }
+      at = position_;
+      i = size_t(score_from);
+    }
+    for (; i < ids.size(); ++i) {
       if (at > 0 && !logits_.empty()) {
         ComputeRowStats(logits_, early_logits_, ids[i], lp, ent, top1, margin,
                         early_lp, delta_p, jsd, flip);
@@ -650,7 +758,7 @@ class Session {
 
   /// Replaces the file at `path` with bytes; the reason on failure, else "".
   static std::string WriteFile(const std::string& path,
-                               std::span<const uint8_t> bytes) {
+                               std::span<const std::byte> bytes) {
     FILE* out = std::fopen(path.c_str(), "wb");
     if (out == nullptr) return "cannot write " + path;
     const size_t written = std::fwrite(bytes.data(), 1, bytes.size(), out);
@@ -658,47 +766,69 @@ class Session {
                                                             : "write failed";
   }
 
+  /// Reads an entire binary file using a single sized allocation and fread.
+  static bool ReadBinaryFile(const std::string& path,
+                             std::vector<uint8_t>* out) {
+    FILE* in = std::fopen(path.c_str(), "rb");
+    if (in == nullptr) return false;
+    const bool ok_seek = std::fseek(in, 0, SEEK_END) == 0;
+    const long size = ok_seek ? std::ftell(in) : -1;
+    if (size < 0 || std::fseek(in, 0, SEEK_SET) != 0) {
+      std::fclose(in);
+      return false;
+    }
+    out->resize(size_t(size));
+    const size_t got =
+        size == 0 ? 0 : std::fread(out->data(), 1, size_t(size), in);
+    const bool closed = std::fclose(in) == 0;
+    return closed && got == size_t(size);
+  }
+
   /// Whether [first, first + count) are positions the sequence holds.
   bool Holds(int64_t first, int64_t count) const {
-    return first >= 0 && count > 0 && first + count <= position_;
+    return first >= 0 && count > 0 && first <= position_ &&
+           count <= position_ - first;
   }
 
   std::string ReadKv(const Value& request) {
-    const int64_t first = int64_t(NumberOf(request, "first", -1));
-    const int64_t count = int64_t(NumberOf(request, "count", 0));
+    const int64_t first = IntOf(request, "first", -1);
+    const int64_t count = IntOf(request, "count", 0);
     if (!Holds(first, count)) return "no such rows";
-    std::vector<uint8_t> rows(size_t(count * engine_.KvRowBytes()));
-    if (rows.empty()) return "this model has no full-attention rows";
+    uint64_t bytes = 0;
+    const int64_t rb = engine_.KvRowBytes();
+    if (rb <= 0 || !CheckedMul(uint64_t(count), uint64_t(rb), &bytes)) {
+      return "this model has no full-attention rows";
+    }
+    std::vector<uint8_t> rows(static_cast<size_t>(bytes));
     if (!engine_.SaveKvRows(first, count, rows)) return "read_kv failed";
-    return WriteFile(TextOf(request, "path"), rows);
+    return WriteFile(TextOf(request, "path"),
+                     std::as_bytes(std::span<const uint8_t>(rows)));
   }
 
   /// Overwrites rows in place: an experiment's edit, nothing checks that the
   /// new contents belong to the tokens at those positions.
   std::string WriteKv(const Value& request) {
     const std::string path = TextOf(request, "path");
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return "cannot read " + path;
-    const std::vector<char> raw{std::istreambuf_iterator<char>(in), {}};
-    const std::span<const uint8_t> rows{
-        reinterpret_cast<const uint8_t*>(raw.data()), raw.size()};
+    std::vector<uint8_t> rows;
+    if (!ReadBinaryFile(path, &rows)) return "cannot read " + path;
     const int64_t row = engine_.KvRowBytes();
     if (row == 0 || int64_t(rows.size()) % row != 0) return "bad row bytes";
-    const int64_t first = int64_t(NumberOf(request, "first", -1));
+    const int64_t first = IntOf(request, "first", -1);
     const int64_t count = int64_t(rows.size()) / row;
     if (!Holds(first, count)) return "no such rows";
     if (!engine_.RestoreKvRows(first, count, rows)) return "write_kv failed";
     ForgetMarks(int32_t(first));
+    InvalidateLogits();
     return "";
   }
 
   engine::Engine& engine_;
-  int32_t position_ = 0;            // tokens the sequence holds
-  int32_t greedy_ = -1;             // argmax after the last token
-  std::vector<float> logits_;       // row after the last token
-  std::vector<float> early_logits_; // first-pass row when LoopCD ran EarlyExit
-  std::vector<float> mid_logits_;   // second-pass row when Aitken ran EarlyExit
-  std::vector<int32_t> generated_;  // for loop detection
+  int32_t position_ = 0;             // tokens the sequence holds
+  int32_t greedy_ = -1;              // argmax after the last token
+  std::vector<float> logits_;        // row after the last token
+  std::vector<float> early_logits_;  // first-pass row when LoopCD ran EarlyExit
+  std::vector<float> mid_logits_;    // second-pass row when Aitken ran EarlyExit
+  std::vector<int32_t> generated_;   // for loop detection
   std::map<std::string, Snapshot> slots_;
   std::vector<Marked> marks_;  // the innermost last
 };

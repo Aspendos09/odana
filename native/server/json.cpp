@@ -7,6 +7,7 @@
 #include "server/json.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -214,6 +215,8 @@ class Parser {
               pos_ = save;
             }
           }
+          // Replace lone surrogates with U+FFFD to always emit valid UTF-8.
+          if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
           AppendUtf8(out, cp);
           break;
         }
@@ -261,11 +264,24 @@ class Parser {
     std::string lexeme(text_.substr(start, pos_ - start));
     out.kind = Kind::kNumber;
     out.is_integer = integer;
-    out.number = std::strtod(lexeme.c_str(), nullptr);
+    errno = 0;
+    char* num_end = nullptr;
+    const double parsed = std::strtod(lexeme.c_str(), &num_end);
+    if (errno == ERANGE || !std::isfinite(parsed) ||
+        num_end != lexeme.c_str() + lexeme.size()) {
+      error_ = "number out of range";
+      return false;
+    }
+    out.number = parsed;
     if (integer) {
       // Python ints are exact at any size: keep the digits ("-0" is 0).
       out.text = (lexeme == "-0") ? "0" : lexeme;
-      out.integer = std::strtoll(lexeme.c_str(), nullptr, 10);
+      errno = 0;
+      char* int_end = nullptr;
+      const long long iv = std::strtoll(lexeme.c_str(), &int_end, 10);
+      out.integer = (errno == ERANGE || int_end != lexeme.c_str() + lexeme.size())
+                        ? 0
+                        : int64_t(iv);
     }
     return true;
   }
@@ -300,7 +316,12 @@ void DumpString(const std::string& s, std::string& out) {
   out += '"';
 }
 
-void DumpValue(const Value& v, std::string& out, bool compact, bool sort_keys) {
+void DumpValue(const Value& v, std::string& out, bool compact, bool sort_keys,
+               int depth = 0) {
+  if (depth > kMaxDepth) {
+    out += "null";
+    return;
+  }
   switch (v.kind) {
     case Kind::kNull: out += "null"; return;
     case Kind::kBool: out += v.boolean ? "true" : "false"; return;
@@ -312,7 +333,7 @@ void DumpValue(const Value& v, std::string& out, bool compact, bool sort_keys) {
       out += '[';
       for (size_t i = 0; i < v.items.size(); ++i) {
         if (i) out += compact ? "," : ", ";
-        DumpValue(v.items[i], out, compact, sort_keys);
+        DumpValue(v.items[i], out, compact, sort_keys, depth + 1);
       }
       out += ']';
       return;
@@ -330,7 +351,7 @@ void DumpValue(const Value& v, std::string& out, bool compact, bool sort_keys) {
         const auto& [key, val] = v.members[order[i]];
         DumpString(key, out);
         out += compact ? ":" : ": ";
-        DumpValue(val, out, compact, sort_keys);
+        DumpValue(val, out, compact, sort_keys, depth + 1);
       }
       out += '}';
       return;

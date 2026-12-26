@@ -11,9 +11,11 @@
 #include <optional>
 #include <span>
 
+#include "base/bytes.h"
 #include "engine/image_file.h"
 #include "server/anthropic_api.h"
 #include "server/chat_template.h"
+#include "server/decode_controller.h"
 #include "server/sampler.h"
 #include "server/text.h"
 #include "server/tool_parser.h"
@@ -784,10 +786,15 @@ bool ChatApi::SaveParkedRows(Parked& parked, size_t first, size_t end) {
   if (end <= first) return true;
   const ScopedMs timed(&phase_.park_ms);
   const int64_t row_bytes = engine_.KvRowBytes();
+  uint64_t total_bytes = 0;
+  if (row_bytes <= 0 ||
+      !CheckedMul(uint64_t(end - first), uint64_t(row_bytes), &total_bytes)) {
+    return false;
+  }
   Parked::Rows part;
   part.first = int64_t(first);
   part.count = int64_t(end - first);
-  part.bytes.resize(size_t(part.count * row_bytes));
+  part.bytes.resize(size_t(total_bytes));
   if (!engine_.SaveKvRows(part.first, part.count, part.bytes)) return false;
   parked.rows.push_back(std::move(part));
   return true;
@@ -994,11 +1001,23 @@ ChatApi::SaveResult ChatApi::SaveStep(const Checkpoint& checkpoint,
       stop = std::min(stop, int64_t(parked->lo));
     }
     const int64_t count = stop - first;
-    std::vector<uint8_t> rows(size_t(count * engine_.KvRowBytes()));
-    ok = (part ? engine_.SliceKvRows(part->bytes, part->count,
-                                     first - part->first, count, rows)
-               : engine_.SaveKvRows(first, count, rows)) &&
-         store_->Append(count, rows);
+    const int64_t row_bytes = engine_.KvRowBytes();
+    uint64_t total_bytes = 0;
+    if (row_bytes <= 0 ||
+        !CheckedMul(uint64_t(count), uint64_t(row_bytes), &total_bytes)) {
+      LogLine("disk cache: invalid row bytes, skipping chunk");
+      return SaveResult::kNothing;
+    }
+    std::vector<uint8_t> rows(static_cast<size_t>(total_bytes));
+    const bool read_ok =
+        part ? engine_.SliceKvRows(part->bytes, part->count,
+                                   first - part->first, count, rows)
+             : engine_.SaveKvRows(first, count, rows);
+    if (!read_ok) {
+      LogLine("disk cache: read/slice failed, skipping chunk");
+      return SaveResult::kNothing;
+    }
+    ok = store_->Append(count, rows);
   }
   if (!ok) {
     store_writable_ = false;
@@ -1603,6 +1622,20 @@ std::string ChatApi::RenderAndTokenize(const Value& render, Prepared* out) {
   std::vector<int32_t>& prompt = out->prompt;
   prompt.clear();
   std::vector<int32_t> request_images;
+  // Roll back newly cached images if a later image fails in this request.
+  struct ImageRollback {
+    std::map<int32_t, Image>& images;
+    std::vector<int32_t>& order;
+    std::vector<int32_t> added;
+    bool commit = false;
+    ~ImageRollback() {
+      if (commit) return;
+      for (const int32_t id : added) {
+        images.erase(id);
+        std::erase(order, id);
+      }
+    }
+  } rollback{images_, image_order_, {}, false};
   {
     size_t from = 0, image = 0;
     for (;;) {
@@ -1612,9 +1645,11 @@ std::string ChatApi::RenderAndTokenize(const Value& render, Prepared* out) {
       prompt.insert(prompt.end(), piece.begin(), piece.end());
       if (at == std::string::npos) break;
       int32_t id = 0;
+      const size_t order_before = image_order_.size();
       if (std::string why = AddImage(image_urls[image++], &id); !why.empty()) {
         return why;
       }
+      if (image_order_.size() > order_before) rollback.added.push_back(id);
       request_images.push_back(id);
       const Image& img = images_.at(id);
       prompt.insert(prompt.end(),
@@ -1622,6 +1657,7 @@ std::string ChatApi::RenderAndTokenize(const Value& render, Prepared* out) {
       from = at + kImageMarker.size();
     }
   }
+  rollback.commit = true;
   EvictImages(request_images);
   if (prompt.empty()) return "empty prompt";
   out->sticky_tokens = PrefixTokens(*prompt_text, prefix_bytes, prompt);
@@ -1699,12 +1735,10 @@ std::string ChatApi::PreparePrompt(const Value& req, const Options& opt,
           }
         }
       }
-      if (mask_tool_outputs_) {
+      if (mask_tool_outputs_ && entry_mask_wm > 0) {
         unmasked_render = render;
-        if (entry_mask_wm > 0) {
-          MaskResult mr = MaskToolObservations(*render_msgs, entry_mask_wm);
-          *render_msgs = std::move(mr.messages);
-        }
+        MaskResult mr = MaskToolObservations(*render_msgs, entry_mask_wm);
+        *render_msgs = std::move(mr.messages);
       }
     }
   }
@@ -1715,12 +1749,15 @@ std::string ChatApi::PreparePrompt(const Value& req, const Options& opt,
 
   if (mask_tool_outputs_ && !is_compaction &&
       int64_t(out->prompt.size()) * 100 >= max_context_ * mask_trigger_pct_) {
-    if (const Value* unmasked_msgs = unmasked_render.Find("messages");
+    const Value& source_render =
+        unmasked_render.IsObject() ? unmasked_render : render;
+    if (const Value* unmasked_msgs = source_render.Find("messages");
         unmasked_msgs && unmasked_msgs->IsArray()) {
       const size_t new_wm =
           ComputeMaskWatermark(*unmasked_msgs, mask_keep_recent_);
       if (new_wm > entry_mask_wm) {
-        Value masked_render = std::move(unmasked_render);
+        Value masked_render =
+            unmasked_render.IsObject() ? std::move(unmasked_render) : render;
         Value* masked_msgs = MutableField(masked_render, "messages");
         MaskResult mr = MaskToolObservations(*masked_msgs, new_wm);
         if (mr.masked_count > 0) {
@@ -1753,6 +1790,67 @@ std::string ChatApi::PreparePrompt(const Value& req, const Options& opt,
            std::to_string(max_context_);
   }
   return "";
+}
+
+bool ChatApi::RunSpeculativeStep(int32_t token, int64_t budget,
+                                 int64_t generated,
+                                 std::vector<int32_t>* spec_queue,
+                                 std::vector<uint8_t>* spec_saved_state) {
+  const int32_t pos = int32_t(consumed_.size() - 1);
+  const int32_t rem_tokens = int32_t(budget - generated - 1);
+  const int32_t rem_ctx = int32_t(max_context_ - pos - 1);
+  const int32_t k_cap =
+      std::max(0, std::min({spec_config_.max_draft, rem_tokens, rem_ctx}));
+  std::vector<int32_t> draft;
+  if (k_cap > 0 && spec_config_.mode == engine::SpecMode::kNgram) {
+    draft = engine::SuffixProposer::Propose(
+        consumed_, size_t(k_cap), spec_config_.min_ngram,
+        spec_config_.max_ngram);
+  } else if (k_cap > 0 && spec_config_.mode == engine::SpecMode::kMtp) {
+    engine_.ResetMtpCache(0);
+    draft.reserve(size_t(k_cap));
+    for (int32_t i = 0; i < k_cap; ++i) {
+      const int32_t tin = i == 0 ? token : draft[size_t(i - 1)];
+      const int32_t d = engine_.MtpDraft(tin, pos + i);
+      if (d < 0) break;
+      draft.push_back(d);
+      if (std::ranges::find(stop_ids_, d) != stop_ids_.end()) break;
+    }
+  }
+  const int64_t sb = engine_.StateBytes();
+  if (sb < 0 || draft.empty()) return false;
+  if (sb > 0) {
+    spec_saved_state->resize(size_t(sb));
+    if (!engine_.SaveState(*spec_saved_state)) return false;
+  }
+  std::vector<int32_t> verify;
+  verify.reserve(draft.size() + 1);
+  verify.push_back(token);
+  for (int32_t d : draft) verify.push_back(d);
+  std::vector<int32_t> verified(verify.size(), -1);
+  if (!engine_.ForwardGreedyAll(verify, pos, verified)) {
+    if (sb > 0) (void)engine_.RestoreState(*spec_saved_state, pos);
+    return false;
+  }
+  size_t acc = 0;
+  while (acc < draft.size() && verified[acc] == draft[acc]) {
+    spec_queue->push_back(draft[acc]);
+    ++acc;
+    if (std::ranges::find(stop_ids_, draft[acc - 1]) != stop_ids_.end()) break;
+  }
+  if (acc < draft.size() && sb > 0) {
+    (void)engine_.RestoreState(*spec_saved_state, pos);
+    (void)engine_.ForwardNoHead(
+        std::span<const int32_t>(verify.data(), acc + 1), pos);
+  }
+  const bool hit_stop =
+      acc > 0 &&
+      std::ranges::find(stop_ids_, draft[acc - 1]) != stop_ids_.end();
+  if (!hit_stop) spec_queue->push_back(verified[acc]);
+  if (spec_queue->empty()) return false;
+  next_greedy_ = spec_queue->front();
+  spec_queue->erase(spec_queue->begin());
+  return true;
 }
 
 void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
@@ -1797,6 +1895,9 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
 
   // Generation loop: sample, check stops, feed the token back.
   Sampler sampler(opt.seed);
+  DecodeConfig decode_cfg{};
+  decode_cfg.sampling = opt.sampling;
+  DecodeController controller(decode_cfg);
   DeltaTracker tracker;
   std::string raw;  // the reply's bytes as generated
   int64_t generated = 0;
@@ -1845,8 +1946,8 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
       break;
     }
     const int32_t token =
-        greedy ? next_greedy_
-               : sampler.Sample(logits(), opt.sampling, consumed_);
+        controller.Step(sampler, greedy ? std::span<const float>{} : logits(),
+                        greedy ? next_greedy_ : -1, consumed_);
     const Clock::time_point sampled = Clock::now();
     stats.sample_ms += MsBetween(mark, sampled);
     if (sampled_any) {
@@ -1916,68 +2017,9 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
       spec_queue.erase(spec_queue.begin());
     } else if (use_spec) {
       consumed_.push_back(token);
-      const int32_t pos = int32_t(consumed_.size() - 1);
-      const int32_t rem_tokens = int32_t(budget - generated - 1);
-      const int32_t rem_ctx = int32_t(max_context_ - pos - 1);
-      const int32_t k_cap = std::max(
-          0, std::min({spec_config_.max_draft, rem_tokens, rem_ctx}));
-      std::vector<int32_t> draft;
-      if (k_cap > 0 && spec_config_.mode == engine::SpecMode::kNgram) {
-        draft = engine::SuffixProposer::Propose(
-            consumed_, size_t(k_cap), spec_config_.min_ngram,
-            spec_config_.max_ngram);
-      } else if (k_cap > 0 && spec_config_.mode == engine::SpecMode::kMtp) {
-        engine_.ResetMtpCache(0);
-        draft.reserve(size_t(k_cap));
-        for (int32_t i = 0; i < k_cap; ++i) {
-          const int32_t tin = i == 0 ? token : draft[size_t(i - 1)];
-          const int32_t d = engine_.MtpDraft(tin, pos + i);
-          if (d < 0) break;
-          draft.push_back(d);
-          if (std::ranges::find(stop_ids_, d) != stop_ids_.end()) break;
-        }
-      }
-      bool spec_done = false;
-      const int64_t sb = engine_.StateBytes();
-      if (!draft.empty() && (sb == 0 || [&] {
-            spec_saved_state.resize(size_t(sb));
-            return engine_.SaveState(spec_saved_state);
-          }())) {
-        std::vector<int32_t> verify;
-        verify.reserve(draft.size() + 1);
-        verify.push_back(token);
-        for (int32_t d : draft) verify.push_back(d);
-        std::vector<int32_t> verified(verify.size(), -1);
-        if (engine_.ForwardGreedyAll(verify, pos, verified)) {
-          size_t acc = 0;
-          while (acc < draft.size() && verified[acc] == draft[acc]) {
-            spec_queue.push_back(draft[acc]);
-            ++acc;
-            if (std::ranges::find(stop_ids_, draft[acc - 1]) !=
-                stop_ids_.end()) {
-              break;
-            }
-          }
-          if (acc < draft.size() && sb > 0) {
-            (void)engine_.RestoreState(spec_saved_state, pos);
-            (void)engine_.ForwardNoHead(
-                std::span<const int32_t>(verify.data(), acc + 1), pos);
-          }
-          const bool hit_stop =
-              acc > 0 &&
-              std::ranges::find(stop_ids_, draft[acc - 1]) != stop_ids_.end();
-          if (!hit_stop) {
-            spec_queue.push_back(verified[acc]);
-          }
-          next_greedy_ = spec_queue.front();
-          spec_queue.erase(spec_queue.begin());
-          spec_done = true;
-        } else if (sb > 0) {
-          (void)engine_.RestoreState(spec_saved_state, pos);
-        }
-      }
-      if (!spec_done) {
-        next_greedy_ = engine_.Step(token, pos);
+      if (!RunSpeculativeStep(token, budget, generated, &spec_queue,
+                              &spec_saved_state)) {
+        next_greedy_ = engine_.Step(token, int32_t(consumed_.size() - 1));
       }
     } else {
       next_greedy_ = engine_.Step(token, int32_t(consumed_.size()));
@@ -1992,6 +2034,11 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
     if (reasoning_budget_ > 0 && in_thinking && !forced_thinking_close &&
         thinking_tokens >= reasoning_budget_ && next_greedy_ >= 0 &&
         generated < budget) {
+      if (!spec_queue.empty()) {
+        // Drop unconsumed draft lookahead before injecting </think> tokens.
+        spec_queue.clear();
+        consumed_.clear();
+      }
       forced_thinking_close = true;
       in_thinking = false;
       LogLine("reasoning_budget id=%s tokens=%lld", writer.id().c_str(),
@@ -2024,8 +2071,8 @@ void ChatApi::Generate(const Value& req, ReplyWriter& writer) {
       }
     }
   }
-  if (!spec_queue.empty()) {
-    consumed_.clear();  // engine state ran ahead of consumed_
+  if (!spec_queue.empty() || finish == "error") {
+    consumed_.clear();  // engine state ran ahead or failed
   }
 
   const Clock::time_point decode_end = Clock::now();

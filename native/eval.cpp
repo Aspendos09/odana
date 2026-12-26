@@ -104,9 +104,13 @@ int main(int argc, char** argv) {
   if (session) return odana::eval::Session(engine).Run();
   const std::vector<int32_t> ids = ParseIds(argv[2]);
   const int steps = std::atoi(argv[3]);
+  if (steps < 0 || ids.empty()) {
+    std::fprintf(stderr, "bad ids or steps\n");
+    return 1;
+  }
   FILE* out = std::fopen(argv[4], "wb");
-  if (out == nullptr || ids.empty()) {
-    std::fprintf(stderr, "bad ids or output path\n");
+  if (out == nullptr) {
+    std::fprintf(stderr, "bad output path\n");
     return 1;
   }
   std::string tokens;
@@ -116,15 +120,24 @@ int main(int argc, char** argv) {
   for (int step = 0;; ++step) {
     if (token < 0) {
       std::fprintf(stderr, "forward failed at step %d\n", step);
+      std::fclose(out);
       return 1;
     }
     const auto logits = engine.Logits();
-    std::fwrite(logits.data(), sizeof(float), logits.size(), out);
+    if (std::fwrite(logits.data(), sizeof(float), logits.size(), out) !=
+        logits.size()) {
+      std::fprintf(stderr, "write failed at step %d\n", step);
+      std::fclose(out);
+      return 1;
+    }
     tokens += (step > 0 ? "," : "") + std::to_string(token);
     if (step == steps) break;
     token = engine.Step(token, position++);
   }
-  std::fclose(out);
+  if (std::fclose(out) != 0) {
+    std::fprintf(stderr, "close failed\n");
+    return 1;
+  }
   std::printf("backend: %s\ntokens: %s\n", engine.backend_info().c_str(),
               tokens.c_str());
   return 0;

@@ -118,7 +118,7 @@ const core_sources: []const []const u8 = &.{
 
 // The server executable's own files (the shared server pieces are in
 // engine_sources for the C API).
-const arm64_kernel_flags: []const []const u8 = &.{
+const kernel_flags: []const []const u8 = &.{
     "-std=c++20",
     "-fno-exceptions",
     "-fno-rtti",
@@ -148,7 +148,7 @@ fn buildArm64KernelLib(b: *std.Build, arch: std.Target.Cpu.Arch) ?*std.Build.Ste
     mod.addIncludePath(b.path("native"));
     mod.addCSourceFiles(.{
         .files = &.{ "native/cpu/cpu_kernels_arm64.cpp", "native/cpu/cpu_gemm_arm64.cpp" },
-        .flags = arm64_kernel_flags,
+        .flags = kernel_flags,
     });
     return b.addLibrary(.{
         .name = "odana_arm64_kernels",
@@ -180,7 +180,7 @@ fn buildX86KernelLib(
     mod.addIncludePath(b.path("native"));
     mod.addCSourceFiles(.{
         .files = &.{"native/cpu/cpu_kernels_x86.cpp"},
-        .flags = arm64_kernel_flags,
+        .flags = kernel_flags,
     });
     return b.addLibrary(.{
         .name = if (os_tag == .windows) "odana_x86_kernels_win" else "odana_x86_kernels",
@@ -215,6 +215,7 @@ const engine_sources: []const []const u8 = &.{
     "native/io/safetensors.cpp",
     "native/server/anthropic_api.cpp",
     "native/server/chat_template.cpp",
+    "native/server/decode_controller.cpp",
     "native/server/json.cpp",
     "native/server/metrics.cpp",
     "native/server/sampler.cpp",
@@ -237,7 +238,6 @@ const ShaderSpec = struct {
     define2: ?[]const u8 = null,
     /// A third -D option (moe_mm.comp: -DMOE_MM_F16).
     define3: ?[]const u8 = null,
-    define4: ?[]const u8 = null,
 };
 
 const vk_shaders: []const ShaderSpec = &.{
@@ -602,6 +602,29 @@ fn installFlat(b: *std.Build, step: *std.Build.Step, artifact: *std.Build.Step.C
     step.dependOn(&inst.step);
 }
 
+fn addShaderIncludes(b: *std.Build, run: *std.Build.Step.Run, file: []const u8) void {
+    const uses_quant_decode = std.mem.endsWith(u8, file, "/linear_iq.comp") or
+        std.mem.endsWith(u8, file, "/moe_mm.comp") or
+        std.mem.endsWith(u8, file, "/moe_iq.comp") or
+        std.mem.endsWith(u8, file, "/embed_iq.comp") or
+        std.mem.endsWith(u8, file, "/moe_dec.comp");
+    const uses_kv_turbo = std.mem.endsWith(u8, file, "/rel_attention.comp") or
+        std.mem.endsWith(u8, file, "/attention_f16.comp") or
+        std.mem.endsWith(u8, file, "/rel_attention_fa.comp") or
+        std.mem.endsWith(u8, file, "/rel_attention_dec.comp") or
+        std.mem.endsWith(u8, file, "/attention_dec_f16.comp") or
+        std.mem.endsWith(u8, file, "/turbo_unrotate.comp") or
+        std.mem.endsWith(u8, file, "/attention_fa_f16.comp") or
+        std.mem.endsWith(u8, file, "/clip_qkv.comp") or
+        std.mem.endsWith(u8, file, "/head_norm_rope_kv.comp");
+    if (uses_quant_decode) {
+        run.addFileInput(b.path("native/vulkan/shaders/quant_decode.glsl"));
+    }
+    if (uses_kv_turbo) {
+        run.addFileInput(b.path("native/vulkan/shaders/kv_turbo.glsl"));
+    }
+}
+
 fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteFile {
     const wf = b.addWriteFiles();
     var umbrella = std.ArrayList(u8).empty;
@@ -619,9 +642,8 @@ fn buildShaderHeaders(b: *std.Build, glslang: []const u8) *std.Build.Step.WriteF
         if (s.define) |d| run.addArg(d);
         if (s.define2) |d| run.addArg(d);
         if (s.define3) |d| run.addArg(d);
-        if (s.define4) |d| run.addArg(d);
-        // Shared include (quant_decode.glsl): a change must rebuild its users.
-        run.addFileInput(b.path("native/vulkan/shaders/quant_decode.glsl"));
+        // Track every shared GLSL include so edits always rebuild affected SPIR-V.
+        addShaderIncludes(b, run, s.file);
         run.addArg("-o");
         const out_h = run.addOutputFileArg(s.header);
         run.addFileArg(b.path(s.file));
@@ -766,11 +788,11 @@ pub fn build(b: *std.Build) void {
     });
     native_cli_mod.addIncludePath(b.path("core"));
     native_cli_mod.addIncludePath(b.path("native"));
-    native_cli_mod.addCSourceFiles(.{ .files = core_sources, .flags = common_cpp_flags });
-    native_cli_mod.addCSourceFiles(.{ .files = engine_sources, .flags = common_cpp_flags });
+    native_cli_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_shared_flags });
+    native_cli_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_shared_flags });
     if (arm64_kernels_lib) |klib| native_cli_mod.linkLibrary(klib);
     if (x86_kernels_lib) |klib| native_cli_mod.linkLibrary(klib);
-    native_cli_mod.addCSourceFiles(.{ .files = &.{"native/cli.cpp"}, .flags = common_cpp_flags });
+    native_cli_mod.addCSourceFiles(.{ .files = &.{"native/cli.cpp"}, .flags = native_shared_flags });
     const native_cli = b.addExecutable(.{
         .name = "odana",
         .root_module = native_cli_mod,
@@ -786,11 +808,11 @@ pub fn build(b: *std.Build) void {
     });
     native_server_mod.addIncludePath(b.path("core"));
     native_server_mod.addIncludePath(b.path("native"));
-    native_server_mod.addCSourceFiles(.{ .files = core_sources, .flags = common_cpp_flags });
-    native_server_mod.addCSourceFiles(.{ .files = engine_sources, .flags = common_cpp_flags });
+    native_server_mod.addCSourceFiles(.{ .files = core_sources, .flags = native_shared_flags });
+    native_server_mod.addCSourceFiles(.{ .files = engine_sources, .flags = native_shared_flags });
     if (arm64_kernels_lib) |klib| native_server_mod.linkLibrary(klib);
     if (x86_kernels_lib) |klib| native_server_mod.linkLibrary(klib);
-    native_server_mod.addCSourceFiles(.{ .files = server_sources, .flags = common_cpp_flags });
+    native_server_mod.addCSourceFiles(.{ .files = server_sources, .flags = native_shared_flags });
     const native_server = b.addExecutable(.{
         .name = "odana_server",
         .root_module = native_server_mod,
@@ -993,14 +1015,9 @@ pub fn build(b: *std.Build) void {
     win_server.win32_manifest = b.path("native/windows/odana.manifest");
     installFlat(b, vulkan_win_step, win_server, "odana_server.exe");
 
-    if (prune_cache) {
-        kernels_step.dependOn(&prune_cmd.step);
-        core_step.dependOn(&prune_cmd.step);
-        native_step.dependOn(&prune_cmd.step);
-        web_step.dependOn(&prune_cmd.step);
-        vulkan_step.dependOn(&prune_cmd.step);
-        vulkan_win_step.dependOn(&prune_cmd.step);
-    }
+    // Automatic cache pruning is kept explicit via `zig build prune-cache` so
+    // it never races against parallel compile steps.
+    _ = prune_cache;
 
     // Default `zig build`: kernels + core + native + web
     const all = b.getInstallStep();

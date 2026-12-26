@@ -1,5 +1,6 @@
 // Conversations on disk (see chat_store.h).
 
+#include "base/bytes.h"
 #include "server/chat_store.h"
 
 #include <algorithm>
@@ -45,16 +46,22 @@ static_assert(sizeof(MetaHead) == 56);
 static_assert(sizeof(StoredPart) == 40);
 
 template <class T>
+std::span<const uint8_t> AsBytes(std::span<const T> items) {
+  const auto raw = std::as_bytes(items);
+  return {reinterpret_cast<const uint8_t*>(raw.data()), raw.size()};
+}
+
+template <class T>
 std::span<const uint8_t> AsBytes(const T* data, size_t count) {
-  return {reinterpret_cast<const uint8_t*>(data), count * sizeof(T)};
+  return AsBytes(std::span<const T>(data, count));
 }
 
 uint64_t HeadChecksum(MetaHead head, std::span<const StoredPart> parts,
                       std::span<const int32_t> tokens) {
   head.head_checksum = 0;
-  uint64_t h = HashBytes(AsBytes(&head, 1), 0);
-  h = HashBytes(AsBytes(parts.data(), parts.size()), h);
-  return HashBytes(AsBytes(tokens.data(), tokens.size()), h);
+  uint64_t h = HashBytes(AsBytes(std::span<const MetaHead>{&head, 1}), 0);
+  h = HashBytes(AsBytes(parts), h);
+  return HashBytes(AsBytes(tokens), h);
 }
 
 bool WriteAll(std::ofstream& out, std::span<const uint8_t> bytes) {
@@ -468,18 +475,29 @@ bool ChatStore::Commit(std::span<const uint8_t> state, Time last_used) {
 
 bool ChatStore::ReadRows(const StoredChat& chat, const StoredPart& part,
                          std::vector<uint8_t>* out) const {
-  if (part.bytes != uint64_t(part.count * row_bytes_)) return false;
+  uint64_t expected = 0;
+  if (part.count < 0 || row_bytes_ < 0 ||
+      !CheckedMul(uint64_t(part.count), uint64_t(row_bytes_), &expected) ||
+      part.bytes != expected) {
+    return false;
+  }
   std::ifstream in(PathOf(chat.model, part.file, ".rows"), std::ios::binary);
+  if (!in) return false;
   out->resize(part.bytes);
-  return in && ReadAll(in, out->data(), part.bytes) &&
+  return ReadAll(in, out->data(), part.bytes) &&
          HashBytes(*out, 0) == part.checksum;
 }
 
 bool ChatStore::ReadState(const StoredChat& chat,
                           std::vector<uint8_t>* out) const {
-  std::ifstream in(PathOf(chat.model, chat.id, ".meta"), std::ios::binary);
+  const std::filesystem::path meta_path = PathOf(chat.model, chat.id, ".meta");
+  std::error_code ec;
+  const uint64_t file_size = std::filesystem::file_size(meta_path, ec);
+  const uint64_t off = MetaBytes(chat.tokens.size(), chat.parts.size(), 0);
+  if (ec || off > file_size || chat.state_bytes > file_size - off) return false;
+  std::ifstream in(meta_path, std::ios::binary);
   if (!in) return false;
-  in.seekg(std::streamoff(MetaBytes(chat.tokens.size(), chat.parts.size(), 0)));
+  in.seekg(std::streamoff(off));
   out->resize(chat.state_bytes);
   return in && ReadAll(in, out->data(), chat.state_bytes) &&
          HashBytes(*out, 0) == chat.state_checksum;

@@ -19,35 +19,43 @@ bool IsPythonSpace(uint32_t cp) {
 
 /// Byte length of the UTF-8 sequence starting with lead byte b (1 if
 /// malformed, so trimming never stalls).
-size_t Utf8Length(unsigned char b) {
+size_t Utf8Length(uint8_t b) {
   return b < 0x80 ? 1 : (b >> 5) == 0x6 ? 2 : (b >> 4) == 0xE ? 3
                     : (b >> 3) == 0x1E ? 4 : 1;
 }
 
-/// The code point of the n-byte sequence at s.
-uint32_t DecodeUtf8(const unsigned char* s, size_t n) {
-  if (n == 1) return s[0];
-  uint32_t cp = s[0] & (0x7F >> n);
-  for (size_t i = 1; i < n; ++i) cp = (cp << 6) | (s[i] & 0x3F);
+/// Code point of the n-byte sequence at s[pos..pos+n), or 0 if malformed.
+uint32_t DecodeUtf8(std::string_view s, size_t pos, size_t n) {
+  if (n == 0 || n > 4 || pos + n > s.size()) return 0;
+  const uint8_t b0 = static_cast<uint8_t>(s[pos]);
+  if (n == 1) return b0;
+  if (Utf8Length(b0) != n) return 0;
+  uint32_t cp = b0 & (0x7Fu >> n);
+  for (size_t i = 1; i < n; ++i) {
+    const uint8_t c = static_cast<uint8_t>(s[pos + i]);
+    if ((c & 0xC0u) != 0x80u) return 0;
+    cp = (cp << 6) | (c & 0x3Fu);
+  }
   return cp;
 }
 
 }  // namespace
 
 std::string Trim(std::string_view s) {
-  auto bytes = reinterpret_cast<const unsigned char*>(s.data());
   size_t begin = 0;
   while (begin < s.size()) {
-    size_t n = Utf8Length(bytes[begin]);
-    if (begin + n > s.size() || !IsPythonSpace(DecodeUtf8(bytes + begin, n)))
-      break;
+    const size_t n = Utf8Length(static_cast<uint8_t>(s[begin]));
+    if (begin + n > s.size() || !IsPythonSpace(DecodeUtf8(s, begin, n))) break;
     begin += n;
   }
   size_t end = s.size();
   while (end > begin) {
     size_t start = end - 1;  // back up to the lead byte of the last char
-    while (start > begin && (bytes[start] & 0xC0) == 0x80) --start;
-    if (!IsPythonSpace(DecodeUtf8(bytes + start, end - start))) break;
+    while (start > begin &&
+           (static_cast<uint8_t>(s[start]) & 0xC0u) == 0x80u) {
+      --start;
+    }
+    if (!IsPythonSpace(DecodeUtf8(s, start, end - start))) break;
     end = start;
   }
   return std::string(s.substr(begin, end - begin));
@@ -84,11 +92,11 @@ bool ValidSecond(uint8_t b, uint8_t c) {
 /// Valid bytes of the sequence at s[i] (its maximal subpart): the full
 /// length when complete, fewer when it breaks off or s ends.
 size_t ValidRun(std::string_view s, size_t i, size_t length) {
-  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+  const uint8_t b0 = static_cast<uint8_t>(s[i]);
   size_t run = 1;
   while (run < length && i + run < s.size()) {
-    const uint8_t c = p[i + run];
-    const bool ok = run == 1 ? ValidSecond(p[i], c) : (c & 0xC0) == 0x80;
+    const uint8_t c = static_cast<uint8_t>(s[i + run]);
+    const bool ok = run == 1 ? ValidSecond(b0, c) : (c & 0xC0u) == 0x80u;
     if (!ok) break;
     ++run;
   }
@@ -101,10 +109,9 @@ constexpr std::string_view kReplacement = "\xEF\xBF\xBD";  // U+FFFD
 
 size_t CompleteUtf8Prefix(std::string_view s) {
   // Only the last (at most 3) bytes can start an unfinished sequence.
-  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
   const size_t from = s.size() > 3 ? s.size() - 3 : 0;
   for (size_t i = from; i < s.size(); ++i) {
-    const size_t length = SequenceLength(p[i]);
+    const size_t length = SequenceLength(static_cast<uint8_t>(s[i]));
     if (length <= 1) continue;
     const size_t run = ValidRun(s, i, length);
     if (run < length && i + run == s.size()) return i;  // cut off by the end
@@ -113,13 +120,14 @@ size_t CompleteUtf8Prefix(std::string_view s) {
 }
 
 std::string ReplaceInvalidUtf8(std::string_view s) {
-  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
   std::string out;
   out.reserve(s.size());
   for (size_t i = 0; i < s.size();) {
-    const size_t length = SequenceLength(p[i]);
+    const uint8_t b = static_cast<uint8_t>(s[i]);
+    const size_t length = SequenceLength(b);
     if (length == 1) {
-      out += char(p[i++]);
+      out += char(b);
+      ++i;
       continue;
     }
     if (length == 0) {
