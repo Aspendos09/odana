@@ -92,6 +92,29 @@ constexpr T LoadLe(const uint8_t* p) {
   return value;
 }
 
+/// Writes an unsigned integer as sizeof(T) little-endian bytes at p.
+template <UnsignedInteger T>
+constexpr void StoreLe(uint8_t* p, T value) {
+  for (size_t i = 0; i < sizeof(T); ++i) p[i] = uint8_t(value >> (8 * i));
+}
+
+/// True when float x is neither NaN nor infinite (no libm).
+constexpr bool IsFiniteF32(float x) {
+  return (BitCast<uint32_t>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+/// True when double x is neither NaN nor infinite (no libm).
+constexpr bool IsFiniteF64(double x) {
+  return (BitCast<uint64_t>(x) & 0x7FF0000000000000ull) != 0x7FF0000000000000ull;
+}
+
+/// a + b into *out; false on signed 64-bit overflow.
+constexpr bool CheckedAddI64(int64_t a, int64_t b, int64_t* out) {
+  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+  *out = a + b;
+  return true;
+}
+
 /// True for 1, 2, 4, ...; false for 0.
 constexpr bool IsPowerOfTwo(uint64_t value) {
   return value != 0 && (value & (value - 1)) == 0;
@@ -154,6 +177,27 @@ static_assert("general"_str.size == 7);
 inline constexpr uint8_t kLeSample[8] = {1, 2, 0, 0, 0, 0, 0, 0x80};
 static_assert(LoadLe<uint64_t>(kLeSample) == 0x8000000000000201ull);
 static_assert(LoadLe<uint16_t>(kLeSample) == 0x0201);
+static_assert(IsFiniteF32(0.0f) && IsFiniteF32(-1.5f) &&
+              !IsFiniteF32(__builtin_inff()) &&
+              !IsFiniteF32(__builtin_nanf("")));
+static_assert(IsFiniteF64(0.0) && !IsFiniteF64(__builtin_inf()) &&
+              !IsFiniteF64(__builtin_nan("")));
+
+consteval bool StoreLeRoundTrips() {
+  uint8_t buf[8] = {};
+  StoreLe<uint64_t>(buf, 0x8000000000000201ull);
+  return LoadLe<uint64_t>(buf) == 0x8000000000000201ull &&
+         LoadLe<uint16_t>(buf) == 0x0201;
+}
+static_assert(StoreLeRoundTrips());
+
+consteval bool CheckedAddI64Works() {
+  int64_t out = 0;
+  return CheckedAddI64(10, 20, &out) && out == 30 &&
+         !CheckedAddI64(INT64_MAX, 1, &out) &&
+         !CheckedAddI64(INT64_MIN, -1, &out);
+}
+static_assert(CheckedAddI64Works());
 
 /// CheckedMul agrees with plain multiplication and catches overflow.
 consteval bool CheckedMulWorks() {

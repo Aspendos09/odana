@@ -31,6 +31,23 @@ enum class InitStatus : int32_t {
 /// Forward's error result: positions or tokens out of range.
 inline constexpr int32_t kInvalidInput = -1;
 
+/// True when tokens are non-empty, in [0, vocab), and fit in [0, max_context).
+constexpr bool ValidTokenBatch(Span<const int32_t> tokens,
+                               int32_t first_position, int64_t vocab,
+                               int64_t max_context) {
+  if (tokens.empty() || first_position < 0 || vocab <= 0 || max_context <= 0) {
+    return false;
+  }
+  const int64_t pos = int64_t(first_position);
+  if (pos >= max_context || uint64_t(max_context - pos) < tokens.size) {
+    return false;
+  }
+  for (const int32_t id : tokens) {
+    if (id < 0 || int64_t(id) >= vocab) return false;
+  }
+  return true;
+}
+
 /// Non-token input rows (e.g. an image's encoder output, ARCHITECTURE 4.8):
 /// n rows of the model's hidden width (host floats, row-major), each with a
 /// (t, h, w) RoPE position offset from the segment's start position

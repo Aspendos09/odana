@@ -68,7 +68,9 @@ InitStatus Gemma4::Init(const gguf::File& file, backend::Backend& backend,
       !Number(file, "gemma4.embedding_length"_str, &embd) ||
       !Number(file, "gemma4.feed_forward_length"_str, &ffn) ||
       !Number(file, "gemma4.attention.head_count"_str, &heads) ||
-      block_count <= 0 || ctx <= 0 || embd <= 0 || ffn <= 0 || heads <= 0) {
+      !IsFiniteF64(block_count) || !IsFiniteF64(ctx) || !IsFiniteF64(embd) ||
+      !IsFiniteF64(ffn) || !IsFiniteF64(heads) || !(block_count > 0) ||
+      !(ctx > 0) || !(embd > 0) || !(ffn > 0) || !(heads > 0)) {
     return InitStatus::kMissingKey;
   }
   dim_ = int64_t(embd);
@@ -164,7 +166,8 @@ InitStatus Gemma4::FindWeights(const gguf::File& file, Allocator& allocator) {
                                 ple_found);
     if (!ple_found) return InitStatus::kMissingTensor;
     const int64_t ple_total = int64_t(layers_.size) * ple_dim_;
-    if (ple_tok_embd_.cols != ple_total || ple_model_proj_.cols != dim_ ||
+    if (ple_tok_embd_.rows != embed_.rows ||
+        ple_tok_embd_.cols != ple_total || ple_model_proj_.cols != dim_ ||
         ple_model_proj_.rows != ple_total || ple_proj_norm_.cols != ple_dim_) {
       return InitStatus::kShapeMismatch;
     }
@@ -252,13 +255,19 @@ InitStatus Gemma4::FindWeights(const gguf::File& file, Allocator& allocator) {
   return InitStatus::kOk;
 }
 
-void Gemma4::ComputeRopeTable(backend::Tensor table, int64_t rope_dims,
-                              double freq_base, Allocator& allocator) {
-  if (backend_->IsDryRun()) return;
+InitStatus Gemma4::ComputeRopeTable(backend::Tensor table, int64_t rope_dims,
+                                    double freq_base, Allocator& allocator) {
+  if (backend_->IsDryRun()) return InitStatus::kOk;
+  if (!IsFiniteF64(freq_base) || !(freq_base > 0.0) || rope_dims <= 0) {
+    return InitStatus::kShapeMismatch;
+  }
   const int64_t half = rope_dims / 2;
-  const Span<float> host =
-      AllocateSpan<float>(allocator, uint64_t(max_context_ * rope_dims));
-  if (host.empty()) return;
+  uint64_t count = 0;
+  if (!CheckedMul(uint64_t(max_context_), uint64_t(rope_dims), &count)) {
+    return InitStatus::kOutOfMemory;
+  }
+  const Span<float> host = AllocateSpan<float>(allocator, count);
+  if (host.empty()) return InitStatus::kOutOfMemory;
   for (int64_t p = 0; p < max_context_; ++p) {
     for (int64_t i = 0; i < half; ++i) {
       const double freq =
@@ -269,6 +278,7 @@ void Gemma4::ComputeRopeTable(backend::Tensor table, int64_t rope_dims,
     }
   }
   backend_->Upload(table, host);
+  return InitStatus::kOk;
 }
 
 InitStatus Gemma4::AllocateTensors(Allocator& allocator) {
@@ -327,9 +337,16 @@ InitStatus Gemma4::AllocateTensors(Allocator& allocator) {
     }
   }
 
-  ComputeRopeTable(rope_global_, rope_dims_global_, rope_base_global_,
-                   allocator);
-  ComputeRopeTable(rope_swa_, rope_dims_swa_, rope_base_swa_, allocator);
+  if (InitStatus st = ComputeRopeTable(rope_global_, rope_dims_global_,
+                                       rope_base_global_, allocator);
+      st != InitStatus::kOk) {
+    return st;
+  }
+  if (InitStatus st = ComputeRopeTable(rope_swa_, rope_dims_swa_, rope_base_swa_,
+                                       allocator);
+      st != InitStatus::kOk) {
+    return st;
+  }
 
   logits_host_ = AllocateSpan<float>(allocator, uint64_t(output_.rows));
   return logits_host_.empty() ? InitStatus::kOutOfMemory : InitStatus::kOk;
@@ -482,13 +499,8 @@ void Gemma4::ChunkTokens(Span<const int32_t> tokens, int32_t first_position,
 }
 
 int32_t Gemma4::Forward(Span<const int32_t> tokens, int32_t first_position) {
-  if (tokens.empty() || first_position < 0 ||
-      int64_t(first_position) + int64_t(tokens.size) > max_context_) {
+  if (!ValidTokenBatch(tokens, first_position, embed_.rows, max_context_)) {
     return kInvalidInput;
-  }
-  const int64_t vocab_size = embed_.rows;
-  for (const int32_t id : tokens) {
-    if (id < 0 || id >= vocab_size) return kInvalidInput;
   }
   uint64_t done = 0;
   while (done < tokens.size) {
@@ -505,8 +517,8 @@ int32_t Gemma4::Forward(Span<const int32_t> tokens, int32_t first_position) {
 bool Gemma4::ForwardGreedyAll(Span<const int32_t> tokens,
                               int32_t first_position,
                               Span<int32_t> out_tokens) {
-  if (tokens.empty() || out_tokens.size != tokens.size || first_position < 0 ||
-      int64_t(first_position) + int64_t(tokens.size) > max_context_) {
+  if (out_tokens.size != tokens.size ||
+      !ValidTokenBatch(tokens, first_position, embed_.rows, max_context_)) {
     return false;
   }
   uint64_t done = 0;
@@ -524,8 +536,7 @@ bool Gemma4::ForwardGreedyAll(Span<const int32_t> tokens,
 }
 
 bool Gemma4::ForwardNoHead(Span<const int32_t> tokens, int32_t first_position) {
-  if (tokens.empty() || first_position < 0 ||
-      int64_t(first_position) + int64_t(tokens.size) > max_context_) {
+  if (!ValidTokenBatch(tokens, first_position, embed_.rows, max_context_)) {
     return false;
   }
   uint64_t done = 0;
@@ -541,9 +552,12 @@ bool Gemma4::ForwardNoHead(Span<const int32_t> tokens, int32_t first_position) {
 
 int32_t Gemma4::ForwardEmbeddings(const EmbeddingInput& input,
                                   int32_t first_position) {
+  uint64_t expected_rows = 0;
   if (input.n <= 0 || first_position < 0 ||
       int64_t(first_position) + input.n > max_context_ ||
-      input.rows.size != uint64_t(input.n * dim_)) {
+      (input.bidirectional && input.n > max_batch_) ||
+      !CheckedMul(uint64_t(input.n), uint64_t(dim_), &expected_rows) ||
+      input.rows.size != expected_rows) {
     return kInvalidInput;
   }
   int64_t done = 0;
@@ -584,8 +598,13 @@ int64_t Gemma4::KvRowBytes() const {
 }
 
 bool Gemma4::SaveKvRows(int64_t first, int64_t count, Span<uint8_t> dst) {
-  if (first < 0 || count < 0 || first + count > max_context_ ||
-      dst.size != uint64_t(count * KvRowBytes())) {
+  int64_t end = 0;
+  uint64_t expected = 0;
+  const int64_t rb_total = KvRowBytes();
+  if (first < 0 || count < 0 || rb_total < 0 ||
+      !CheckedAddI64(first, count, &end) || end > max_context_ ||
+      !CheckedMul(uint64_t(count), uint64_t(rb_total), &expected) ||
+      dst.size != expected) {
     return false;
   }
   uint64_t at = 0;
@@ -595,16 +614,18 @@ bool Gemma4::SaveKvRows(int64_t first, int64_t count, Span<uint8_t> dst) {
     const uint64_t krb = uint64_t(backend_->TensorBytes(l.keys) / max_context_);
     const uint64_t vrb =
         uint64_t(backend_->TensorBytes(l.values) / max_context_);
+    const uint64_t klen = uint64_t(count) * krb;
+    const uint64_t vlen = uint64_t(count) * vrb;
     if (!backend_->ReadBytesAt(l.keys, uint64_t(first) * krb,
-                               dst.Sub(at, uint64_t(count) * krb))) {
+                               dst.Sub(at, klen))) {
       return false;
     }
-    at += uint64_t(count) * krb;
+    at += klen;
     if (!backend_->ReadBytesAt(l.values, uint64_t(first) * vrb,
-                               dst.Sub(at, uint64_t(count) * vrb))) {
+                               dst.Sub(at, vlen))) {
       return false;
     }
-    at += uint64_t(count) * vrb;
+    at += vlen;
   }
   return true;
 }
@@ -612,9 +633,14 @@ bool Gemma4::SaveKvRows(int64_t first, int64_t count, Span<uint8_t> dst) {
 bool Gemma4::SliceKvRows(Span<const uint8_t> src, int64_t src_count,
                          int64_t first, int64_t count,
                          Span<uint8_t> dst) const {
-  if (first < 0 || count < 0 || first + count > src_count ||
-      src.size != uint64_t(src_count * KvRowBytes()) ||
-      dst.size != uint64_t(count * KvRowBytes())) {
+  int64_t end = 0;
+  uint64_t src_expected = 0, dst_expected = 0;
+  const int64_t rb_total = KvRowBytes();
+  if (first < 0 || count < 0 || src_count < 0 || rb_total < 0 ||
+      !CheckedAddI64(first, count, &end) || end > src_count ||
+      !CheckedMul(uint64_t(src_count), uint64_t(rb_total), &src_expected) ||
+      !CheckedMul(uint64_t(count), uint64_t(rb_total), &dst_expected) ||
+      src.size != src_expected || dst.size != dst_expected) {
     return false;
   }
   uint64_t s_at = 0, d_at = 0;
@@ -640,8 +666,13 @@ bool Gemma4::SliceKvRows(Span<const uint8_t> src, int64_t src_count,
 
 bool Gemma4::RestoreKvRows(int64_t first, int64_t count,
                            Span<const uint8_t> src) {
-  if (first < 0 || count < 0 || first + count > max_context_ ||
-      src.size != uint64_t(count * KvRowBytes())) {
+  int64_t end = 0;
+  uint64_t expected = 0;
+  const int64_t rb_total = KvRowBytes();
+  if (first < 0 || count < 0 || rb_total < 0 ||
+      !CheckedAddI64(first, count, &end) || end > max_context_ ||
+      !CheckedMul(uint64_t(count), uint64_t(rb_total), &expected) ||
+      src.size != expected) {
     return false;
   }
   uint64_t at = 0;
@@ -651,16 +682,18 @@ bool Gemma4::RestoreKvRows(int64_t first, int64_t count,
     const uint64_t krb = uint64_t(backend_->TensorBytes(l.keys) / max_context_);
     const uint64_t vrb =
         uint64_t(backend_->TensorBytes(l.values) / max_context_);
+    const uint64_t klen = uint64_t(count) * krb;
+    const uint64_t vlen = uint64_t(count) * vrb;
     if (!backend_->UploadBytesAt(l.keys, uint64_t(first) * krb,
-                                 src.Sub(at, uint64_t(count) * krb))) {
+                                 src.Sub(at, klen))) {
       return false;
     }
-    at += uint64_t(count) * krb;
+    at += klen;
     if (!backend_->UploadBytesAt(l.values, uint64_t(first) * vrb,
-                                 src.Sub(at, uint64_t(count) * vrb))) {
+                                 src.Sub(at, vlen))) {
       return false;
     }
-    at += uint64_t(count) * vrb;
+    at += vlen;
   }
   return true;
 }

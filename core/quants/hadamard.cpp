@@ -2,19 +2,15 @@
 
 #include "quants/hadamard.h"
 
+#include "base/bytes.h"
 #include "base/math.h"
 
 namespace odana::quants {
-namespace {
-
-constexpr bool IsPowerOfTwo(int64_t v) { return v > 0 && (v & (v - 1)) == 0; }
-
-}  // namespace
 
 bool HadamardTransformRows(const float* x, int64_t n, int64_t cols,
                            int64_t block_size, const float* signs, float* out) {
-  if (x == nullptr || out == nullptr || n < 0 || cols <= 0 ||
-      !IsPowerOfTwo(block_size) || cols % block_size != 0) {
+  if (x == nullptr || out == nullptr || n < 0 || cols <= 0 || block_size <= 0 ||
+      !IsPowerOfTwo(uint64_t(block_size)) || cols % block_size != 0) {
     return false;
   }
   const float scale = float(1.0 / Sqrt(double(block_size)));

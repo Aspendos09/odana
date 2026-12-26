@@ -102,7 +102,7 @@ bool ReadPle(const gguf::File& file, Qwen4Config* c) {
   const int64_t heads = c->ple_heads();
   if (c->ngram < 2 || c->ngram > kMaxPleNgram || heads < 1 ||
       heads > kMaxPleHeads || c->ple_conv < 1 || c->ple_dim < 1 ||
-      c->ple_layer >= c->layers) {
+      c->ple_layer < 0 || c->ple_layer >= c->layers) {
     return false;
   }
   for (int64_t j = 0; j < c->ngram; ++j) {
@@ -232,6 +232,7 @@ InitStatus Qwen4::Init(const gguf::File& file, backend::Backend& backend,
                      uint64_t(i), &ratio))
       return InitStatus::kMissingKey;
     l.recurrent = recurrent != 0;
+    if (!l.recurrent && ratio < 0) return InitStatus::kMissingKey;
     l.ratio = l.recurrent ? 0 : int64_t(ratio);
     l.ple = i == config_.ple_layer;
     if (l.ple && !l.recurrent) return InitStatus::kMissingKey;
@@ -343,10 +344,16 @@ InitStatus Qwen4::CheckShapes() const {
       ok = ok && Is(l.ple_key, wide, in) && Is(l.ple_value, c.dim, in) &&
            Is(l.ple_conv, wide, c.ple_conv) &&
            l.ple_norm_key.cols * l.ple_norm_key.rows == wide &&
+           l.ple_norm_query.cols * l.ple_norm_query.rows == wide &&
            (backend_->IsDryRun() ||
             (ple_table_.cols == c.ple_dim && !ple_table_.bytes.empty()));
       for (int64_t h = 0; !backend_->IsDryRun() && h < c.ple_heads(); ++h) {
-        ok = ok && int64_t(c.offsets[h] + c.vocab_sizes[h]) <= ple_table_.rows;
+        int64_t end_row = 0;
+        ok = ok && c.offsets[h] <= uint64_t(INT64_MAX) &&
+             c.vocab_sizes[h] <= uint64_t(INT64_MAX) &&
+             CheckedAddI64(int64_t(c.offsets[h]), int64_t(c.vocab_sizes[h]),
+                           &end_row) &&
+             end_row <= ple_table_.rows;
       }
     }
     if (!ok) return InitStatus::kShapeMismatch;
@@ -498,12 +505,12 @@ bool Qwen4::SaveState(Span<uint8_t> dst) {
     return true;
   });
   if (!ok || off + kHistoryBytes != dst.size) return false;
-  const auto* from = reinterpret_cast<const uint8_t*>(ple_history_);
-  for (uint64_t i = 0; i < kMaxPleNgram * sizeof(int32_t); ++i)
-    dst[off + i] = from[i];
-  const auto* size = reinterpret_cast<const uint8_t*>(&ple_history_size_);
-  for (uint64_t i = 0; i < sizeof(int32_t); ++i)
-    dst[off + kMaxPleNgram * sizeof(int32_t) + i] = size[i];
+  for (int64_t i = 0; i < kMaxPleNgram; ++i) {
+    StoreLe<uint32_t>(dst.data + off + uint64_t(i) * 4u,
+                      uint32_t(ple_history_[i]));
+  }
+  StoreLe<uint32_t>(dst.data + off + uint64_t(kMaxPleNgram) * 4u,
+                    uint32_t(ple_history_size_));
   return true;
 }
 
@@ -519,12 +526,12 @@ bool Qwen4::RestoreState(Span<const uint8_t> src, int32_t position) {
     return true;
   });
   if (!ok || off + kHistoryBytes != src.size) return false;
-  auto* to = reinterpret_cast<uint8_t*>(ple_history_);
-  for (uint64_t i = 0; i < kMaxPleNgram * sizeof(int32_t); ++i)
-    to[i] = src[off + i];
-  auto* size = reinterpret_cast<uint8_t*>(&ple_history_size_);
-  for (uint64_t i = 0; i < sizeof(int32_t); ++i)
-    size[i] = src[off + kMaxPleNgram * sizeof(int32_t) + i];
+  for (int64_t i = 0; i < kMaxPleNgram; ++i) {
+    ple_history_[i] =
+        int32_t(LoadLe<uint32_t>(src.data + off + uint64_t(i) * 4u));
+  }
+  ple_history_size_ = int32_t(
+      LoadLe<uint32_t>(src.data + off + uint64_t(kMaxPleNgram) * 4u));
   if (ple_history_size_ < 0 || ple_history_size_ > kMaxPleNgram) return false;
   next_position_ = position;
   return true;

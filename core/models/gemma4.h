@@ -70,8 +70,9 @@ class Gemma4 final : public Model {
   [[nodiscard]] InitStatus FindWeights(const gguf::File& file,
                                        Allocator& allocator);
   [[nodiscard]] InitStatus AllocateTensors(Allocator& allocator);
-  void ComputeRopeTable(backend::Tensor table, int64_t rope_dims,
-                        double freq_base, Allocator& allocator);
+  [[nodiscard]] InitStatus ComputeRopeTable(backend::Tensor table,
+                                            int64_t rope_dims, double freq_base,
+                                            Allocator& allocator);
   void ComputePle(Span<const int32_t> tokens, bool has_tokens, int64_t n);
   void RunLayers(int64_t n, int32_t first_position, bool has_ple_tok,
                  bool bidirectional);

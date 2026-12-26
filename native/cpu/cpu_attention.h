@@ -24,6 +24,9 @@
 #include "backend/backend.h"
 #include "cpu/cpu_pool.h"
 #include "cpu/cpu_select.h"
+#if defined(__aarch64__)
+#include "cpu/cpu_gemm_arm64.h"
+#endif
 
 namespace odana::cpu {
 
@@ -76,7 +79,11 @@ struct AttentionScratch {
   std::vector<float> block;
   std::vector<float> partial;
   std::vector<uint8_t> queries;
-  std::vector<uint8_t> panels;
+#if defined(__aarch64__)
+  std::vector<arm64::PanelQ8_0> query_panels;
+  std::vector<arm64::PanelQ8_0> key_panels;
+#endif
+  std::vector<AttentionScratch> split_own;  // per-KV-head sets for split decode
 };
 
 /// Runs the job; scratch has one entry per pool thread.

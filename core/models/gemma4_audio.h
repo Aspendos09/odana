@@ -90,7 +90,7 @@ class Gemma4Audio {
   backend::Tensor pw1_{}, conv_act_{}, conv_out_{};
   backend::Tensor rope_{}, out_{};
   // Host scratch for Conv2D subsampling and causal depthwise Conv1D.
-  Span<float> conv_buf0_, conv_buf1_, conv_flat_host_;
+  Span<float> conv_buf0_, conv_buf1_;
   Span<float> dw_host_in_, dw_host_out_, rope_host_;
 };
 

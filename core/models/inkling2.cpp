@@ -100,13 +100,29 @@ InitStatus ReadInkling2Config(const gguf::File& file, Inkling2Config* config) {
     }
     c.sliding[i] = sliding != 0;
   }
+  int64_t prelude_blocks = 0, core_blocks = 0, epilogue_blocks = 0;
+  for (int64_t i = 0; i < c.layers; ++i) {
+    if (i % c.block_size != 0) continue;
+    if (i < c.loop_start) {
+      ++prelude_blocks;
+    } else if (i < c.loop_end) {
+      ++core_blocks;
+    } else {
+      ++epilogue_blocks;
+    }
+  }
+  const int64_t total_blocks = prelude_blocks + core_blocks + epilogue_blocks;
+  const bool loop_ok =
+      c.loop_count == 1 || c.loop_end == c.loop_start || core_blocks >= 1;
   const bool consistent =
       c.dim > 0 && c.heads > 0 && c.kv_heads > 0 && c.heads % c.kv_heads == 0 &&
       c.head_dim == kHeadDim && c.conv == kConvTaps && c.block_size > 0 &&
-      c.loop_count >= 1 && c.loop_start >= 0 && c.loop_start <= c.loop_end &&
-      c.loop_end <= c.layers && c.used > 0 && c.used <= c.experts &&
-      c.vocab_unpadded > 0 && c.vocab_unpadded <= c.vocab && c.window > 0 &&
-      c.extent > 0 && c.log_floor > 0;
+      c.context > 0 && c.experts > 0 && c.ff > 0 && c.loop_count >= 1 &&
+      c.loop_start >= 0 && c.loop_start <= c.loop_end &&
+      c.loop_end <= c.layers && total_blocks <= 8 && loop_ok && c.used > 0 &&
+      c.used <= c.experts && c.vocab_unpadded > 0 &&
+      c.vocab_unpadded <= c.vocab && c.window > 0 && c.extent > 0 &&
+      c.log_floor > 0;
   if (!consistent) return InitStatus::kMissingKey;
   *config = c;
   return InitStatus::kOk;
@@ -118,6 +134,7 @@ InitStatus Inkling2::Init(const gguf::File& file, backend::Backend& backend,
   if (!backend.Supports(backend::Feature::kInkling)) {
     return InitStatus::kUnsupportedBackend;
   }
+  if (max_context <= 0 || max_batch <= 0) return InitStatus::kMissingKey;
   backend_ = &backend;
   if (InitStatus s = ReadInkling2Config(file, &config_); s != InitStatus::kOk) {
     return s;
@@ -205,15 +222,17 @@ InitStatus Inkling2::FindWeights(const gguf::File& file) {
     }
   }
   if (!found) return InitStatus::kMissingTensor;
-  // Shapes the kernels rely on.
-  const Layer& l0 = layers_[0];
-  const bool shapes =
-      embed_.cols == c.dim && output_.cols == c.dim &&
-      output_.rows == c.vocab && l0.q.rows == c.heads * c.head_dim &&
-      l0.k.rows == c.kv_heads * c.head_dim &&
-      l0.rel.rows == c.heads * c.n_rel && l0.sink.rows == c.heads &&
-      l0.router.rows == c.experts && l0.gate_up.rows == c.experts * 2 * c.ff &&
-      l0.down.cols == c.ff;
+  // Shapes the kernels rely on (checked for every physical layer).
+  bool shapes = embed_.cols == c.dim && embed_.rows >= c.vocab_unpadded &&
+                output_.cols == c.dim && output_.rows == c.vocab;
+  for (int64_t i = 0; i < c.layers && shapes; ++i) {
+    const Layer& l = layers_[uint64_t(i)];
+    shapes = l.q.rows == c.heads * c.head_dim &&
+             l.k.rows == c.kv_heads * c.head_dim &&
+             l.rel.rows == c.heads * c.n_rel && l.sink.rows == c.heads &&
+             l.router.rows == c.experts &&
+             l.gate_up.rows == c.experts * 2 * c.ff && l.down.cols == c.ff;
+  }
   return shapes ? InitStatus::kOk : InitStatus::kShapeMismatch;
 }
 
@@ -229,8 +248,8 @@ InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
     ok = ok && t.valid();
     return t;
   };
-  const auto cache = [&](int64_t rows, int64_t cols) {
-    const backend::Tensor t = b.AllocateKv(rows, cols);
+  const auto cache = [&](int64_t rows, int64_t cols, backend::KvSlotSpec spec) {
+    const backend::Tensor t = b.AllocateKv(rows, cols, spec);
     ok = ok && t.valid();
     return t;
   };
@@ -279,8 +298,11 @@ InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
     const int64_t rows = sliding ? c.window + batch : int64_t(max_context_);
     Slot& slot = slots_[uint64_t(s)];
     slot.sliding = sliding;
-    slot.keys = cache(rows, kv_cols);
-    slot.values = cache(rows, kv_cols);
+    const backend::KvKind kv_kind =
+        sliding ? backend::KvKind::kSliding : backend::KvKind::kFull;
+    slot.keys = cache(rows, kv_cols, {int32_t(s), kv_kind, backend::KvRole::kKey});
+    slot.values =
+        cache(rows, kv_cols, {int32_t(s), kv_kind, backend::KvRole::kValue});
     if (!sliding) {
       kv_caches_[next_cache++] = slot.keys;
       kv_caches_[next_cache++] = slot.values;
@@ -322,6 +344,7 @@ InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
 
 void Inkling2::ResetStates() {
   // KV rows need no clearing: attention reads only positions already written.
+  for (int i = 0; i < kMarks; ++i) mark_pos_[i] = -1;
   for (const Slot& s : slots_) {
     const backend::Tensor states[] = {s.k_state, s.v_state, s.attn_state,
                                       s.ffn_state};
@@ -389,12 +412,13 @@ void Inkling2::CopyMark(int index, bool keep) {
 bool Inkling2::Mark(int index) {
   if (index < 0 || index >= kMarks) return false;
   CopyMark(index, true);
+  mark_pos_[index] = next_position_;
   return true;
 }
 
 bool Inkling2::Rewind(int index, int32_t position) {
   if (index < 0 || index >= kMarks || position < 0 ||
-      position > next_position_) {
+      position > next_position_ || mark_pos_[index] != position) {
     return false;
   }
   CopyMark(index, false);
@@ -438,6 +462,7 @@ bool Inkling2::RestoreState(Span<const uint8_t> src, int32_t position) {
   });
   if (!ok || off != src.size) return false;
   next_position_ = position;
+  for (int i = 0; i < kMarks; ++i) mark_pos_[i] = -1;
   early_valid_ = mid_valid_ = false;
   return true;
 }
@@ -482,7 +507,8 @@ bool Inkling2::SpliceState(Span<uint8_t> state, Span<const uint8_t> earlier,
 bool Inkling2::SetLoopContrast(LoopContrast mode, float omega, float sure) {
   const bool loops =
       config_.loop_count > 1 && config_.loop_end > config_.loop_start;
-  const bool valid = loops && omega >= 0 && sure >= 0;
+  const bool valid = loops && IsFiniteF32(omega) && IsFiniteF32(sure) &&
+                     omega >= 0 && sure >= 0;
   if (mode != LoopContrast::kOff && !valid) return false;
   contrast_ = mode;
   contrast_omega_ = omega;
@@ -575,9 +601,12 @@ void Inkling2::ContrastHidden(int64_t first_block) {
   }
 }
 
-int32_t Inkling2::ContrastLogits(int32_t position) {
-  backend_->Read({logits_.id, 1, config_.vocab_unpadded}, 0, logits_host_);
-  contrasted_ = true;
+bool Inkling2::Top2Lead(int32_t* top_out, double* lead_out) const {
+  if (logits_host_.empty()) {
+    *top_out = 0;
+    *lead_out = 1.0;
+    return false;
+  }
   float best = logits_host_[0], second = -__builtin_inff();
   int32_t top = 0;
   for (uint64_t i = 1; i < logits_host_.size; ++i) {
@@ -589,6 +618,11 @@ int32_t Inkling2::ContrastLogits(int32_t position) {
     } else if (z > second) {
       second = z;
     }
+  }
+  *top_out = top;
+  if (!IsFiniteF32(best)) {
+    *lead_out = 1.0;
+    return false;
   }
   double sums[kSumLanes] = {};
   uint64_t at = 0;
@@ -602,8 +636,20 @@ int32_t Inkling2::ContrastLogits(int32_t position) {
     total += double(ExpNonPositive(logits_host_[at] - best));
   }
   for (const double sum : sums) total += sum;
-  const double lead = (1 - Exp(double(second - best))) / total;
-  if (lead > double(contrast_sure_)) return top;
+  if (!IsFiniteF64(total) || !(total > 0.0)) {
+    *lead_out = 1.0;
+    return false;
+  }
+  *lead_out = (1.0 - Exp(double(second - best))) / total;
+  return true;
+}
+
+int32_t Inkling2::ContrastLogits(int32_t position) {
+  backend_->Read({logits_.id, 1, config_.vocab_unpadded}, 0, logits_host_);
+  contrasted_ = true;
+  int32_t top = 0;
+  double lead = 1.0;
+  if (!Top2Lead(&top, &lead) || lead > double(contrast_sure_)) return top;
   EarlyExit(position);
   const float omega = float(double(contrast_omega_) * (1 - lead));
   top = 0;
@@ -617,32 +663,12 @@ int32_t Inkling2::ContrastLogits(int32_t position) {
 int32_t Inkling2::ContrastAitken(int32_t position) {
   backend_->Read({logits_.id, 1, config_.vocab_unpadded}, 0, logits_host_);
   contrasted_ = true;
-  float best = logits_host_[0], second = -__builtin_inff();
   int32_t top = 0;
-  for (uint64_t i = 1; i < logits_host_.size; ++i) {
-    const float z = logits_host_[i];
-    if (z > best) {
-      second = best;
-      best = z;
-      top = int32_t(i);
-    } else if (z > second) {
-      second = z;
-    }
+  double lead = 1.0;
+  if (!Top2Lead(&top, &lead) ||
+      (contrast_sure_ < 1.0f && lead > double(contrast_sure_))) {
+    return top;
   }
-  double sums[kSumLanes] = {};
-  uint64_t at = 0;
-  for (; at + kSumLanes <= logits_host_.size; at += kSumLanes) {
-    for (uint64_t j = 0; j < kSumLanes; ++j) {
-      sums[j] += double(ExpNonPositive(logits_host_[at + j] - best));
-    }
-  }
-  double total = 0;
-  for (; at < logits_host_.size; ++at) {
-    total += double(ExpNonPositive(logits_host_[at] - best));
-  }
-  for (const double sum : sums) total += sum;
-  const double lead = (1 - Exp(double(second - best))) / total;
-  if (contrast_sure_ < 1.0f && lead > double(contrast_sure_)) return top;
 
   CopyExitStates(true, true);
   RunEarlyExit(exit_x_, exit_blocks_, exit_logits_host_, position);

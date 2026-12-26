@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -268,14 +269,25 @@ class CpuFastBackend final : public backend::Backend {
                   float scale_a = 1.0f, float scale_b = 1.0f) override;
 
  private:
+  struct MmapDeleter {
+    size_t bytes = 0;
+    void operator()(uint8_t* p) const;
+  };
+  struct AlignedDeleter {
+    void operator()(uint8_t* p) const;
+  };
   struct Buffer {
-    uint8_t* ptr = nullptr;
+    std::unique_ptr<uint8_t[]> heap;
+    std::unique_ptr<uint8_t, MmapDeleter> mmap;
     uint64_t bytes = 0;
     int64_t rows = 0;
     int64_t cols = 0;
     int64_t row_bytes = 0;
     KvFormat format = KvFormat::kFp32;
-    bool mmapped = false;
+    [[nodiscard]] uint8_t* data() { return heap ? heap.get() : mmap.get(); }
+    [[nodiscard]] const uint8_t* data() const {
+      return heap ? heap.get() : mmap.get();
+    }
   };
 
   void FreeBuffers();
@@ -283,10 +295,10 @@ class CpuFastBackend final : public backend::Backend {
   [[nodiscard]] const uint8_t* WeightPtr(const backend::Weight& w) const;
   [[nodiscard]] const float* F32Weight(const backend::Weight& w) const;
   [[nodiscard]] float* F32Data(backend::Tensor t) {
-    return reinterpret_cast<float*>(buffers_[t.id].ptr);
+    return reinterpret_cast<float*>(buffers_[t.id].data());
   }
   [[nodiscard]] const float* F32Data(backend::Tensor t) const {
-    return reinterpret_cast<const float*>(buffers_[t.id].ptr);
+    return reinterpret_cast<const float*>(buffers_[t.id].data());
   }
   [[nodiscard]] const float* NormalizedRows(backend::Tensor x, int64_t first,
                                             int64_t n, backend::Norm norm);
@@ -320,7 +332,7 @@ class CpuFastBackend final : public backend::Backend {
 
   std::vector<Buffer> buffers_;  // slot 0 reserved (invalid tensor)
   struct RepackedWeight {
-    uint8_t* ptr = nullptr;
+    std::unique_ptr<uint8_t, AlignedDeleter> ptr;
     uint64_t bytes = 0;
     uint32_t type = 0;
     int64_t rows = 0;
@@ -329,9 +341,15 @@ class CpuFastBackend final : public backend::Backend {
   std::vector<RepackedWeight> repacked_;  // indexed by GGUF tensor index
   std::vector<float> norm_scratch_;
   std::vector<float> gate_up_scratch_;
-  std::vector<uint8_t> q8k_scratch_;   // BlockQ8K array on ARM64
-  std::vector<uint8_t> q8k_packed_;    // PanelQ8K tiles [tile][block][panel]
+#if defined(__aarch64__)
+  std::vector<arm64::BlockQ8K> q8k_scratch_;  // BlockQ8K array on ARM64
+  std::vector<arm64::PanelQ8K> q8k_packed_;   // PanelQ8K tiles [tile][block][p]
+#endif
   std::vector<uint8_t> q8_0_scratch_;  // Q8_0 array on ARM64
+  std::vector<float> moe_probs_, moe_g_, moe_u_, moe_y_;
+  std::vector<uint8_t> moe_chosen_;
+  std::vector<float> dilated_w_, dilated_win_;
+  std::vector<float> ctrl_cat_, ctrl_g_, ctrl_gv_, ctrl_fv_;
   // Per-thread scratch to avoid heap allocations inside ParallelFor.
   std::vector<std::vector<float>> thread_row_;
   std::vector<std::vector<float>> thread_scores_;

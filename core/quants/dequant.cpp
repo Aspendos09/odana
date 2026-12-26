@@ -79,7 +79,7 @@ void DequantizeQ5K(const uint8_t* block, float* y) {
 void DequantizeQ6K(const uint8_t* block, float* y) {
   const uint8_t* ql = block;
   const uint8_t* qh = block + 128;
-  const auto* sc = reinterpret_cast<const int8_t*>(block + 192);
+  const uint8_t* sc = block + 192;
   const float d = HalfToFloat(LoadU16(block + 208));
   for (int n = 0; n < kQK; n += 128, y += 128, ql += 64, qh += 32, sc += 8) {
     for (int l = 0; l < 32; ++l) {
@@ -88,10 +88,10 @@ void DequantizeQ6K(const uint8_t* block, float* y) {
       const int q2 = int((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
       const int q3 = int((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
       const int q4 = int((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-      y[l] = d * sc[is] * q1;
-      y[l + 32] = d * sc[is + 2] * q2;
-      y[l + 64] = d * sc[is + 4] * q3;
-      y[l + 96] = d * sc[is + 6] * q4;
+      y[l] = d * float(int8_t(sc[is])) * q1;
+      y[l + 32] = d * float(int8_t(sc[is + 2])) * q2;
+      y[l + 64] = d * float(int8_t(sc[is + 4])) * q3;
+      y[l + 96] = d * float(int8_t(sc[is + 6])) * q4;
     }
   }
 }
@@ -163,28 +163,26 @@ inline float Ue4m3HalfToFloat(uint8_t e) {
   return (1.0f + man * 0.125f) * BitCast<float>((127u + ex - 8u) << 23);
 }
 
+constexpr float kFp4Values[16] = {
+    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+
 void DequantizeMxfp4(const uint8_t* block, float* y) {
-  static constexpr float kValues[16] = {
-      0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-      0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
   const float d = E8m0HalfToFloat(block[0]);
   const uint8_t* qs = block + 1;
   for (int i = 0; i < 16; ++i) {
-    y[i] = kValues[qs[i] & 15u] * d;
-    y[i + 16] = kValues[qs[i] >> 4] * d;
+    y[i] = kFp4Values[qs[i] & 15u] * d;
+    y[i + 16] = kFp4Values[qs[i] >> 4] * d;
   }
 }
 
 void DequantizeNvfp4(const uint8_t* block, float* y) {
-  static constexpr float kValues[16] = {
-      0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-      0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
   for (int s = 0; s < 4; ++s) {
     const float d = Ue4m3HalfToFloat(block[s]);
     const uint8_t* qs = block + 4 + 8 * s;
     for (int k = 0; k < 8; ++k) {
-      y[16 * s + k] = kValues[qs[k] & 15u] * d;
-      y[16 * s + 8 + k] = kValues[qs[k] >> 4] * d;
+      y[16 * s + k] = kFp4Values[qs[k] & 15u] * d;
+      y[16 * s + 8 + k] = kFp4Values[qs[k] >> 4] * d;
     }
   }
 }
@@ -390,6 +388,8 @@ float HalfToFloat(uint16_t half) {
 }
 
 bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
+  if (n < 0 || (n > 0 && (src == nullptr || dst == nullptr))) return false;
+  if (n == 0) return true;
   if (type >= 1000u) return DequantizeExtended(type, src, n, dst);
   switch (GgmlType(type)) {
     case GgmlType::kF32:
@@ -464,13 +464,21 @@ bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
 }
 
 int64_t RowBytes(uint32_t type, int64_t n) {
+  if (n <= 0) return 0;
   if (type >= 1000u) {
     const int64_t ext = ExtendedRowBytes(type, n);
     return ext >= 0 ? ext : 0;
   }
   const auto* traits = gguf::TraitsOf(type);
   if (traits == nullptr || traits->block_size == 0) return 0;
-  return n / traits->block_size * traits->type_size;
+  if (n % int64_t(traits->block_size) != 0) return 0;
+  uint64_t bytes = 0;
+  if (!CheckedMul(uint64_t(n / int64_t(traits->block_size)),
+                  uint64_t(traits->type_size), &bytes) ||
+      bytes > uint64_t(INT64_MAX)) {
+    return 0;
+  }
+  return int64_t(bytes);
 }
 
 }  // namespace odana::quants

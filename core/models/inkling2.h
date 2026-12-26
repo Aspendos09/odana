@@ -196,6 +196,8 @@ class Inkling2 final : public Model {
   void EarlyExit(int32_t position);
   /// h += omega * (h - h_1) on x_ and the core's blocks (from first_block on).
   void ContrastHidden(int64_t first_block);
+  /// Reads logits_host_ and returns the greedy token plus p(top1) - p(top2).
+  [[nodiscard]] bool Top2Lead(int32_t* top_out, double* lead_out) const;
   /// Fills logits_host_ with z + omega_a * (z - z_1), or with z when the model
   /// is sure (contrast_sure_); its argmax.
   [[nodiscard]] int32_t ContrastLogits(int32_t position);
@@ -253,6 +255,7 @@ class Inkling2 final : public Model {
   // Convolution states of kMarks marks, slot after slot: K and V states
   // (kv_cols wide) and attention and FFN states (dim wide).
   backend::Tensor mark_kv_{}, mark_dim_{};
+  int32_t mark_pos_[kMarks] = {-1, -1};
   int32_t last_row_ = 0;
   // Queued chained steps, oldest at chain_head_ (a ring of kMaxChain).
   backend::StepTicket chain_[kMaxChain] = {};

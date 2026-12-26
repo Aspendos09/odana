@@ -202,6 +202,16 @@ InitStatus Gemma4Vision::FindWeights(const gguf::File& file,
       b.post_ffn_norm = BlkWeight(file, i, "post_ffn_norm.weight"_str, found);
       if (!found) return InitStatus::kMissingTensor;
     }
+    const int64_t h = config_.hidden;
+    const int64_t f = config_.ffn;
+    const int64_t max_in = f > h ? f : h;
+    if (b.q.cols != h || b.q.rows != h || b.k.cols != h || b.k.rows != h ||
+        b.v.cols != h || b.v.rows != h || b.out.cols != h || b.out.rows != h ||
+        b.gate.cols != h || b.gate.rows != f || b.up.cols != h ||
+        b.up.rows != f || b.down.cols != f || b.down.rows != h ||
+        b.q.cols > max_in || b.gate.cols > max_in || b.down.cols > max_in) {
+      return InitStatus::kShapeMismatch;
+    }
     if (!backend_->IsDryRun()) {
       ReadClampBounds(file, i, "attn_q"_str, &b.q_clamp.has_in,
                       &b.q_clamp.in_lo, &b.q_clamp.in_hi, &b.q_clamp.has_out,

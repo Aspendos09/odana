@@ -93,9 +93,12 @@ Span<const float> CpuBackend::F32(const Weight& w) const {
 }
 
 Tensor CpuBackend::Allocate(int64_t rows, int64_t cols) {
-  if (count_ >= kMaxTensors) return {0, rows, cols};
-  const Span<float> values =
-      AllocateSpan<float>(*allocator_, uint64_t(rows * cols));
+  uint64_t count = 0;
+  if (count_ >= kMaxTensors || rows <= 0 || cols <= 0 ||
+      !CheckedMul(uint64_t(rows), uint64_t(cols), &count)) {
+    return {0, rows, cols};
+  }
+  const Span<float> values = AllocateSpan<float>(*allocator_, count);
   if (values.empty()) return {0, rows, cols};  // AllocateSpan zero-fills
   tensors_[count_] = values;
   return {count_++, rows, cols};
@@ -107,12 +110,13 @@ void CpuBackend::Upload(Tensor t, Span<const float> values) {
 
 void CpuBackend::UploadRows(Tensor t, int64_t first_row,
                             Span<const float> values) {
-  if (first_row < 0 ||
-      uint64_t(first_row * t.cols) + values.size > uint64_t(t.size())) {
+  uint64_t base = 0;
+  if (t.id == 0 || t.id >= count_ || first_row < 0 || t.cols < 0 ||
+      !CheckedMul(uint64_t(first_row), uint64_t(t.cols), &base) ||
+      base > uint64_t(t.size()) || values.size > uint64_t(t.size()) - base) {
     return;
   }
   const Span<float> data = tensors_[t.id];
-  const uint64_t base = uint64_t(first_row * t.cols);
   for (uint64_t i = 0; i < values.size; ++i) data[base + i] = values[i];
 }
 
@@ -122,12 +126,16 @@ void CpuBackend::Read(Tensor t, int64_t row, Span<float> out) {
 
 void CpuBackend::ReadRows(Tensor t, int64_t first_row, int64_t rows,
                           Span<float> out) {
-  if (rows <= 0 || first_row < 0 || first_row + rows > t.rows ||
-      out.size != uint64_t(rows * t.cols)) {
+  int64_t end = 0;
+  uint64_t base = 0, expected = 0;
+  if (t.id == 0 || t.id >= count_ || rows <= 0 || first_row < 0 || t.cols < 0 ||
+      !CheckedAddI64(first_row, rows, &end) || end > t.rows ||
+      !CheckedMul(uint64_t(first_row), uint64_t(t.cols), &base) ||
+      !CheckedMul(uint64_t(rows), uint64_t(t.cols), &expected) ||
+      out.size != expected) {
     return;
   }
   const Span<float> data = tensors_[t.id];
-  const uint64_t base = uint64_t(first_row * t.cols);
   for (uint64_t i = 0; i < out.size; ++i) out[i] = data[base + i];
 }
 
@@ -677,17 +685,20 @@ void CpuBackend::MoeSoftmaxFfn(Tensor x, int64_t n, const Weight& router,
       p = float(Exp(double(p - max_logit)));
       total += p;
     }
+    if (!(total > 0.0f) || !IsFiniteF32(total)) continue;
     for (float& p : probs) p /= total;
     // The `used` largest, ties to the lower index (top-k order is free).
     for (float& c : chosen) c = 0;
     float picked = 0;
-    for (int64_t k = 0; k < used; ++k) {
+    const int64_t k_top = used < experts ? used : experts;
+    for (int64_t k = 0; k < k_top; ++k) {
       int64_t best = -1;
       for (int64_t e = 0; e < experts; ++e) {
         if (chosen[uint64_t(e)] == 0 &&
             (best < 0 || probs[uint64_t(e)] > probs[uint64_t(best)]))
           best = e;
       }
+      if (best < 0) break;
       chosen[uint64_t(best)] = 1;
       picked += probs[uint64_t(best)];
     }
@@ -948,6 +959,7 @@ void CpuBackend::FullAttention(Heads q, Heads k, Heads v, int64_t n,
       }
       const Span<float> o = Row(out, r).Sub(uint64_t(h) * d, d);
       for (float& value : o) value = 0;
+      if (!(total > 0.0f) || !IsFiniteF32(total)) continue;
       for (int64_t t = 0; t < n; ++t) {
         const Span<float> vh =
             Row(v.tensor, t).Sub(uint64_t(v.offset + g * v.stride), d);

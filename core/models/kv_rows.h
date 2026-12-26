@@ -27,6 +27,7 @@ namespace odana::models {
 /// Rotates bytes left by `by` (0 <= by <= size) in place: byte i becomes the
 /// old byte (i + by) % size. Three reversals, so it needs no scratch memory.
 constexpr void RotateLeft(Span<uint8_t> bytes, uint64_t by) {
+  if (bytes.size == 0 || by == 0 || by >= bytes.size) return;
   const auto reverse = [&](uint64_t from, uint64_t to) {
     while (from + 1 < to) {
       const uint8_t kept = bytes[from];
@@ -59,16 +60,26 @@ template <class Copy>
 bool ForEachKvRange(const backend::Backend& b,
                     Span<const backend::Tensor> caches, int64_t first,
                     int64_t count, uint64_t host_size, Copy&& copy) {
-  if (first < 0 || count < 0 ||
-      host_size != uint64_t(count * KvRowBytesOf(b, caches))) {
+  int64_t end = 0;
+  uint64_t expected = 0;
+  const int64_t row_total = KvRowBytesOf(b, caches);
+  if (first < 0 || count < 0 || row_total < 0 ||
+      !CheckedAddI64(first, count, &end) ||
+      !CheckedMul(uint64_t(count), uint64_t(row_total), &expected) ||
+      host_size != expected) {
     return false;
   }
   uint64_t off = 0;
   for (const backend::Tensor& t : caches) {
-    if (first + count > t.rows) return false;
+    if (end > t.rows) return false;
     const int64_t row = KvTensorRowBytes(b, t);
-    const uint64_t bytes = uint64_t(count * row);
-    if (!copy(t, uint64_t(first * row), off, bytes)) return false;
+    uint64_t bytes = 0;
+    uint64_t at = 0;
+    if (row < 0 || !CheckedMul(uint64_t(count), uint64_t(row), &bytes) ||
+        !CheckedMul(uint64_t(first), uint64_t(row), &at)) {
+      return false;
+    }
+    if (!copy(t, at, off, bytes)) return false;
     off += bytes;
   }
   return true;
@@ -91,18 +102,26 @@ inline bool SliceKvRowsOf(const backend::Backend& b,
                           Span<const backend::Tensor> caches,
                           Span<const uint8_t> src, int64_t src_count,
                           int64_t first, int64_t count, Span<uint8_t> dst) {
-  if (first + count > src_count ||
-      src.size != uint64_t(src_count * KvRowBytesOf(b, caches))) {
+  int64_t end = 0;
+  uint64_t src_expected = 0;
+  const int64_t row_total = KvRowBytesOf(b, caches);
+  if (first < 0 || count < 0 || src_count < 0 || row_total < 0 ||
+      !CheckedAddI64(first, count, &end) || end > src_count ||
+      !CheckedMul(uint64_t(src_count), uint64_t(row_total), &src_expected) ||
+      src.size != src_expected) {
     return false;
   }
   uint64_t tensor_at = 0;  // where this cache's rows start in src
   return ForEachKvRange(
       b, caches, first, count, dst.size,
       [&](backend::Tensor t, uint64_t at, uint64_t off, uint64_t bytes) {
+        const uint64_t stride = uint64_t(KvTensorRowBytes(b, t));
+        uint64_t src_span = 0;
+        if (!CheckedMul(uint64_t(src_count), stride, &src_span)) return false;
         for (uint64_t i = 0; i < bytes; ++i) {
           dst[off + i] = src[tensor_at + at + i];
         }
-        tensor_at += uint64_t(src_count * KvTensorRowBytes(b, t));
+        tensor_at += src_span;
         return true;
       });
 }

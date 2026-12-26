@@ -16,10 +16,42 @@ inline float GeluTanh(float v) {
   return float(0.5 * d * (1.0 + Tanh(kSqrtTwoOverPi * (d + kCubic * d * d * d))));
 }
 
-inline const float* WeightF32(const gguf::File& file, const backend::Weight& w) {
-  if (w.rows <= 0 || w.cols <= 0 || w.type != 0u) return nullptr;
-  const uint64_t off = file.data_offset + file.tensors[w.index].offset;
-  return reinterpret_cast<const float*>(file.bytes.data + off);
+/// Bounds-checked read-only view of an F32 GGUF tensor without raw casts.
+struct F32WeightView {
+  Bytes bytes{};
+  int64_t count = 0;
+
+  [[nodiscard]] bool valid() const { return bytes.data != nullptr && count > 0; }
+  [[nodiscard]] float operator[](int64_t i) const {
+    return BitCast<float>(LoadLe<uint32_t>(bytes.data + uint64_t(i) * 4u));
+  }
+};
+
+inline F32WeightView WeightF32(const gguf::File& file,
+                               const backend::Weight& w) {
+  if (w.rows <= 0 || w.cols <= 0 || w.type != 0u ||
+      w.index >= file.tensors.size) {
+    return {};
+  }
+  uint64_t count = 0, byte_count = 0;
+  if (!CheckedMul(uint64_t(w.rows), uint64_t(w.cols), &count) ||
+      !CheckedMul(count, 4u, &byte_count) || count > uint64_t(INT64_MAX)) {
+    return {};
+  }
+  const uint64_t t_off = file.tensors[w.index].offset;
+  if (file.data_offset > file.bytes.size ||
+      t_off > file.bytes.size - file.data_offset) {
+    return {};
+  }
+  const uint64_t off = file.data_offset + t_off;
+  if (byte_count > file.bytes.size - off) return {};
+  return {{file.bytes.data + off, byte_count}, int64_t(count)};
+}
+
+inline bool ValidF32Weight(const gguf::File& file, const backend::Weight& w,
+                           int64_t expected_elems) {
+  const F32WeightView v = WeightF32(file, w);
+  return v.valid() && v.count == expected_elems;
 }
 
 backend::Weight ABlkWeight(const gguf::File& file, int64_t idx, Str suffix,
@@ -29,42 +61,47 @@ backend::Weight ABlkWeight(const gguf::File& file, int64_t idx, Str suffix,
   return FindWeight(file, name.view(), found);
 }
 
-void Conv2d3x3Stride2Pad1(const float* in, int64_t h_in, int64_t w_in,
-                          int64_t c_in, const float* weight, const float* bias,
-                          const float* norm_w, float eps, int64_t c_out,
-                          float* out) {
+void Conv2d3x3Stride2Pad1(Span<const float> in, int64_t h_in, int64_t w_in,
+                          int64_t c_in, F32WeightView weight,
+                          F32WeightView bias, F32WeightView norm_w, float eps,
+                          int64_t c_out, Span<float> out) {
   const int64_t h_out = (h_in + 1) / 2;
   const int64_t w_out = (w_in + 1) / 2;
   for (int64_t oy = 0; oy < h_out; ++oy) {
     for (int64_t ox = 0; ox < w_out; ++ox) {
-      float* dst = out + (oy * w_out + ox) * c_out;
+      const int64_t out_base = (oy * w_out + ox) * c_out;
       for (int64_t oc = 0; oc < c_out; ++oc) {
-        double sum = bias != nullptr ? double(bias[oc]) : 0.0;
-        const float* w_oc = weight + oc * (c_in * 9);
+        double sum = bias.valid() ? double(bias[oc]) : 0.0;
+        const int64_t w_oc = oc * (c_in * 9);
         for (int64_t ic = 0; ic < c_in; ++ic) {
-          const float* w_ic = w_oc + ic * 9;
+          const int64_t w_ic = w_oc + ic * 9;
           for (int64_t ky = 0; ky < 3; ++ky) {
             const int64_t iy = oy * 2 + ky - 1;
             if (iy < 0 || iy >= h_in) continue;
             for (int64_t kx = 0; kx < 3; ++kx) {
               const int64_t ix = ox * 2 + kx - 1;
               if (ix < 0 || ix >= w_in) continue;
-              sum += double(in[(iy * w_in + ix) * c_in + ic]) *
-                     double(w_ic[ky * 3 + kx]);
+              sum += double(in[uint64_t((iy * w_in + ix) * c_in + ic)]) *
+                     double(weight[w_ic + ky * 3 + kx]);
             }
           }
         }
-        dst[oc] = float(sum);
+        out[uint64_t(out_base + oc)] = float(sum);
       }
-      if (norm_w != nullptr) {
+      if (norm_w.valid()) {
         double ss = 0.0;
         for (int64_t oc = 0; oc < c_out; ++oc) {
-          ss += double(dst[oc]) * double(dst[oc]);
+          const double v = double(out[uint64_t(out_base + oc)]);
+          ss += v * v;
         }
         const float inv = float(1.0 / Sqrt(ss / double(c_out) + double(eps)));
-        for (int64_t oc = 0; oc < c_out; ++oc) dst[oc] *= inv * norm_w[oc];
+        for (int64_t oc = 0; oc < c_out; ++oc) {
+          out[uint64_t(out_base + oc)] *= inv * norm_w[oc];
+        }
       }
-      for (int64_t oc = 0; oc < c_out; ++oc) dst[oc] = GeluTanh(dst[oc]);
+      for (int64_t oc = 0; oc < c_out; ++oc) {
+        out[uint64_t(out_base + oc)] = GeluTanh(out[uint64_t(out_base + oc)]);
+      }
     }
   }
 }
@@ -108,7 +145,8 @@ InitStatus Gemma4Audio::Init(const gguf::File& file, backend::Backend& backend,
 
   const int64_t d = config_.head_dim();
   if (d <= 0 || d > 128 || config_.hidden % config_.heads != 0 ||
-      (d & 1) != 0 || config_.conv_kernel <= 0 || config_.sub_channels <= 0) {
+      (d & 1) != 0 || config_.mel_bins <= 0 || config_.conv_kernel <= 0 ||
+      config_.sub_channels <= 0) {
     return InitStatus::kShapeMismatch;
   }
   if (max_frames <= 0) return InitStatus::kMissingKey;
@@ -153,15 +191,13 @@ InitStatus Gemma4Audio::Init(const gguf::File& file, backend::Backend& backend,
                                    uint64_t(t1 * f1 * config_.sub_channels));
   conv_buf1_ = AllocateSpan<float>(allocator,
                                    uint64_t(max_t_sub_ * sub_flat_dim_));
-  conv_flat_host_ =
-      AllocateSpan<float>(allocator, uint64_t(max_t_sub_ * sub_flat_dim_));
   dw_host_in_ =
       AllocateSpan<float>(allocator, uint64_t(max_t_sub_ * config_.hidden));
   dw_host_out_ =
       AllocateSpan<float>(allocator, uint64_t(max_t_sub_ * config_.hidden));
   rope_host_ = AllocateSpan<float>(allocator, uint64_t(max_t_sub_ * d));
-  if (conv_buf0_.empty() || conv_buf1_.empty() || conv_flat_host_.empty() ||
-      dw_host_in_.empty() || dw_host_out_.empty() || rope_host_.empty()) {
+  if (conv_buf0_.empty() || conv_buf1_.empty() || dw_host_in_.empty() ||
+      dw_host_out_.empty() || rope_host_.empty()) {
     return InitStatus::kOutOfMemory;
   }
 
@@ -218,6 +254,16 @@ InitStatus Gemma4Audio::FindWeights(const gguf::File& file) {
       proj_.cols != config_.hidden || proj_.rows != config_.projection) {
     return InitStatus::kShapeMismatch;
   }
+  const int64_t c = config_.sub_channels;
+  if (!backend_->IsDryRun() &&
+      (!ValidF32Weight(file, sub_c0_, c * 9) ||
+       !ValidF32Weight(file, sub_c1_, c * c * 9) ||
+       (has_sub_b0_ && !ValidF32Weight(file, sub_b0_, c)) ||
+       (has_sub_n0_ && !ValidF32Weight(file, sub_n0_, c)) ||
+       (has_sub_b1_ && !ValidF32Weight(file, sub_b1_, c)) ||
+       (has_sub_n1_ && !ValidF32Weight(file, sub_n1_, c)))) {
+    return InitStatus::kShapeMismatch;
+  }
 
   for (int64_t i = 0; i < config_.blocks; ++i) {
     Block& b = blocks_[uint64_t(i)];
@@ -249,7 +295,10 @@ InitStatus Gemma4Audio::FindWeights(const gguf::File& file) {
     if (!found) return InitStatus::kMissingTensor;
     if (b.conv_dw.cols != config_.conv_kernel ||
         b.conv_dw.rows != config_.hidden ||
-        b.conv_pw1.rows != config_.hidden * 2) {
+        b.conv_pw1.rows != config_.hidden * 2 ||
+        (!backend_->IsDryRun() &&
+         !ValidF32Weight(file, b.conv_dw,
+                         config_.hidden * config_.conv_kernel))) {
       return InitStatus::kShapeMismatch;
     }
   }
@@ -261,16 +310,18 @@ void Gemma4Audio::RunSubsampling(Span<const float> mel, int64_t frames,
   const int64_t f_in = config_.mel_bins;
   const int64_t c = config_.sub_channels;
   const float eps = float(config_.eps);
-  Conv2d3x3Stride2Pad1(mel.data, frames, f_in, 1, WeightF32(*file_, sub_c0_),
-                       has_sub_b0_ ? WeightF32(*file_, sub_b0_) : nullptr,
-                       has_sub_n0_ ? WeightF32(*file_, sub_n0_) : nullptr, eps,
-                       c, conv_buf0_.data);
+  Conv2d3x3Stride2Pad1(
+      mel, frames, f_in, 1, WeightF32(*file_, sub_c0_),
+      has_sub_b0_ ? WeightF32(*file_, sub_b0_) : F32WeightView{},
+      has_sub_n0_ ? WeightF32(*file_, sub_n0_) : F32WeightView{}, eps, c,
+      conv_buf0_);
   const int64_t t1 = (frames + 1) / 2;
   const int64_t f1 = (f_in + 1) / 2;
-  Conv2d3x3Stride2Pad1(conv_buf0_.data, t1, f1, c, WeightF32(*file_, sub_c1_),
-                       has_sub_b1_ ? WeightF32(*file_, sub_b1_) : nullptr,
-                       has_sub_n1_ ? WeightF32(*file_, sub_n1_) : nullptr, eps,
-                       c, conv_buf1_.data);
+  Conv2d3x3Stride2Pad1(
+      conv_buf0_, t1, f1, c, WeightF32(*file_, sub_c1_),
+      has_sub_b1_ ? WeightF32(*file_, sub_b1_) : F32WeightView{},
+      has_sub_n1_ ? WeightF32(*file_, sub_n1_) : F32WeightView{}, eps, c,
+      conv_buf1_);
   backend_->UploadRows(
       sub_flat_, 0, conv_buf1_.Sub(0, uint64_t(t_sub * sub_flat_dim_)));
   backend_->Linear(sub_out_, {sub_flat_}, t_sub, backend::Norm::None(),
@@ -306,17 +357,18 @@ void Gemma4Audio::RunCausalDepthwiseConv(const backend::Weight& dw,
                                          int64_t t_sub) {
   const int64_t dim = config_.hidden;
   const int64_t k = config_.conv_kernel;
-  const float* w = WeightF32(*file_, dw);
+  const F32WeightView w = WeightF32(*file_, dw);
   backend_->ReadRows(conv_act_, 0, t_sub,
                      dw_host_in_.Sub(0, uint64_t(t_sub * dim)));
   for (int64_t t = 0; t < t_sub; ++t) {
     for (int64_t c = 0; c < dim; ++c) {
       double sum = 0.0;
-      const float* wc = w + c * k;
+      const int64_t wc = c * k;
       for (int64_t j = 0; j < k; ++j) {
         const int64_t src_t = t - (k - 1 - j);
         if (src_t < 0) continue;
-        sum += double(dw_host_in_[uint64_t(src_t * dim + c)]) * double(wc[j]);
+        sum += double(dw_host_in_[uint64_t(src_t * dim + c)]) *
+               double(w[wc + j]);
       }
       dw_host_out_[uint64_t(t * dim + c)] = float(sum);
     }

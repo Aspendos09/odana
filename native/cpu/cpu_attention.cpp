@@ -90,11 +90,14 @@ void LoadBlock(const Context& c, const KvView& kv, int64_t kv_head, int64_t p0,
       continue;
     }
     if (kv.format == KvFormat::kFp16) {
-      const auto* half = reinterpret_cast<const uint16_t*>(src);
 #if defined(__aarch64__)
-      arm64::HalfToFloatRow(half, row, c.d);
+      arm64::HalfToFloatRow(reinterpret_cast<const uint16_t*>(src), row, c.d);
 #else
-      for (int64_t i = 0; i < c.d; ++i) row[i] = quants::HalfToFloat(half[i]);
+      for (int64_t i = 0; i < c.d; ++i) {
+        uint16_t h = 0;
+        std::memcpy(&h, src + i * 2, sizeof(h));
+        row[i] = quants::HalfToFloat(h);
+      }
 #endif
       continue;
     }
@@ -147,7 +150,9 @@ struct Queries {
   std::vector<const float*> rows;
   const uint8_t* q8 = nullptr;      // slots x head_bytes (Q8_0)
   std::vector<float> scales;        // slots x q8_blocks (few slots only)
-  const uint8_t* panels = nullptr;  // PanelQ8_0 [slots / 4][q8_blocks]
+#if defined(__aarch64__)
+  const arm64::PanelQ8_0* panels = nullptr;  // [slots / 4][q8_blocks]
+#endif
 };
 
 /// Prepares the quantized query forms once per work item.
@@ -170,15 +175,9 @@ void PrepareQueries(const Context& c, AttentionScratch& s, Queries* q) {
     }
     return;
   }
-  // Query panels first, then room for one block of key panels.
   const int64_t query_panels = (slots + kLanes - 1) / kLanes;
-  const int64_t key_panels = kAttnPositionBlock / kLanes;
-  constexpr int64_t kPanel = int64_t(sizeof(arm64::PanelQ8_0));
-  uint8_t* mem = Reserve(
-      s.panels,
-      size_t((query_panels + key_panels) * c.q8_blocks * kPanel + kPanel));
-  mem += (16 - reinterpret_cast<uintptr_t>(mem) % 16) % 16;  // NEON alignment
-  auto* panels = reinterpret_cast<arm64::PanelQ8_0*>(mem);
+  arm64::PanelQ8_0* panels =
+      Reserve(s.query_panels, size_t(query_panels * c.q8_blocks));
   for (int64_t p = 0; p < query_panels; ++p) {
     const uint8_t* ptrs[kLanes] = {};
     const int64_t rows = std::min(kLanes, slots - p * kLanes);
@@ -186,7 +185,7 @@ void PrepareQueries(const Context& c, AttentionScratch& s, Queries* q) {
     arm64::PackPanelQ8_0(ptrs, int(rows), c.q8_blocks,
                          panels + p * c.q8_blocks);
   }
-  q->panels = mem;
+  q->panels = panels;
 #else
   (void)c;
   (void)s;
@@ -196,8 +195,9 @@ void PrepareQueries(const Context& c, AttentionScratch& s, Queries* q) {
 
 #if defined(__aarch64__)
 /// SDOT scores of all query slots against np positions of a Q8_0 cache.
-void ScoreBlockSdot(const Context& c, const Queries& q, int64_t kv_head,
-                    int64_t p0, int64_t np, float* scores, int64_t stride) {
+void ScoreBlockSdot(const Context& c, const Queries& q, AttentionScratch& s,
+                    int64_t kv_head, int64_t p0, int64_t np, float* scores,
+                    int64_t stride) {
   const int64_t slots = int64_t(q.rows.size());
   const int64_t bytes = c.q8_blocks * kQ8Bytes;
   if (slots <= kLanes) {  // too few queries to pay for interleaving the keys
@@ -221,11 +221,10 @@ void ScoreBlockSdot(const Context& c, const Queries& q, int64_t kv_head,
     }
     return;
   }
-  const auto* queries = reinterpret_cast<const arm64::PanelQ8_0*>(q.panels);
   const int64_t query_panels = (slots + kLanes - 1) / kLanes;
-  auto* keys =
-      const_cast<arm64::PanelQ8_0*>(queries) + query_panels * c.q8_blocks;
   const int64_t key_panels = (np + kLanes - 1) / kLanes;
+  arm64::PanelQ8_0* keys =
+      Reserve(s.key_panels, size_t(key_panels * c.q8_blocks));
   for (int64_t k = 0; k < key_panels; ++k) {
     const uint8_t* ptrs[kLanes] = {};
     const int64_t rows = std::min(kLanes, np - k * kLanes);
@@ -238,7 +237,7 @@ void ScoreBlockSdot(const Context& c, const Queries& q, int64_t kv_head,
   for (int64_t i = 0; i < query_panels; ++i) {
     const int64_t used = std::min(kLanes, slots - i * kLanes);
     for (int64_t k = 0; k < key_panels; ++k) {
-      arm64::DotPanelQ8_0(queries + i * c.q8_blocks, keys + k * c.q8_blocks,
+      arm64::DotPanelQ8_0(q.panels + i * c.q8_blocks, keys + k * c.q8_blocks,
                           c.q8_blocks, dots);
       const int64_t rows = std::min(kLanes, np - k * kLanes);
       for (int64_t j = 0; j < used; ++j) {
@@ -252,14 +251,17 @@ void ScoreBlockSdot(const Context& c, const Queries& q, int64_t kv_head,
 
 /// Raw dot products of every slot with positions [p0, p0 + np) of a KV head:
 /// scores[slot * stride + p] for p in [0, np), np <= kAttnPositionBlock.
-void ScoreBlock(const Context& c, const Queries& q, int64_t kv_head, int64_t p0,
-                int64_t np, float* block, float* scores, int64_t stride) {
+void ScoreBlock(const Context& c, const Queries& q, AttentionScratch& s,
+                int64_t kv_head, int64_t p0, int64_t np, float* block,
+                float* scores, int64_t stride) {
   const int64_t slots = int64_t(q.rows.size());
 #if defined(__aarch64__)
   if (c.sdot_q8) {
-    ScoreBlockSdot(c, q, kv_head, p0, np, scores, stride);
+    ScoreBlockSdot(c, q, s, kv_head, p0, np, scores, stride);
     return;
   }
+#else
+  (void)s;
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
   if (c.x86_f16_keys) {
@@ -365,6 +367,10 @@ void FinishScores(const Context& c, float* s, int64_t len) {
     s[p] = std::exp(s[p] - max_s);
     sum += s[p];
   }
+  if (!(sum > 0.0f) || !std::isfinite(sum)) {
+    std::memset(s, 0, size_t(len) * sizeof(float));
+    return;
+  }
   const float inv = 1.0f / sum;
   for (int64_t p = 0; p < len; ++p) s[p] *= inv;
 #endif
@@ -399,7 +405,7 @@ void AttendRows(const Context& c, int64_t kv_head, int64_t r0, int64_t r1,
   // ignored below; the cache rows of the full batch are already written.
   for (int64_t p = 0; p < len; p += kAttnPositionBlock) {
     const int64_t np = std::min(kAttnPositionBlock, len - p);
-    ScoreBlock(c, q, kv_head, all.begin + p, np, block, scores + p, len);
+    ScoreBlock(c, q, s, kv_head, all.begin + p, np, block, scores + p, len);
   }
   for (int64_t i = 0; i < slots; ++i) {
     const Visible v =
@@ -443,22 +449,23 @@ void AttendSplitPositions(const Context& c, CpuPool& pool,
   pool.ParallelFor(parts, 1, [&](int tid, int64_t i0, int64_t i1) {
     AttentionScratch& s = scratch[size_t(tid)];
     float* block = Reserve(s.block, size_t(kAttnPositionBlock * c.d));
-    // One query set per KV head; the scratch keeps only the current one, so
-    // the sets are built here once per part.
-    std::vector<AttentionScratch> own(static_cast<size_t>(kv_heads));
+    // One query set per KV head; reuse per-thread split_own across calls.
+    if (s.split_own.size() < size_t(kv_heads)) {
+      s.split_own.resize(size_t(kv_heads));
+    }
     std::vector<Queries> q(static_cast<size_t>(kv_heads));
     for (int64_t h = 0; h < kv_heads; ++h) {
       for (int64_t g = 0; g < c.group; ++g) {
         q[size_t(h)].rows.push_back(job.q + (h * c.group + g) * c.d);
       }
-      PrepareQueries(c, own[size_t(h)], &q[size_t(h)]);
+      PrepareQueries(c, s.split_own[size_t(h)], &q[size_t(h)]);
     }
     for (int64_t part = i0; part < i1; ++part) {
       const int64_t end = std::min(len, (part + 1) * part_len);
       for (int64_t p = part * part_len; p < end; p += kStep) {
         const int64_t np = std::min(kStep, end - p);
         for (int64_t h = 0; h < kv_heads; ++h) {
-          ScoreBlock(c, q[size_t(h)], h, v.begin + p, np, block,
+          ScoreBlock(c, q[size_t(h)], s, h, v.begin + p, np, block,
                      scores + h * c.group * len + p, len);
         }
       }
@@ -504,6 +511,10 @@ void AttendSplitPositions(const Context& c, CpuPool& pool,
 
 void RunAttention(const AttentionJob& job, const CpuFacts& facts, CpuPool& pool,
                   std::vector<AttentionScratch>& scratch) {
+  if (job.n <= 0 || job.shape.heads <= 0 || job.shape.kv_heads <= 0 ||
+      job.shape.head_dim <= 0) {
+    return;
+  }
   if (scratch.size() < size_t(pool.threads())) {
     scratch.resize(size_t(pool.threads()));
   }

@@ -36,12 +36,19 @@ class Name {
     return *this;
   }
   constexpr Name& Add(int64_t number) {
+    uint64_t mag = 0;
+    if (number < 0) {
+      if (size_ < kNameCapacity) text_[size_++] = '-';
+      mag = uint64_t(-(number + 1)) + 1u;
+    } else {
+      mag = uint64_t(number);
+    }
     char digits[20] = {};
     int count = 0;
     do {
-      digits[count++] = char('0' + number % 10);
-      number /= 10;
-    } while (number > 0);
+      digits[count++] = char('0' + mag % 10u);
+      mag /= 10u;
+    } while (mag > 0);
     while (count > 0 && size_ < kNameCapacity) text_[size_++] = digits[--count];
     return *this;
   }

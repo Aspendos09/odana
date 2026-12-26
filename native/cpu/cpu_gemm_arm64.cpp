@@ -266,7 +266,20 @@ void GemmStripTile(StripType type, const void* strip, int strips,
                    int64_t nblocks, const PanelQ8K* x, int64_t panels,
                    int64_t tokens, int64_t b0, int64_t b1, float* y,
                    int64_t y_stride, bool add) {
-  if (panels > kMaxPanels) return;  // callers cap the tile (kGemmTilePanels)
+  // Generalize panels > kMaxPanels by chunking instead of silently returning.
+  if (panels > kMaxPanels) {
+    for (int64_t p = 0; p < panels; p += kMaxPanels) {
+      const int64_t width = std::min<int64_t>(kMaxPanels, panels - p);
+      const int64_t first_tok = p * kPanelTokens;
+      const int64_t chunk_toks =
+          std::min<int64_t>(width * kPanelTokens, tokens - first_tok);
+      if (chunk_toks <= 0) break;
+      GemmStripTile(type, strip, strips, nblocks, x + p * nblocks, width,
+                    chunk_toks, b0, b1, y + first_tok * y_stride, y_stride,
+                    add);
+    }
+    return;
+  }
   alignas(64) float acc[2 * kMaxPanels][4][4];
   std::memset(acc, 0, size_t(strips * panels) * sizeof(acc[0]));
   switch (type) {
@@ -496,18 +509,20 @@ void PackValuesQ8_0(const uint8_t* const* rows_ptr, int rows, int64_t nblocks,
 
 void MixPanelsQ8_0(const float* w, const PanelQ8_0* v, int64_t np,
                    int64_t nblocks, float* out) {
+  // Signed int14 split: hi = q >> 7 ([-127, 127]), lo = q - (hi << 7) ([0, 127]).
+  // Peak uses |s| so negative attention weights or scales are never dropped.
   constexpr int kLowBits = 7;
-  constexpr float kMaxWeight = 16383.0f;  // 7 high + 7 low bits, both int8
+  constexpr float kMaxWeight = 16255.0f;
   const int64_t panels = np / 4;
   for (int64_t b = 0; b < nblocks; ++b) {
-    // Weight times block scale, as integers relative to the largest.
+    // Weight times block scale, as signed integers relative to peak |scaled|.
     float scaled[kMixMaxPositions];
     float32x4_t peak = vdupq_n_f32(0.0f);
     for (int64_t k = 0; k < panels; ++k) {
       const float32x4_t s =
           vmulq_f32(vld1q_f32(w + k * 4), vld1q_f32(v[k * nblocks + b].d));
       vst1q_f32(scaled + k * 4, s);
-      peak = vmaxq_f32(peak, s);
+      peak = vmaxq_f32(peak, vabsq_f32(s));
     }
     const float max_weight = vmaxvq_f32(peak);
     if (!(max_weight > 0.0f)) continue;
@@ -516,14 +531,16 @@ void MixPanelsQ8_0(const float* w, const PanelQ8_0* v, int64_t np,
     int32x4_t hi[8], lo[8];
     for (int i = 0; i < 8; ++i) hi[i] = lo[i] = vdupq_n_s32(0);
     for (int64_t k = 0; k < panels; ++k) {
-      const uint32x4_t q =
-          vcvtnq_u32_f32(vmulq_n_f32(vld1q_f32(scaled + k * 4), to_int));
-      const uint16x4_t q16 = vmovn_u32(q);
-      const uint8x8_t h8 = vshrn_n_u16(vcombine_u16(q16, q16), kLowBits);
-      const uint8x8_t l8 = vand_u8(vmovn_u16(vcombine_u16(q16, q16)),
-                                   vdup_n_u8((1u << kLowBits) - 1));
-      const int8x16_t wh = vreinterpretq_s8_u8(vcombine_u8(h8, h8));
-      const int8x16_t wl = vreinterpretq_s8_u8(vcombine_u8(l8, l8));
+      const int32x4_t q =
+          vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(scaled + k * 4), to_int));
+      const int32x4_t qh = vshrq_n_s32(q, kLowBits);
+      const int32x4_t ql = vsubq_s32(q, vshlq_n_s32(qh, kLowBits));
+      const int16x4_t h16 = vmovn_s32(qh);
+      const int16x4_t l16 = vmovn_s32(ql);
+      const int8x8_t h8 = vmovn_s16(vcombine_s16(h16, h16));
+      const int8x8_t l8 = vmovn_s16(vcombine_s16(l16, l16));
+      const int8x16_t wh = vcombine_s8(h8, h8);
+      const int8x16_t wl = vcombine_s8(l8, l8);
       const PanelQ8_0& panel = v[k * nblocks + b];
 #pragma clang loop unroll(full)
       for (int i = 0; i < 8; ++i) {

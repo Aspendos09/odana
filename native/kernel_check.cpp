@@ -181,7 +181,7 @@ std::vector<float> ReadRows(backend::Backend& be, backend::Tensor t,
 backend::Tensor UploadRows(backend::Backend& be, const std::vector<float>& x,
                            int64_t n, int64_t cols) {
   const backend::Tensor t = be.Allocate(n, cols);
-  be.Upload(t, {const_cast<float*>(x.data()), uint64_t(n * cols)});
+  be.Upload(t, {x.data(), uint64_t(n * cols)});
   return t;
 }
 

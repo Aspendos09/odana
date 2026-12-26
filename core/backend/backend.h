@@ -188,6 +188,15 @@ struct StepTicket {
   uint32_t token_slot;
 };
 
+/// Explicit metadata for KV cache allocation (replaces positional pairing).
+enum class KvRole : uint8_t { kUnknown = 0, kKey = 1, kValue = 2 };
+enum class KvKind : uint8_t { kUnknown = 0, kFull = 1, kSliding = 2 };
+struct KvSlotSpec {
+  int32_t layer = -1;
+  KvKind kind = KvKind::kUnknown;
+  KvRole role = KvRole::kUnknown;
+};
+
 class Backend {
  public:
   /// True for dry-run planning backends (no device buffers or host weight
@@ -201,6 +210,12 @@ class Backend {
   /// stores FP16, half the bytes (ARCHITECTURE 5.3.6).
   [[nodiscard]] virtual Tensor AllocateKv(int64_t rows, int64_t cols) {
     return Allocate(rows, cols);
+  }
+  /// Backwards-compatible overload passing explicit layer/kind/role metadata.
+  [[nodiscard]] virtual Tensor AllocateKv(int64_t rows, int64_t cols,
+                                          KvSlotSpec spec) {
+    (void)spec;
+    return AllocateKv(rows, cols);
   }
   /// Allocates a recurrent state matrix (e.g. GatedDeltaNet state).
   /// Default: Allocate's FP32. Fast CPU with ODANA_GDN_FP16=1 stores FP16

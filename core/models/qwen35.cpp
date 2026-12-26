@@ -297,10 +297,13 @@ InitStatus Qwen35::CheckShapes() const {
                   Is(l.conv, c.conv_channels(), c.conv_kernel) &&
                   l.decay.cols == c.v_heads && l.dt_bias.cols == c.v_heads &&
                   l.ssm_norm.cols == c.state && Is(l.ssm_out, c.dim, c.inner);
-    if (!ok || !Is(l.gate, c.ffn, c.dim) || !Is(l.down, c.dim, c.ffn))
+    if (!ok || !Is(l.gate, c.ffn, c.dim) || !Is(l.up, c.ffn, c.dim) ||
+        !Is(l.down, c.dim, c.ffn))
       return InitStatus::kShapeMismatch;
   }
-  return embed_.cols == c.dim ? InitStatus::kOk : InitStatus::kShapeMismatch;
+  return (embed_.cols == c.dim && output_.cols == c.dim)
+             ? InitStatus::kOk
+             : InitStatus::kShapeMismatch;
 }
 
 InitStatus Qwen35::AllocateTensors(Allocator& allocator) {
@@ -426,9 +429,7 @@ bool Qwen35::SaveState(Span<uint8_t> dst) {
     return true;
   });
   if (!ok || off + kOffsetBytes != dst.size) return false;
-  const int64_t offset = rope_offset_;
-  const auto* from = reinterpret_cast<const uint8_t*>(&offset);
-  for (uint64_t i = 0; i < kOffsetBytes; ++i) dst[off + i] = from[i];
+  StoreLe<uint64_t>(dst.data + off, uint64_t(rope_offset_));
   return true;
 }
 
@@ -465,10 +466,8 @@ bool Qwen35::RestoreState(Span<const uint8_t> src, int32_t position) {
     return true;
   });
   if (!ok || off + kOffsetBytes != src.size) return false;
-  int64_t offset = 0;
-  auto* to = reinterpret_cast<uint8_t*>(&offset);
-  for (uint64_t i = 0; i < kOffsetBytes; ++i) to[i] = src[off + i];
-  if (offset > 0 || -offset > position) return false;
+  const int64_t offset = int64_t(LoadLe<uint64_t>(src.data + off));
+  if (offset > 0 || offset < -int64_t(position)) return false;
   rope_offset_ = int32_t(offset);
   next_position_ = position;
   return true;
@@ -613,7 +612,8 @@ bool Qwen35::ForwardNoHead(Span<const int32_t> tokens, int32_t first_position) {
 
 int32_t Qwen35::MtpDraft(int32_t next_token, int32_t position) {
   if (!has_mtp_ || next_token < 0 || next_token >= embed_.rows ||
-      position < 0 || position >= max_context_) {
+      position < 0 || position >= max_context_ || mtp_pos_ >= max_context_ ||
+      position + rope_offset_ < 0 || position + rope_offset_ >= max_context_) {
     return kInvalidInput;
   }
   backend::Backend& b = *backend_;
@@ -630,7 +630,7 @@ int32_t Qwen35::MtpDraft(int32_t next_token, int32_t position) {
            {x_, 0});
   // 3. Full-attention + FFN MTP block: contiguous KV slot mtp_pos_ (avoids
   //    attending over zero-filled earlier rows), RoPE at real `position`.
-  const int32_t kv_pos = mtp_pos_ < max_context_ ? mtp_pos_ : max_context_ - 1;
+  const int32_t kv_pos = mtp_pos_;
   GatedAttention(mtp_.block, 1, kv_pos, rope_, position + rope_offset_);
   FeedForward(mtp_.block, 1);
   mtp_pos_ = kv_pos + 1;
