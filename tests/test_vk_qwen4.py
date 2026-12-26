@@ -247,12 +247,26 @@ KV_Q8_MESSAGE = "KV Q8"
 
 
 def test_vulkan_qwen4_fast_defaults_to_q8_kv(evaluator, tiny, tmp_path):
-    """--fast Qwen4 keeps its KV cache in Q8 unless ODANA_KV_Q8=0 (KL against
-    exact <= 0.0033 over the answer on the real model, RESEARCH 36; the cache
-    room goes to experts in VRAM: 64K tg128 73 -> 79 tok/s)."""
-    _, log = run_eval(evaluator, tiny.path, tmp_path / "a.bin", {}, ["--fast"])
+    """--fast enables Q8 KV only when docs/quality.md (or ODANA_QUALITY_FILE)
+    records KL < 0.01 for the model, unless overridden by ODANA_KV_Q8=0."""
+    _, convert, _ = evaluator
+    # Without a quality entry for tiny-qwen4, --fast keeps F16 KV.
+    _, log = run_eval(evaluator, tiny.path, tmp_path / "none.bin", {}, ["--fast"])
+    assert KV_Q8_MESSAGE not in log, log
+    # With a passing quality entry, --fast enables Q8 KV automatically.
+    qfile = tmp_path / "quality.md"
+    qfile.write_text(
+        "| Model | Format | Prompt | KL |\n"
+        "|---|---|---|---|\n"
+        "| tiny-qwen4 | `--fast`, Q8 KV | test | 0,0033 |\n"
+    )
+    env_q = {"ODANA_QUALITY_FILE": convert(qfile)}
+    _, log = run_eval(evaluator, tiny.path, tmp_path / "a.bin", env_q, ["--fast"])
     assert KV_Q8_MESSAGE in log, log
-    _, log = run_eval(evaluator, tiny.path, tmp_path / "b.bin", {"ODANA_KV_Q8": "0"}, ["--fast"])
+    # Explicit ODANA_KV_Q8=0 still disables it even with a passing entry.
+    _, log = run_eval(
+        evaluator, tiny.path, tmp_path / "b.bin", {**env_q, "ODANA_KV_Q8": "0"}, ["--fast"]
+    )
     assert KV_Q8_MESSAGE not in log, log
 
 

@@ -65,6 +65,23 @@ def test_policy_gates_kv_q8_on_quality_table(native_build, tmp_path, monkeypatch
     pol_exact = _policy(native_build["lib"], q35, 12e9, 0, 4096)
     assert pol_exact["kv_q8"] == 0
 
+    # Short/generic name must NOT reverse-match a longer row in the table.
+    q_short = tiny_qwen35.write(tmp_path / "Qwen3.5.gguf")
+    pol_short = _policy(native_build["lib"], q_short, 12e9, 1, 4096)
+    assert pol_short["kv_q8"] == 0
+
+    # If ANY matching row has KL >= 0.01, default Q8 KV must be rejected.
+    qmixed = tmp_path / "mixed_quality.md"
+    qmixed.write_text(
+        "| Model | Format | Prompt | KL |\n"
+        "|---|---|---|---|\n"
+        "| Qwen3.5-4B-Q4_K_M | `--fast`, Q8_0 KV | 20 token | 0,002 |\n"
+        "| Qwen3.5-4B-Q4_K_M | `--fast`, Q8_0 KV | 4096 token | 0,030 |\n"
+    )
+    monkeypatch.setenv("ODANA_QUALITY_FILE", str(qmixed))
+    pol_mixed = _policy(native_build["lib"], q35, 12e9, 1, 4096)
+    assert pol_mixed["kv_q8"] == 0
+
 
 def test_policy_places_moe_experts_by_vram(native_build, tmp_path):
     q4 = tiny_qwen4.write(tmp_path / "Qwen4-35B-A3B.gguf").path

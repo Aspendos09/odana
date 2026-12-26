@@ -95,6 +95,8 @@ def prune_cache(
     total_bytes = 0
     removed_count = 0
     removed_bytes = 0
+    removed_o = False
+    o_dir = cache_dir / "o"
 
     for sub in PRUNE_SUBDIRS:
         sub_dir = cache_dir / sub
@@ -121,6 +123,8 @@ def prune_cache(
                 if remove_entry(child):
                     removed_count += 1
                     removed_bytes += size
+                    if sub_dir == o_dir:
+                        removed_o = True
                     continue
 
             remaining.append((mtime, size, child))
@@ -136,6 +140,20 @@ def prune_cache(
                 removed_count += 1
                 removed_bytes += size
                 total_bytes -= size
+                if child.parent == o_dir:
+                    removed_o = True
+
+    # Evicting from o/ leaves h/ manifests pointing to deleted generated headers
+    # (e.g. vk_shaders.h); clear h/ contents (keeping the dir itself, which zig
+    # expects to exist) whenever o/ is pruned.
+    h_dir = cache_dir / "h"
+    if removed_o and h_dir.is_dir():
+        try:
+            with os.scandir(h_dir) as it:
+                for de in it:
+                    remove_entry(Path(de.path))
+        except OSError:
+            pass
 
     try:
         stamp_file.touch()

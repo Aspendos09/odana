@@ -149,31 +149,30 @@ bool QualityTable::AllowsDefault(std::string_view model_name,
                                  std::string_view format) const {
   if (model_name.empty()) return false;
   const std::string low_name = Lower(model_name);
+  std::string norm_n = low_name;
+  for (char& ch : norm_n) {
+    if (ch == ' ' || ch == '_') ch = '-';
+  }
   const std::string norm_fmt = NormalizeFormat(format);
+  bool matched = false;
+  double worst_kl = 0.0;
   for (const QualityEntry& e : entries) {
-    if (e.format != norm_fmt || e.max_kl >= kQualityKlThreshold) continue;
+    if (e.format != norm_fmt) continue;
     const std::string pat = Lower(e.model_pattern);
-    // Match substring either way (e.g. "Qwen4-35B-A3B" inside GGUF name/stem).
-    if (!pat.empty() && (low_name.find(pat) != std::string::npos ||
-                         pat.find(low_name) != std::string::npos)) {
-      return true;
-    }
-    // Also match matching prefix tokens (model family + size) when spaces/dashes
-    // differ slightly.
+    if (pat.empty()) continue;
     std::string norm_pat = pat;
-    std::string norm_n = low_name;
     for (char& ch : norm_pat) {
       if (ch == ' ' || ch == '_') ch = '-';
     }
-    for (char& ch : norm_n) {
-      if (ch == ' ' || ch == '_') ch = '-';
-    }
-    if (!norm_pat.empty() && (norm_n.find(norm_pat) != std::string::npos ||
-                              norm_pat.find(norm_n) != std::string::npos)) {
-      return true;
+    // Pattern must match inside the model name (never reverse: "Qwen3.5" must
+    // not match "Qwen3.5-4B-Q4_K_M").
+    if (low_name.find(pat) != std::string::npos ||
+        norm_n.find(norm_pat) != std::string::npos) {
+      matched = true;
+      if (e.max_kl > worst_kl) worst_kl = e.max_kl;
     }
   }
-  return false;
+  return matched && worst_kl < kQualityKlThreshold;
 }
 
 ModelProperties ExtractModelProperties(const gguf::File& file,

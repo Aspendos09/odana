@@ -518,16 +518,16 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
         moe_gpu_layers = std::max(0, std::atoi(moe_env));
       } else if (props.has_moe_experts) {
         moe_gpu_layers = pol.moe_gpu_layers;
-        if (moe_gpu_layers >= 0) {
-          std::fprintf(stderr,
-                       "vram free %.2f GB, context %lld%s needs %.2f GB: "
-                       "experts of %lld blocks in VRAM\n",
-                       double(free_bytes) / 1e9,
-                       static_cast<long long>(pol.max_context),
-                       vk_backend_->kv_q8() ? " (KV Q8)" : "",
-                       double(pol.context_bytes) / 1e9,
-                       static_cast<long long>(moe_gpu_layers));
-        }
+        std::fprintf(stderr,
+                     "vram free %.2f GB, context %lld%s needs %.2f GB: "
+                     "experts of %s blocks in VRAM\n",
+                     double(free_bytes) / 1e9,
+                     static_cast<long long>(pol.max_context),
+                     vk_backend_->kv_q8() ? " (KV Q8)" : "",
+                     double(pol.context_bytes) / 1e9,
+                     moe_gpu_layers < 0
+                         ? "all"
+                         : std::to_string(moe_gpu_layers).c_str());
       }
       std::vector<vulkan::WeightPlace> places =
           WeightPlaces(file_, arch, moe_gpu_layers, props.host_only_embedding,
