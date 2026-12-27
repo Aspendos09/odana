@@ -361,6 +361,20 @@ void CpuBackend::CopyRowRange(Rows src, int64_t n, Rows dst) {
   }
 }
 
+void CpuBackend::Copy2D(Tensor src, int64_t src_stride, int64_t src_offset,
+                        Tensor dst, int64_t dst_stride, int64_t dst_offset,
+                        int64_t rows, int64_t cols) {
+  const Span<const float> s = tensors_[src.id];
+  const Span<float> d = tensors_[dst.id];
+  for (int64_t r = 0; r < rows; ++r) {
+    const uint64_t so = uint64_t(src_offset + r * src_stride);
+    const uint64_t doff = uint64_t(dst_offset + r * dst_stride);
+    for (int64_t c = 0; c < cols; ++c) {
+      d[doff + uint64_t(c)] = s[so + uint64_t(c)];
+    }
+  }
+}
+
 void CpuBackend::SigmoidGate(Tensor y, int64_t n, Heads gate,
                              int64_t head_dim) {
   const int64_t heads = y.cols / head_dim;
@@ -462,11 +476,21 @@ void CpuBackend::GatedDeltaNet(Tensor qkv, Tensor alpha, Tensor beta, int64_t n,
     const Span<float> v =
         row.Sub(2 * key_width, uint64_t(shape.v_heads) * v_dim);
     for (int64_t h = 0; h < shape.v_heads; ++h) {
-      const uint64_t kh = uint64_t(h % shape.k_heads) * k_dim;
-      const float g = Softplus(Row(alpha, r)[uint64_t(h)] + bias[uint64_t(h)]) *
-                      a[uint64_t(h)];
+      const uint64_t kh =
+          uint64_t(shape.contiguous_heads
+                       ? (h / (shape.v_heads / shape.k_heads))
+                       : (h % shape.k_heads)) *
+          k_dim;
+      const bool apply_decay =
+          shape.decay_stride <= 1 || (r % shape.decay_stride) == 0;
+      const float decay_val =
+          apply_decay
+              ? float(Exp(double(Softplus(Row(alpha, r)[uint64_t(h)] +
+                                          bias[uint64_t(h)]) *
+                                 a[uint64_t(h)])))
+              : 1.0f;
       DeltaRuleStep(Row(state, h), q.Sub(kh, k_dim), k.Sub(kh, k_dim),
-                    v.Sub(uint64_t(h) * v_dim, v_dim), float(Exp(double(g))),
+                    v.Sub(uint64_t(h) * v_dim, v_dim), decay_val,
                     Sigmoid(Row(beta, r)[uint64_t(h)]), scale, delta,
                     Row(out, r).Sub(uint64_t(h) * v_dim, v_dim));
     }
@@ -675,15 +699,34 @@ void CpuBackend::MoeSoftmaxFfn(Tensor x, int64_t n, const Weight& router,
   const Span<float> g = scratch.Sub(uint64_t(2 * experts), uint64_t(ff));
   const Span<float> u = scratch.Sub(uint64_t(2 * experts + ff), uint64_t(ff));
   const Span<float> y = scratch.Sub(uint64_t(2 * experts + 2 * ff), dim);
+  const auto is_masked = [&](int64_t e) {
+    if (moe_debug_hook_ == nullptr || moe_debug_hook_->mask.size != 8) {
+      return false;
+    }
+    const uint32_t w = moe_debug_hook_->mask[uint64_t(e >> 5)];
+    return (w & (1u << (e & 31))) != 0u;
+  };
   for (int64_t r = 0; r < n; ++r) {
     const Span<const float> h = Row(x, r);
     Matmul(router, h, 1, probs, experts, Output::kOverwrite);
-    float max_logit = probs[0];
-    for (const float p : probs) max_logit = p > max_logit ? p : max_logit;
+    float max_logit = -1e38f;
+    bool any_unmasked = false;
+    for (int64_t e = 0; e < experts; ++e) {
+      if (is_masked(e)) continue;
+      if (!any_unmasked || probs[uint64_t(e)] > max_logit) {
+        max_logit = probs[uint64_t(e)];
+        any_unmasked = true;
+      }
+    }
+    if (!any_unmasked) continue;
     float total = 0;
-    for (float& p : probs) {
-      p = float(Exp(double(p - max_logit)));
-      total += p;
+    for (int64_t e = 0; e < experts; ++e) {
+      if (is_masked(e)) {
+        probs[uint64_t(e)] = 0.0f;
+        continue;
+      }
+      probs[uint64_t(e)] = float(Exp(double(probs[uint64_t(e)] - max_logit)));
+      total += probs[uint64_t(e)];
     }
     if (!(total > 0.0f) || !IsFiniteF32(total)) continue;
     for (float& p : probs) p /= total;
@@ -691,9 +734,13 @@ void CpuBackend::MoeSoftmaxFfn(Tensor x, int64_t n, const Weight& router,
     for (float& c : chosen) c = 0;
     float picked = 0;
     const int64_t k_top = used < experts ? used : experts;
+    int32_t captured = 0;
+    const bool capture = (r == n - 1 && moe_debug_hook_ != nullptr &&
+                          moe_debug_hook_->out_count != nullptr);
     for (int64_t k = 0; k < k_top; ++k) {
       int64_t best = -1;
       for (int64_t e = 0; e < experts; ++e) {
+        if (is_masked(e)) continue;
         if (chosen[uint64_t(e)] == 0 &&
             (best < 0 || probs[uint64_t(e)] > probs[uint64_t(best)]))
           best = e;
@@ -701,8 +748,20 @@ void CpuBackend::MoeSoftmaxFfn(Tensor x, int64_t n, const Weight& router,
       if (best < 0) break;
       chosen[uint64_t(best)] = 1;
       picked += probs[uint64_t(best)];
+      if (capture && uint64_t(captured) < moe_debug_hook_->out_ids.size &&
+          uint64_t(captured) < moe_debug_hook_->out_weights.size) {
+        moe_debug_hook_->out_ids[uint64_t(captured)] = int32_t(best);
+        moe_debug_hook_->out_weights[uint64_t(captured)] = probs[uint64_t(best)];
+        ++captured;
+      }
     }
     const float norm = picked > kMoeSumMin ? picked : kMoeSumMin;
+    if (capture) {
+      for (int32_t k = 0; k < captured; ++k) {
+        moe_debug_hook_->out_weights[uint64_t(k)] /= norm;
+      }
+      *moe_debug_hook_->out_count = captured;
+    }
     for (float& v : y) v = 0;
     for (int64_t e = 0; e < experts; ++e) {
       if (chosen[uint64_t(e)] == 0) continue;
@@ -993,22 +1052,36 @@ void CpuBackend::Clamp(Tensor x, int64_t count, float lo, float hi) {
 
 void CpuBackend::ElemBinary(Tensor a, int64_t a_offset, Tensor b,
                             int64_t b_offset, int64_t count, uint32_t op,
-                            float scale_a, float scale_b) {
+                            float scale_a, float scale_b, int64_t b_wrap) {
+  const uint64_t b_len = uint64_t(b_wrap > 0 ? b_wrap : count);
   const Span<float> da = tensors_[a.id].Sub(uint64_t(a_offset), uint64_t(count));
-  const Span<const float> db =
-      tensors_[b.id].Sub(uint64_t(b_offset), uint64_t(count));
+  const Span<const float> db = tensors_[b.id].Sub(uint64_t(b_offset), b_len);
+  const uint64_t wrap = uint64_t(b_wrap);
   if (op == 0u) {
     for (uint64_t i = 0; i < uint64_t(count); ++i)
-      da[i] *= db[i] * scale_b;
+      da[i] *= db[wrap > 0 ? (i % wrap) : i] * scale_b;
   } else if (op == 1u) {
     for (uint64_t i = 0; i < uint64_t(count); ++i)
-      da[i] = scale_a * da[i] + scale_b * db[i];
+      da[i] = scale_a * da[i] + scale_b * db[wrap > 0 ? (i % wrap) : i];
   } else if (op == 2u) {
     for (uint64_t i = 0; i < uint64_t(count); ++i) da[i] *= scale_a;
   } else if (op == 3u) {
-    for (uint64_t i = 0; i < uint64_t(count); ++i) da[i] *= Sigmoid(db[i]);
+    for (uint64_t i = 0; i < uint64_t(count); ++i)
+      da[i] *= Sigmoid(db[wrap > 0 ? (i % wrap) : i]);
   } else if (op == 4u) {
     for (uint64_t i = 0; i < uint64_t(count); ++i) da[i] = Silu(da[i]);
+  } else if (op == 5u) {
+    for (uint64_t i = 0; i < uint64_t(count); ++i) {
+      const float r = da[i] > 0.0f ? da[i] : 0.0f;
+      da[i] = r * r;
+    }
+  } else if (op == 6u) {
+    for (uint64_t i = 0; i < uint64_t(count); ++i)
+      da[i] = scale_a * da[i] + scale_b;
+  } else if (op == 7u) {
+    for (uint64_t i = 0; i < uint64_t(count); ++i) da[i] = Softplus(da[i]);
+  } else if (op == 8u) {
+    for (uint64_t i = 0; i < uint64_t(count); ++i) da[i] = Sigmoid(da[i]);
   }
 }
 

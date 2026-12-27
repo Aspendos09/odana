@@ -183,7 +183,8 @@ void VkBackend::FullAttention(backend::Heads q, backend::Heads k,
   fa_key.group = shape.heads / shape.kv_heads;
   fa_key.head_dim = shape.head_dim;
   fa_key.fast_math = fast_math_;
-  const Choice fa_choice = SelectWithDb(fa_key, facts_, tuning_, &perf_db_);
+  const Choice fa_choice =
+      SelectWithDb(fa_key, facts_, tuning_, ActivePerfDb());
   LogFallbackOnce(fa_key, fa_choice);
   const bool f16 = fa_choice.variant == Variant::kFullAttentionF16;
   const bool d64 = f16 && shape.head_dim == 64;

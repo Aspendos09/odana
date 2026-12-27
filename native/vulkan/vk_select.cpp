@@ -101,6 +101,16 @@ static_assert(Select(LinearKey(kSelTypeIq4Xs, 200000, 2560, 1), kRdna2,
 static_assert(Select(LinearKey(kSelTypeF32, 128, 2560, 1, true, false), kRdna2,
                      kRdna2Tune)
                   .variant == Variant::kLinearSplitK);
+static_assert(Select(LinearKey(kSelTypeQ4_0, 2560, 2560, 1), kRdna2, kRdna2Tune)
+                  .variant == Variant::kLinearIq);
+static_assert(Select(LinearKey(kSelTypeQ4_0, 2560, 2560, 1), kRdna2, kRdna2Tune)
+                  .tier == Tier::kFast);
+static_assert(Select(LinearKey(kSelTypeQ4_1, 2560, 2560, 1), kRdna2, kRdna2Tune)
+                  .variant == Variant::kLinearIq);
+static_assert(Select(LinearKey(kSelTypeQ5_0, 2560, 2560, 1), kRdna2, kRdna2Tune)
+                  .variant == Variant::kLinearIq);
+static_assert(Select(LinearKey(kSelTypeQ5_1, 2560, 2560, 1), kRdna2, kRdna2Tune)
+                  .variant == Variant::kLinearIq);
 
 // GateUp guard: Q4_K uses fused DP4A, non-Q4_K falls back explicitly.
 constexpr OpKey GateUpKey(uint32_t g, uint32_t u, int64_t n) {
@@ -160,12 +170,22 @@ constexpr OpKey AttnKey(int64_t group, int64_t n, Layout kv,
   k.fast_math = true;
   return k;
 }
+static_assert(Select(AttnKey(3, 1, Layout::kKvQ8), kRdna2, kRdna2Tune)
+                  .variant == Variant::kAttentionDec);
+static_assert(Select(AttnKey(5, 1, Layout::kKvQ8), kRdna2, kRdna2Tune)
+                  .variant == Variant::kAttentionDec);
+static_assert(Select(AttnKey(6, 1, Layout::kKvQ8), kRdna2, kRdna2Tune)
+                  .variant == Variant::kAttentionDec);
 static_assert(Select(AttnKey(8, 1, Layout::kKvQ8), kRdna2, kRdna2Tune)
                   .variant == Variant::kAttentionDec);
-static_assert(Select(AttnKey(5, 1, Layout::kKvQ8), kRdna2, kRdna2Tune).tier ==
-              Tier::kSerial);
+static_assert(Select(AttnKey(3, 512, Layout::kKvF16), kRdna2, kRdna2Tune)
+                  .variant == Variant::kAttentionFa);
 static_assert(Select(AttnKey(4, 512, Layout::kKvF16), kRdna2, kRdna2Tune)
                   .variant == Variant::kAttentionFa);
+static_assert(Select(AttnKey(6, 512, Layout::kKvF16), kRdna2, kRdna2Tune)
+                  .variant == Variant::kAttentionFa);
+static_assert(Select(AttnKey(33, 512, Layout::kKvF16), kRdna2, kRdna2Tune).tier ==
+              Tier::kSerial);
 static_assert(Select(AttnKey(4, 512, Layout::kKvF16), kV3d, kV3dTune).tier ==
               Tier::kSerial);
 static_assert(Select(AttnKey(4, 1, Layout::kKvF16), kV3d, kV3dTune).tier ==

@@ -394,3 +394,62 @@ def test_thermostat_adapts_temperature_and_repels_low_entropy_rut(session):
     assert "ent_mean" in rep and "temp_mean" in rep and "repel_steps" in rep
     assert 0.3 <= rep["temp_mean"] <= 1.35
     assert rep["repel_steps"] >= 7
+
+
+def test_topk_logits_probs_and_choice_probs_match_numpy(session, tmp_path):
+    session.feed(TOKENS[:CUT])
+    full = session.logits(tmp_path / "full_topk.bin").astype(np.float64)
+    log_p = full - (full.max() + np.log(np.exp(full - full.max()).sum()))
+    probs_ref = np.exp(log_p)
+
+    top = session.topk_logits(5)
+    assert "probs" in top
+    assert len(top["ids"]) == len(top["values"]) == len(top["probs"]) == 5
+    expected_ids = [int(i) for i in np.argsort(-full, kind="stable")[:5]]
+    assert top["ids"] == expected_ids
+    assert sum(top["probs"]) <= 1.0 + 1e-6
+    for tid, val, prob in zip(top["ids"], top["values"], top["probs"]):
+        assert val == pytest.approx(float(full[tid]), abs=1e-5)
+        assert prob == pytest.approx(float(probs_ref[tid]), abs=1e-5)
+
+    choice = session.choice_probs(top["ids"])
+    for tid, prob, lp in zip(top["ids"], choice["probs"], choice["logprobs"]):
+        assert prob == pytest.approx(float(probs_ref[tid]), abs=1e-5)
+        assert lp == pytest.approx(float(log_p[tid]), abs=1e-5)
+
+
+def test_stall_gate_dormant_is_bit_identical_and_trips_on_low_entropy(session):
+    session.feed(TOKENS[:CUT])
+    session.save("g0")
+    base = session.generate(max_tokens=8, temperature=0.8, seed=7)
+
+    session.restore("g0")
+    dormant = session.generate(
+        max_tokens=8, temperature=0.8, seed=7,
+        target_ent=2.0, ent_kp=0.6, temp_min=0.3, temp_max=1.35,
+        gate_ent=1e-6, gate_streak=2, cool_ent=0.5, cool_after=2,
+    )
+    assert dormant["ids"] == base["ids"]
+    assert dormant["gate_trips"] == 0
+    assert dormant["gated_steps"] == 0
+
+    session.restore("g0")
+    # tiny_inkling has ~ln(256) ≈ 5.5 nats entropy; target_ent=8.0 tests raising temp.
+    tripped = session.generate(
+        max_tokens=8, temperature=0.8, seed=7,
+        target_ent=8.0, ent_kp=0.6, temp_min=0.3, temp_max=1.35,
+        gate_ent=10.0, gate_streak=2, cool_ent=20.0, cool_after=2,
+    )
+    assert tripped["gate_trips"] >= 1
+    assert tripped["gated_steps"] >= 5
+    assert tripped["temp_mean"] > 0.8
+
+
+def test_min_p_and_dry_multiplier_via_session(session):
+    session.feed(TOKENS[:CUT])
+    rep = session.generate(
+        max_tokens=8, temperature=0.8, seed=3,
+        min_p=0.1, dry_multiplier=0.8, dry_base=1.75, dry_allowed_length=2,
+    )
+    assert len(rep["ids"]) == 8
+    assert all(0 <= tid < m.VOCAB_UNPADDED for tid in rep["ids"])

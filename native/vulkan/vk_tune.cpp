@@ -32,7 +32,8 @@ std::vector<PerfDbRecord> CandidatesFor(const OpKey& key,
   };
 
   if (key.op == Op::kLinear || key.op == Op::kLinearMany) {
-    if (key.n >= kSelGemmMinTokens && IsKQuantType(key.ggml_type)) {
+    if (key.n >= kSelGemmMinTokens &&
+        (IsKQuantType(key.ggml_type) || key.ggml_type == kSelTypeQ8_0)) {
       for (uint32_t threads : {64u, 128u}) {
         for (uint32_t tn : {4u, 8u}) {
           PerfDbRecord r{};
@@ -43,11 +44,13 @@ std::vector<PerfDbRecord> CandidatesFor(const OpKey& key,
           add_if_ok(r);
         }
       }
-      for (uint32_t tile : {32u, 64u, 128u}) {
-        PerfDbRecord r{};
-        r.variant = Variant::kMulMmF16;
-        r.mulmm_tile = tile;
-        add_if_ok(r);
+      if (IsKQuantType(key.ggml_type)) {
+        for (uint32_t tile : {32u, 64u, 128u}) {
+          PerfDbRecord r{};
+          r.variant = Variant::kMulMmF16;
+          r.mulmm_tile = tile;
+          add_if_ok(r);
+        }
       }
     } else if (key.n == 1 &&
                (IsKQuantType(key.ggml_type) ||
@@ -58,12 +61,28 @@ std::vector<PerfDbRecord> CandidatesFor(const OpKey& key,
         r.matvec_rows = mr;
         add_if_ok(r);
       }
+    } else if (key.n == 1 &&
+               (IsK23LinearType(key.ggml_type) ||
+                IsIqLinearType(key.ggml_type))) {
+      for (uint32_t mr : {1u, 2u, 4u, 8u}) {
+        PerfDbRecord r{};
+        r.variant = Variant::kLinearIq;
+        r.matvec_rows = mr;
+        add_if_ok(r);
+      }
     }
   } else if (key.op == Op::kAttention && key.n > 1) {
     for (uint32_t fa : {16u, 32u, 64u}) {
       PerfDbRecord r{};
       r.variant = Variant::kAttentionFa;
       r.fa_rows = fa;
+      add_if_ok(r);
+    }
+  } else if (key.op == Op::kAttention && key.n == 1) {
+    for (uint32_t ds : {256u, 512u, 1024u}) {
+      PerfDbRecord r{};
+      r.variant = Variant::kAttentionDec;
+      r.dec_slice = ds;
       add_if_ok(r);
     }
   }

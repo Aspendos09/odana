@@ -14,6 +14,8 @@ namespace {
 using gguf::GgmlType;
 
 constexpr int kQK = 256;        // values per K-quant super-block
+constexpr int kQ2KBytes = 84;   // 16 scales, 64 qs, half d, half dmin
+constexpr int kQ3KBytes = 110;  // 32 hmask, 64 qs, 12 scales, half d
 constexpr int kQ4KBytes = 144;  // half d, half dmin, 12 scale bytes, 128 qs
 constexpr int kQ5KBytes = 176;  // half d, half dmin, 12 scales, 32 qh, 128 qs
 constexpr int kQ6KBytes = 210;  // 128 ql, 64 qh, 16 scales, half d
@@ -22,6 +24,73 @@ constexpr int kIq3SBytes = 110;   // half d, 64 qs, 8 qh, 32 signs, 4 scales
 constexpr int kIq4XsBytes = 136;  // half d, u16 scales_h, 4 scales_l, 128 qs
 
 uint16_t LoadU16(const uint8_t* p) { return uint16_t(p[0] | (p[1] << 8)); }
+uint32_t LoadU32(const uint8_t* p);
+
+/// Q2_K (dequantize_row_q2_K): 16 scale bytes (low 4 = scale, high 4 = min),
+/// 64 qs bytes (2 bits per value), fp16 d, fp16 dmin.
+void DequantizeQ2K(const uint8_t* block, float* y) {
+  const uint8_t* scales = block;
+  const uint8_t* q = block + 16;
+  const float d = HalfToFloat(LoadU16(block + 80));
+  const float min_val = HalfToFloat(LoadU16(block + 82));
+  int is = 0;
+  for (int n = 0; n < kQK; n += 128, q += 32) {
+    int shift = 0;
+    for (int j = 0; j < 4; ++j, shift += 2) {
+      uint8_t sc = scales[is++];
+      float dl = d * float(sc & 0xFu);
+      float ml = min_val * float(sc >> 4u);
+      for (int l = 0; l < 16; ++l) {
+        *y++ = dl * float((q[l] >> shift) & 3) - ml;
+      }
+      sc = scales[is++];
+      dl = d * float(sc & 0xFu);
+      ml = min_val * float(sc >> 4u);
+      for (int l = 0; l < 16; ++l) {
+        *y++ = dl * float((q[l + 16] >> shift) & 3) - ml;
+      }
+    }
+  }
+}
+
+/// Q3_K (dequantize_row_q3_K): 32 hmask bytes, 64 qs bytes, 12 packed 6-bit
+/// scale bytes (minus 32), fp16 d.
+void DequantizeQ3K(const uint8_t* block, float* y) {
+  const uint8_t* hm = block;
+  const uint8_t* q = block + 32;
+  const uint32_t a0 = LoadU32(block + 96);
+  const uint32_t a1 = LoadU32(block + 100);
+  const uint32_t tmp = LoadU32(block + 104);
+  constexpr uint32_t kMask1 = 0x03030303u;
+  constexpr uint32_t kMask2 = 0x0f0f0f0fu;
+  const uint32_t s[4] = {
+      (a0 & kMask2) | (((tmp >> 0) & kMask1) << 4),
+      (a1 & kMask2) | (((tmp >> 2) & kMask1) << 4),
+      ((a0 >> 4) & kMask2) | (((tmp >> 4) & kMask1) << 4),
+      ((a1 >> 4) & kMask2) | (((tmp >> 6) & kMask1) << 4),
+  };
+  const float d_all = HalfToFloat(LoadU16(block + 108));
+  int is = 0;
+  uint8_t m = 1;
+  for (int n = 0; n < kQK; n += 128, q += 32) {
+    int shift = 0;
+    for (int j = 0; j < 4; ++j, shift += 2, m = uint8_t(m << 1)) {
+      const int8_t sc0 = int8_t((s[is >> 2] >> (8 * (is & 3))) & 0xFFu);
+      ++is;
+      const float dl0 = d_all * float(int(sc0) - 32);
+      for (int l = 0; l < 16; ++l) {
+        *y++ = dl0 * float(int((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
+      }
+      const int8_t sc1 = int8_t((s[is >> 2] >> (8 * (is & 3))) & 0xFFu);
+      ++is;
+      const float dl1 = d_all * float(int(sc1) - 32);
+      for (int l = 0; l < 16; ++l) {
+        *y++ = dl1 * float(int((q[l + 16] >> shift) & 3) -
+                           ((hm[l + 16] & m) ? 0 : 4));
+      }
+    }
+  }
+}
 
 /// Scale and min of sub-block j from the 12 packed scale bytes
 /// (get_scale_min_k4).
@@ -363,6 +432,59 @@ void DequantizeIq4Xs(const uint8_t* block, float* y) {
   }
 }
 
+constexpr int kQ4_0Bytes = 18;  // half d, 16 nibble bytes
+constexpr int kQ4_1Bytes = 20;  // half d, half m, 16 nibble bytes
+constexpr int kQ5_0Bytes = 22;  // half d, uint32 qh, 16 nibble bytes
+constexpr int kQ5_1Bytes = 24;  // half d, half m, uint32 qh, 16 nibble bytes
+
+/// Q4_0 (dequantize_row_q4_0): fp16 d, 16 bytes of 4-bit nibbles (val - 8).
+void DequantizeQ4_0(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  const uint8_t* q = block + 2;
+  for (int j = 0; j < 16; ++j) {
+    y[j] = float(int(q[j] & 0xFu) - 8) * d;
+    y[j + 16] = float(int(q[j] >> 4u) - 8) * d;
+  }
+}
+
+/// Q4_1 (dequantize_row_q4_1): fp16 d, fp16 m, 16 nibble bytes (q * d + m).
+void DequantizeQ4_1(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  const float m = HalfToFloat(LoadU16(block + 2));
+  const uint8_t* q = block + 4;
+  for (int j = 0; j < 16; ++j) {
+    y[j] = float(q[j] & 0xFu) * d + m;
+    y[j + 16] = float(q[j] >> 4u) * d + m;
+  }
+}
+
+/// Q5_0 (dequantize_row_q5_0): fp16 d, u32 qh, 16 nibble bytes (val - 16).
+void DequantizeQ5_0(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  const uint32_t qh = LoadU32(block + 2);
+  const uint8_t* q = block + 6;
+  for (int j = 0; j < 16; ++j) {
+    const uint32_t xh0 = ((qh >> j) << 4u) & 0x10u;
+    const uint32_t xh1 = (qh >> (j + 12)) & 0x10u;
+    y[j] = float(int((q[j] & 0xFu) | xh0) - 16) * d;
+    y[j + 16] = float(int((q[j] >> 4u) | xh1) - 16) * d;
+  }
+}
+
+/// Q5_1 (dequantize_row_q5_1): fp16 d, fp16 m, u32 qh, 16 nibble bytes.
+void DequantizeQ5_1(const uint8_t* block, float* y) {
+  const float d = HalfToFloat(LoadU16(block));
+  const float m = HalfToFloat(LoadU16(block + 2));
+  const uint32_t qh = LoadU32(block + 4);
+  const uint8_t* q = block + 8;
+  for (int j = 0; j < 16; ++j) {
+    const uint32_t xh0 = ((qh >> j) << 4u) & 0x10u;
+    const uint32_t xh1 = (qh >> (j + 12)) & 0x10u;
+    y[j] = float((q[j] & 0xFu) | xh0) * d + m;
+    y[j + 16] = float((q[j] >> 4u) | xh1) * d + m;
+  }
+}
+
 }  // namespace
 
 float HalfToFloat(uint16_t half) {
@@ -442,9 +564,29 @@ bool Dequantize(uint32_t type, const uint8_t* src, int64_t n, float* dst) {
     case GgmlType::kQ2_0:
       Blocks(src, n, dst, kQ2_0Values, kQ2_0Bytes, DequantizeQ2_0);
       return true;
+    case GgmlType::kQ4_0:
+      Blocks(src, n, dst, 32, kQ4_0Bytes, DequantizeQ4_0);
+      return true;
+    case GgmlType::kQ4_1:
+      Blocks(src, n, dst, 32, kQ4_1Bytes, DequantizeQ4_1);
+      return true;
+    case GgmlType::kQ5_0:
+      Blocks(src, n, dst, 32, kQ5_0Bytes, DequantizeQ5_0);
+      return true;
+    case GgmlType::kQ5_1:
+      Blocks(src, n, dst, 32, kQ5_1Bytes, DequantizeQ5_1);
+      return true;
     case GgmlType::kQ8_0:
       for (int64_t i = 0; i < n / 32; ++i)
         DequantizeQ80(src + i * kQ8Bytes, dst + i * 32);
+      return true;
+    case GgmlType::kQ2_K:
+      for (int64_t i = 0; i < n / kQK; ++i)
+        DequantizeQ2K(src + i * kQ2KBytes, dst + i * kQK);
+      return true;
+    case GgmlType::kQ3_K:
+      for (int64_t i = 0; i < n / kQK; ++i)
+        DequantizeQ3K(src + i * kQ3KBytes, dst + i * kQK);
       return true;
     case GgmlType::kQ4_K:
       for (int64_t i = 0; i < n / kQK; ++i)

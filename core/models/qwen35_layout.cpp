@@ -3,11 +3,52 @@
 #include "models/qwen35_layout.h"
 
 #include "gguf/ggml_types.h"
+#include "models/blocks/deltanet.h"
 #include "models/gguf_lookup.h"
-#include "models/qwen35.h"
 
 namespace odana::models {
 namespace {
+
+struct LayoutDims {
+  int64_t layers = 0;
+  int64_t k_heads = 0;
+  int64_t v_heads = 0;
+  int64_t state = 0;
+  int64_t inner = 0;
+  constexpr int64_t conv_channels() const {
+    return blocks::DeltaNetConvChannels(k_heads, state, inner);
+  }
+};
+
+bool ReadLayoutDims(const gguf::File& file, Span<const KvOverride> overrides,
+                    LayoutDims* out) {
+  const auto read_i = [&](Str key, int64_t* dst, bool required) {
+    if (const KvOverride* ov = FindOverride(overrides, key)) {
+      if (ov->type != OverrideType::kInt) return false;
+      *dst = ov->int_value;
+      return true;
+    }
+    double v = 0;
+    if (Number(file, key, &v)) {
+      *dst = int64_t(v);
+      return true;
+    }
+    return !required;
+  };
+  int64_t total = 0, nextn = 0;
+  if (!read_i("qwen35.block_count"_str, &total, true) ||
+      !read_i("qwen35.nextn_predict_layers"_str, &nextn, false) ||
+      !read_i("qwen35.ssm.group_count"_str, &out->k_heads, true) ||
+      !read_i("qwen35.ssm.time_step_rank"_str, &out->v_heads, true) ||
+      !read_i("qwen35.ssm.state_size"_str, &out->state, true) ||
+      !read_i("qwen35.ssm.inner_size"_str, &out->inner, true)) {
+    return false;
+  }
+  if (nextn < 0 || nextn >= total) return false;
+  out->layers = total - nextn;
+  return out->layers > 0 && out->k_heads > 0 && out->v_heads > 0 &&
+         out->state > 0 && out->inner == out->v_heads * out->state;
+}
 
 enum class Part : uint8_t { kQkv, kGate, kBeta, kAlpha };
 
@@ -27,7 +68,7 @@ constexpr FusedPair kFusedPairs[] = {
 };
 constexpr uint64_t kPairCount = sizeof(kFusedPairs) / sizeof(kFusedPairs[0]);
 
-constexpr int64_t PartRows(const Qwen35Config& c, Part part) {
+constexpr int64_t PartRows(const LayoutDims& c, Part part) {
   switch (part) {
     case Part::kQkv:
       return c.conv_channels();
@@ -77,7 +118,7 @@ uint64_t FusedIndex(Str suffix) {
 enum class Action : uint8_t { kKeep, kSplit };
 
 Action ActionFor(const gguf::File& file, const gguf::TensorInfo& t,
-                 const Qwen35Config& c, uint64_t* pair) {
+                 const LayoutDims& c, uint64_t* pair) {
   int64_t block = 0;
   Str suffix{};
   if (!SplitBlockName(TensorName(file, t), &block, &suffix)) {
@@ -127,8 +168,8 @@ gguf::TensorInfo Slice(const gguf::TensorInfo& t, uint64_t row_bytes,
 
 InitStatus NormalizeQwen35Layout(gguf::File* file, Allocator& allocator,
                                  Span<const KvOverride> overrides) {
-  Qwen35Config c;
-  if (ReadQwen35Config(*file, &c, overrides) != InitStatus::kOk) {
+  LayoutDims c{};
+  if (!ReadLayoutDims(*file, overrides, &c)) {
     return InitStatus::kOk;
   }
   uint64_t count = 0, name_bytes = 0;

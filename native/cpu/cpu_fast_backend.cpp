@@ -1657,7 +1657,9 @@ void CpuFastBackend::GatedDeltaNet(backend::Tensor qkv, backend::Tensor alpha,
     std::vector<float> state_tmp;
     if (state_fp16) state_tmp.resize(static_cast<size_t>(kd * vd));
     for (int64_t h = h0; h < h1; ++h) {
-      const int64_t kh = h % shape.k_heads;
+      const int64_t kh =
+          shape.contiguous_heads ? (h / (shape.v_heads / shape.k_heads))
+                                 : (h % shape.k_heads);
       float* S = state_fp16 ? state_tmp.data() : s_data + h * kd * vd;
       if (state_fp16) {
         const uint16_t* Sh = s_hdata + h * kd * vd;
@@ -1683,6 +1685,9 @@ void CpuFastBackend::GatedDeltaNet(backend::Tensor qkv, backend::Tensor alpha,
         for (int64_t i = 0; i < kd; ++i) qs[i] *= q_scale;
       };
       const auto decay = [&](int64_t r) {
+        if (shape.decay_stride > 1 && (r % shape.decay_stride) != 0) {
+          return 1.0f;
+        }
         return std::exp(dec[h] * Softplus(a_data[r * alpha.cols + h] + dtb[h]));
       };
       prepare(0);
@@ -1716,7 +1721,10 @@ void CpuFastBackend::GatedDeltaNet(backend::Tensor qkv, backend::Tensor alpha,
         for (int64_t i = 0; i < kd; ++i) qn[i] *= q_scale;
 
         const float g =
-            std::exp(dec[h] * Softplus(a_data[r * alpha.cols + h] + dtb[h]));
+            (shape.decay_stride > 1 && (r % shape.decay_stride) != 0)
+                ? 1.0f
+                : std::exp(dec[h] *
+                           Softplus(a_data[r * alpha.cols + h] + dtb[h]));
         const float bt = Sigmoid(b_data[r * beta.cols + h]);
 
         float* oh = o_data + r * out.cols + h * vd;
@@ -2261,13 +2269,32 @@ void CpuFastBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
   float* y = moe_y_.data();
   uint8_t* chosen = moe_chosen_.data();
   const int64_t k_top = std::min(used, experts);
+  const auto is_masked = [&](int64_t e) {
+    if (moe_debug_hook_ == nullptr || moe_debug_hook_->mask.size != 8) {
+      return false;
+    }
+    const uint32_t w = moe_debug_hook_->mask[uint64_t(e >> 5)];
+    return (w & (1u << (e & 31))) != 0u;
+  };
   for (int64_t r = 0; r < n; ++r) {
     const float* h = xdata + r * dim;
     float* pr = moe_probs_.data() + r * experts;
-    float max_l = pr[0];
-    for (int64_t e = 1; e < experts; ++e) max_l = std::max(max_l, pr[e]);
+    float max_l = -std::numeric_limits<float>::infinity();
+    bool any_unmasked = false;
+    for (int64_t e = 0; e < experts; ++e) {
+      if (is_masked(e)) continue;
+      if (!any_unmasked || pr[e] > max_l) {
+        max_l = pr[e];
+        any_unmasked = true;
+      }
+    }
+    if (!any_unmasked) continue;
     float total = 0.0f;
     for (int64_t e = 0; e < experts; ++e) {
+      if (is_masked(e)) {
+        pr[e] = 0.0f;
+        continue;
+      }
       pr[e] = std::exp(pr[e] - max_l);
       total += pr[e];
     }
@@ -2275,16 +2302,32 @@ void CpuFastBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
     for (int64_t e = 0; e < experts; ++e) pr[e] /= total;
     std::fill_n(chosen, size_t(experts), uint8_t{0});
     float picked = 0.0f;
+    int32_t captured = 0;
+    const bool capture = (r == n - 1 && moe_debug_hook_ != nullptr &&
+                          moe_debug_hook_->out_count != nullptr);
     for (int64_t k = 0; k < k_top; ++k) {
       int64_t best = -1;
       for (int64_t e = 0; e < experts; ++e) {
+        if (is_masked(e)) continue;
         if (!chosen[size_t(e)] && (best < 0 || pr[e] > pr[best])) best = e;
       }
       if (best < 0) break;
       chosen[size_t(best)] = 1;
       picked += pr[best];
+      if (capture && uint64_t(captured) < moe_debug_hook_->out_ids.size &&
+          uint64_t(captured) < moe_debug_hook_->out_weights.size) {
+        moe_debug_hook_->out_ids[uint64_t(captured)] = int32_t(best);
+        moe_debug_hook_->out_weights[uint64_t(captured)] = pr[best];
+        ++captured;
+      }
     }
     const float norm = picked > kSoftmaxSumMin ? picked : kSoftmaxSumMin;
+    if (capture) {
+      for (int32_t k = 0; k < captured; ++k) {
+        moe_debug_hook_->out_weights[uint64_t(k)] /= norm;
+      }
+      *moe_debug_hook_->out_count = captured;
+    }
     std::fill_n(y, size_t(dim), 0.0f);
     for (int64_t e = 0; e < experts; ++e) {
       if (!chosen[size_t(e)]) continue;
@@ -2502,17 +2545,29 @@ void CpuFastBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
   float* y = moe_y_.data();
   uint8_t* chosen = moe_chosen_.data();
   const int64_t k_top = std::min(shape.used, experts);
+  const auto is_masked = [&](int64_t e) {
+    if (moe_debug_hook_ == nullptr || moe_debug_hook_->mask.size != 8) {
+      return false;
+    }
+    const uint32_t w = moe_debug_hook_->mask[uint64_t(e >> 5)];
+    return (w & (1u << (e & 31))) != 0u;
+  };
   for (int64_t r = 0; r < n; ++r) {
     const float* h = input + r * dim;
     const float* lr = moe_probs_.data() + r * experts;
-    for (int64_t e = 0; e < experts; ++e) probs[size_t(e)] = Sigmoid(lr[e]);
+    for (int64_t e = 0; e < experts; ++e) {
+      probs[size_t(e)] = is_masked(e) ? 0.0f : Sigmoid(lr[e]);
+    }
     std::fill_n(chosen, size_t(experts), uint8_t{0});
     float psum = 0.0f;
+    int32_t captured = 0;
+    const bool capture = (r == n - 1 && moe_debug_hook_ != nullptr &&
+                          moe_debug_hook_->out_count != nullptr);
     for (int64_t k = 0; k < k_top; ++k) {
       int64_t best = -1;
       float best_s = -INFINITY;
       for (int64_t e = 0; e < experts; ++e) {
-        if (chosen[size_t(e)]) continue;
+        if (chosen[size_t(e)] || is_masked(e)) continue;
         const float sc =
             probs[size_t(e)] + (bias != nullptr ? bias[e] : 0.0f);
         if (best < 0 || sc > best_s) {
@@ -2523,8 +2578,20 @@ void CpuFastBackend::MoeFfn(backend::Tensor x, int64_t n, backend::Norm norm,
       if (best < 0) break;
       chosen[size_t(best)] = 1;
       psum += probs[size_t(best)];
+      if (capture && uint64_t(captured) < moe_debug_hook_->out_ids.size &&
+          uint64_t(captured) < moe_debug_hook_->out_weights.size) {
+        moe_debug_hook_->out_ids[uint64_t(captured)] = int32_t(best);
+        moe_debug_hook_->out_weights[uint64_t(captured)] = probs[size_t(best)];
+        ++captured;
+      }
     }
     const float wscale = shape.weights_scale / (psum + kNormEps);
+    if (capture) {
+      for (int32_t k = 0; k < captured; ++k) {
+        moe_debug_hook_->out_weights[uint64_t(k)] *= wscale;
+      }
+      *moe_debug_hook_->out_count = captured;
+    }
     std::fill_n(y, size_t(dim), 0.0f);
     for (int64_t e = 0; e < experts; ++e) {
       if (!chosen[size_t(e)]) continue;
@@ -2865,15 +2932,32 @@ void CpuFastBackend::Clamp(backend::Tensor x, int64_t count, float lo,
   });
 }
 
+void CpuFastBackend::Copy2D(backend::Tensor src, int64_t src_stride,
+                            int64_t src_offset, backend::Tensor dst,
+                            int64_t dst_stride, int64_t dst_offset,
+                            int64_t rows, int64_t cols) {
+  if (rows <= 0 || cols <= 0 || src.id == 0 || src.id >= buffers_.size() ||
+      dst.id == 0 || dst.id >= buffers_.size()) {
+    return;
+  }
+  const float* s = F32Data(src) + src_offset;
+  float* d = F32Data(dst) + dst_offset;
+  for (int64_t r = 0; r < rows; ++r) {
+    std::memcpy(d + r * dst_stride, s + r * src_stride,
+                size_t(cols) * sizeof(float));
+  }
+}
+
 void CpuFastBackend::ElemBinary(backend::Tensor a, int64_t a_offset,
                                 backend::Tensor b, int64_t b_offset,
                                 int64_t count, uint32_t op, float scale_a,
-                                float scale_b) {
+                                float scale_b, int64_t b_wrap) {
   int64_t a_end = 0, b_end = 0;
+  const int64_t b_span = b_wrap > 0 ? b_wrap : count;
   if (count <= 0 || a_offset < 0 || b_offset < 0 || a.id == 0 ||
       a.id >= buffers_.size() || b.id == 0 || b.id >= buffers_.size() ||
       !CheckedAddI64(a_offset, count, &a_end) ||
-      !CheckedAddI64(b_offset, count, &b_end) ||
+      !CheckedAddI64(b_offset, b_span, &b_end) ||
       uint64_t(a_end) > buffers_[a.id].bytes / sizeof(float) ||
       uint64_t(b_end) > buffers_[b.id].bytes / sizeof(float)) {
     return;
@@ -2882,20 +2966,38 @@ void CpuFastBackend::ElemBinary(backend::Tensor a, int64_t a_offset,
   const float* db = F32Data(b) + b_offset;
   pool_.ParallelFor(count, 1024, [&](int, int64_t i0, int64_t i1) {
     if (op == 0u) {
-      for (int64_t i = i0; i < i1; ++i) da[i] *= db[i] * scale_b;
+      for (int64_t i = i0; i < i1; ++i)
+        da[i] *= db[b_wrap > 0 ? (i % b_wrap) : i] * scale_b;
     } else if (op == 1u) {
       for (int64_t i = i0; i < i1; ++i) {
-        da[i] = scale_a * da[i] + scale_b * db[i];
+        da[i] = scale_a * da[i] + scale_b * db[b_wrap > 0 ? (i % b_wrap) : i];
       }
     } else if (op == 2u) {
       for (int64_t i = i0; i < i1; ++i) da[i] *= scale_a;
     } else if (op == 3u) {
       for (int64_t i = i0; i < i1; ++i) {
-        da[i] /= 1.0f + std::exp(-db[i]);
+        da[i] /= 1.0f + std::exp(-db[b_wrap > 0 ? (i % b_wrap) : i]);
       }
     } else if (op == 4u) {
       for (int64_t i = i0; i < i1; ++i) {
         da[i] /= 1.0f + std::exp(-da[i]);
+      }
+    } else if (op == 5u) {
+      for (int64_t i = i0; i < i1; ++i) {
+        const float r = da[i] > 0.0f ? da[i] : 0.0f;
+        da[i] = r * r;
+      }
+    } else if (op == 6u) {
+      for (int64_t i = i0; i < i1; ++i) {
+        da[i] = scale_a * da[i] + scale_b;
+      }
+    } else if (op == 7u) {
+      for (int64_t i = i0; i < i1; ++i) {
+        da[i] = Softplus(da[i]);
+      }
+    } else if (op == 8u) {
+      for (int64_t i = i0; i < i1; ++i) {
+        da[i] = 1.0f / (1.0f + std::exp(-da[i]));
       }
     }
   });

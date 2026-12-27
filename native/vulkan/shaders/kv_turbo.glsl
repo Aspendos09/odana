@@ -1,10 +1,24 @@
-// Shared helpers for Hadamard-rotated 4-bit Lloyd-Max KV cache (-DKV_TURBO).
+// Shared helpers for Hadamard-rotated 4-bit KV cache (-DKV_TURBO):
+//   default       : 16-level N(0,1) Lloyd-Max LUT (sigma scale)
+//   -DKV_TURBO_D4 : zero-LUT Dual-Shell Conway-Sloane D4 lattice (amax/7 scale)
 // Layout per 128-dim block (17 uints = 68 bytes = 4.25 bits/element):
-//   uint[0]      : float sigma = sqrt(mean(rotated_x^2))
-//   uint[1..16]  : 8 x 4-bit N(0,1) Lloyd-Max indices per uint (dims 0..127)
+//   uint[0]      : float scale (sigma or amax/7)
+//   uint[1..16]  : 8 x 4-bit indices or 2 x 16-bit D4 words per uint
 // Requires local_size_x == 32 when WHT / quantization helpers are used;
 // shaders that only unpack existing KV blocks define KV_TURBO_UNPACK_ONLY.
 
+#ifdef KV_TURBO_D4
+vec4 TurboUnpackVec4(uint word, uint hi_half, float scale) {
+  uint s = (word >> (hi_half * 16u)) & 0xFFFFu;
+  int u0 = bitfieldExtract(int(s), 0, 4);
+  int u1 = bitfieldExtract(int(s), 4, 4);
+  int u2 = bitfieldExtract(int(s), 8, 4);
+  int q3_hi = bitfieldExtract(int(s), 12, 3);
+  int u3 = (q3_hi << 1) | ((u0 ^ u1 ^ u2) & 1);
+  float mult = ((s & 0x8000u) != 0u) ? 1.0 : 0.5;
+  return vec4(u0, u1, u2, u3) * (scale * mult);
+}
+#else
 const float kTurbo4Centroids[16] = float[16](
     -2.7326, -2.0690, -1.6180, -1.2562,
     -0.9424, -0.6568, -0.3881, -0.1284,
@@ -19,6 +33,7 @@ vec4 TurboUnpackVec4(uint word, uint hi_half, float sigma) {
       kTurbo4Centroids[(s >> 8u) & 15u],
       kTurbo4Centroids[(s >> 12u) & 15u]) * sigma;
 }
+#endif
 
 #ifndef KV_TURBO_UNPACK_ONLY
 shared float sh_wht[128];
@@ -93,6 +108,72 @@ float TurboRms128(uint lane, vec4 v) {
   return sqrt(sh_rms[0] / 128.0);
 }
 
+// Computes max(|x|) across 128 dims held in vec4 v, leaving sh_wht untouched.
+float TurboMax128(uint lane, vec4 v) {
+  vec4 av = abs(v);
+  sh_rms[lane] = max(max(av.x, av.y), max(av.z, av.w));
+  barrier();
+  for (uint s = 16u; s > 0u; s >>= 1u) {
+    if (lane < s) sh_rms[lane] = max(sh_rms[lane], sh_rms[lane + s]);
+    barrier();
+  }
+  return sh_rms[0];
+}
+
+#ifdef KV_TURBO_D4
+float TurboBlockScale128(uint lane, vec4 v) {
+  return TurboMax128(lane, v) * (1.0 / 7.0);
+}
+
+// Rounds x to the nearest even-sum D4 lattice point inside [-8..7]^4.
+ivec4 D4NearestEven(vec4 x) {
+  ivec4 q = ivec4(clamp(round(x), -8.0, 7.0));
+  if (((q.x ^ q.y ^ q.z ^ q.w) & 1) == 0) return q;
+  float best_cost = 1e30;
+  int best_k = 0;
+  int best_val = q.x;
+  for (int k = 0; k < 4; ++k) {
+    int step = (x[k] >= float(q[k])) ? 1 : -1;
+    int cand = q[k] + step;
+    if (cand < -8 || cand > 7) cand = q[k] - step;
+    float cost = abs(x[k] - float(cand)) - abs(x[k] - float(q[k]));
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_k = k;
+      best_val = cand;
+    }
+  }
+  q[best_k] = best_val;
+  return q;
+}
+
+uint D4Pack16(vec4 vn) {
+  ivec4 q_hi = D4NearestEven(vn);
+  ivec4 q_lo = D4NearestEven(vn * 2.0);
+  vec4 d_hi = vec4(q_hi) - vn;
+  vec4 d_lo = vec4(q_lo) * 0.5 - vn;
+  uint shell = (dot(d_lo, d_lo) <= dot(d_hi, d_hi)) ? 0u : 1u;
+  ivec4 q = (shell == 0u) ? q_lo : q_hi;
+  int u3_lsb = (q.x ^ q.y ^ q.z) & 1;
+  uint u0 = uint(q.x) & 15u;
+  uint u1 = uint(q.y) & 15u;
+  uint u2 = uint(q.z) & 15u;
+  uint q3_hi = uint((q.w - u3_lsb) >> 1) & 7u;
+  return u0 | (u1 << 4u) | (u2 << 8u) | (q3_hi << 12u) | (shell << 15u);
+}
+
+uint TurboPack8(uint base_idx, float inv_scale) {
+  vec4 v0 = vec4(sh_wht[base_idx + 0u], sh_wht[base_idx + 1u],
+                 sh_wht[base_idx + 2u], sh_wht[base_idx + 3u]) * inv_scale;
+  vec4 v1 = vec4(sh_wht[base_idx + 4u], sh_wht[base_idx + 5u],
+                 sh_wht[base_idx + 6u], sh_wht[base_idx + 7u]) * inv_scale;
+  return D4Pack16(v0) | (D4Pack16(v1) << 16u);
+}
+#else
+float TurboBlockScale128(uint lane, vec4 v) {
+  return TurboRms128(lane, v);
+}
+
 uint TurboQuantize4(float x) {
   if (x >= 0.0) {
     if (x >= 1.0993) {
@@ -117,4 +198,5 @@ uint TurboPack8(uint base_idx, float inv_sigma) {
   }
   return w;
 }
+#endif
 #endif

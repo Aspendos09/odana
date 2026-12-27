@@ -13,13 +13,14 @@
 #include "backend/backend.h"
 #include "base/heap.h"
 #include "engine/policy.h"
+#include "engine/runtime_config.h"
+#include "models/dory2.h"
 #include "models/gguf_lookup.h"
-#include "models/gemma4.h"
+#include "models/graph_model.h"
 #include "models/inkling2.h"
-#include "models/qwen3.h"
-#include "models/qwen35.h"
 #include "models/qwen35_layout.h"
 #include "models/qwen4exp.h"
+#include "models/recipe.h"
 #include "quants/dequant.h"
 #include "vulkan/vk_perfdb.h"
 
@@ -143,9 +144,13 @@ class PlanBackend final : public backend::Backend {
     k.cols = gate.cols;
     k.n = n;
     k.fast_math = fast_math_;
+    const auto mmq_ok = [&](uint32_t t, int64_t cols) {
+      return t == kSelTypeQ8_0 ? (cols % kSelMmqQ8_0ColStep == 0)
+                               : (IsKQuantType(t) &&
+                                  cols % kSelSuperBlockValues == 0);
+    };
     k.has_q8_input = fast_math_ && facts_.int_dot && n >= kSelGemmMinTokens &&
-                     IsKQuantType(gate.type) && IsKQuantType(up.type) &&
-                     gate.cols % kSelSuperBlockValues == 0;
+                     mmq_ok(gate.type, gate.cols) && mmq_ok(up.type, up.cols);
     const double bytes = WeightBytes(gate) + WeightBytes(up);
     const double flops = 4.0 * double(gate.rows) * double(gate.cols) * n;
     Record(k, bytes, flops);
@@ -505,38 +510,52 @@ std::string RunPlan(const gguf::File& file, const DeviceFacts& facts,
     (void)models::NormalizeQwen35Layout(&plan_file, Heap());
   }
   PlanBackend be(facts, tuning, fast_math, kv_q8, db);
-  models::Qwen3 q3;
-  models::Qwen35 q35;
+  models::Dory2 d2;
   models::Inkling2 ink;
   models::Qwen4 q4;
-  models::Gemma4 g4;
+  models::GraphModel gm;
   models::Model* model = nullptr;
   models::InitStatus st = models::InitStatus::kUnsupportedBackend;
   const int32_t batch = std::min<int32_t>(kPlanMaxBatch, context);
+  const bool force_graph = engine::EnvFlag("ODANA_FORCE_GRAPH_MODEL");
 
-  if (models::SameText(arch, "qwen3"_str)) {
-    st = q3.Init(plan_file, be, Heap(), context, batch);
-    model = &q3;
-  } else if (models::SameText(arch, "qwen35"_str)) {
-    st = q35.Init(plan_file, be, Heap(), context, batch);
-    model = &q35;
-  } else if (models::SameText(arch, "inkling2_loop"_str)) {
+  if (!force_graph && models::SameText(arch, "inkling2_loop"_str)) {
     st = ink.Init(plan_file, be, Heap(), context, batch);
     model = &ink;
-  } else if (models::SameText(arch, "qwen4exp"_str)) {
+  } else if (!force_graph && models::SameText(arch, "qwen4exp"_str)) {
     st = q4.Init(plan_file, be, Heap(), context, batch, models::HostTable{});
     model = &q4;
-  } else if (models::SameText(arch, "gemma4"_str)) {
-    st = g4.Init(plan_file, be, Heap(), context, batch);
-    model = &g4;
+  } else if (!force_graph && models::SameText(arch, "dory2"_str)) {
+    st = d2.Init(plan_file, be, Heap(), context, batch);
+    model = &d2;
   } else {
-    if (unsupported_out) *unsupported_out = 1;
-    if (fallbacks_out) *fallbacks_out = 0;
-    return "plan: arch=" + arch_name +
-           " profile=" + FamilyName(ClassifyFamily(facts)) +
-           " fast=" + (fast_math ? "1" : "0") +
-           " ctx=" + std::to_string(context) +
-           " fallbacks=0 unsupported=1\nerror: unsupported architecture\n";
+    models::RecipeDiagnostic diag{};
+    st = gm.Init(plan_file, be, Heap(), context, batch, {}, &diag);
+    model = &gm;
+    if (st != models::InitStatus::kOk) {
+      if (unsupported_out) *unsupported_out = 1;
+      if (fallbacks_out) *fallbacks_out = 0;
+      std::string err = "plan: arch=" + arch_name +
+                        " profile=" + FamilyName(ClassifyFamily(facts)) +
+                        " fast=" + (fast_math ? "1" : "0") +
+                        " ctx=" + std::to_string(context) +
+                        " fallbacks=0 unsupported=1\nerror: unsupported "
+                        "architecture";
+      if (diag.missing_key.view().size > 0) {
+        const Str mk = diag.missing_key.view();
+        err += " (missing key: " + std::string(mk.data, mk.size) + ")";
+      } else if (diag.unrecognized_count > 0) {
+        err += " (unrecognized tensors: ";
+        for (uint32_t i = 0; i < diag.unrecognized_count; ++i) {
+          if (i > 0) err += ", ";
+          const Str u = diag.unrecognized[i].view();
+          err.append(u.data, u.size);
+        }
+        err += ")";
+      }
+      err += "\n";
+      return err;
+    }
   }
   if (st != models::InitStatus::kOk) {
     if (unsupported_out) *unsupported_out = 1;
@@ -615,6 +634,158 @@ std::string RunPlan(const gguf::File& file, const DeviceFacts& facts,
       std::snprintf(line, sizeof(line), "prompt totals: %.1f MB, %.2f GFLOP\n",
                     phase_bytes / (1024.0 * 1024.0), phase_flops / 1e9);
       out += line;
+    }
+  }
+  return out;
+}
+
+namespace {
+
+bool IsSpecializedArch(Str arch) {
+  return models::SameText(arch, "inkling2_loop"_str) ||
+         models::SameText(arch, "qwen4exp"_str) ||
+         models::SameText(arch, "dory2"_str);
+}
+
+std::string JsonEscape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  for (char c : s) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out += c;
+        break;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string FormatRecipeReport(const gguf::File& file, bool as_json,
+                               bool* supported_out) {
+  const Str arch = ArchOf(file);
+  const std::string arch_name(arch.data, arch.size);
+  gguf::File plan_file = file;
+  if (models::SameText(arch, "qwen35"_str)) {
+    (void)models::NormalizeQwen35Layout(&plan_file, Heap());
+  }
+  const bool specialized = IsSpecializedArch(arch);
+  models::ModelRecipe recipe{};
+  models::RecipeDiagnostic diag{};
+  const models::InitStatus st =
+      models::DeriveRecipeFromGguf(plan_file, Heap(), &recipe, &diag);
+  const bool graph_ok = (st == models::InitStatus::kOk);
+  const bool supported = specialized || graph_ok;
+  if (supported_out != nullptr) *supported_out = supported;
+  const std::string dispatch =
+      specialized ? "specialized" : (graph_ok ? "graph_model" : "unsupported");
+
+  std::string missing_key;
+  std::vector<std::string> unrecognized;
+  if (!specialized) {
+    if (diag.missing_key.view().size > 0) {
+      const Str mk = diag.missing_key.view();
+      missing_key.assign(mk.data, mk.size);
+    }
+    unrecognized.reserve(diag.unrecognized_count);
+    for (uint32_t i = 0; i < diag.unrecognized_count; ++i) {
+      const Str u = diag.unrecognized[i].view();
+      unrecognized.emplace_back(u.data, u.size);
+    }
+  }
+
+  if (as_json) {
+    std::string out;
+    out += "{\n";
+    out += "  \"arch\": \"" + JsonEscape(arch_name) + "\",\n";
+    out += "  \"dispatch\": \"" + dispatch + "\",\n";
+    out += "  \"supported\": " + std::string(supported ? "true" : "false") + ",\n";
+    out += "  \"layers\": " + std::to_string(recipe.layers_count) + ",\n";
+    out += "  \"dim\": " + std::to_string(recipe.dim) + ",\n";
+    out += "  \"vocab\": " + std::to_string(recipe.vocab) + ",\n";
+    out += "  \"tied_output\": " +
+           std::string(recipe.tied_output ? "true" : "false") + ",\n";
+    out += "  \"final_softcap\": " + std::to_string(recipe.final_softcap) + ",\n";
+    out += "  \"missing_key\": \"" + JsonEscape(missing_key) + "\",\n";
+    out += "  \"unrecognized_tensors\": [";
+    for (size_t i = 0; i < unrecognized.size(); ++i) {
+      if (i > 0) out += ", ";
+      out += "\"" + JsonEscape(unrecognized[i]) + "\"";
+    }
+    out += "],\n";
+    out += "  \"layer_specs\": [";
+    if (graph_ok) {
+      for (uint64_t i = 0; i < recipe.layers.size; ++i) {
+        const models::LayerRecipe& l = recipe.layers[i];
+        if (i > 0) out += ",";
+        out += "\n    {\"index\": " + std::to_string(i) +
+               ", \"mixer\": \"" + models::MixerKindName(l.mixer) + "\"" +
+               ", \"ffn\": \"" + models::FfnKindName(l.ffn) + "\"" +
+               ", \"heads\": " + std::to_string(l.heads) +
+               ", \"kv_heads\": " + std::to_string(l.kv_heads) +
+               ", \"head_dim\": " + std::to_string(l.head_dim) +
+               ", \"ffn_dim\": " + std::to_string(l.ffn_dim) +
+               ", \"qk_norm\": " + (l.has_qk_norm ? "true" : "false") +
+               ", \"has_v\": " + (l.has_v ? "true" : "false") +
+               ", \"rope\": " + (l.use_rope ? "true" : "false") +
+               ", \"sliding_window\": " + std::to_string(l.sliding_window) +
+               ", \"attn_softcap\": " + std::to_string(l.attn_softcap) +
+               ", \"post_attn_norm\": " + (l.has_post_attn_norm ? "true" : "false") +
+               ", \"post_ffn_norm\": " + (l.has_post_ffn_norm ? "true" : "false") +
+               "}";
+      }
+      if (recipe.layers.size > 0) out += "\n  ";
+    }
+    out += "]\n}\n";
+    return out;
+  }
+
+  std::string out;
+  out += "recipe: arch=" + arch_name + " dispatch=" + dispatch +
+         " supported=" + (supported ? "1" : "0") +
+         " layers=" + std::to_string(recipe.layers_count) +
+         " dim=" + std::to_string(recipe.dim) +
+         " vocab=" + std::to_string(recipe.vocab) + "\n";
+  if (!missing_key.empty()) {
+    out += "missing_key: " + missing_key + "\n";
+  }
+  if (!unrecognized.empty()) {
+    out += "unrecognized_tensors:";
+    for (const std::string& t : unrecognized) out += " " + t;
+    out += "\n";
+  }
+  if (graph_ok) {
+    for (uint64_t i = 0; i < recipe.layers.size; ++i) {
+      const models::LayerRecipe& l = recipe.layers[i];
+      char buf[256]{};
+      std::snprintf(
+          buf, sizeof(buf),
+          "  blk.%llu: mixer=%s ffn=%s heads=%lld/%lld hd=%lld ffn_dim=%lld "
+          "qk_norm=%d has_v=%d rope=%d swa=%d post_attn=%d post_ffn=%d\n",
+          static_cast<unsigned long long>(i), models::MixerKindName(l.mixer),
+          models::FfnKindName(l.ffn), static_cast<long long>(l.heads),
+          static_cast<long long>(l.kv_heads),
+          static_cast<long long>(l.head_dim),
+          static_cast<long long>(l.ffn_dim), l.has_qk_norm ? 1 : 0,
+          l.has_v ? 1 : 0, l.use_rope ? 1 : 0, int(l.sliding_window),
+          l.has_post_attn_norm ? 1 : 0, l.has_post_ffn_norm ? 1 : 0);
+      out += buf;
     }
   }
   return out;

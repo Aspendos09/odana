@@ -26,6 +26,10 @@ namespace odana::vulkan::internal {
 
 constexpr uint32_t kGgmlF32 = 0;
 constexpr uint32_t kGgmlF16 = 1;  // widened to F32 on upload
+constexpr uint32_t kGgmlQ4_0 = 2;
+constexpr uint32_t kGgmlQ4_1 = 3;
+constexpr uint32_t kGgmlQ5_0 = 6;
+constexpr uint32_t kGgmlQ5_1 = 7;
 constexpr uint32_t kGgmlQ8_0 = 8;
 constexpr uint32_t kGgmlIq3Xxs = 18;
 constexpr uint32_t kGgmlIq3S = 21;
@@ -37,6 +41,8 @@ constexpr uint32_t kGgmlQ6K = 14;
 constexpr uint32_t kGgmlIq2Xxs = 16;
 constexpr uint32_t kGgmlIq2Xs = 17;
 constexpr uint32_t kGgmlIq1S = 19;
+constexpr uint32_t kGgmlQ2K = 10;
+constexpr uint32_t kGgmlQ3K = 11;
 constexpr uint32_t kGgmlIq4Nl = 20;
 constexpr uint32_t kGgmlIq2S = 22;
 constexpr uint32_t kGgmlIq4Xs = 23;
@@ -104,6 +110,20 @@ constexpr std::array<const char*, 4> kTernaryNames = {
 constexpr int TernarySlot(uint32_t type) {
   for (size_t i = 0; i < kTernaryTypes.size(); ++i) {
     if (kTernaryTypes[i] == type) return int(i);
+  }
+  return -1;
+}
+
+/// Extra linear_iq.comp weight types kept outside kIqGgmlTypes so MoE
+/// expert shader matrices stay unchanged (Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1).
+constexpr std::array<uint32_t, 6> kExtraLinearTypes = {
+    kGgmlQ2K, kGgmlQ3K, kGgmlQ4_0, kGgmlQ4_1, kGgmlQ5_0, kGgmlQ5_1};
+constexpr std::array<const char*, 6> kExtraLinearNames = {
+    "linear_q2_k",  "linear_q3_k",  "linear_q4_0",
+    "linear_q4_1",  "linear_q5_0",  "linear_q5_1"};
+constexpr int ExtraLinearSlot(uint32_t type) {
+  for (size_t i = 0; i < kExtraLinearTypes.size(); ++i) {
+    if (kExtraLinearTypes[i] == type) return int(i);
   }
   return -1;
 }
@@ -215,6 +235,7 @@ struct MoeRoutePC {
   uint32_t has_bias;
   float weights_scale;
   uint32_t softmax = 0;  // 1: softmax gating (Qwen4)
+  uint32_t mask[8] = {};
 };
 
 // Push constants of the other Inkling 2 Mini shaders (field meanings: the
@@ -362,6 +383,22 @@ struct ElemBinaryPC {
   uint32_t op;
   float scale_a;
   float scale_b;
+  uint32_t b_wrap;
+};
+
+struct Copy2DPC {
+  uint32_t src_stride;
+  uint32_t src_offset;
+  uint32_t dst_stride;
+  uint32_t dst_offset;
+  uint32_t rows;
+  uint32_t cols;
+};
+
+struct WriteKvPC {
+  uint32_t kv_heads;
+  uint32_t head_dim;
+  uint32_t first_pos;
 };
 
 // Vision encoder kernels' push constants (field meanings in the shaders).
@@ -649,6 +686,8 @@ struct GatedDeltaNetPC {
   uint32_t qkv_cols;
   float eps;
   float scale;
+  uint32_t contiguous_heads;
+  uint32_t decay_stride;
 };
 
 struct GatedRmsNormPC {

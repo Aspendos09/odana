@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "base/bytes.h"
+#include "models/debug_probe.h"
 
 namespace odana::models {
 
@@ -226,6 +227,12 @@ class Model {
   }
   /// Waits for the oldest queued step; its token, or kInvalidInput.
   [[nodiscard]] virtual int32_t ChainWait() { return kInvalidInput; }
+
+  /// Optional neural debugger probe (ARCHITECTURE 19.2). When nullptr, models
+  /// run with zero extra buffers or readbacks.
+  virtual void SetDebugProbe(DebugProbe* probe) { (void)probe; }
+  /// Static layer/loop/MoE structure of the model for debug tooling.
+  [[nodiscard]] virtual DebugTopology DescribeTopology() const { return {}; }
 
  protected:
   ~Model() = default;

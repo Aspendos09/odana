@@ -3,6 +3,7 @@
 #include "models/inkling2.h"
 
 #include "base/math.h"
+#include "models/blocks/rel_attn.h"
 #include "models/kv_rows.h"
 
 namespace odana::models {
@@ -295,7 +296,8 @@ InitStatus Inkling2::AllocateTensors(Allocator& allocator) {
     const bool sliding = c.sliding[layer];
     // A sliding layer keeps the window plus one chunk (ring); a full one
     // every position.
-    const int64_t rows = sliding ? c.window + batch : int64_t(max_context_);
+    const int64_t rows = sliding ? blocks::SlidingRingRows(c.window, batch)
+                                 : int64_t(max_context_);
     Slot& slot = slots_[uint64_t(s)];
     slot.sliding = sliding;
     const backend::KvKind kv_kind =
@@ -731,6 +733,37 @@ void Inkling2::WriteKv(const Layer& l, const Slot& s, backend::Tensor k,
                     first_position, s.keys, s.values);
 }
 
+DebugTopology Inkling2::DescribeTopology() const {
+  const Inkling2Config& c = config_;
+  DebugTopology topo{};
+  topo.SetArch("inkling2"_str);
+  topo.dim = int32_t(c.dim);
+  topo.n_loops = int32_t(c.loop_count);
+  topo.experts = int32_t(c.experts);
+  topo.used = int32_t(c.used);
+  const int32_t count = int32_t(c.layers) < kMaxDebugLayers
+                            ? int32_t(c.layers)
+                            : kMaxDebugLayers;
+  topo.layer_count = count;
+  for (int32_t i = 0; i < count; ++i) {
+    DebugLayerInfo info{};
+    info.layer = i;
+    if (i < c.loop_start) {
+      info.region = DebugRegion::kPrologue;
+    } else if (i < c.loop_end) {
+      info.region = DebugRegion::kLoop;
+      info.AddSub(DebugSubOp::kLoopCtrl);
+    } else {
+      info.region = DebugRegion::kEpilogue;
+    }
+    info.AddSub(DebugSubOp::kAttn);
+    info.AddSub(DebugSubOp::kFfn);
+    info.moe = (c.experts > 0);
+    topo.layers[i] = info;
+  }
+  return topo;
+}
+
 void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
                           bool messages) {
   backend::Backend& b = *backend_;
@@ -738,12 +771,25 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
   const Layer& l = layers_[uint64_t(visit.layer)];
   const Slot& s = slots_[uint64_t(visit.slot)];
   const int64_t batch = max_batch_;
+  const int32_t pass = int32_t(visit.pass);
+  const int32_t layer = int32_t(visit.layer);
+  const int32_t row = int32_t(n - 1);
   using backend::Output;
   using backend::Rows;
   using backend::Tensor;
 
+  if (probe_ != nullptr && probe_last_chunk_) {
+    probe_->CaptureBefore(b, x_, row, pass, layer);
+  }
+
+  const float ctrl_alpha =
+      (probe_ != nullptr && messages)
+          ? probe_->ScaleOf(pass, layer, DebugSubOp::kLoopCtrl)
+          : 1.0f;
+  const bool run_ctrl = messages && ctrl_alpha != 0.0f;
+
   // Cross-pass messages for the Q, K, V and FFN controllers.
-  if (messages) {
+  if (run_ctrl) {
     b.DepthMix(bank_, bank_blocks_, batch, bank_out_, n, l.msg_query, kMixEps,
                messages_, batch);
   }
@@ -756,7 +802,7 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
       in[j] = {mixed_, (l.sliding ? 0 : j) * batch};
     }
   }
-  if (messages) {
+  if (run_ctrl) {
     // The Q, K and V controllers are independent: one call, so a backend
     // can run them together (ARCHITECTURE 5.3.8, LoopControlMany).
     backend::Backend::ControlJob jobs[kInputs];
@@ -765,60 +811,79 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
                  &l.ctrl_gain[j], &l.ctrl_forget[j],      {ctl_, j * batch}};
     }
     b.LoopControlMany({jobs, uint64_t(kInputs)}, n, kMixEps);
+    if (ctrl_alpha != 1.0f) {
+      for (int j = 0; j < kInputs; ++j) {
+        b.Axpby(ctl_, j * batch * c.dim, in[j].tensor, in[j].first * c.dim,
+                n * c.dim, ctrl_alpha, 1.0f - ctrl_alpha);
+      }
+    }
     for (int j = 0; j < kInputs; ++j) in[j] = jobs[j].out;
   }
-  const backend::Norm nq = NormOf(l.sliding ? l.attn_norm : l.q_norm);
-  const backend::Norm nk = NormOf(l.sliding ? l.attn_norm : l.k_norm);
-  const backend::Norm nv = NormOf(l.sliding ? l.attn_norm : l.v_norm);
 
-  // Projections: one LinearMany per input row and norm, so a backend
-  // prepares each input once and runs the products back to back
-  // (ARCHITECTURE 5.3.8, "Dikkat izdüşümleri").
-  using backend::Weight;
-  Tensor k_dyn{}, v_dyn{};
-  const auto same = [](Rows a, Rows b2) {
-    return a.tensor.id == b2.tensor.id && a.first == b2.first;
-  };
-  if (l.sliding && same(in[0], in[1]) && same(in[0], in[2])) {
-    // Sliding layers norm all three with attn_norm: one shared input.
-    const Weight weights[] = {l.q, l.rel, l.sink, l.gate, l.k, l.v};
-    const Rows outputs[] = {{q_}, {r_}, {sinks_}, {gate_}, {k_raw_}, {v_raw_}};
-    b.LinearMany({weights, 6}, in[0], n, nq, {outputs, 6});
+  const float attn_alpha =
+      probe_ != nullptr ? probe_->ScaleOf(pass, layer, DebugSubOp::kAttn)
+                        : 1.0f;
+  if (attn_alpha == 0.0f) {
+    // Keep DepthMix stack aligned on block boundaries even when bypassing attn.
+    b.Scale(proj_, 0, n * c.dim, 0.0f);
   } else {
-    const Weight wq[] = {l.q, l.rel, l.sink, l.gate};
-    const Rows oq[] = {{q_}, {r_}, {sinks_}, {gate_}};
-    b.LinearMany({wq, 4}, in[0], n, nq, {oq, 4});
-    const uint64_t kv = l.sliding ? 1 : 2;  // full layers add conv_proj
-    const Weight wk[] = {l.k, l.k_conv_proj};
-    const Rows ok[] = {{k_raw_}, {k_dyn_}};
-    b.LinearMany({wk, kv}, in[1], n, nk, {ok, kv});
-    const Weight wv[] = {l.v, l.v_conv_proj};
-    const Rows ov[] = {{v_raw_}, {v_dyn_}};
-    b.LinearMany({wv, kv}, in[2], n, nv, {ov, kv});
-  }
-  if (!l.sliding) {
-    k_dyn = k_dyn_;
-    v_dyn = v_dyn_;
-  }
-  b.ShortConv(k_raw_, n, l.k_conv, k_dyn, c.head_dim, s.k_state, Tensor{},
-              {k_});
-  b.ShortConv(v_raw_, n, l.v_conv, v_dyn, c.head_dim, s.v_state, Tensor{},
-              {v_});
+    const backend::Norm nq = NormOf(l.sliding ? l.attn_norm : l.q_norm);
+    const backend::Norm nk = NormOf(l.sliding ? l.attn_norm : l.k_norm);
+    const backend::Norm nv = NormOf(l.sliding ? l.attn_norm : l.v_norm);
 
-  // Clipping, the KV cache, attention, gate, output projection.
-  WriteKv(l, s, k_, v_, n, first_position);
-  const backend::RelAttentionShape attention{
-      c.heads,
-      c.kv_heads,
-      c.n_rel,
-      l.sliding ? c.window : c.extent,
-      l.sliding ? c.window : 0,
-      float(1.0 / Sqrt(double(c.head_dim)))};
-  b.RelAttention(q_, r_, sinks_, n, s.keys, s.values, l.rel_bias, attention,
-                 first_position, attention_);
-  b.SigmoidGate(attention_, n, {gate_, 0, c.head_dim}, c.head_dim);
-  b.Linear(l.out, {attention_}, n, backend::Norm::None(), Output::kOverwrite,
-           {proj_});
+    // Projections: one LinearMany per input row and norm, so a backend
+    // prepares each input once and runs the products back to back
+    // (ARCHITECTURE 5.3.8, "Dikkat izdüşümleri").
+    using backend::Weight;
+    Tensor k_dyn{}, v_dyn{};
+    const auto same = [](Rows a, Rows b2) {
+      return a.tensor.id == b2.tensor.id && a.first == b2.first;
+    };
+    if (l.sliding && same(in[0], in[1]) && same(in[0], in[2])) {
+      // Sliding layers norm all three with attn_norm: one shared input.
+      const Weight weights[] = {l.q, l.rel, l.sink, l.gate, l.k, l.v};
+      const Rows outputs[] = {{q_},    {r_},     {sinks_},
+                              {gate_}, {k_raw_}, {v_raw_}};
+      b.LinearMany({weights, 6}, in[0], n, nq, {outputs, 6});
+    } else {
+      const Weight wq[] = {l.q, l.rel, l.sink, l.gate};
+      const Rows oq[] = {{q_}, {r_}, {sinks_}, {gate_}};
+      b.LinearMany({wq, 4}, in[0], n, nq, {oq, 4});
+      const uint64_t kv = l.sliding ? 1 : 2;  // full layers add conv_proj
+      const Weight wk[] = {l.k, l.k_conv_proj};
+      const Rows ok[] = {{k_raw_}, {k_dyn_}};
+      b.LinearMany({wk, kv}, in[1], n, nk, {ok, kv});
+      const Weight wv[] = {l.v, l.v_conv_proj};
+      const Rows ov[] = {{v_raw_}, {v_dyn_}};
+      b.LinearMany({wv, kv}, in[2], n, nv, {ov, kv});
+    }
+    if (!l.sliding) {
+      k_dyn = k_dyn_;
+      v_dyn = v_dyn_;
+    }
+    b.ShortConv(k_raw_, n, l.k_conv, k_dyn, c.head_dim, s.k_state, Tensor{},
+                {k_});
+    b.ShortConv(v_raw_, n, l.v_conv, v_dyn, c.head_dim, s.v_state, Tensor{},
+                {v_});
+
+    // Clipping, the KV cache, attention, gate, output projection.
+    WriteKv(l, s, k_, v_, n, first_position);
+    const backend::RelAttentionShape attention{
+        c.heads,
+        c.kv_heads,
+        c.n_rel,
+        l.sliding ? c.window : c.extent,
+        l.sliding ? c.window : 0,
+        float(1.0 / Sqrt(double(c.head_dim)))};
+    b.RelAttention(q_, r_, sinks_, n, s.keys, s.values, l.rel_bias, attention,
+                   first_position, attention_);
+    b.SigmoidGate(attention_, n, {gate_, 0, c.head_dim}, c.head_dim);
+    b.Linear(l.out, {attention_}, n, backend::Norm::None(), Output::kOverwrite,
+             {proj_});
+    if (attn_alpha != 1.0f) {
+      b.Scale(proj_, 0, n * c.dim, attn_alpha);
+    }
+  }
 
   // Residual, or a new block: its input joins the stack, the stream restarts.
   if (visit.layer % c.block_size == 0) {
@@ -830,25 +895,88 @@ void Inkling2::ApplyLayer(const Visit& visit, int64_t n, int32_t first_position,
                 {x_});
   }
 
-  // MoE FFN on the depth mix.
-  b.DepthMix(stack_, blocks_, batch, x_, n, l.ffn_res_query, kMixEps, ffn_in_,
-             batch);
-  if (messages) {
-    b.LoopControl({ffn_in_}, {messages_, kInputs * batch}, n,
-                  l.ctrl_down[kInputs], l.ctrl_gain[kInputs],
-                  l.ctrl_forget[kInputs], kMixEps, {ffn_in_});
+  const float ffn_alpha =
+      probe_ != nullptr ? probe_->ScaleOf(pass, layer, DebugSubOp::kFfn)
+                        : 1.0f;
+  int32_t expert_ids[kMaxTopExperts] = {};
+  float expert_weights[kMaxTopExperts] = {};
+  int32_t expert_count = 0;
+
+  if (ffn_alpha == 0.0f) {
+    b.Scale(moe_out_, 0, n * c.dim, 0.0f);
+  } else {
+    // MoE FFN on the depth mix.
+    b.DepthMix(stack_, blocks_, batch, x_, n, l.ffn_res_query, kMixEps, ffn_in_,
+               batch);
+    if (run_ctrl) {
+      b.LoopControl({ffn_in_}, {messages_, kInputs * batch}, n,
+                    l.ctrl_down[kInputs], l.ctrl_gain[kInputs],
+                    l.ctrl_forget[kInputs], kMixEps, {ffn_in_});
+    }
+    const backend::MoeShape moe{c.experts,
+                                c.used,
+                                c.ff,
+                                float(c.weights_scale),
+                                float(c.situ_beta),
+                                float(c.situ_linear_beta)};
+    if (probe_ != nullptr) {
+      const bool capture = probe_->NeedsExperts(pass, layer);
+      const Span<const uint32_t> mask = probe_->ExpertMaskWords(layer);
+      backend::MoeDebugHook hook{};
+      hook.mask = mask;
+      if (capture) {
+        hook.out_ids = {expert_ids, uint64_t(kMaxTopExperts)};
+        hook.out_weights = {expert_weights, uint64_t(kMaxTopExperts)};
+        hook.out_count = &expert_count;
+      }
+      b.SetMoeDebugHook((!mask.empty() || capture) ? &hook : nullptr);
+      b.MoeFfn(ffn_in_, n, NormOf(l.ffn_norm), l.router, l.probs_bias,
+               l.gate_up, l.gate_up_scale, l.down, l.down_scale, moe,
+               Output::kOverwrite, {moe_out_});
+      b.SetMoeDebugHook(nullptr);
+      if (expert_count > 0) {
+        probe_->AccumulateSaliency(
+            layer, {expert_ids, uint64_t(expert_count)},
+            {expert_weights, uint64_t(expert_count)});
+      }
+    } else {
+      b.MoeFfn(ffn_in_, n, NormOf(l.ffn_norm), l.router, l.probs_bias,
+               l.gate_up, l.gate_up_scale, l.down, l.down_scale, moe,
+               Output::kOverwrite, {moe_out_});
+    }
+    if (ffn_alpha != 1.0f) {
+      b.Scale(moe_out_, 0, n * c.dim, ffn_alpha);
+    }
   }
-  const backend::MoeShape moe{c.experts,
-                              c.used,
-                              c.ff,
-                              float(c.weights_scale),
-                              float(c.situ_beta),
-                              float(c.situ_linear_beta)};
-  b.MoeFfn(ffn_in_, n, NormOf(l.ffn_norm), l.router, l.probs_bias, l.gate_up,
-           l.gate_up_scale, l.down, l.down_scale, moe, Output::kOverwrite,
-           {moe_out_});
   b.ShortConv(moe_out_, n, l.ffn_post_conv, Tensor{}, c.dim, s.ffn_state, x_,
               {x_});
+
+  if (probe_ != nullptr && probe_last_chunk_) {
+    probe_->MaybeDump(b, x_, row, pass, layer, DebugSubOp::kAll);
+    probe_->ApplyPatch(b, x_, row, pass, layer, DebugSubOp::kAll);
+    if (probe_->HasActiveWatch(pass, layer, DebugSubOp::kAll)) {
+      bool has_lens = false;
+      if (probe_->NeedsLens(pass, layer, DebugSubOp::kAll) &&
+          probe_->lens_logits.size >= uint64_t(c.vocab_unpadded)) {
+        b.DepthMix(stack_, blocks_, max_batch_, x_, n, output_res_query_,
+                   kMixEps, mixed_, max_batch_);
+        b.Linear(output_, {mixed_, row}, 1, NormOf(output_norm_),
+                 Output::kOverwrite, {logits_});
+        if (c.softcap > 0) {
+          b.Softcap(logits_, c.vocab_unpadded, float(c.softcap));
+        }
+        b.Read({logits_.id, 1, c.vocab_unpadded}, 0,
+               probe_->lens_logits.Sub(0, uint64_t(c.vocab_unpadded)));
+        has_lens = true;
+      }
+      probe_->RecordAfter(
+          b, x_, row, pass, layer, DebugSubOp::kAll,
+          {expert_ids, uint64_t(expert_count)},
+          {expert_weights, uint64_t(expert_count)}, has_lens,
+          has_lens ? probe_->lens_logits.Sub(0, uint64_t(c.vocab_unpadded))
+                   : Span<const float>{});
+    }
+  }
 }
 
 void Inkling2::Chunk(Span<const int32_t> tokens, int64_t n,
@@ -919,14 +1047,17 @@ int32_t Inkling2::Forward(Span<const int32_t> tokens, int32_t first_position) {
   if (first_position == 0) ResetStates();
   early_valid_ = mid_valid_ = false;
   contrasting_ = contrast_ != LoopContrast::kOff && tokens.size == 1;
+  if (probe_ != nullptr) probe_->BeginStep();
   for (uint64_t done = 0; done < tokens.size;) {
     const uint64_t left = tokens.size - done;
     const uint64_t count =
         left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
+    probe_last_chunk_ = (done + count == tokens.size);
     Chunk(tokens.Sub(done, count), int64_t(count),
           first_position + int32_t(done));
     done += count;
   }
+  probe_last_chunk_ = false;
   next_position_ = first_position + int32_t(tokens.size);
   chain_head_ = chain_count_ = 0;  // a Forward ends any chain
   Head();
@@ -1032,14 +1163,17 @@ bool Inkling2::ForwardNoHead(Span<const int32_t> tokens,
   }
   if (first_position == 0) ResetStates();
   early_valid_ = mid_valid_ = false;
+  if (probe_ != nullptr) probe_->BeginStep();
   for (uint64_t done = 0; done < tokens.size;) {
     const uint64_t left = tokens.size - done;
     const uint64_t count =
         left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
+    probe_last_chunk_ = (done + count == tokens.size);
     Chunk(tokens.Sub(done, count), int64_t(count),
           first_position + int32_t(done));
     done += count;
   }
+  probe_last_chunk_ = false;
   next_position_ = first_position + int32_t(tokens.size);
   chain_head_ = chain_count_ = 0;
   return true;

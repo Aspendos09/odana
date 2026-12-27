@@ -216,7 +216,7 @@ void main() {
                     KValue(base, inv, d0 + 2u, angle_base),
                     KValue(base, inv, d0 + 3u, angle_base));
       vec4 vr = TurboForward128(tid, v);
-      float sigma = TurboRms128(tid, vr);
+      float sigma = TurboBlockScale128(tid, vr);
       uint u_base = (cache_row * kv_blocks + head * chunks + c) * 17u;
       if (tid == 0u) Keys32[u_base] = floatBitsToUint(sigma);
       if (tid < 16u) {
@@ -251,7 +251,7 @@ void main() {
     for (uint c = 0u; c < chunks; ++c) {
       vec4 v = Vin4[t * kv_cols4 + head * head4 + c * 32u + tid];
       vec4 vr = TurboForward128(tid, v);
-      float sigma = TurboRms128(tid, vr);
+      float sigma = TurboBlockScale128(tid, vr);
       uint u_base = (cache_row * kv_blocks + head * chunks + c) * 17u;
       if (tid == 0u) Vals32[u_base] = floatBitsToUint(sigma);
       if (tid < 16u) {

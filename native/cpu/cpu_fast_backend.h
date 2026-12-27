@@ -223,6 +223,9 @@ class CpuFastBackend final : public backend::Backend {
                      const backend::Weight& up, const backend::Weight& down,
                      int64_t used, backend::Output mode,
                      backend::Rows out) override;
+  void SetMoeDebugHook(const backend::MoeDebugHook* hook) override {
+    moe_debug_hook_ = hook;
+  }
   void ScaleRowsBySigmoid(backend::Tensor y, int64_t n,
                           backend::Tensor s) override;
   void IndexerPool(backend::Tensor raw, int64_t first_block, int64_t blocks,
@@ -264,9 +267,13 @@ class CpuFastBackend final : public backend::Backend {
                    backend::Rows out) override;
   void Softcap(backend::Tensor x, int64_t count, float cap) override;
   void Clamp(backend::Tensor x, int64_t count, float lo, float hi) override;
+  void Copy2D(backend::Tensor src, int64_t src_stride, int64_t src_offset,
+              backend::Tensor dst, int64_t dst_stride, int64_t dst_offset,
+              int64_t rows, int64_t cols) override;
   void ElemBinary(backend::Tensor a, int64_t a_offset, backend::Tensor b,
                   int64_t b_offset, int64_t count, uint32_t op,
-                  float scale_a = 1.0f, float scale_b = 1.0f) override;
+                  float scale_a = 1.0f, float scale_b = 1.0f,
+                  int64_t b_wrap = 0) override;
 
  private:
   struct MmapDeleter {
@@ -365,6 +372,7 @@ class CpuFastBackend final : public backend::Backend {
   double roof_peak_ops_per_us_ = 0.0;
   double roof_barrier_us_ = 0.0;
   PmuSample last_pmu_{};
+  const backend::MoeDebugHook* moe_debug_hook_ = nullptr;
 };
 
 }  // namespace odana::cpu

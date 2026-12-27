@@ -40,6 +40,12 @@ std::string RunPlan(const gguf::File& file, const DeviceFacts& facts,
                     const PerfDb* db = nullptr, int* unsupported_out = nullptr,
                     int* fallbacks_out = nullptr);
 
+/// Header-only model recipe report (ARCHITECTURE 18.1, 18.3). Emits JSON when
+/// `as_json` is true, else human-readable text. Sets `*supported_out` to true
+/// when the model dispatches via a specialized class or GraphModel.
+std::string FormatRecipeReport(const gguf::File& file, bool as_json,
+                               bool* supported_out = nullptr);
+
 /// Header-only GGUF loader (reads only up to header_size, never maps weights).
 /// Returns "" on success, else an error message.
 std::string ReadGgufHeaderOnly(const char* path, std::string* storage,

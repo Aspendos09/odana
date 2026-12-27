@@ -139,139 +139,8 @@ VkBackend::~VkBackend() {
     argmax_out_.Reset();
     device_tokens_.Reset();
     iq_grid_.Reset();
-    for (VkPipelineObj& p : p_linear_iq_) p.Reset();
-    for (VkPipelineObj& p : p_moe_gate_up_) p.Reset();
-    for (VkPipelineObj& p : p_moe_down_) p.Reset();
-    for (VkPipelineObj& p : p_moe_dec_gate_up_) p.Reset();
-    for (VkPipelineObj& p : p_moe_dec_down_) p.Reset();
-    for (VkPipelineObj& p : p_moe_mm_gate_up_) p.Reset();
-    for (VkPipelineObj& p : p_moe_mm_down_) p.Reset();
-    for (VkPipelineObj& p : p_moe_mm_gate_up_f16_) p.Reset();
-    for (VkPipelineObj& p : p_moe_mm_down_f16_) p.Reset();
-    p_moe_sort_.Reset();
-    p_moe_combine_.Reset();
-    p_moe_route_.Reset();
-    p_rel_attention_.Reset();
-    p_rel_attention_kv16_.Reset();
-    p_rel_attention_kv8_.Reset();
-    p_rel_attention_turbo_.Reset();
-    p_rel_attention_fa_f16_.Reset();
-    p_rel_attention_fa_kv8_.Reset();
-    p_rel_attention_fa_turbo_.Reset();
-    p_rel_attention_dec_.Reset();
-    p_rel_attention_dec_kv8_.Reset();
-    p_rel_attention_dec_turbo_.Reset();
-    p_attention_reduce_sink_.Reset();
-    p_clip_qkv_.Reset();
-    p_clip_qkv_kv16_.Reset();
-    p_clip_qkv_kv8_.Reset();
-    p_clip_qkv_turbo_.Reset();
-    p_depth_mix_partial_.Reset();
-    p_depth_mix_apply_.Reset();
-    p_short_conv_.Reset();
-    p_loop_ctrl_down_.Reset();
-    p_loop_ctrl_apply_.Reset();
-    p_loop_ctrl_down_bf16_.Reset();
-    p_loop_ctrl_apply_bf16_.Reset();
-    p_f32_to_bf16_.Reset();
-    ctrl_bf16_.clear();
-    p_softcap_.Reset();
-    p_clamp_.Reset();
-    p_elem_binary_.Reset();
-    p_rope_only_.Reset();
-    p_rope_only_normal_.Reset();
-    p_layer_norm_.Reset();
-    p_add_bias_.Reset();
-    p_add_scaled_.Reset();
-    p_gelu_.Reset();
-    p_hadamard_128_.Reset();
-    p_hadamard_512_.Reset();
-    p_full_attention_.Reset();
-    p_full_attention_f16_.Reset();
-    p_full_attention_f16_d64_.Reset();
-    p_mul_mm_bf16_.Reset();
-    p_mul_mm_bf16_f16_.Reset();
-    p_mul_mm_f32_f16_.Reset();
-    p_rms_norm_.Reset();
-    p_rms_norm_q8_1_.Reset();
-    p_quantize_q8_1_.Reset();
-    p_linear_q4k_.Reset();
-    p_linear_q6k_.Reset();
-    p_linear_q4k_dp4a_.Reset();
-    p_linear_q6k_dp4a_.Reset();
-    p_linear_iq4_xs_dp4a_.Reset();
-    p_mul_mm_q4k_.Reset();
-    p_mul_mm_q4k_f16_.Reset();
-    p_mul_mmq_q4k_.Reset();
-    p_mul_mmq_q6k_.Reset();
-    p_mul_mmq_q8_0_.Reset();
-    p_mul_mm_q6k_.Reset();
-    p_mul_mm_q6k_f16_.Reset();
-    p_silu_mul_.Reset();
-    p_gate_up_q4k_.Reset();
-    p_gate_up_q4k_dp4a_.Reset();
-    p_qkv_q4k_.Reset();
-    p_qkv_q4k_dp4a_.Reset();
-    p_norm_rope_.Reset();
-    p_qk_norm_rope_kv16_.Reset();
-    p_attention_.Reset();
-    p_attention_split_.Reset();
-    p_attention_f16_.Reset();
-    p_attention_kv8_.Reset();
-    p_attention_turbo_.Reset();
-    p_attention_fa_f16_.Reset();
-    p_attention_fa_f16_d256_.Reset();
-    p_attention_fa_kv8_.Reset();
-    p_attention_fa_kv8_d256_.Reset();
-    p_attention_fa_turbo_.Reset();
-    p_attention_fa_turbo_d256_.Reset();
-    p_attention_dec_f16_.Reset();
-    p_attention_dec_f16_d256_.Reset();
-    p_attention_dec_kv8_.Reset();
-    p_attention_dec_kv8_d256_.Reset();
-    p_attention_dec_turbo_.Reset();
-    p_attention_dec_turbo_d256_.Reset();
-    p_attention_split_f16_.Reset();
-    p_attention_reduce_.Reset();
-    p_turbo_unrotate_.Reset();
-    p_argmax_.Reset();
-    p_argmax_final_.Reset();
-    p_embed_iq4_xs_.Reset();
-    p_linear_q5k_.Reset();
-    p_mul_mm_q5k_.Reset();
-    p_linear_q5k_dp4a_.Reset();
-    p_mul_mmq_q5k_.Reset();
-    p_linear_q8_0_.Reset();
-    p_linear_q8_0_split_k_.Reset();
-    p_linear_f32_split_k_.Reset();
-    p_linear_bf16_split_k_.Reset();
-    p_head_norm_rope_.Reset();
-    p_head_norm_rope_kv_.Reset();
-    p_head_norm_rope_kv16_.Reset();
-    p_head_norm_rope_kv8_.Reset();
-    p_head_norm_rope_turbo_.Reset();
-    p_sigmoid_gate_.Reset();
-    p_causal_conv_silu_.Reset();
-    p_gated_delta_net_.Reset();
-    p_gated_rms_norm_.Reset();
-    for (VkPipelineObj* p :
-         {&p_sigmoid_gated_rms_norm_, &p_copy_columns_, &p_hc_low_rank_,
-          &p_hc_mix_mean_, &p_hc_combine_, &p_scale_rows_sigmoid_, &p_hc_norm_,
-          &p_ple_gate_, &p_dilated_conv_silu_add_, &p_indexer_pool_,
-          &p_qsa_score_, &p_qsa_select_, &p_qsa_gather_, &p_qsa_attention_, &p_qsa_attention_kv16_,
-          &p_qsa_attention_kv8_}) {
-      p->Reset();
-    }
-    for (VkPipelineObj& p : p_moe_proj_) p.Reset();
-    for (VkPipelineObj& p : p_moe_split_down_) p.Reset();
-    for (VkPipelineObj& p : p_moe_mm_proj_) p.Reset();
-    for (VkPipelineObj& p : p_moe_mm_split_down_) p.Reset();
-    for (VkPipelineObj& p : p_moe_mm_proj_f16_) p.Reset();
-    for (VkPipelineObj& p : p_moe_mm_split_down_f16_) p.Reset();
-    for (VkPipelineObj& p : p_linear_ternary_) p.Reset();
-    for (VkPipelineObj& p : p_moe_kquant_gate_up_) p.Reset();
-    for (VkPipelineObj& p : p_moe_kquant_down_) p.Reset();
-    p_embed_blend_.Reset();
+    ClearDescCache();
+    ResetPipelines();
     for (VkFence f : fences_) {
       if (f != VK_NULL_HANDLE) fns_.vkDestroyFence(device_, f, nullptr);
     }
@@ -360,6 +229,7 @@ bool VkBackend::CreateDevice() {
       best_score = score;
       phys_ = devs[i];
       device_name_ = props.deviceName;
+      driver_version_ = std::to_string(props.driverVersion);
       timestamp_period_ns_ = props.limits.timestampPeriod;
       is_cpu_dev = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
       facts_.vendor_id = props.vendorID;
@@ -457,7 +327,8 @@ bool VkBackend::CreateDevice() {
   const char* kv_turbo_env = std::getenv("ODANA_KV_TURBO");
   kv_turbo_mode_ = 0;
   if (fast_math_ && kv_turbo_env) {
-    if (std::strcmp(kv_turbo_env, "all") == 0) kv_turbo_mode_ = 2;
+    if (std::strcmp(kv_turbo_env, "d4") == 0) kv_turbo_mode_ = 3;
+    else if (std::strcmp(kv_turbo_env, "all") == 0) kv_turbo_mode_ = 2;
     else if (std::strcmp(kv_turbo_env, "1") == 0) kv_turbo_mode_ = 1;
   }
   if (fast_math_ && (ext_int_dot || ext_fp16)) {
@@ -983,7 +854,8 @@ std::string VkBackend::Init(const gguf::File& file, Bytes tensor_data,
     const uint32_t type = uint32_t(ti.type);
     if (type != kGgmlF32 && type != kGgmlF16 && type != kGgmlQ4K &&
         type != kGgmlQ6K && type != kGgmlQ5K && type != kGgmlQ8_0 &&
-        IqSlot(type) < 0 && MoeSlot(type) < 0 && TernarySlot(type) < 0) {
+        ExtraLinearSlot(type) < 0 && IqSlot(type) < 0 && MoeSlot(type) < 0 &&
+        TernarySlot(type) < 0) {
       return "unsupported ggml tensor type on Vulkan: " +
              std::to_string(uint32_t(ti.type));
     }
@@ -1516,12 +1388,14 @@ backend::Tensor VkBackend::AllocateKv(int64_t rows, int64_t cols,
   VkDeviceSize bytes = VkDeviceSize(rows * cols) * sizeof(float);
   TensorRecord::KvFormat fmt = TensorRecord::KvFormat::kF32;
   if (fast_math_) {
-    if (kv_turbo_mode_ > 0 && cols % 128 == 0) {
+    if (spec.allow_turbo && kv_turbo_mode_ > 0 && cols % 128 == 0) {
       constexpr int64_t kMixedWindowThresholdRows = 2048;
-      if (kv_turbo_mode_ == 2 || rows > kMixedWindowThresholdRows) {
+      if (kv_turbo_mode_ == 2 || kv_turbo_mode_ == 3 ||
+          rows > kMixedWindowThresholdRows) {
         constexpr VkDeviceSize kBytesPerTurbo4Block = 68;
         bytes = VkDeviceSize(rows * (cols / 128)) * kBytesPerTurbo4Block;
-        fmt = TensorRecord::KvFormat::kTurbo4;
+        fmt = kv_turbo_mode_ == 3 ? TensorRecord::KvFormat::kTurboD4
+                                  : TensorRecord::KvFormat::kTurbo4;
       } else {
         constexpr VkDeviceSize kBytesPerQ8Block = 144;
         bytes = VkDeviceSize(rows * (cols / 128)) * kBytesPerQ8Block;
@@ -1812,6 +1686,238 @@ void VkBackend::EnsureScratch(backend::Tensor& t, int64_t rows, int64_t cols) {
     tensors_[t.id].buf.Reset();
   }
   t = Allocate(rows, cols);
+}
+
+void VkBackend::ResetPipelines() {
+  for (VkPipelineObj& p : p_linear_iq_) p.Reset();
+  for (VkPipelineObj& p : p_moe_gate_up_) p.Reset();
+  for (VkPipelineObj& p : p_moe_down_) p.Reset();
+  for (VkPipelineObj& p : p_moe_dec_gate_up_) p.Reset();
+  for (VkPipelineObj& p : p_moe_dec_down_) p.Reset();
+  for (VkPipelineObj& p : p_moe_mm_gate_up_) p.Reset();
+  for (VkPipelineObj& p : p_moe_mm_down_) p.Reset();
+  for (VkPipelineObj& p : p_moe_mm_gate_up_f16_) p.Reset();
+  for (VkPipelineObj& p : p_moe_mm_down_f16_) p.Reset();
+  p_moe_sort_.Reset();
+  p_moe_combine_.Reset();
+  p_moe_route_.Reset();
+  p_rel_attention_.Reset();
+  p_rel_attention_kv16_.Reset();
+  p_rel_attention_kv8_.Reset();
+  p_rel_attention_turbo_.Reset();
+  p_rel_attention_turbo_d4_.Reset();
+  p_rel_attention_fa_f16_.Reset();
+  p_rel_attention_fa_kv8_.Reset();
+  p_rel_attention_fa_turbo_.Reset();
+  p_rel_attention_fa_turbo_d4_.Reset();
+  p_rel_attention_dec_.Reset();
+  p_rel_attention_dec_kv8_.Reset();
+  p_rel_attention_dec_turbo_.Reset();
+  p_rel_attention_dec_turbo_d4_.Reset();
+  p_attention_reduce_sink_.Reset();
+  p_clip_qkv_.Reset();
+  p_clip_qkv_kv16_.Reset();
+  p_clip_qkv_kv8_.Reset();
+  p_clip_qkv_turbo_.Reset();
+  p_clip_qkv_turbo_d4_.Reset();
+  p_depth_mix_partial_.Reset();
+  p_depth_mix_apply_.Reset();
+  p_short_conv_.Reset();
+  p_loop_ctrl_down_.Reset();
+  p_loop_ctrl_apply_.Reset();
+  p_loop_ctrl_down_bf16_.Reset();
+  p_loop_ctrl_apply_bf16_.Reset();
+  p_f32_to_bf16_.Reset();
+  ctrl_bf16_.clear();
+  p_softcap_.Reset();
+  p_clamp_.Reset();
+  p_elem_binary_.Reset();
+  p_rope_only_.Reset();
+  p_rope_only_normal_.Reset();
+  p_layer_norm_.Reset();
+  p_add_bias_.Reset();
+  p_add_scaled_.Reset();
+  p_gelu_.Reset();
+  p_hadamard_128_.Reset();
+  p_hadamard_512_.Reset();
+  p_full_attention_.Reset();
+  p_full_attention_f16_.Reset();
+  p_full_attention_f16_d64_.Reset();
+  p_mul_mm_bf16_.Reset();
+  p_mul_mm_bf16_f16_.Reset();
+  p_mul_mm_f32_f16_.Reset();
+  p_rms_norm_.Reset();
+  p_rms_norm_q8_1_.Reset();
+  p_quantize_q8_1_.Reset();
+  p_linear_q4k_.Reset();
+  p_linear_q6k_.Reset();
+  p_linear_q4k_dp4a_.Reset();
+  p_linear_q6k_dp4a_.Reset();
+  p_linear_iq4_xs_dp4a_.Reset();
+  p_mul_mm_q4k_.Reset();
+  p_mul_mm_q4k_f16_.Reset();
+  p_mul_mmq_q4k_.Reset();
+  p_mul_mmq_q6k_.Reset();
+  p_mul_mmq_q8_0_.Reset();
+  p_mul_mm_q6k_.Reset();
+  p_mul_mm_q6k_f16_.Reset();
+  p_silu_mul_.Reset();
+  p_gate_up_q4k_.Reset();
+  p_gate_up_q4k_dp4a_.Reset();
+  p_qkv_q4k_.Reset();
+  p_qkv_q4k_dp4a_.Reset();
+  p_norm_rope_.Reset();
+  p_qk_norm_rope_kv16_.Reset();
+  p_attention_.Reset();
+  p_attention_split_.Reset();
+  p_attention_f16_.Reset();
+  p_attention_kv8_.Reset();
+  p_attention_turbo_.Reset();
+  p_attention_turbo_d4_.Reset();
+  p_attention_fa_f16_.Reset();
+  p_attention_fa_f16_d256_.Reset();
+  p_attention_fa_kv8_.Reset();
+  p_attention_fa_kv8_d256_.Reset();
+  p_attention_fa_turbo_.Reset();
+  p_attention_fa_turbo_d256_.Reset();
+  p_attention_fa_turbo_d4_.Reset();
+  p_attention_fa_turbo_d4_d256_.Reset();
+  p_attention_dec_f16_.Reset();
+  p_attention_dec_f16_d256_.Reset();
+  p_attention_dec_kv8_.Reset();
+  p_attention_dec_kv8_d256_.Reset();
+  p_attention_dec_turbo_.Reset();
+  p_attention_dec_turbo_d256_.Reset();
+  p_attention_dec_turbo_d4_.Reset();
+  p_attention_dec_turbo_d4_d256_.Reset();
+  p_attention_split_f16_.Reset();
+  p_attention_reduce_.Reset();
+  p_turbo_unrotate_.Reset();
+  p_argmax_.Reset();
+  p_argmax_final_.Reset();
+  p_embed_iq4_xs_.Reset();
+  p_linear_q5k_.Reset();
+  p_mul_mm_q5k_.Reset();
+  p_linear_q5k_dp4a_.Reset();
+  p_mul_mmq_q5k_.Reset();
+  p_linear_q8_0_.Reset();
+  p_linear_q8_0_split_k_.Reset();
+  p_linear_f32_split_k_.Reset();
+  p_linear_bf16_split_k_.Reset();
+  for (VkPipelineObj& p : p_linear_extra_) p.Reset();
+  p_copy_2d_.Reset();
+  p_write_kv_16_.Reset();
+  p_write_kv_8_.Reset();
+  p_head_norm_rope_.Reset();
+  p_head_norm_rope_kv_.Reset();
+  p_head_norm_rope_kv16_.Reset();
+  p_head_norm_rope_kv8_.Reset();
+  p_head_norm_rope_turbo_.Reset();
+  p_head_norm_rope_turbo_d4_.Reset();
+  p_sigmoid_gate_.Reset();
+  p_causal_conv_silu_.Reset();
+  p_gated_delta_net_.Reset();
+  p_gated_rms_norm_.Reset();
+  for (VkPipelineObj* p :
+       {&p_sigmoid_gated_rms_norm_, &p_copy_columns_, &p_hc_low_rank_,
+        &p_hc_mix_mean_, &p_hc_combine_, &p_scale_rows_sigmoid_, &p_hc_norm_,
+        &p_ple_gate_, &p_dilated_conv_silu_add_, &p_indexer_pool_,
+        &p_qsa_score_, &p_qsa_select_, &p_qsa_gather_, &p_qsa_attention_,
+        &p_qsa_attention_kv16_, &p_qsa_attention_kv8_}) {
+    p->Reset();
+  }
+  for (VkPipelineObj& p : p_moe_proj_) p.Reset();
+  for (VkPipelineObj& p : p_moe_split_down_) p.Reset();
+  for (VkPipelineObj& p : p_moe_mm_proj_) p.Reset();
+  for (VkPipelineObj& p : p_moe_mm_split_down_) p.Reset();
+  for (VkPipelineObj& p : p_moe_mm_proj_f16_) p.Reset();
+  for (VkPipelineObj& p : p_moe_mm_split_down_f16_) p.Reset();
+  for (VkPipelineObj& p : p_linear_ternary_) p.Reset();
+  for (VkPipelineObj& p : p_moe_kquant_gate_up_) p.Reset();
+  for (VkPipelineObj& p : p_moe_kquant_down_) p.Reset();
+  p_embed_blend_.Reset();
+}
+
+std::string VkBackend::InitSynthetic(bool fast_math) {
+  gguf::File empty{};
+  return Init(empty, Bytes{nullptr, 0}, fast_math);
+}
+
+bool VkBackend::ReconfigureTuning(const Tuning& t, bool fast_math) {
+  if (device_ == VK_NULL_HANDLE) return false;
+  if (recording_) Flush();
+  fns_.vkDeviceWaitIdle(device_);
+  ClearDescCache();
+  ResetPipelines();
+  tuning_ = t;
+  fast_math_ = fast_math;
+  const bool ok = CreatePipelines();
+  facts_.fp16 = has_fp16_;
+  facts_.int_dot = has_int_dot_;
+  return ok;
+}
+
+std::optional<backend::Weight> VkBackend::AddSyntheticWeight(
+    uint32_t ggml_type, int64_t rows, int64_t cols,
+    std::span<const std::byte> data) {
+  if (rows <= 0 || cols <= 0) return std::nullopt;
+  const int64_t rb = quants::RowBytes(ggml_type, cols);
+  if (rb <= 0 || rb * rows != int64_t(data.size())) return std::nullopt;
+  if (ggml_type != kGgmlF32 && ggml_type != kGgmlF16 &&
+      ggml_type != kGgmlQ4K && ggml_type != kGgmlQ6K &&
+      ggml_type != kGgmlQ5K && ggml_type != kGgmlQ8_0 &&
+      ExtraLinearSlot(ggml_type) < 0 && IqSlot(ggml_type) < 0 &&
+      MoeSlot(ggml_type) < 0 && TernarySlot(ggml_type) < 0) {
+    return std::nullopt;
+  }
+  auto uploaded = UploadBytes(data);
+  if (!uploaded) return std::nullopt;
+  WeightRecord rec{};
+  rec.type = ggml_type;
+  rec.rows = rows;
+  rec.cols = cols;
+  rec.buf = std::move(*uploaded);
+  const uint32_t idx = uint32_t(weights_.size());
+  weights_.push_back(std::move(rec));
+  return backend::Weight{idx, ggml_type, rows, cols};
+}
+
+void VkBackend::ClearSyntheticState() {
+  if (device_ == VK_NULL_HANDLE) return;
+  if (recording_) Flush();
+  fns_.vkDeviceWaitIdle(device_);
+  ClearDescCache();
+  weights_.clear();
+  tensors_.clear();
+  tensors_.push_back({});  // id 0 is invalid sentinel
+  tensor_bytes_ = 0;
+  kv_host_bytes_ = 0;
+  norm_cache_ = {};
+  ResetProfile();
+}
+
+double VkBackend::LastKernelTimeUs() const {
+  double total = 0.0;
+  for (const auto& [k, t] : profile_) {
+    (void)k;
+    total += t.us;
+  }
+  return total;
+}
+
+void VkBackend::BenchRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
+                             backend::Tensor out) {
+  const bool has_w = norm.weight.rows > 0;
+  const std::array<VkBuffer, 3> bufs = {
+      tensors_[x.id].buf.handle(),
+      has_w ? weights_[norm.weight.index].buf.handle()
+            : tensors_[x.id].buf.handle(),
+      tensors_[out.id].buf.handle()};
+  const RmsNormPC pc{0u, uint32_t(x.cols), norm.eps, has_w ? 1u : 0u};
+  DispatchSimple(p_rms_norm_, bufs, std::as_bytes(std::span{&pc, 1}),
+                 RowsStamp("rms_norm", ProfileKind::kNorm, n, x.cols),
+                 uint32_t(n), 1, 1);
+  ++tensors_[out.id].version;
 }
 
 }  // namespace odana::vulkan

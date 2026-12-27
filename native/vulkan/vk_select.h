@@ -30,7 +30,13 @@ struct PerfDb;
 // static_assert in vk_ops.cpp).
 inline constexpr uint32_t kSelTypeF32 = 0;
 inline constexpr uint32_t kSelTypeF16 = 1;
+inline constexpr uint32_t kSelTypeQ4_0 = 2;
+inline constexpr uint32_t kSelTypeQ4_1 = 3;
+inline constexpr uint32_t kSelTypeQ5_0 = 6;
+inline constexpr uint32_t kSelTypeQ5_1 = 7;
 inline constexpr uint32_t kSelTypeQ8_0 = 8;
+inline constexpr uint32_t kSelTypeQ2K = 10;
+inline constexpr uint32_t kSelTypeQ3K = 11;
 inline constexpr uint32_t kSelTypeQ4K = 12;
 inline constexpr uint32_t kSelTypeQ5K = 13;
 inline constexpr uint32_t kSelTypeQ6K = 14;
@@ -236,6 +242,15 @@ constexpr bool IsIqLinearType(uint32_t type) {
          type == 1001u || type == 1002u || type == 1003u || type == 1004u;
 }
 
+/// True for Q2_K / Q3_K / Q4_0 / Q4_1 / Q5_0 / Q5_1 handled by dedicated
+/// linear_iq.comp pipelines (kept out of IsIqLinearType so MoE expert shader
+/// matrices stay unchanged).
+constexpr bool IsK23LinearType(uint32_t type) {
+  return type == kSelTypeQ2K || type == kSelTypeQ3K ||
+         type == kSelTypeQ4_0 || type == kSelTypeQ4_1 ||
+         type == kSelTypeQ5_0 || type == kSelTypeQ5_1;
+}
+
 /// True for types handled by moe_iq.comp (fused Inkling uses kIqGgmlTypes +
 /// kMoeKQuantTypes; split Qwen4 uses kMoeSplitGgmlTypes).
 constexpr bool IsMoeExpertType(uint32_t type, Layout layout) {
@@ -366,7 +381,9 @@ constexpr Eligibility Eligible(Variant variant, const OpKey& key,
       }
       return {false, "type not handled by FP32 matvec"};
     case Variant::kLinearIq:
-      if (IsIqLinearType(key.ggml_type)) return {true, "IQ/generic matvec"};
+      if (IsIqLinearType(key.ggml_type) || IsK23LinearType(key.ggml_type)) {
+        return {true, "IQ/generic matvec"};
+      }
       return {false, "type has no linear_iq kernel"};
     case Variant::kGateUpDp4a:
       if (!facts.int_dot) return {false, "no integer dot product"};
@@ -460,8 +477,8 @@ constexpr Eligibility Eligible(Variant variant, const OpKey& key,
           key.head_dim != kSelFaHeadDimWide) {
         return {false, "head_dim not 128 or 256"};
       }
-      if (key.group <= 0 || tuning.fa_rows % uint32_t(key.group) != 0) {
-        return {false, "fa_rows not divisible by group"};
+      if (key.group <= 0 || uint32_t(key.group) > tuning.fa_rows) {
+        return {false, "group > fa_rows"};
       }
       if (!SubgroupOk(kSelClusterSubgroup, facts, tuning)) {
         return {false, "subgroup < 8"};
@@ -486,9 +503,8 @@ constexpr Eligibility Eligible(Variant variant, const OpKey& key,
           key.head_dim != kSelFaHeadDimWide) {
         return {false, "head_dim not 128 or 256"};
       }
-      if (key.group <= 0 ||
-          (key.group > kSelDecMaxGroup && key.group % kSelDecMaxGroup != 0)) {
-        return {false, "group > 4 and not divisible by 4"};
+      if (key.group <= 0) {
+        return {false, "group <= 0"};
       }
       if (!SubgroupOk(kSelClusterSubgroup, facts, tuning)) {
         return {false, "subgroup < 8"};
@@ -636,6 +652,11 @@ constexpr Choice Select(const OpKey& key, const DeviceFacts& facts,
         if (iq.ok) {
           return {Variant::kLinearIq, Tier::kGeneric, iq.reason, e16.reason};
         }
+      }
+      // Q2_K / Q3_K / Q4_0 / Q4_1 / Q5_0 / Q5_1 linear_iq.comp matvec.
+      if (IsK23LinearType(key.ggml_type)) {
+        return {Variant::kLinearIq, Tier::kFast,
+                "Q2_K/Q3_K/Q4_0..Q5_1 matvec", ""};
       }
       // IQ / BF16 / F32 / MXFP4 / Q2_0 / IQ4_NL matvec + split-K for small F32/BF16.
       if (IsIqLinearType(key.ggml_type)) {

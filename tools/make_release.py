@@ -38,7 +38,7 @@ INKLING_ALIAS = "inkling-2-mini"
 # reasoning (model card); 16K tokens is ~4 minutes at ~70 tok/s.
 INKLING_MAX_TOKENS = 16384
 INKLING_MODEL = (
-    r"E:\local-llm\models\inkling-2-mini-mainline\Inkling-2-Mini-UD-IQ2_XXS.gguf"
+    r"C:\local-llm\models\inkling-2-mini-mainline\Inkling-2-Mini-UD-IQ2_XXS.gguf"
 )
 
 START_INKLING = f"""# Starts odana_server with Inkling 2 Mini for coding agents (OpenAI API at
@@ -89,7 +89,7 @@ Hazır olunca `listening on http://127.0.0.1:{DEFAULT_PORT}` yazar.
 Inkling'in daha kaliteli quant'ı (unsloth UD-Q2_K_XL, 9,14 GB; ~%6 daha yavaş decode, 64K bağlam sığıyor):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File start_inkling.ps1 -Model E:\\local-llm\\models\\inkling-2-mini-mainline\\Inkling-2-Mini-UD-Q2_K_XL.gguf
+powershell -ExecutionPolicy Bypass -File start_inkling.ps1 -Model C:\\local-llm\\models\\inkling-2-mini-mainline\\Inkling-2-Mini-UD-Q2_K_XL.gguf
 ```
 
 ## Cline (VS Code)

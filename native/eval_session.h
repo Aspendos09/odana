@@ -9,16 +9,17 @@
 //   render {request} -> {text}          the Inkling prompt of a chat request
 //   feed {ids, restart} -> {position, ms}
 //   generate {max_tokens, temperature, seed, stop_ids, ban_ids, penalty,
-//             penalty_ids, break_after, break_on, target_ent, ent_kp, ent_ki,
-//             ent_hysteresis, temp_min, temp_max, repel_low, repel_after,
-//             repel_pen, dry_multiplier, dry_base, dry_allowed_length}
+//             penalty_ids, break_after, break_on, min_p, target_ent, ent_kp,
+//             ent_ki, ent_hysteresis, temp_min, temp_max, repel_low,
+//             repel_after, repel_pen, gate_ent, gate_streak, cool_ent,
+//             cool_after, dry_multiplier, dry_base, dry_allowed_length}
 //       -> {ids, text, finish, stop_id, position, ms}
 //   save {slot} / restore {slot} / forget {slot} -> {position}
 //   mark {within} / rewind -> {position}   back to the last mark (they nest)
 //   drop {first, count, window_from} -> {position, ms}
 //   contrast {mode, omega, sure} -> {position}
 //   logits {path} / early_logits {path} / mid_logits {path} -> {position}
-//   topk_logits {k} -> {ids, values, position, ms}
+//   topk_logits {k} -> {ids, values, probs, position, ms}
 //   choice_probs {ids} -> {probs, logprobs, position, ms}
 //   token_stats {ids, restart, score_from} -> {position, ms, lp, ent, top1,
 //                                              margin, early_lp, delta_p,
@@ -51,6 +52,7 @@
 #include "base/bytes.h"
 #include "engine/drop_positions.h"
 #include "engine/engine.h"
+#include "models/debug_probe.h"
 #include "server/chat_template.h"
 #include "server/decode_controller.h"
 #include "server/json.h"
@@ -61,6 +63,9 @@ namespace odana::eval {
 class Session {
  public:
   explicit Session(engine::Engine& engine) : engine_(engine) {}
+  ~Session() {
+    if (dbg_attached_) engine_.SetDebugProbe(nullptr);
+  }
 
   /// Answers requests until stdin ends; the process exit code.
   int Run() {
@@ -239,6 +244,13 @@ class Session {
     if (op == "token_stats") return TokenStats(request, reply);
     if (op == "topk_logits") return TopKLogits(request, reply);
     if (op == "choice_probs") return ChoiceProbs(request, reply);
+    if (op == "dbg_topology") return DbgTopology(reply);
+    if (op == "dbg_clear") return DbgClear(request);
+    if (op == "dbg_rule") return DbgRule(request);
+    if (op == "dbg_watch") return DbgWatch(request);
+    if (op == "dbg_dump") return DbgDump(request);
+    if (op == "dbg_report") return DbgReport(reply);
+    if (op == "dbg_saliency") return DbgSaliency(reply);
     std::string error = "unknown op: " + op;
     const Clock::time_point start = Clock::now();
     if (op == "feed") error = Feed(request);
@@ -355,6 +367,10 @@ class Session {
     cfg.repel_low = float(NumberOf(request, "repel_low", 0));
     cfg.repel_after = IntOf(request, "repel_after", 32);
     cfg.repel_pen = float(NumberOf(request, "repel_pen", 1.5));
+    cfg.gate_ent = float(NumberOf(request, "gate_ent", 0.0));
+    cfg.gate_streak = IntOf(request, "gate_streak", 24);
+    cfg.cool_ent = float(NumberOf(request, "cool_ent", 0.75));
+    cfg.cool_after = IntOf(request, "cool_after", 16);
     cfg.dry_multiplier = float(NumberOf(request, "dry_multiplier", 0.0));
     cfg.dry_base = float(NumberOf(request, "dry_base", 1.75));
     cfg.dry_allowed_length = int32_t(IntOf(request, "dry_allowed_length", 2));
@@ -407,6 +423,10 @@ class Session {
       Put(reply, "ent_mean", Double(controller.stats().ent_mean()));
       Put(reply, "temp_mean", Double(controller.stats().temp_mean()));
       Put(reply, "repel_steps", Number(controller.stats().repel_steps));
+      if (controller.uses_gate()) {
+        Put(reply, "gate_trips", Number(controller.stats().gate_trips));
+        Put(reply, "gated_steps", Number(controller.stats().gated_steps));
+      }
     }
     return "";
   }
@@ -568,11 +588,20 @@ class Session {
                                 a < b);
                       });
     order.resize(k);
+    const double lse = LogSumExp16(logits_);
+    if (!std::isfinite(lse)) return "non-finite logits";
     std::vector<double> values;
+    std::vector<double> probs;
     values.reserve(k);
-    for (const int32_t id : order) values.push_back(double(logits_[size_t(id)]));
+    probs.reserve(k);
+    for (const int32_t id : order) {
+      const double v = double(logits_[size_t(id)]);
+      values.push_back(v);
+      probs.push_back(std::exp(v - lse));
+    }
     Put(reply, "ids", Ids(order));
     Put(reply, "values", Doubles(values));
+    Put(reply, "probs", Doubles(probs));
     Put(reply, "position", Number(position_));
     Put(reply, "ms", Number(MsSince(start)));
     return "";
@@ -822,6 +851,338 @@ class Session {
     return "";
   }
 
+  static bool ParseDebugSub(const std::string& name,
+                            models::DebugSubOp* out) {
+    using models::DebugSubOp;
+    if (name.empty() || name == "all") {
+      *out = DebugSubOp::kAll;
+      return true;
+    }
+    if (name == "attn") {
+      *out = DebugSubOp::kAttn;
+      return true;
+    }
+    if (name == "ffn") {
+      *out = DebugSubOp::kFfn;
+      return true;
+    }
+    if (name == "gdp") {
+      *out = DebugSubOp::kGdp;
+      return true;
+    }
+    if (name == "adapter") {
+      *out = DebugSubOp::kAdapter;
+      return true;
+    }
+    if (name == "loop_ctrl") {
+      *out = DebugSubOp::kLoopCtrl;
+      return true;
+    }
+    return false;
+  }
+
+  std::string EnsureDebugProbe() {
+    if (dbg_attached_) return "";
+    dbg_topo_ = engine_.DescribeTopology();
+    if (dbg_topo_.layer_count <= 0 || dbg_topo_.dim <= 0) {
+      return "model does not support debug probe";
+    }
+    const int64_t vocab = engine_.vocab();
+    if (vocab <= 0) return "invalid vocab size";
+    const size_t dim = size_t(dbg_topo_.dim);
+    dbg_x_before_.assign(dim, 0.0f);
+    dbg_x_after_.assign(dim, 0.0f);
+    dbg_dx_prev_.assign(size_t(models::kMaxDebugLayers) * dim, 0.0f);
+    dbg_patch_tmp_.assign(dim, 0.0f);
+    dbg_dump_buf_.assign(size_t(models::kMaxDumpSlots) * dim, 0.0f);
+    dbg_lens_logits_.assign(size_t(vocab), 0.0f);
+    if (dbg_topo_.experts > 0) {
+      dbg_saliency_.assign(
+          size_t(dbg_topo_.layer_count) * size_t(dbg_topo_.experts), 0.0);
+    } else {
+      dbg_saliency_.clear();
+    }
+    probe_ = {};
+    probe_.x_before = {dbg_x_before_.data(), dbg_x_before_.size()};
+    probe_.x_after = {dbg_x_after_.data(), dbg_x_after_.size()};
+    probe_.dx_prev = {dbg_dx_prev_.data(), dbg_dx_prev_.size()};
+    probe_.patch_tmp = {dbg_patch_tmp_.data(), dbg_patch_tmp_.size()};
+    probe_.dump_buf = {dbg_dump_buf_.data(), dbg_dump_buf_.size()};
+    probe_.lens_logits = {dbg_lens_logits_.data(), dbg_lens_logits_.size()};
+    probe_.saliency = {dbg_saliency_.data(), dbg_saliency_.size()};
+    probe_.dim = dbg_topo_.dim;
+    probe_.vocab = int32_t(vocab);
+    probe_.saliency_layers = dbg_topo_.layer_count;
+    probe_.saliency_experts = dbg_topo_.experts;
+    probe_.collect_saliency = (dbg_topo_.experts > 0);
+    for (int32_t i = 0; i < dbg_topo_.layer_count; ++i) {
+      probe_.saliency_layer_has_moe[i] = dbg_topo_.layers[i].moe;
+    }
+    engine_.SetDebugProbe(&probe_);
+    dbg_attached_ = true;
+    return "";
+  }
+
+  std::string DbgTopology(Value& reply) {
+    const std::string err = EnsureDebugProbe();
+    if (!err.empty()) return err;
+    Put(reply, "arch", Text(dbg_topo_.arch));
+    Put(reply, "dim", Number(dbg_topo_.dim));
+    Put(reply, "n_loops", Number(dbg_topo_.n_loops));
+    Put(reply, "experts", Number(dbg_topo_.experts));
+    Put(reply, "used", Number(dbg_topo_.used));
+    Value layers;
+    layers.kind = Kind::kArray;
+    layers.items.reserve(size_t(dbg_topo_.layer_count));
+    for (int32_t i = 0; i < dbg_topo_.layer_count; ++i) {
+      const models::DebugLayerInfo& info = dbg_topo_.layers[i];
+      Value row = Object();
+      Put(row, "layer", Number(info.layer));
+      Put(row, "region", Text(models::DebugRegionName(info.region)));
+      Value subs;
+      subs.kind = Kind::kArray;
+      for (uint8_t s = 0; s < info.sub_count; ++s) {
+        subs.items.push_back(Text(models::DebugSubName(info.subs[s])));
+      }
+      Put(row, "subs", std::move(subs));
+      Value moe;
+      moe.kind = Kind::kBool;
+      moe.boolean = info.moe;
+      Put(row, "moe", std::move(moe));
+      layers.items.push_back(std::move(row));
+    }
+    Put(reply, "layers", std::move(layers));
+    return "";
+  }
+
+  std::string DbgClear(const Value& request) {
+    const std::string err = EnsureDebugProbe();
+    if (!err.empty()) return err;
+    const Value* what_val = request.Find("what");
+    const std::string what =
+        what_val && what_val->IsString() ? what_val->text : "all";
+    if (what == "rules") {
+      probe_.ClearRules();
+    } else if (what == "watches") {
+      probe_.ClearWatches();
+    } else if (what == "saliency") {
+      probe_.ClearSaliency();
+    } else if (what == "dumps") {
+      probe_.ClearDumps();
+      dbg_slots_.clear();
+    } else if (what == "all") {
+      probe_.ClearAll();
+      dbg_slots_.clear();
+    } else {
+      return "unknown dbg_clear target: " + what;
+    }
+    return "";
+  }
+
+  std::string DbgRule(const Value& request) {
+    const std::string err = EnsureDebugProbe();
+    if (!err.empty()) return err;
+    const std::string kind = TextOf(request, "kind");
+    const int64_t pass = IntOf(request, "pass", -1);
+    const int64_t layer = IntOf(request, "layer", -1);
+    if (pass < -1 || pass >= dbg_topo_.n_loops) return "bad pass";
+    if (layer < -1 || layer >= dbg_topo_.layer_count) return "bad layer";
+    models::DebugSubOp sub = models::DebugSubOp::kAll;
+    if (!ParseDebugSub(TextOf(request, "sub"), &sub)) return "bad sub";
+
+    if (kind == "mask_experts") {
+      if (dbg_topo_.experts <= 0) return "model has no experts";
+      if (layer < 0) return "mask_experts requires a layer";
+      std::vector<int32_t> off;
+      if (!ParseIds(request, "off", &off, true)) return "bad off";
+      uint32_t words[8] = {};
+      for (const int32_t id : off) {
+        if (id < 0 || id >= dbg_topo_.experts ||
+            id >= models::kMaxDebugExperts) {
+          return "expert id out of range";
+        }
+        words[size_t(id >> 5)] |= (1u << (id & 31));
+      }
+      probe_.SetExpertMask(int32_t(layer), words);
+      return "";
+    }
+
+    if (probe_.rule_count >= models::kMaxDebugRules) {
+      return "too many rules";
+    }
+    models::DebugRule rule{};
+    rule.pass = int32_t(pass);
+    rule.layer = int32_t(layer);
+    rule.sub = sub;
+    if (kind == "scale") {
+      const double alpha = NumberOf(request, "alpha", 1.0);
+      if (!std::isfinite(alpha)) return "bad alpha";
+      rule.kind = models::DebugRuleKind::kScale;
+      rule.alpha = float(alpha);
+    } else if (kind == "patch") {
+      const std::string slot = TextOf(request, "slot");
+      const auto it = dbg_slots_.find(slot);
+      if (it == dbg_slots_.end() || !probe_.slot_valid[it->second]) {
+        return "unknown or empty slot: " + slot;
+      }
+      const double mix = NumberOf(request, "mix", 1.0);
+      if (!std::isfinite(mix) || mix < 0.0 || mix > 1.0) return "bad mix";
+      rule.kind = models::DebugRuleKind::kPatchAct;
+      rule.slot = it->second;
+      rule.mix = float(mix);
+    } else {
+      return "unknown rule kind: " + kind;
+    }
+    probe_.rules[probe_.rule_count++] = rule;
+    return "";
+  }
+
+  std::string DbgWatch(const Value& request) {
+    const std::string err = EnsureDebugProbe();
+    if (!err.empty()) return err;
+    if (probe_.watch_count >= models::kMaxDebugWatches) {
+      return "too many watches";
+    }
+    const int64_t pass = IntOf(request, "pass", -1);
+    const int64_t layer = IntOf(request, "layer", -1);
+    if (pass < -1 || pass >= dbg_topo_.n_loops) return "bad pass";
+    if (layer < -1 || layer >= dbg_topo_.layer_count) return "bad layer";
+    models::DebugSubOp sub = models::DebugSubOp::kAll;
+    if (!ParseDebugSub(TextOf(request, "sub"), &sub)) return "bad sub";
+    const Value* lens_v = request.Find("logit_lens");
+    const Value* exp_v = request.Find("experts");
+    models::DebugWatch w{};
+    w.pass = int32_t(pass);
+    w.layer = int32_t(layer);
+    w.sub = sub;
+    w.logit_lens = (lens_v && lens_v->kind == Kind::kBool && lens_v->boolean);
+    w.experts = (exp_v && exp_v->kind == Kind::kBool && exp_v->boolean);
+    probe_.watches[probe_.watch_count++] = w;
+    return "";
+  }
+
+  std::string DbgDump(const Value& request) {
+    const std::string err = EnsureDebugProbe();
+    if (!err.empty()) return err;
+    const int64_t pass = IntOf(request, "pass", 0);
+    const int64_t layer = IntOf(request, "layer", 0);
+    if (pass < 0 || pass >= dbg_topo_.n_loops) return "bad pass";
+    if (layer < 0 || layer >= dbg_topo_.layer_count) return "bad layer";
+    models::DebugSubOp sub = models::DebugSubOp::kAll;
+    if (!ParseDebugSub(TextOf(request, "sub"), &sub)) return "bad sub";
+    const std::string slot_name = TextOf(request, "slot");
+    if (slot_name.empty()) return "slot name required";
+    int32_t slot_idx = -1;
+    const auto it = dbg_slots_.find(slot_name);
+    if (it != dbg_slots_.end()) {
+      slot_idx = it->second;
+    } else {
+      if (int32_t(dbg_slots_.size()) >= models::kMaxDumpSlots) {
+        return "too many dump slots";
+      }
+      slot_idx = int32_t(dbg_slots_.size());
+      dbg_slots_[slot_name] = slot_idx;
+    }
+    models::DebugDumpReq req{};
+    req.armed = true;
+    req.pass = int32_t(pass);
+    req.layer = int32_t(layer);
+    req.sub = sub;
+    req.slot = slot_idx;
+    for (int32_t i = 0; i < probe_.dump_count; ++i) {
+      if (probe_.dumps[i].slot == slot_idx) {
+        probe_.dumps[i] = req;
+        return "";
+      }
+    }
+    probe_.dumps[probe_.dump_count++] = req;
+    return "";
+  }
+
+  std::string DbgReport(Value& reply) {
+    const std::string err = EnsureDebugProbe();
+    if (!err.empty()) return err;
+    Value entries;
+    entries.kind = Kind::kArray;
+    entries.items.reserve(size_t(probe_.entry_count));
+    for (int32_t i = 0; i < probe_.entry_count; ++i) {
+      const models::DebugWatchEntry& e = probe_.entries[i];
+      Value row = Object();
+      Put(row, "pass", Number(e.pass));
+      Put(row, "layer", Number(e.layer));
+      Put(row, "sub", Text(models::DebugSubName(e.sub)));
+      Put(row, "norm_x", Double(double(e.norm_x)));
+      Put(row, "norm_dx", Double(double(e.norm_dx)));
+      Put(row, "block_influence", Double(double(e.block_influence)));
+      if (e.has_cos_pass_delta) {
+        Put(row, "cos_pass_delta", Double(double(e.cos_pass_delta)));
+      } else {
+        Value nul;
+        nul.kind = Kind::kNull;
+        Put(row, "cos_pass_delta", std::move(nul));
+      }
+      if (e.has_lens) {
+        Value lens = Object();
+        Put(lens, "entropy", Double(double(e.lens_entropy)));
+        Value top;
+        top.kind = Kind::kArray;
+        for (int32_t k = 0; k < e.lens_count; ++k) {
+          Value item = Object();
+          Put(item, "id", Number(e.lens_top[k].id));
+          Put(item, "prob", Double(double(e.lens_top[k].prob)));
+          Put(item, "text", Text(Decode({e.lens_top[k].id})));
+          top.items.push_back(std::move(item));
+        }
+        Put(lens, "top", std::move(top));
+        Put(row, "lens", std::move(lens));
+      }
+      if (e.has_experts) {
+        Value ex = Object();
+        Value ids, wts;
+        ids.kind = Kind::kArray;
+        wts.kind = Kind::kArray;
+        for (int32_t k = 0; k < e.expert_count; ++k) {
+          ids.items.push_back(Number(e.expert_ids[k]));
+          wts.items.push_back(Double(double(e.expert_weights[k])));
+        }
+        Put(ex, "ids", std::move(ids));
+        Put(ex, "weights", std::move(wts));
+        Put(row, "experts", std::move(ex));
+      }
+      entries.items.push_back(std::move(row));
+    }
+    Put(reply, "entries", std::move(entries));
+    Put(reply, "position", Number(position_));
+    return "";
+  }
+
+  std::string DbgSaliency(Value& reply) {
+    const std::string err = EnsureDebugProbe();
+    if (!err.empty()) return err;
+    Put(reply, "expert_count", Number(dbg_topo_.experts));
+    Value scores;
+    scores.kind = Kind::kArray;
+    scores.items.reserve(size_t(dbg_topo_.layer_count));
+    for (int32_t layer = 0; layer < dbg_topo_.layer_count; ++layer) {
+      if (dbg_topo_.experts <= 0 || !probe_.saliency_layer_has_moe[layer]) {
+        Value nul;
+        nul.kind = Kind::kNull;
+        scores.items.push_back(std::move(nul));
+        continue;
+      }
+      Value row;
+      row.kind = Kind::kArray;
+      const size_t base = size_t(layer) * size_t(dbg_topo_.experts);
+      row.items.reserve(size_t(dbg_topo_.experts));
+      for (int32_t e = 0; e < dbg_topo_.experts; ++e) {
+        row.items.push_back(Double(dbg_saliency_[base + size_t(e)]));
+      }
+      scores.items.push_back(std::move(row));
+    }
+    Put(reply, "scores", std::move(scores));
+    return "";
+  }
+
   engine::Engine& engine_;
   int32_t position_ = 0;             // tokens the sequence holds
   int32_t greedy_ = -1;              // argmax after the last token
@@ -831,6 +1192,17 @@ class Session {
   std::vector<int32_t> generated_;   // for loop detection
   std::map<std::string, Snapshot> slots_;
   std::vector<Marked> marks_;  // the innermost last
+  models::DebugProbe probe_{};
+  models::DebugTopology dbg_topo_{};
+  std::vector<float> dbg_x_before_;
+  std::vector<float> dbg_x_after_;
+  std::vector<float> dbg_dx_prev_;
+  std::vector<float> dbg_patch_tmp_;
+  std::vector<float> dbg_dump_buf_;
+  std::vector<float> dbg_lens_logits_;
+  std::vector<double> dbg_saliency_;
+  std::map<std::string, int32_t> dbg_slots_;
+  bool dbg_attached_ = false;
 };
 
 }  // namespace odana::eval

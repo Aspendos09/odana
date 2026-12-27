@@ -32,6 +32,24 @@ const uint kBlockBytes = 50u;
 #elif defined(QTYPE_IQ1_M)
 const uint kBlockValues = 256u;
 const uint kBlockBytes = 56u;
+#elif defined(QTYPE_Q4_0)
+const uint kBlockValues = 32u;
+const uint kBlockBytes = 18u;
+#elif defined(QTYPE_Q4_1)
+const uint kBlockValues = 32u;
+const uint kBlockBytes = 20u;
+#elif defined(QTYPE_Q5_0)
+const uint kBlockValues = 32u;
+const uint kBlockBytes = 22u;
+#elif defined(QTYPE_Q5_1)
+const uint kBlockValues = 32u;
+const uint kBlockBytes = 24u;
+#elif defined(QTYPE_Q2_K)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 84u;
+#elif defined(QTYPE_Q3_K)
+const uint kBlockValues = 256u;
+const uint kBlockBytes = 110u;
 #elif defined(QTYPE_Q4_K)
 const uint kBlockValues = 256u;
 const uint kBlockBytes = 144u;
@@ -182,6 +200,43 @@ void Decode8(uint base, uint j, out float v[8]) {
   for (uint k = 0u; k < 8u; ++k) {
     int g = int(GridByte8(row, k) << 24u) >> 24;  // int8 -1/0/+1
     v[k] = dl * (float(g) + delta);
+  }
+#elif defined(QTYPE_Q2_K)
+  // 16 scale bytes (low 4 = scale, high 4 = min), 64 qs bytes, fp16 d, dmin.
+  uint half_idx = j >> 4u;
+  uint in_half = j & 15u;
+  uint s_idx = in_half >> 1u;
+  uint sc = ByteAt(base + half_idx * 8u + s_idx);
+  float dl = HalfAt(base + 80u) * float(sc & 15u);
+  float ml = HalfAt(base + 82u) * float(sc >> 4u);
+  uint shift = 2u * (s_idx >> 1u);
+  uint qoff = base + 16u + 32u * half_idx + 16u * (s_idx & 1u) +
+              8u * (in_half & 1u);
+  for (uint k = 0u; k < 8u; ++k) {
+    v[k] = dl * float((ByteAt(qoff + k) >> shift) & 3u) - ml;
+  }
+#elif defined(QTYPE_Q3_K)
+  // 32 hmask bytes, 64 qs bytes, 12 packed 6-bit scale bytes (-32), fp16 d.
+  uint half_idx = j >> 4u;
+  uint in_half = j & 15u;
+  uint s_idx = in_half >> 1u;
+  uint is_ = half_idx * 8u + s_idx;
+  uint lo_byte = ByteAt(base + 96u + (is_ & 7u));
+  uint lo4 = (is_ & 8u) != 0u ? (lo_byte >> 4u) : (lo_byte & 15u);
+  uint hi_byte = ByteAt(base + 104u + (is_ & 3u));
+  uint hi2 = (hi_byte >> (2u * (is_ >> 2u))) & 3u;
+  int sc = int(lo4 | (hi2 << 4u)) - 32;
+  float dl = HalfAt(base + 108u) * float(sc);
+  uint pair = s_idx >> 1u;
+  uint shift = 2u * pair;
+  uint m = 1u << (4u * half_idx + pair);
+  uint qoff = base + 32u + 32u * half_idx + 16u * (s_idx & 1u) +
+              8u * (in_half & 1u);
+  uint hoff = base + 16u * (s_idx & 1u) + 8u * (in_half & 1u);
+  for (uint k = 0u; k < 8u; ++k) {
+    int q = int((ByteAt(qoff + k) >> shift) & 3u) -
+            ((ByteAt(hoff + k) & m) != 0u ? 0 : 4);
+    v[k] = dl * float(q);
   }
 #elif defined(QTYPE_Q4_K)
   // fp16 d, fp16 dmin, 12 bytes of 6-bit scales / mins (get_scale_min_k4),
@@ -338,6 +393,42 @@ void Decode8(uint base, uint j, out float v[8]) {
     uint q = ((ByteAt(ql_base + l) >> ql_shift) & 15u) |
              (((ByteAt(qh_base + l) >> qh_shift) & 3u) << 4u);
     v[k] = d * float(sc) * float(int(q) - 32);
+  }
+#elif defined(QTYPE_Q4_0)
+  float d = HalfAt(base);
+  uint at = base + 2u + 8u * (j & 1u);
+  uint shift = 4u * (j >> 1u);
+  for (uint k = 0u; k < 8u; ++k) {
+    v[k] = float(int((ByteAt(at + k) >> shift) & 15u) - 8) * d;
+  }
+#elif defined(QTYPE_Q4_1)
+  float d = HalfAt(base);
+  float m = HalfAt(base + 2u);
+  uint at = base + 4u + 8u * (j & 1u);
+  uint shift = 4u * (j >> 1u);
+  for (uint k = 0u; k < 8u; ++k) {
+    v[k] = float((ByteAt(at + k) >> shift) & 15u) * d + m;
+  }
+#elif defined(QTYPE_Q5_0)
+  float d = HalfAt(base);
+  uint qh = U32At(base + 2u);
+  uint at = base + 6u + 8u * (j & 1u);
+  uint shift = 4u * (j >> 1u);
+  uint hbase = 8u * j;
+  for (uint k = 0u; k < 8u; ++k) {
+    uint q = ((ByteAt(at + k) >> shift) & 15u) | (((qh >> (hbase + k)) & 1u) << 4u);
+    v[k] = float(int(q) - 16) * d;
+  }
+#elif defined(QTYPE_Q5_1)
+  float d = HalfAt(base);
+  float m = HalfAt(base + 2u);
+  uint qh = U32At(base + 4u);
+  uint at = base + 8u + 8u * (j & 1u);
+  uint shift = 4u * (j >> 1u);
+  uint hbase = 8u * j;
+  for (uint k = 0u; k < 8u; ++k) {
+    uint q = ((ByteAt(at + k) >> shift) & 15u) | (((qh >> (hbase + k)) & 1u) << 4u);
+    v[k] = float(q) * d + m;
   }
 #elif defined(QTYPE_Q8_0)
   float d = HalfAt(base);

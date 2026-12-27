@@ -299,7 +299,8 @@ void VkBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
   moe_key.experts = experts;
   moe_key.used = used;
   moe_key.fast_math = fast_math_;
-  const Choice moe_choice = SelectWithDb(moe_key, facts_, tuning_, &perf_db_);
+  const Choice moe_choice =
+      SelectWithDb(moe_key, facts_, tuning_, ActivePerfDb());
   LogFallbackOnce(moe_key, moe_choice);
   if (MoeSlot(gate.type) < 0 || MoeSlot(up.type) < 0 ||
       MoeSlot(down.type) < 0 || experts > kMaxMoeExperts ||
@@ -323,11 +324,38 @@ void VkBackend::MoeSoftmaxFfn(backend::Tensor x, int64_t n,
     const std::array<VkBuffer, 4> bufs = {
         logits, logits, tensors_[moe_ids_.id].buf.handle(),
         tensors_[moe_weights_.id].buf.handle()};
-    const MoeRoutePC pc{uint32_t(experts), uint32_t(used), 0u, 1.0f, 1u};
+    MoeRoutePC pc{uint32_t(experts), uint32_t(used), 0u, 1.0f, 1u};
+    if (moe_debug_hook_ != nullptr && moe_debug_hook_->mask.size == 8) {
+      for (int w = 0; w < 8; ++w) pc.mask[w] = moe_debug_hook_->mask[uint64_t(w)];
+    }
     DispatchSimple(p_moe_route_, bufs, std::as_bytes(std::span{&pc, 1}),
                    RowsStamp("moe_route_softmax", ProfileKind::kOther, n,
                              experts),
                    uint32_t(n), 1, 1);
+    if (moe_debug_hook_ != nullptr && moe_debug_hook_->out_count != nullptr) {
+      const uint64_t row_ids = uint64_t(used) * sizeof(uint32_t);
+      const uint64_t row_wts = uint64_t(used) * sizeof(float);
+      std::vector<uint8_t> raw_ids(row_ids);
+      std::vector<uint8_t> raw_wts(row_wts);
+      const uint64_t off_ids = uint64_t(n - 1) * row_ids;
+      const uint64_t off_wts = uint64_t(n - 1) * row_wts;
+      if (ReadBytesAt(moe_ids_, off_ids, {raw_ids.data(), raw_ids.size()}) &&
+          ReadBytesAt(moe_weights_, off_wts,
+                      {raw_wts.data(), raw_wts.size()})) {
+        const uint64_t cap_ids = moe_debug_hook_->out_ids.size;
+        const uint64_t cap_wts = moe_debug_hook_->out_weights.size;
+        uint64_t count = uint64_t(used);
+        if (cap_ids < count) count = cap_ids;
+        if (cap_wts < count) count = cap_wts;
+        for (uint64_t s = 0; s < count; ++s) {
+          moe_debug_hook_->out_ids[s] =
+              int32_t(LoadLe<uint32_t>(raw_ids.data() + s * 4u));
+          moe_debug_hook_->out_weights[s] =
+              BitCast<float>(LoadLe<uint32_t>(raw_wts.data() + s * 4u));
+        }
+        *moe_debug_hook_->out_count = int32_t(count);
+      }
+    }
   }
   // Prompt: expert weights once per tile.
   if (moe_choice.variant == Variant::kMoeMmF16 ||
@@ -412,7 +440,8 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
   }
   OpKey qsa_key{};
   qsa_key.op = Op::kQsaAttention;
-  qsa_key.layout = kv_fmt == TensorRecord::KvFormat::kTurbo4
+  qsa_key.layout = (kv_fmt == TensorRecord::KvFormat::kTurbo4 ||
+                    kv_fmt == TensorRecord::KvFormat::kTurboD4)
                        ? Layout::kKvTurbo4
                        : (kv_fmt == TensorRecord::KvFormat::kQ8
                               ? Layout::kKvQ8
@@ -425,7 +454,8 @@ void VkBackend::QsaAttention(backend::Tensor q, int64_t n,
   qsa_key.index_heads = qsa.index_heads;
   qsa_key.index_dim = qsa.index_dim;
   qsa_key.fast_math = fast_math_;
-  const Choice qsa_choice = SelectWithDb(qsa_key, facts_, tuning_, &perf_db_);
+  const Choice qsa_choice =
+      SelectWithDb(qsa_key, facts_, tuning_, ActivePerfDb());
   LogFallbackOnce(qsa_key, qsa_choice);
   if (qsa_choice.variant == Variant::kUnsupported) {
     std::fprintf(stderr, "qsa_attention: %s\n", qsa_choice.reason);

@@ -85,6 +85,7 @@ DecodeController::DecodeController(const DecodeConfig& config)
       use_dry_(config.dry_multiplier > 0.0f &&
                std::isfinite(config.dry_multiplier) &&
                config.dry_base > 1.0f && std::isfinite(config.dry_base)),
+      use_gate_(config.gate_ent > 0.0f && std::isfinite(config.gate_ent)),
       last_temp_(config.sampling.temperature) {}
 
 void DecodeController::Reset() {
@@ -92,6 +93,9 @@ void DecodeController::Reset() {
   ent_integral_ = 0.0;
   last_temp_ = config_.sampling.temperature;
   low_streak_ = 0;
+  gate_open_ = false;
+  gate_low_streak_ = 0;
+  gate_cool_streak_ = 0;
   stats_ = DecodeStats{};
 }
 
@@ -175,27 +179,54 @@ int32_t DecodeController::Step(Sampler& sampler, std::span<const float> logits,
                    : ((1.0 - kEmaAlpha) * ema_ent_ + kEmaAlpha * h);
     ++stats_.ent_count;
     stats_.ent_sum += h;
-    if (use_thermostat_) {
-      const double err = double(config_.target_ent) - ema_ent_;
-      if (std::fabs(err) >= double(config_.ent_hysteresis)) {
-        ent_integral_ =
-            std::clamp(ent_integral_ + err, -kMaxIntegral, kMaxIntegral);
-        const float t = config_.sampling.temperature +
-                        config_.ent_kp * float(err) +
-                        config_.ent_ki * float(ent_integral_);
-        last_temp_ = std::clamp(t, config_.temp_min, config_.temp_max);
+    if (use_gate_ && !gate_open_) {
+      gate_low_streak_ =
+          ema_ent_ < double(config_.gate_ent) ? gate_low_streak_ + 1 : 0;
+      if (gate_low_streak_ >= std::max<int64_t>(1, config_.gate_streak)) {
+        gate_open_ = true;
+        gate_cool_streak_ = 0;
+        ent_integral_ = 0.0;
+        last_temp_ = config_.sampling.temperature;
+        ++stats_.gate_trips;
       }
-      params.temperature = last_temp_;
+    }
+    const bool gate_allows = !use_gate_ || gate_open_;
+    if (gate_allows) {
+      if (use_gate_) ++stats_.gated_steps;
+      if (use_thermostat_) {
+        const double err = double(config_.target_ent) - ema_ent_;
+        if (std::fabs(err) >= double(config_.ent_hysteresis)) {
+          ent_integral_ =
+              std::clamp(ent_integral_ + err, -kMaxIntegral, kMaxIntegral);
+          const float t = config_.sampling.temperature +
+                          config_.ent_kp * float(err) +
+                          config_.ent_ki * float(ent_integral_);
+          last_temp_ = std::clamp(t, config_.temp_min, config_.temp_max);
+        }
+        params.temperature = last_temp_;
+      }
+      if (use_repel_) {
+        low_streak_ = ema_ent_ < double(config_.repel_low) ? low_streak_ + 1 : 0;
+        if (low_streak_ >= config_.repel_after) {
+          repel_active = true;
+          ++stats_.repel_steps;
+          CollectRepelIds(history, logits.size());
+        }
+      }
+      if (use_gate_) {
+        gate_cool_streak_ =
+            ema_ent_ >= double(config_.cool_ent) ? gate_cool_streak_ + 1 : 0;
+        if (gate_cool_streak_ >= std::max<int64_t>(1, config_.cool_after)) {
+          gate_open_ = false;
+          gate_low_streak_ = 0;
+          gate_cool_streak_ = 0;
+          ent_integral_ = 0.0;
+          low_streak_ = 0;
+          last_temp_ = config_.sampling.temperature;
+        }
+      }
     }
     stats_.temp_sum += double(params.temperature);
-    if (use_repel_) {
-      low_streak_ = ema_ent_ < double(config_.repel_low) ? low_streak_ + 1 : 0;
-      if (low_streak_ >= config_.repel_after) {
-        repel_active = true;
-        ++stats_.repel_steps;
-        CollectRepelIds(history, logits.size());
-      }
-    }
   }
 
   const bool modifies_logits =

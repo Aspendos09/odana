@@ -77,6 +77,7 @@
 #include "server/sampler.h"
 #include "server/tool_parser.h"
 #include "vulkan/vk_plan.h"
+#include "vulkan/vk_shader_jit.h"
 
 namespace {
 std::optional<odana::engine::Engine> g_model;
@@ -633,6 +634,24 @@ double odana_plan_report(const char* path, int32_t fast_math, int32_t context,
   return Copy(report, out, capacity);
 }
 
+/// Header-only model recipe report (ARCHITECTURE 18.1, 18.3). Returns bytes
+/// needed for the JSON/text report, or -1 on error (odana_model_error explains).
+ODANA_EXPORT(odana_recipe_report)
+double odana_recipe_report(const char* path, int32_t as_json, uint8_t* out,
+                           double capacity) {
+  if (path == nullptr) {
+    g_error = "invalid recipe arguments";
+    return -1;
+  }
+  std::string header;
+  odana::gguf::File file{};
+  g_error = odana::vulkan::ReadGgufHeaderOnly(path, &header, &file);
+  if (!g_error.empty()) return -1;
+  const std::string report =
+      odana::vulkan::FormatRecipeReport(file, as_json != 0, nullptr);
+  return Copy(report, out, capacity);
+}
+
 /// Computes property-based engine policy from a GGUF header (ARCHITECTURE
 /// 16.6). Returns bytes needed for "kv_q8=<0|1> moe_gpu_layers=<N> ctx=<C>
 /// context_bytes=<B>", or -1 on error.
@@ -761,3 +780,86 @@ int32_t odana_spec_decode_mtp(const int32_t* prompt, int32_t n_prompt,
   return RunSpecDecode(odana::engine::SpecMode::kMtp, prompt, n_prompt,
                        max_new, max_draft, out_ids, out_stats);
 }
+
+namespace {
+std::optional<odana::vulkan::ShaderJit> g_mem_jit;
+#ifdef ODANA_WITH_VULKAN
+std::optional<odana::vulkan::VkBackend> g_jit_vk;
+#endif
+}  // namespace
+
+/// Compiles fused_pointwise.comp via ShaderJit (ARCHITECTURE 18.2). When
+/// `disk_cache_dir` is empty, reuses a persistent in-memory ShaderJit; when
+/// non-empty, instantiates a fresh ShaderJit to test opt-in disk cache reload.
+ODANA_EXPORT(odana_vk_jit_compile_test)
+int32_t odana_vk_jit_compile_test(const char* defines_csv,
+                                   const char* disk_cache_dir,
+                                   uint64_t* out_hash, uint32_t* out_magic,
+                                   uint32_t* out_words, uint64_t* out_compiles,
+                                   uint64_t* out_mem_hits,
+                                   uint64_t* out_disk_hits) {
+  if (defines_csv == nullptr) return -1;
+  odana::vulkan::ShaderJitKey key{};
+  key.template_name = "fused_pointwise.comp";
+  key.defines = odana::vulkan::ParseDefinesCsv(defines_csv);
+
+  std::string err;
+  uint64_t hash = 0;
+  std::optional<std::vector<uint32_t>> words;
+  odana::vulkan::ShaderJitStats stats{};
+  if (disk_cache_dir != nullptr && disk_cache_dir[0] != '\0') {
+    odana::vulkan::ShaderJit fresh({}, disk_cache_dir);
+    words = fresh.CompileFile(key, &err, &hash);
+    stats = fresh.stats();
+  } else {
+    if (!g_mem_jit) g_mem_jit.emplace();
+    const auto before = g_mem_jit->stats();
+    words = g_mem_jit->CompileFile(key, &err, &hash);
+    const auto after = g_mem_jit->stats();
+    stats.compiles = after.compiles - before.compiles;
+    stats.mem_hits = after.mem_hits - before.mem_hits;
+    stats.disk_hits = after.disk_hits - before.disk_hits;
+  }
+  if (!words || words->empty()) {
+    g_error = err;
+    return -1;
+  }
+  if (out_hash) *out_hash = hash;
+  if (out_magic) *out_magic = (*words)[0];
+  if (out_words) *out_words = uint32_t(words->size());
+  if (out_compiles) *out_compiles = stats.compiles;
+  if (out_mem_hits) *out_mem_hits = stats.mem_hits;
+  if (out_disk_hits) *out_disk_hits = stats.disk_hits;
+  return 0;
+}
+
+#ifdef ODANA_WITH_VULKAN
+/// Compiles and executes fused_pointwise.comp on demand inside VkBackend.
+ODANA_EXPORT(odana_vk_jit_run_pointwise)
+int32_t odana_vk_jit_run_pointwise(uint32_t flags, float* inout,
+                                   const float* bias, const float* residual,
+                                   uint32_t count, float scale, float softcap,
+                                   uint64_t* out_compiles) {
+  if (inout == nullptr || count == 0) return -1;
+  if (!g_jit_vk) {
+    g_jit_vk.emplace();
+    odana::gguf::File empty{};
+    g_error = g_jit_vk->Init(empty, {}, false);
+    if (!g_error.empty()) {
+      g_jit_vk.reset();
+      return -1;
+    }
+  }
+  std::span<float> io_span{inout, count};
+  std::span<const float> b_span =
+      bias != nullptr ? std::span<const float>{bias, count}
+                      : std::span<const float>{};
+  std::span<const float> r_span =
+      residual != nullptr ? std::span<const float>{residual, count}
+                          : std::span<const float>{};
+  return g_jit_vk->RunJitFusedPointwise(flags, io_span, b_span, r_span, scale,
+                                         softcap, out_compiles)
+             ? 0
+             : -1;
+}
+#endif

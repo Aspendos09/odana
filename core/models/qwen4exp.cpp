@@ -3,6 +3,8 @@
 #include "models/qwen4exp.h"
 
 #include "base/math.h"
+#include "models/blocks/ple.h"
+#include "models/blocks/sparse_attn.h"
 #include "models/gguf_lookup.h"
 #include "models/kv_rows.h"
 #include "models/rope_table.h"
@@ -165,7 +167,6 @@ int64_t Qwen4ContextBytes(const gguf::File& file, int64_t context,
                           double kv_value_bytes) {
   Qwen4Config c;
   if (ReadQwen4Config(file, &c) != InitStatus::kOk) return 0;
-  constexpr double kFloatBytes = 4;
   int64_t total = 0;
   for (int64_t i = 0; i < c.layers; ++i) {
     double recurrent = 1, ratio = 0;
@@ -175,35 +176,26 @@ int64_t Qwen4ContextBytes(const gguf::File& file, int64_t context,
       continue;
     (void)ArrayNumber(file, Key("attention.compress_ratios"_str).view(),
                       uint64_t(i), &ratio);
-    double per_position = 2.0 * double(c.kv_heads * c.head_dim) * kv_value_bytes;
-    if (ratio > 0) {  // raw indexer keys, block keys
-      per_position += double(c.index_dim) * kFloatBytes * (1.0 + 1.0 / ratio);
-    }
-    total += int64_t(per_position * double(context));
+    total += blocks::EstimateSparseLayerContextBytes(
+        {c.kv_heads, c.head_dim, c.index_dim, ratio}, context, kv_value_bytes);
   }
   return total;
 }
 
 void PleRows(const Qwen4Config& c, Span<const int32_t> history,
              Span<int64_t> rows) {
-  int64_t ctx[kMaxPleNgram] = {};
-  const int64_t last = int64_t(history.size) - 1;
-  ctx[0] = history[uint64_t(last)];
-  bool cut = false;
-  for (int64_t s = 1; s < c.ngram; ++s) {
-    const int64_t t = (cut || last - s < 0) ? -1 : history[uint64_t(last - s)];
-    cut = cut || t < 0 || t == c.eos;
-    ctx[s] = cut ? c.eos : t;
+  blocks::NgramPleConfig cfg{};
+  cfg.ngram = c.ngram;
+  cfg.heads_per_ngram = c.heads_per_ngram;
+  cfg.eos = c.eos;
+  for (int64_t i = 0; i < kMaxPleNgram; ++i) {
+    cfg.multipliers[i] = c.multipliers[i];
   }
-  for (int64_t n = 2; n <= c.ngram; ++n) {
-    // u64 arithmetic wraps, as the reference's (uint64_t) products do.
-    uint64_t mixed = uint64_t(ctx[0]) * c.multipliers[0];
-    for (int64_t j = 1; j < n; ++j) mixed ^= uint64_t(ctx[j]) * c.multipliers[j];
-    for (int64_t g = 0; g < c.heads_per_ngram; ++g) {
-      const int64_t h = (n - 2) * c.heads_per_ngram + g;
-      rows[uint64_t(h)] = int64_t(mixed % c.vocab_sizes[h] + c.offsets[h]);
-    }
+  for (int64_t i = 0; i < kMaxPleHeads; ++i) {
+    cfg.offsets[i] = c.offsets[i];
+    cfg.vocab_sizes[i] = c.vocab_sizes[i];
   }
+  blocks::ComputeNgramPleRows(cfg, history, rows);
 }
 
 InitStatus Qwen4::Init(const gguf::File& file, backend::Backend& backend,
@@ -682,10 +674,49 @@ void Qwen4::Qsa(const Layer& l, int64_t n, int32_t first_position) {
   b.Linear(l.out, {attention_}, n, Norm::None(), Output::kOverwrite, {block_});
 }
 
-void Qwen4::Moe(const Layer& l, int64_t n) {
+DebugTopology Qwen4::DescribeTopology() const {
+  const Qwen4Config& c = config_;
+  DebugTopology topo{};
+  topo.SetArch("qwen4exp"_str);
+  topo.dim = int32_t(c.dim);
+  topo.n_loops = 1;
+  topo.experts = int32_t(c.experts);
+  topo.used = int32_t(c.used);
+  const int32_t count = int32_t(layers_.size) < kMaxDebugLayers
+                            ? int32_t(layers_.size)
+                            : kMaxDebugLayers;
+  topo.layer_count = count;
+  for (int32_t i = 0; i < count; ++i) {
+    DebugLayerInfo info{};
+    info.layer = i;
+    info.region = DebugRegion::kPrologue;
+    info.AddSub(layers_[uint64_t(i)].recurrent ? DebugSubOp::kGdp
+                                               : DebugSubOp::kAttn);
+    info.AddSub(DebugSubOp::kFfn);
+    info.moe = (c.experts > 0);
+    topo.layers[i] = info;
+  }
+  return topo;
+}
+
+void Qwen4::Moe(const Layer& l, int32_t layer, int64_t n,
+                backend::MoeDebugHook* hook) {
   backend::Backend& b = *backend_;
-  b.MoeSoftmaxFfn(mixed_, n, l.router, l.gate_exps, l.up_exps, l.down_exps,
-                  config_.used, Output::kOverwrite, {block_});
+  if (hook != nullptr) {
+    b.SetMoeDebugHook(hook);
+    b.MoeSoftmaxFfn(mixed_, n, l.router, l.gate_exps, l.up_exps, l.down_exps,
+                    config_.used, Output::kOverwrite, {block_});
+    b.SetMoeDebugHook(nullptr);
+    if (probe_ != nullptr && hook->out_count != nullptr &&
+        *hook->out_count > 0) {
+      probe_->AccumulateSaliency(
+          layer, hook->out_ids.Sub(0, uint64_t(*hook->out_count)),
+          hook->out_weights.Sub(0, uint64_t(*hook->out_count)));
+    }
+  } else {
+    b.MoeSoftmaxFfn(mixed_, n, l.router, l.gate_exps, l.up_exps, l.down_exps,
+                    config_.used, Output::kOverwrite, {block_});
+  }
   // Shared expert: sigmoid(gate . h) scales its hidden values, so the down
   // projection adds the gated result (the gate is one scalar per token).
   b.GateUp(l.gate_shexp, l.up_shexp, mixed_, n, Norm::None(), shexp_hidden_);
@@ -700,6 +731,7 @@ void Qwen4::Chunk(Span<const int32_t> tokens, int32_t first_position) {
   backend::Backend& b = *backend_;
   const Qwen4Config& c = config_;
   const int64_t n = int64_t(tokens.size);
+  const int32_t row = int32_t(n - 1);
   // The residual starts as hc copies of the embedding: embed each token hc
   // times into res_ seen as n * hc rows of dim.
   for (int64_t r = 0; r < n; ++r) {
@@ -708,20 +740,77 @@ void Qwen4::Chunk(Span<const int32_t> tokens, int32_t first_position) {
   }
   b.Embed(embed_, embed_tokens_.Sub(0, uint64_t(n * c.hc)),
           backend::Reshape(res_, max_batch_ * c.hc, c.dim));
-  for (const Layer& l : layers_) {
+  for (uint64_t li = 0; li < layers_.size; ++li) {
+    const Layer& l = layers_[li];
+    const int32_t layer = int32_t(li);
+    if (probe_ != nullptr && probe_last_chunk_ &&
+        probe_->HasActiveWatch(0, layer, DebugSubOp::kAll)) {
+      b.CopyRowRange({res_, row}, 1, {head_res_, 0});
+      Mix(head_mix_, head_res_, 1);
+      probe_->CaptureBefore(b, mixed_, 0, 0, layer);
+    }
     if (l.ple) Ple(l, tokens, n);
     Mix(l.attn_mix, res_, n);
-    if (l.recurrent) {
-      DeltaNet(l, n);
-    } else {
-      Qsa(l, n, first_position);
+    const DebugSubOp main_sub =
+        l.recurrent ? DebugSubOp::kGdp : DebugSubOp::kAttn;
+    const float sub_alpha =
+        probe_ != nullptr ? probe_->ScaleOf(0, layer, main_sub) : 1.0f;
+    if (sub_alpha != 0.0f) {
+      if (l.recurrent) {
+        DeltaNet(l, n);
+      } else {
+        Qsa(l, n, first_position);
+      }
+      if (sub_alpha != 1.0f) b.Scale(block_, 0, n * c.dim, sub_alpha);
+      b.HcCombine(res_, block_, cw_, n, c.hc);
     }
-    b.HcCombine(res_, block_, cw_, n, c.hc);
-    Mix(l.ffn_mix, res_, n);
-    Moe(l, n);
-    b.HcCombine(res_, block_, cw_, n, c.hc);
+
+    int32_t expert_ids[kMaxTopExperts] = {};
+    float expert_weights[kMaxTopExperts] = {};
+    int32_t expert_count = 0;
+    const float ffn_alpha =
+        probe_ != nullptr ? probe_->ScaleOf(0, layer, DebugSubOp::kFfn) : 1.0f;
+    if (ffn_alpha != 0.0f) {
+      Mix(l.ffn_mix, res_, n);
+      if (probe_ != nullptr) {
+        const bool capture = probe_->NeedsExperts(0, layer);
+        const Span<const uint32_t> mask = probe_->ExpertMaskWords(layer);
+        backend::MoeDebugHook hook{};
+        hook.mask = mask;
+        if (capture) {
+          hook.out_ids = {expert_ids, uint64_t(kMaxTopExperts)};
+          hook.out_weights = {expert_weights, uint64_t(kMaxTopExperts)};
+          hook.out_count = &expert_count;
+        }
+        Moe(l, layer, n, (!mask.empty() || capture) ? &hook : nullptr);
+      } else {
+        Moe(l, layer, n, nullptr);
+      }
+      if (ffn_alpha != 1.0f) b.Scale(block_, 0, n * c.dim, ffn_alpha);
+      b.HcCombine(res_, block_, cw_, n, c.hc);
+    }
+
+    if (probe_ != nullptr && probe_last_chunk_ &&
+        probe_->HasActiveWatch(0, layer, DebugSubOp::kAll)) {
+      b.CopyRowRange({res_, row}, 1, {head_res_, 0});
+      Mix(head_mix_, head_res_, 1);
+      bool has_lens = false;
+      if (probe_->NeedsLens(0, layer, DebugSubOp::kAll) &&
+          probe_->lens_logits.size >= uint64_t(output_.rows)) {
+        b.Linear(output_, {mixed_}, 1, Norm::None(), Output::kOverwrite,
+                 {logits_});
+        b.Read(logits_, 0, probe_->lens_logits.Sub(0, uint64_t(output_.rows)));
+        has_lens = true;
+      }
+      probe_->RecordAfter(
+          b, mixed_, 0, 0, layer, DebugSubOp::kAll,
+          {expert_ids, uint64_t(expert_count)},
+          {expert_weights, uint64_t(expert_count)}, has_lens,
+          has_lens ? probe_->lens_logits.Sub(0, uint64_t(output_.rows))
+                   : Span<const float>{});
+    }
   }
-  last_row_ = int32_t(n - 1);
+  last_row_ = row;
 }
 
 bool Qwen4::ValidStart(int64_t n, int32_t first_position) const {
@@ -782,12 +871,15 @@ int32_t Qwen4::Forward(Span<const int32_t> tokens, int32_t first_position) {
     if (token < 0 || token >= embed_.rows) return kInvalidInput;
   }
   if (first_position == 0) ResetStates();
+  if (probe_ != nullptr) probe_->BeginStep();
   for (uint64_t done = 0; done < tokens.size;) {
     const uint64_t left = tokens.size - done;
     const uint64_t count = left < uint64_t(max_batch_) ? left : uint64_t(max_batch_);
+    probe_last_chunk_ = (done + count == tokens.size);
     Chunk(tokens.Sub(done, count), first_position + int32_t(done));
     done += count;
   }
+  probe_last_chunk_ = false;
   next_position_ = first_position + int32_t(tokens.size);
   return Head();
 }

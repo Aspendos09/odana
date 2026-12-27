@@ -35,6 +35,9 @@
 #include "engine/vision.h"
 #include "vulkan/vk_plan.h"
 #include "vulkan/vk_tune.h"
+#ifdef ODANA_WITH_VULKAN
+#include "vulkan/vk_bench_ops.h"
+#endif
 
 namespace {
 constexpr int kDefaultNewTokens = 64;
@@ -543,14 +546,95 @@ void PrintRoofline(odana::engine::Engine& model) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Model-free primitive benchmark and GPU autotuner (ARCHITECTURE 18.5).
+  if (argc >= 2 && (std::strcmp(argv[1], "--bench-ops") == 0 ||
+                    std::strcmp(argv[1], "--tune-ops") == 0)) {
+#ifdef ODANA_WITH_VULKAN
+    const bool is_tune = std::strcmp(argv[1], "--tune-ops") == 0;
+    bool fast_math = false;
+    bool quick = false;
+    bool as_csv = false;
+    bool as_json = false;
+    bool emit_system_db = false;
+    std::string ops_filter;
+    std::string perfdb_path;
+    for (int i = 2; i < argc; ++i) {
+      if (std::strcmp(argv[i], "--fast") == 0) fast_math = true;
+      if (std::strcmp(argv[i], "--quick") == 0) quick = true;
+      if (std::strcmp(argv[i], "--csv") == 0) as_csv = true;
+      if (std::strcmp(argv[i], "--json") == 0) as_json = true;
+      if (std::strcmp(argv[i], "--emit-system-db") == 0) emit_system_db = true;
+      if (std::strcmp(argv[i], "--ops") == 0 && i + 1 < argc) {
+        ops_filter = argv[++i];
+      }
+      if (std::strcmp(argv[i], "--perfdb") == 0 && i + 1 < argc) {
+        perfdb_path = argv[++i];
+      }
+    }
+    std::string err;
+    if (is_tune) {
+      odana::vulkan::TuneOpsOptions opts{};
+      opts.fast_math = fast_math;
+      opts.quick = quick;
+      opts.ops_filter = ops_filter;
+      opts.perfdb_path = perfdb_path;
+      opts.emit_system_db = emit_system_db;
+      const std::string out = odana::vulkan::RunTuneOpsGpu(opts, &err);
+      if (!err.empty()) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+      }
+      std::fputs(out.c_str(), stdout);
+      return 0;
+    }
+    odana::vulkan::BenchOpsOptions opts{};
+    opts.fast_math = fast_math;
+    opts.quick = quick;
+    opts.ops_filter = ops_filter;
+    opts.format = as_json ? odana::vulkan::BenchOutputFormat::kJson
+                          : (as_csv ? odana::vulkan::BenchOutputFormat::kCsv
+                                    : odana::vulkan::BenchOutputFormat::kTable);
+    const std::string out = odana::vulkan::RunBenchOps(opts, &err);
+    if (!err.empty()) {
+      std::fprintf(stderr, "error: %s\n", err.c_str());
+      return 1;
+    }
+    std::fputs(out.c_str(), stdout);
+    return 0;
+#else
+    std::fprintf(stderr,
+                 "error: --bench-ops/--tune-ops require the Vulkan build "
+                 "(odana_vk)\n");
+    return 2;
+#endif
+  }
   if (argc < 3) {
     std::fprintf(stderr,
                  "usage: %s MODEL.gguf \"prompt\" [max_new_tokens] [--raw]\n",
                  argv[0]);
     return 2;
   }
-  // Dry-run --plan and --tune need only the model path (no prompt required).
+  // Dry-run --recipe, --plan and --tune need only the model path (no prompt).
   for (int i = 2; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--recipe") == 0) {
+      bool as_json = false;
+      for (int j = 2; j < argc; ++j) {
+        if (std::strcmp(argv[j], "--json") == 0) as_json = true;
+      }
+      std::string header;
+      odana::gguf::File file{};
+      if (const std::string err =
+              odana::vulkan::ReadGgufHeaderOnly(argv[1], &header, &file);
+          !err.empty()) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+      }
+      bool supported = false;
+      const std::string report =
+          odana::vulkan::FormatRecipeReport(file, as_json, &supported);
+      std::fputs(report.c_str(), stdout);
+      return supported ? 0 : 2;
+    }
     if (std::strcmp(argv[i], "--plan") == 0 ||
         std::strcmp(argv[i], "--tune") == 0) {
       const bool do_tune = std::strcmp(argv[i], "--tune") == 0;
@@ -592,6 +676,32 @@ int main(int argc, char** argv) {
         perfdb_path = odana::vulkan::PerfDb::UserDbPath(profile_name);
       }
       if (do_tune) {
+        bool tune_vk = false;
+        bool emit_sys = false;
+        for (int j = 2; j < argc; ++j) {
+          if (std::strcmp(argv[j], "--vulkan") == 0) tune_vk = true;
+          if (std::strcmp(argv[j], "--emit-system-db") == 0) emit_sys = true;
+        }
+#ifdef ODANA_WITH_VULKAN
+        if (tune_vk) {
+          odana::vulkan::TuneOpsOptions opts{};
+          opts.fast_math = fast_plan;
+          opts.perfdb_path = perfdb_path;
+          opts.emit_system_db = emit_sys;
+          std::string err;
+          const std::string summary = odana::vulkan::RunTuneModelGpu(
+              file, fast_plan, plan_ctx, opts, &err);
+          if (!err.empty()) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+          }
+          std::fputs(summary.c_str(), stdout);
+          return 0;
+        }
+#else
+        (void)tune_vk;
+        (void)emit_sys;
+#endif
         const std::string summary = odana::vulkan::RunTuneForModel(
             file, facts, odana::vulkan::TuningFor(facts), fast_plan, plan_ctx,
             perfdb_path, &db);

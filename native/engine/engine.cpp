@@ -596,43 +596,85 @@ std::string Engine::Load(const char* path, bool use_vulkan, bool fast_math,
   max_batch = int32_t(env_batch);
   const Str arch = Architecture(file_);
   architecture_.assign(arch.data, arch.size);
+  const bool force_graph = EnvFlag("ODANA_FORCE_GRAPH_MODEL");
   models::InitStatus init = models::InitStatus::kOk;
-  if (models::SameText(arch, "qwen35"_str)) {
-    if (const auto* bad = models::UnusableQwen35Override(overrides_.view())) {
-      return "override-kv: " + Text(bad->key) +
-             " is not a qwen35 key this engine reads, or has the wrong type";
-    }
-    model_ = &qwen35_;
-    init = qwen35_.Init(file_, *chosen, Heap(), max_context, max_batch,
-                        overrides_.view(), enable_mtp);
-  } else if (models::SameText(arch, "inkling2_loop"_str)) {
+  if (!force_graph && models::SameText(arch, "inkling2_loop"_str)) {
     if (overrides_.size > 0) {
       return "override-kv: not supported for inkling2_loop yet";
     }
     model_ = &inkling2_;
     init = inkling2_.Init(file_, *chosen, Heap(), max_context, max_batch);
-  } else if (models::SameText(arch, "qwen4exp"_str)) {
+  } else if (!force_graph && models::SameText(arch, "qwen4exp"_str)) {
     if (overrides_.size > 0) {
       return "override-kv: not supported for qwen4exp yet";
     }
     model_ = &qwen4_;
     init = qwen4_.Init(file_, *chosen, Heap(), max_context, max_batch,
                        HostTensor("per_layer_token_embd.weight"_str));
-  } else if (models::SameText(arch, "gemma4"_str)) {
-    if (overrides_.size > 0) {
-      return "override-kv: not supported for gemma4 yet";
+  } else if (!force_graph && models::SameText(arch, "dory2"_str)) {
+    // Allow optional adaptive loop override via ODANA_DORY_LOOPS (clamped to
+    // 1..max_loops if present in metadata).
+    models::KvOverrides dory_overrides;
+    for (const models::KvOverride& o : overrides_.view()) {
+      if (dory_overrides.size < models::kMaxKvOverrides) {
+        dory_overrides.items[dory_overrides.size++] = o;
+      }
     }
-    model_ = &gemma4_;
-    init = gemma4_.Init(file_, *chosen, Heap(), max_context, max_batch);
-  } else if (models::SameText(arch, "qwen3"_str)) {
-    if (overrides_.size > 0) {
-      return "override-kv: not supported for qwen3 yet (ARCHITECTURE 4.1)";
+    if (const char* env_loops = std::getenv("ODANA_DORY_LOOPS")) {
+      char* end = nullptr;
+      const long v = std::strtol(env_loops, &end, 10);
+      if (end != env_loops && *end == '\0' && v >= 1) {
+        double max_l = 0;
+        long clamped = v;
+        if (models::Number(file_, "dory2.loop_conditioning.max_loops"_str,
+                           &max_l) &&
+            max_l >= 1 && clamped > long(max_l)) {
+          clamped = long(max_l);
+        }
+        if (dory_overrides.size < models::kMaxKvOverrides) {
+          models::KvOverride lo{};
+          lo.key = "dory2.num_loops"_str;
+          lo.type = models::OverrideType::kInt;
+          lo.int_value = int64_t(clamped);
+          dory_overrides.items[dory_overrides.size++] = lo;
+        }
+      }
     }
-    model_ = &qwen3_;
-    init = qwen3_.Init(file_, *chosen, Heap(), max_context, max_batch);
+    if (const auto* bad = models::UnusableDory2Override(dory_overrides.view())) {
+      return "override-kv: " + Text(bad->key) +
+             " is not a dory2 key this engine reads, or has the wrong type";
+    }
+    model_ = &dory2_;
+    init = dory2_.Init(file_, *chosen, Heap(), max_context, max_batch,
+                       dory_overrides.view());
   } else {
-    return "unsupported architecture \"" + std::string(arch.data, arch.size) +
-           "\"";
+    if (const auto* bad =
+            models::UnusableRecipeOverride(arch, overrides_.view())) {
+      return "override-kv: " + Text(bad->key) +
+             " is not a supported key for " + Text(arch) +
+             ", or has the wrong type";
+    }
+    models::RecipeDiagnostic diag{};
+    model_ = &graph_model_;
+    init = graph_model_.Init(file_, *chosen, Heap(), max_context, max_batch,
+                             overrides_.view(), &diag, enable_mtp);
+    if (init != models::InitStatus::kOk) {
+      std::string msg = "unsupported architecture \"" +
+                        std::string(arch.data, arch.size) + "\"";
+      if (diag.missing_key.view().size > 0) {
+        msg += " (missing key: " + Text(diag.missing_key.view()) + ")";
+      } else if (diag.unrecognized_count > 0) {
+        msg += " (unrecognized tensors: ";
+        for (uint32_t i = 0; i < diag.unrecognized_count; ++i) {
+          if (i > 0) msg += ", ";
+          msg += Text(diag.unrecognized[i].view());
+        }
+        msg += ")";
+      } else {
+        msg += " (graph_model init status " + std::to_string(int(init)) + ")";
+      }
+      return msg;
+    }
   }
   if (init != models::InitStatus::kOk) {
     return "model init failed (" + std::to_string(int(init)) + ")";

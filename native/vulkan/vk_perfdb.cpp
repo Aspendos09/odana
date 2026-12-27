@@ -187,6 +187,8 @@ bool ParseRecordLine(std::string_view line, PerfDbRecord* rec) {
           out.mulmm_tile = uint32_t(num);
         } else if (k == "fa_rows") {
           out.fa_rows = uint32_t(num);
+        } else if (k == "dec_slice") {
+          out.dec_slice = uint32_t(num);
         } else {
           return false;
         }
@@ -330,6 +332,7 @@ std::string PerfDb::FormatText(const std::vector<PerfDbRecord>& records,
     add_u("mmq_tn", r.mmq_tn);
     add_u("mulmm_tile", r.mulmm_tile);
     add_u("fa_rows", r.fa_rows);
+    add_u("dec_slice", r.dec_slice);
     s += "\n";
   }
   return s;

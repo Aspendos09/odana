@@ -1,0 +1,103 @@
+#version 450
+#ifdef KV8
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+// Backend::WriteKv: copies NoPE K and V rows directly into the backend KV
+// cache format (-DKV16 or -DKV8), matching head_norm_rope_kv.comp's layout.
+// Dispatch: (2 * kv_heads, n, 1), one wave32 per (head, token).
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly buffer BufK { float Kin[]; };
+layout(set = 0, binding = 1) readonly buffer BufV { vec4 Vin4[]; };
+#ifdef KV16
+layout(set = 0, binding = 2) writeonly buffer BufKeys { uint Keys16[]; };
+layout(set = 0, binding = 3) writeonly buffer BufVals { uvec2 Vals16[]; };
+#elif defined(KV8)
+layout(set = 0, binding = 2) writeonly buffer BufKeys { uint Keys32[]; };
+layout(set = 0, binding = 3) writeonly buffer BufVals { uint Vals32[]; };
+#else
+#error "define KV16 or KV8"
+#endif
+
+layout(push_constant) uniform PC {
+  uint kv_heads;
+  uint head_dim;
+  uint first_pos;
+} pc;
+
+const uint kWave = 32u;
+
+#ifdef KV8
+shared float s_part[32];
+
+float ClusterMax8(float v) {
+  if (gl_SubgroupSize >= 8u) return subgroupClusteredMax(v, 8u);
+  float m = subgroupMax(v);
+  uint tid = gl_LocalInvocationID.x;
+  if ((tid & 3u) == 0u) s_part[tid >> 2u] = m;
+  barrier();
+  uint pair = (tid >> 3u) * 2u;
+  float res = max(s_part[pair], s_part[pair + 1u]);
+  barrier();
+  return res;
+}
+#endif
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint wg = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint kv_cols = pc.kv_heads * pc.head_dim;
+  uint cache_row = pc.first_pos + t;
+
+  if (wg < pc.kv_heads) {
+    uint head = wg;
+    uint ibase = t * kv_cols + head * pc.head_dim;
+    uint obase = cache_row * kv_cols + head * pc.head_dim;
+#ifdef KV16
+    for (uint p = tid; p < pc.head_dim / 2u; p += kWave) {
+      float a = Kin[ibase + 2u * p];
+      float b = Kin[ibase + 2u * p + 1u];
+      Keys16[obase / 2u + p] = packHalf2x16(vec2(a, b));
+    }
+#elif defined(KV8)
+    uint kv_blocks = kv_cols / 128u;
+    uint chunks = pc.head_dim / 128u;
+    for (uint c = 0u; c < chunks; ++c) {
+      uint d0 = c * 128u + tid * 4u;
+      vec4 v = vec4(Kin[ibase + d0 + 0u], Kin[ibase + d0 + 1u],
+                    Kin[ibase + d0 + 2u], Kin[ibase + d0 + 3u]);
+      float lmax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+      float amax = ClusterMax8(lmax);
+      uint u_base = (cache_row * kv_blocks + head * chunks + c) * 36u;
+      if ((tid & 7u) == 0u) Keys32[u_base + (tid >> 3u)] = floatBitsToUint(amax);
+      float kinv = amax > 0.0 ? (1.0 / amax) : 0.0;
+      Keys32[u_base + 4u + tid] = packSnorm4x8(v * kinv);
+    }
+#endif
+  } else {
+    uint head = wg - pc.kv_heads;
+    uint head4 = pc.head_dim / 4u;
+    uint kv_cols4 = kv_cols / 4u;
+#ifdef KV8
+    uint kv_blocks = kv_cols / 128u;
+    uint chunks = pc.head_dim / 128u;
+    for (uint c = 0u; c < chunks; ++c) {
+      vec4 v = Vin4[t * kv_cols4 + head * head4 + c * 32u + tid];
+      float lmax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+      float amax = ClusterMax8(lmax);
+      uint u_base = (cache_row * kv_blocks + head * chunks + c) * 36u;
+      if ((tid & 7u) == 0u) Vals32[u_base + (tid >> 3u)] = floatBitsToUint(amax);
+      float vinv = amax > 0.0 ? (1.0 / amax) : 0.0;
+      Vals32[u_base + 4u + tid] = packSnorm4x8(v * vinv);
+    }
+#else
+    for (uint d4 = tid; d4 < head4; d4 += kWave) {
+      vec4 v = Vin4[t * kv_cols4 + head * head4 + d4];
+      uint dst = cache_row * kv_cols4 + head * head4 + d4;
+      Vals16[dst] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    }
+#endif
+  }
+}

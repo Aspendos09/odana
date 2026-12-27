@@ -28,7 +28,31 @@ layout(push_constant) uniform PC {
   uint has_bias;
   float weights_scale;
   uint softmax;
+  // 256-bit expert mask as plain scalars (no std140 array stride surprise).
+  uint mask0;
+  uint mask1;
+  uint mask2;
+  uint mask3;
+  uint mask4;
+  uint mask5;
+  uint mask6;
+  uint mask7;
 } pc;
+
+bool IsMasked(uint e) {
+  uint w = e >> 5u;
+  uint b = 1u << (e & 31u);
+  uint word = 0u;
+  if (w == 0u) word = pc.mask0;
+  else if (w == 1u) word = pc.mask1;
+  else if (w == 2u) word = pc.mask2;
+  else if (w == 3u) word = pc.mask3;
+  else if (w == 4u) word = pc.mask4;
+  else if (w == 5u) word = pc.mask5;
+  else if (w == 6u) word = pc.mask6;
+  else if (w == 7u) word = pc.mask7;
+  return (word & b) != 0u;
+}
 
 const uint kMaxExperts = 256u;  // local_size_x
 const float kNormEps = 1e-20;  // hparams.expert_weights_norm_eps (inkling2)
@@ -61,18 +85,22 @@ void main() {
   uint e = gl_LocalInvocationID.x;
   uint t = gl_WorkGroupID.x;
   bool in_range = e < pc.experts;
+  bool masked = in_range && IsMasked(e);
   float p = 0.0;
   if (pc.softmax != 0u) {
-    float logit = in_range ? Logits[t * pc.experts + e] : -1.0 / 0.0;
+    float logit = (in_range && !masked) ? Logits[t * pc.experts + e] : -1.0 / 0.0;
     float top = Reduce(logit, true);
-    float ex = in_range ? exp(logit - top) : 0.0;
+    float ex = (in_range && !masked) ? exp(logit - top) : 0.0;
     p = ex / Reduce(ex, false);
   }
   if (in_range) {
     s_slot_expert[e] = 0u;
-    if (pc.softmax == 0u) p = 1.0 / (1.0 + exp(-Logits[t * pc.experts + e]));
+    if (pc.softmax == 0u) {
+      p = masked ? 0.0 : 1.0 / (1.0 + exp(-Logits[t * pc.experts + e]));
+    }
     s_prob[e] = p;
-    s_select[e] = p + (pc.has_bias != 0u ? Bias[e] : 0.0);
+    s_select[e] = masked ? (-1.0 / 0.0)
+                         : (p + (pc.has_bias != 0u ? Bias[e] : 0.0));
   }
   barrier();
   if (in_range) {

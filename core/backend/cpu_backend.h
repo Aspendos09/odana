@@ -59,6 +59,9 @@ class CpuBackend final : public Backend {
                     Rows out) override;
   void CopyRows(Tensor src, int64_t n, Rows dst) override;
   void CopyRowRange(Rows src, int64_t n, Rows dst) override;
+  void Copy2D(Tensor src, int64_t src_stride, int64_t src_offset, Tensor dst,
+              int64_t dst_stride, int64_t dst_offset, int64_t rows,
+              int64_t cols) override;
   void SigmoidGate(Tensor y, int64_t n, Heads gate, int64_t head_dim) override;
   void CausalConvSilu(Tensor x, int64_t n, const Weight& kernel, Tensor state,
                       Tensor out) override;
@@ -98,6 +101,9 @@ class CpuBackend final : public Backend {
                     const AttentionShape& shape, int32_t first_position,
                     Tensor index_q, Tensor pooled, const QsaShape& qsa,
                     Tensor out) override;
+  void SetMoeDebugHook(const MoeDebugHook* hook) override {
+    moe_debug_hook_ = hook;
+  }
 
   // Feature::kVision.
   void LayerNorm(Tensor x, int64_t n, const Weight& w, const Weight& b,
@@ -118,12 +124,12 @@ class CpuBackend final : public Backend {
   void Clamp(Tensor x, int64_t count, float lo, float hi) override;
   void ElemBinary(Tensor a, int64_t a_offset, Tensor b, int64_t b_offset,
                   int64_t count, uint32_t op, float scale_a = 1.0f,
-                  float scale_b = 1.0f) override;
+                  float scale_b = 1.0f, int64_t b_wrap = 0) override;
 
  private:
   // Tensor ids per model: Qwen3 needs 2 per layer (KV cache) plus about 12;
-  // Qwen3.5 2 per layer (KV cache or conv + recurrent state) plus about 20.
-  static constexpr uint32_t kMaxTensors = 256;
+  // Qwen3.5 2 per layer plus about 20; Dory2 (124 virtual layers) ~265.
+  static constexpr uint32_t kMaxTensors = 512;
 
   /// One token of GatedDeltaNet for value head h: decays and updates its
   /// state row and writes v_dim outputs (q, k already L2-normalized).
@@ -167,6 +173,7 @@ class CpuBackend final : public Backend {
   Scratch norm_, gate_up_, weight_row_, scores_, conv_window_, delta_net_;
   Scratch moe_, qsa_, hadamard_;
   Span<int32_t> qsa_rows_;  // QsaAttention's row list, grows like Scratch
+  const MoeDebugHook* moe_debug_hook_ = nullptr;
 };
 
 }  // namespace odana::backend

@@ -132,19 +132,20 @@ def test_vulkan_inkling_chained_decode_matches_oracle(evaluator, model, tmp_path
     assert overlapped >= CHAIN_STEPS - 1, log
 
 
-def test_vulkan_inkling_kv_turbo_runs_and_executes_turbo_kernels(evaluator, model, tmp_path):
-    """ODANA_KV_TURBO=all under --fast runs end-to-end across sliding and full
-    Inkling layers on GPU/Vulkan with finite non-zero logits."""
+@pytest.mark.parametrize("kv_turbo", ["all", "d4"])
+def test_vulkan_inkling_kv_turbo_runs_and_executes_turbo_kernels(evaluator, model, tmp_path, kv_turbo):
+    """ODANA_KV_TURBO={all,d4} under --fast runs end-to-end across sliding and
+    full Inkling layers on GPU/Vulkan with finite non-zero logits."""
     prompt = [int(t) for t in np.random.default_rng(TOKEN_SEED).integers(0, m.VOCAB_UNPADDED, PROMPT_LENGTH)]
     command, convert, base_env = evaluator
     env = {
         **os.environ,
         **base_env,
         "ODANA_VK_FAST": "1",
-        "ODANA_KV_TURBO": "all",
+        "ODANA_KV_TURBO": kv_turbo,
         "WSLENV": os.environ.get("WSLENV", "") + ":ODANA_VK_FAST:ODANA_KV_TURBO",
     }
-    out = tmp_path / "logits_turbo.bin"
+    out = tmp_path / f"logits_turbo_{kv_turbo}.bin"
     result = subprocess.run(
         [*command, convert(model.path), ",".join(map(str, prompt)), str(STEPS), convert(out),
          "--vulkan", "--fast"],

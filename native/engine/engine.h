@@ -24,10 +24,9 @@
 #include "cpu/cpu_fast_backend.h"
 #include "engine/tokenizer.h"
 #include "gguf/gguf.h"
-#include "models/gemma4.h"
+#include "models/dory2.h"
+#include "models/graph_model.h"
 #include "models/inkling2.h"
-#include "models/qwen3.h"
-#include "models/qwen35.h"
 #include "models/qwen4exp.h"
 #ifdef ODANA_WITH_VULKAN
 #include "vulkan/vk_backend.h"
@@ -245,6 +244,13 @@ class Engine {
                                      float sure) {
     return model_->SetLoopContrast(mode, omega, sure);
   }
+  /// Optional neural debugger probe (ARCHITECTURE 19.2).
+  void SetDebugProbe(models::DebugProbe* probe) {
+    model_->SetDebugProbe(probe);
+  }
+  [[nodiscard]] models::DebugTopology DescribeTopology() const {
+    return model_->DescribeTopology();
+  }
   /// Model::ShiftState (ARCHITECTURE 4.12).
   [[nodiscard]] bool ShiftState(std::span<uint8_t> state, int64_t count) const {
     return model_->ShiftState({state.data(), state.size()}, count);
@@ -313,12 +319,11 @@ class Engine {
 #ifdef ODANA_WITH_VULKAN
   std::optional<vulkan::VkBackend> vk_backend_;
 #endif
-  models::Qwen3 qwen3_;
-  models::Qwen35 qwen35_;
+  models::Dory2 dory2_;
   models::Inkling2 inkling2_;
   models::Qwen4 qwen4_;
-  models::Gemma4 gemma4_;
-  models::Model* model_ = &qwen3_;  // the one Load chose (non-owning)
+  models::GraphModel graph_model_;
+  models::Model* model_ = &graph_model_;  // the one Load chose (non-owning)
   int64_t hidden_ = 0;              // <arch>.embedding_length
   Tokenizer tokenizer_;
   std::string architecture_;

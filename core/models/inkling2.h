@@ -115,6 +115,8 @@ class Inkling2 final : public Model {
   [[nodiscard]] bool CanChain() const override;
   [[nodiscard]] bool ChainStep(int32_t position) override;
   [[nodiscard]] int32_t ChainWait() override;
+  void SetDebugProbe(DebugProbe* probe) override { probe_ = probe; }
+  [[nodiscard]] DebugTopology DescribeTopology() const override;
 
  private:
   // Decode steps queued at once by ChainStep (ARCHITECTURE 5.3.10): fewer
@@ -260,6 +262,8 @@ class Inkling2 final : public Model {
   // Queued chained steps, oldest at chain_head_ (a ring of kMaxChain).
   backend::StepTicket chain_[kMaxChain] = {};
   int chain_head_ = 0, chain_count_ = 0;
+  DebugProbe* probe_ = nullptr;  // non-owning; nullptr in production
+  bool probe_last_chunk_ = false;
 };
 
 }  // namespace odana::models

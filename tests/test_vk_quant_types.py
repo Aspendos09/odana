@@ -42,8 +42,14 @@ SEED = 7
 # ggml type ids (ggml.h; gguf-py 0.19 lacks Q2_0).
 IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS = 16, 17, 18, 19, 21, 22, 23
 IQ4_NL = 20
-F32, Q8_0, MXFP4, BF16, NVFP4, Q2_0 = 0, 8, 39, 30, 40, 42
+F32, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, BF16, NVFP4, Q2_0 = (
+    0, 2, 3, 6, 7, 8, 39, 30, 40, 42
+)
 TYPE_NAMES = {
+    Q4_0: "q4_0",
+    Q4_1: "q4_1",
+    Q5_0: "q5_0",
+    Q5_1: "q5_1",
     IQ2_XXS: "iq2_xxs",
     IQ2_XS: "iq2_xs",
     IQ2_S: "iq2_s",
@@ -82,6 +88,18 @@ def _blocks_with_d(block_bytes: int):
     return make
 
 
+def _blocks_with_d_m(block_bytes: int):
+    """Generator: finite fp16 d, finite fp16 m, followed by random bytes."""
+
+    def make(rng, n_blocks: int) -> np.ndarray:
+        rest = rng.integers(0, 256, size=(n_blocks, block_bytes - 4), dtype=np.uint8)
+        return np.concatenate(
+            [_half(rng, n_blocks), _half(rng, n_blocks), rest], axis=1
+        )
+
+    return make
+
+
 def _nvfp4(rng, n_blocks: int) -> np.ndarray:
     scales = rng.integers(UE4M3_LOW, UE4M3_HIGH + 1, size=(n_blocks, 4), dtype=np.uint8)
     qs = rng.integers(0, 256, size=(n_blocks, 32), dtype=np.uint8)
@@ -106,6 +124,10 @@ def _bf16(rng, n_values: int) -> np.ndarray:
 
 # type -> (values per block, bytes per block, generator)
 BLOCKS = {
+    Q4_0: (32, 18, _blocks_with_d(18)),  # fp16 d + 16 nibble bytes
+    Q4_1: (32, 20, _blocks_with_d_m(20)),  # fp16 d, fp16 m + 16 nibble bytes
+    Q5_0: (32, 22, _blocks_with_d(22)),  # fp16 d + 4 qh + 16 nibble bytes
+    Q5_1: (32, 24, _blocks_with_d_m(24)),  # fp16 d, fp16 m + 4 qh + 16 nibble bytes
     IQ2_XXS: (256, 66, _blocks_with_d(66)),
     IQ2_XS: (256, 74, _blocks_with_d(74)),
     IQ2_S: (256, 82, _blocks_with_d(82)),

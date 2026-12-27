@@ -110,7 +110,7 @@ void StoreCache(bool keys, uint at, vec4 v) {
 #elif defined(KV_TURBO)
   uint lane_id = gl_LocalInvocationID.x;
   vec4 vr = TurboForward128(lane_id, v);
-  float sigma = TurboRms128(lane_id, vr);
+  float sigma = TurboBlockScale128(lane_id, vr);
   uint u_base = (at >> 5u) * 17u;
   if (lane_id == 0u) {
     if (keys) Keys32[u_base] = floatBitsToUint(sigma);

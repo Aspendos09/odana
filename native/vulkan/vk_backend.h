@@ -40,6 +40,7 @@
 #include "vulkan/vk_device_profile.h"
 #include "vulkan/vk_fns.h"
 #include "vulkan/vk_perfdb.h"
+#include "vulkan/vk_shader_jit.h"
 
 namespace odana::vulkan {
 
@@ -210,8 +211,51 @@ class VkBackend final : public backend::Backend {
   void SetKvVramBudget(int64_t bytes) { kv_vram_budget_ = bytes; }
   [[nodiscard]] int64_t kv_host_bytes() const { return kv_host_bytes_; }
   [[nodiscard]] bool kv_q8() const { return kv_q8_; }
+  /// Compiles (or reuses from cache) a runtime-specialized GLSL compute shader
+  /// via ShaderJit (RAM-only /dev/shm compilation, ARCHITECTURE 18.2).
+  [[nodiscard]] VkPipelineObj* GetOrJitPipeline(
+      const ShaderJitKey& key, uint32_t binding_count, uint32_t push_bytes,
+      uint32_t subgroup_size = 0, uint32_t min_subgroup = 1,
+      std::span<const uint32_t> spec = {});
+  /// Runs fused_pointwise.comp compiled on demand via ShaderJit on host spans.
+  [[nodiscard]] bool RunJitFusedPointwise(
+      uint32_t flags, std::span<float> inout, std::span<const float> bias,
+      std::span<const float> residual, float scale, float softcap,
+      uint64_t* out_compiles = nullptr);
+  [[nodiscard]] const ShaderJitStats& jit_stats() const {
+    return shader_jit_.stats();
+  }
 
   [[nodiscard]] const std::string& device_name() const { return device_name_; }
+  [[nodiscard]] const std::string& driver_version() const {
+    return driver_version_;
+  }
+  [[nodiscard]] const DeviceFacts& facts() const { return facts_; }
+  [[nodiscard]] const Tuning& tuning() const { return tuning_; }
+  [[nodiscard]] bool is_cpu_device() const { return is_cpu_device_; }
+  /// Public wrapper around the measured size-aware ceiling (ARCHITECTURE 16.4).
+  [[nodiscard]] double CeilingUs(double bytes, double flops) const {
+    return RoofTimeUs(bytes, flops);
+  }
+  /// Model-free initialization for --bench-ops / --tune-ops (no GGUF needed).
+  [[nodiscard]] std::string InitSynthetic(bool fast_math = false);
+  /// Rebuilds compute pipelines with a new Tuning and fast_math flag.
+  [[nodiscard]] bool ReconfigureTuning(const Tuning& t, bool fast_math);
+  /// Overrides the active PerfDb during autotuner candidate evaluation.
+  void SetPerfDbOverride(const PerfDb* db) { perf_db_override_ = db; }
+  /// Uploads a synthetic weight tensor (for model-free benchmarks/tuning).
+  [[nodiscard]] std::optional<backend::Weight> AddSyntheticWeight(
+      uint32_t ggml_type, int64_t rows, int64_t cols,
+      std::span<const std::byte> data);
+  /// Clears all uploaded synthetic weights/tensors and resets profiling state.
+  void ClearSyntheticState();
+  /// Sum of recorded GPU timestamp microseconds in the current profile map.
+  [[nodiscard]] double LastKernelTimeUs() const;
+  /// Submits any pending commands and waits for the GPU to become idle.
+  void SyncDevice() { Flush(); }
+  /// Runs a simple RMSNorm dispatch for primitive benchmarking.
+  void BenchRmsNorm(backend::Tensor x, int64_t n, backend::Norm norm,
+                    backend::Tensor out);
   /// One line: GPU family, subgroup sizes, features and the tuning in use
   /// (ARCHITECTURE 5.3.11).
   [[nodiscard]] std::string device_profile() const {
@@ -366,9 +410,16 @@ class VkBackend final : public backend::Backend {
                    backend::Rows out) override;
   void Softcap(backend::Tensor x, int64_t count, float cap) override;
   void Clamp(backend::Tensor x, int64_t count, float lo, float hi) override;
+  void Copy2D(backend::Tensor src, int64_t src_stride, int64_t src_offset,
+              backend::Tensor dst, int64_t dst_stride, int64_t dst_offset,
+              int64_t rows, int64_t cols) override;
+  void WriteKv(backend::Tensor k, backend::Tensor v, int64_t n,
+               int64_t head_dim, int32_t first_position, backend::Tensor keys,
+               backend::Tensor values) override;
   void ElemBinary(backend::Tensor a, int64_t a_offset, backend::Tensor b,
                   int64_t b_offset, int64_t count, uint32_t op,
-                  float scale_a = 1.0f, float scale_b = 1.0f) override;
+                  float scale_a = 1.0f, float scale_b = 1.0f,
+                  int64_t b_wrap = 0) override;
 
   // Feature::kVision (ARCHITECTURE 4.8). EmbedBlend runs on the host from
   // the mapped F32 table and uploads the rows, as Embed does.
@@ -450,6 +501,9 @@ class VkBackend final : public backend::Backend {
                     int32_t first_position, backend::Tensor index_q,
                     backend::Tensor pooled, const backend::QsaShape& qsa,
                     backend::Tensor out) override;
+  void SetMoeDebugHook(const backend::MoeDebugHook* hook) override {
+    moe_debug_hook_ = hook;
+  }
 
  private:
   /// One decode row of QsaAttention: gathers the selected rows (qsa_select
@@ -472,7 +526,7 @@ class VkBackend final : public backend::Backend {
                        VkBuffer x_buf, uint32_t x_first, int64_t n,
                        int64_t used, bool up);
   struct TensorRecord {
-    enum class KvFormat : uint8_t { kF32, kF16, kQ8, kTurbo4 };
+    enum class KvFormat : uint8_t { kF32, kF16, kQ8, kTurbo4, kTurboD4 };
     int64_t rows = 0;
     int64_t cols = 0;
     VkBufferAlloc buf{};
@@ -808,7 +862,7 @@ class VkBackend final : public backend::Backend {
   bool fast_math_ = false;
   bool kv_q8_ = false;  // ODANA_KV_Q8=1 (or --kv-q8) with fast_math_
   bool kv_q8_default_ = false;  // SetKvQ8Default: used while ODANA_KV_Q8 is unset
-  // ODANA_KV_TURBO: 0=off, 1=mixed (kTurbo4 on rows>2048, kQ8 on <=2048), 2=all.
+  // ODANA_KV_TURBO: 0=off, 1=mixed (kTurbo4 on rows>2048, kQ8 on <=2048), 2=all, 3=d4.
   int kv_turbo_mode_ = 0;
   bool has_int_dot_ = false;
   bool has_fp16_ = false;
@@ -816,7 +870,12 @@ class VkBackend final : public backend::Backend {
   // Range a pipeline may require (VK_EXT_subgroup_size_control); 0/0 when
   // the device cannot set it.
   uint32_t min_subgroup_size_ = 0;
+  void ResetPipelines();
+  const PerfDb* ActivePerfDb() const {
+    return perf_db_override_ ? perf_db_override_ : &perf_db_;
+  }
   bool is_cpu_device_ = false;  // Lavapipe or another CPU implementation
+  std::string driver_version_;
   std::string roofline_csv_;    // RooflineCsv() cache
   // Size-aware read curve (bytes, us), ascending bytes, us non-decreasing
   // (RooflineCsv), and the best compute peak in operations per microsecond.
@@ -828,6 +887,7 @@ class VkBackend final : public backend::Backend {
   DeviceFacts facts_{};
   Tuning tuning_{};
   PerfDb perf_db_{};
+  const PerfDb* perf_db_override_ = nullptr;
   TuneMode tune_mode_ = TuneMode::kUse;
   std::string tune_error_;  // malformed ODANA_VK_TUNE
 
@@ -959,18 +1019,23 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_attention_f16_{};
   VkPipelineObj p_attention_kv8_{};
   VkPipelineObj p_attention_turbo_{};
+  VkPipelineObj p_attention_turbo_d4_{};
   VkPipelineObj p_attention_fa_f16_{};       // FlashAttention prompt (5.3.4)
   VkPipelineObj p_attention_fa_f16_d256_{};  // same, head_dim 256 (Qwen3.5)
   VkPipelineObj p_attention_fa_kv8_{};
   VkPipelineObj p_attention_fa_kv8_d256_{};
   VkPipelineObj p_attention_fa_turbo_{};
   VkPipelineObj p_attention_fa_turbo_d256_{};
+  VkPipelineObj p_attention_fa_turbo_d4_{};
+  VkPipelineObj p_attention_fa_turbo_d4_d256_{};
   VkPipelineObj p_attention_dec_f16_{};       // split-KV decode (5.3.5)
   VkPipelineObj p_attention_dec_f16_d256_{};  // the same for head_dim 256
   VkPipelineObj p_attention_dec_kv8_{};
   VkPipelineObj p_attention_dec_kv8_d256_{};
   VkPipelineObj p_attention_dec_turbo_{};
   VkPipelineObj p_attention_dec_turbo_d256_{};
+  VkPipelineObj p_attention_dec_turbo_d4_{};
+  VkPipelineObj p_attention_dec_turbo_d4_d256_{};
   VkPipelineObj p_attention_split_f16_{};
   VkPipelineObj p_attention_reduce_{};
   VkPipelineObj p_turbo_unrotate_{};
@@ -989,6 +1054,7 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_head_norm_rope_kv16_{};   // FP16 cache (--fast)
   VkPipelineObj p_head_norm_rope_kv8_{};    // Q8_0 cache (--fast --kv-q8)
   VkPipelineObj p_head_norm_rope_turbo_{};  // TurboQuant 4-bit cache (--kv-turbo)
+  VkPipelineObj p_head_norm_rope_turbo_d4_{};  // Dual-Shell D4 4-bit cache (ODANA_KV_TURBO=d4)
   VkPipelineObj p_sigmoid_gate_{};
   VkPipelineObj p_causal_conv_silu_{};
   VkPipelineObj p_gated_delta_net_{};
@@ -1037,6 +1103,12 @@ class VkBackend final : public backend::Backend {
   std::array<VkPipelineObj, kIqTypes> p_linear_iq_{};
   // linear_iq.comp SPLIT_K builds: F32 / BF16 products of few rows.
   VkPipelineObj p_linear_f32_split_k_{}, p_linear_bf16_split_k_{};
+  // Extra linear_iq.comp builds (Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1),
+  // strided 2D copy, NoPE KV.
+  static constexpr size_t kExtraLinearCount = 6;
+  std::array<VkPipelineObj, kExtraLinearCount> p_linear_extra_{};
+  VkPipelineObj p_copy_2d_{};
+  VkPipelineObj p_write_kv_16_{}, p_write_kv_8_{};
   // MoeFfn (moe_route.comp, moe_iq.comp per type and stage).
   VkPipelineObj p_moe_route_{};
   // The other Inkling 2 Mini operations (ARCHITECTURE 5.3.8 step 3).
@@ -1044,17 +1116,21 @@ class VkBackend final : public backend::Backend {
   VkPipelineObj p_rel_attention_kv16_{};
   VkPipelineObj p_rel_attention_kv8_{};
   VkPipelineObj p_rel_attention_turbo_{};
+  VkPipelineObj p_rel_attention_turbo_d4_{};
   VkPipelineObj p_rel_attention_fa_f16_{};
   VkPipelineObj p_rel_attention_fa_kv8_{};
   VkPipelineObj p_rel_attention_fa_turbo_{};
+  VkPipelineObj p_rel_attention_fa_turbo_d4_{};
   VkPipelineObj p_rel_attention_dec_{};        // split-KV decode, FP16 ring
   VkPipelineObj p_rel_attention_dec_kv8_{};    // split-KV decode, Q8_0 ring
   VkPipelineObj p_rel_attention_dec_turbo_{};  // split-KV decode, Turbo4 ring
+  VkPipelineObj p_rel_attention_dec_turbo_d4_{};  // split-KV decode, D4 ring
   VkPipelineObj p_attention_reduce_sink_{};  // reduce plus a zero-logit sink
   VkPipelineObj p_clip_qkv_{};
   VkPipelineObj p_clip_qkv_kv16_{};
   VkPipelineObj p_clip_qkv_kv8_{};
   VkPipelineObj p_clip_qkv_turbo_{};
+  VkPipelineObj p_clip_qkv_turbo_d4_{};
   VkPipelineObj p_depth_mix_partial_{}, p_depth_mix_apply_{};
   VkPipelineObj p_short_conv_{};
   VkPipelineObj p_loop_ctrl_down_{}, p_loop_ctrl_apply_{};
@@ -1098,6 +1174,8 @@ class VkBackend final : public backend::Backend {
   std::array<VkPipelineObj, kIqTypes> p_moe_mm_down_f16_{};
   VkPipelineObj p_moe_sort_{};
   VkPipelineObj p_moe_combine_{};
+  ShaderJit shader_jit_{};
+  std::map<uint64_t, VkPipelineObj> jit_pipelines_;
   // MoeFfn scratch, grown to the largest n seen: router logits [n x
   // experts], ids and weights [n x used], expert activations
   // [n * used x ff].
@@ -1138,6 +1216,7 @@ class VkBackend final : public backend::Backend {
   std::vector<float> embed_scratch_;
 
   std::vector<WeightRecord> weights_;
+  const backend::MoeDebugHook* moe_debug_hook_ = nullptr;
   std::vector<TensorRecord> tensors_;  // index 0 is unused sentinel
 };
 

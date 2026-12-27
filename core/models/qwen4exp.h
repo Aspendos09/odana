@@ -123,6 +123,8 @@ class Qwen4 final : public Model {
                                  Span<uint8_t> dst) const override;
   [[nodiscard]] bool RestoreKvRows(int64_t first, int64_t count,
                                    Span<const uint8_t> src) override;
+  void SetDebugProbe(DebugProbe* probe) override { probe_ = probe; }
+  [[nodiscard]] DebugTopology DescribeTopology() const override;
 
  private:
   /// One hyper-connection mixer's weights (inject absent for the output).
@@ -168,7 +170,8 @@ class Qwen4 final : public Model {
   void Ple(const Layer& l, Span<const int32_t> tokens, int64_t n);
   void DeltaNet(const Layer& l, int64_t n);
   void Qsa(const Layer& l, int64_t n, int32_t first_position);
-  void Moe(const Layer& l, int64_t n);
+  void Moe(const Layer& l, int32_t layer, int64_t n,
+           backend::MoeDebugHook* hook);
   /// Greedy token after row `row` (the output mixer and head).
   [[nodiscard]] int32_t HeadRow(int32_t row);
   /// Greedy token after row last_row_ (the output mixer and head).
@@ -178,6 +181,8 @@ class Qwen4 final : public Model {
   }
 
   backend::Backend* backend_ = nullptr;  // non-owning; set by Init
+  DebugProbe* probe_ = nullptr;          // non-owning; nullptr in production
+  bool probe_last_chunk_ = false;
   Qwen4Config config_;
   HostTable ple_table_;
   Span<Layer> layers_;

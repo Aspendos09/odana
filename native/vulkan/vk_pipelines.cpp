@@ -245,7 +245,7 @@ bool VkBackend::CreatePipelines() {
   };
   const std::array<uint32_t, 1> had128 = {128u};
   const std::array<uint32_t, 1> had512 = {512u};
-  const std::array<Spec, 55> specs = {{
+  const std::array<Spec, 57> specs = {{
       {"rms_norm", &p_rms_norm_, kSpvRmsNorm, 3, sizeof(RmsNormPC), 0, 1, elem},
       {"rms_norm_q8_1", &p_rms_norm_q8_1_, kSpvRmsNormQ8_1, 3,
        sizeof(RmsNormPC)},
@@ -269,6 +269,8 @@ bool VkBackend::CreatePipelines() {
       {"attention_kv8", &p_attention_kv8_, kSpvAttentionKv8, 4,
        sizeof(AttentionPC)},
       {"attention_turbo", &p_attention_turbo_, kSpvAttentionTurbo, 4,
+       sizeof(AttentionPC)},
+      {"attention_turbo_d4", &p_attention_turbo_d4_, kSpvAttentionTurboD4, 4,
        sizeof(AttentionPC)},
       {"attention_split_f16", &p_attention_split_f16_, kSpvAttentionSplitF16, 4,
        sizeof(AttentionSplitPC)},
@@ -298,6 +300,8 @@ bool VkBackend::CreatePipelines() {
        sizeof(HeadNormRopeKvPC), wave, 4},
       {"head_norm_rope_turbo", &p_head_norm_rope_turbo_, kSpvHeadNormRopeTurbo, 9,
        sizeof(HeadNormRopeKvPC), wave},
+      {"head_norm_rope_turbo_d4", &p_head_norm_rope_turbo_d4_,
+       kSpvHeadNormRopeTurboD4, 9, sizeof(HeadNormRopeKvPC), wave},
       {"sigmoid_gate", &p_sigmoid_gate_, kSpvSigmoidGate, 3,
        sizeof(SigmoidGatePC)},
       {"causal_conv_silu", &p_causal_conv_silu_, kSpvCausalConvSilu, 4,
@@ -489,15 +493,17 @@ bool VkBackend::CreatePipelines() {
   if (!sort || !combine) return false;
   p_moe_sort_ = std::move(*sort);
   p_moe_combine_ = std::move(*combine);
-  const std::array<Spec, 19> inkling_specs = {{
+  const std::array<Spec, 21> inkling_specs = {{
       {"rel_attention", &p_rel_attention_, kSpvRelAttention, 7, sizeof(RelAttentionPC), wave, 4},
       {"rel_attention_kv16", &p_rel_attention_kv16_, kSpvRelAttentionKv16, 7, sizeof(RelAttentionPC), wave, 4},
       {"rel_attention_kv8", &p_rel_attention_kv8_, kSpvRelAttentionKv8, 7, sizeof(RelAttentionPC), wave, 4},
       {"rel_attention_turbo", &p_rel_attention_turbo_, kSpvRelAttentionTurbo, 7, sizeof(RelAttentionPC), wave},
+      {"rel_attention_turbo_d4", &p_rel_attention_turbo_d4_, kSpvRelAttentionTurboD4, 7, sizeof(RelAttentionPC), wave},
       {"clip_qkv", &p_clip_qkv_, kSpvClipQkv, 8, sizeof(ClipQkvPC), wave, 4},
       {"clip_qkv_kv16", &p_clip_qkv_kv16_, kSpvClipQkvKv16, 8, sizeof(ClipQkvPC), wave, 4},
       {"clip_qkv_kv8", &p_clip_qkv_kv8_, kSpvClipQkvKv8, 8, sizeof(ClipQkvPC), wave, 4},
       {"clip_qkv_turbo", &p_clip_qkv_turbo_, kSpvClipQkvTurbo, 8, sizeof(ClipQkvPC), wave},
+      {"clip_qkv_turbo_d4", &p_clip_qkv_turbo_d4_, kSpvClipQkvTurboD4, 8, sizeof(ClipQkvPC), wave},
       {"depth_mix_partial", &p_depth_mix_partial_, kSpvDepthMixPartial, 5,
        sizeof(DepthMixPC), 0},
       {"depth_mix_apply", &p_depth_mix_apply_, kSpvDepthMixApply, 5,
@@ -554,6 +560,29 @@ bool VkBackend::CreatePipelines() {
     auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
                                       s.subgroup_size, s.min_subgroup,
                                       s.spec);
+    if (!pipe) return false;
+    *s.slot = std::move(*pipe);
+  }
+  const std::array<Spec, 9> dory_specs = {{
+      {"linear_q2_k", &p_linear_extra_[0], kSpvLinearQ2K, 4, sizeof(LinearPC), 0,
+       1, mv},
+      {"linear_q3_k", &p_linear_extra_[1], kSpvLinearQ3K, 4, sizeof(LinearPC), 0,
+       1, mv},
+      {"linear_q4_0", &p_linear_extra_[2], kSpvLinearQ4_0, 4, sizeof(LinearPC),
+       0, 1, mv},
+      {"linear_q4_1", &p_linear_extra_[3], kSpvLinearQ4_1, 4, sizeof(LinearPC),
+       0, 1, mv},
+      {"linear_q5_0", &p_linear_extra_[4], kSpvLinearQ5_0, 4, sizeof(LinearPC),
+       0, 1, mv},
+      {"linear_q5_1", &p_linear_extra_[5], kSpvLinearQ5_1, 4, sizeof(LinearPC),
+       0, 1, mv},
+      {"copy_2d", &p_copy_2d_, kSpvCopy2D, 2, sizeof(Copy2DPC), 0},
+      {"write_kv_16", &p_write_kv_16_, kSpvWriteKv16, 4, sizeof(WriteKvPC), 0},
+      {"write_kv_8", &p_write_kv_8_, kSpvWriteKv8, 4, sizeof(WriteKvPC), 0},
+  }};
+  for (const Spec& s : dory_specs) {
+    auto pipe = CreateComputePipeline(s.name, s.spv, s.bindings, s.push_bytes,
+                                      s.subgroup_size, s.min_subgroup, s.spec);
     if (!pipe) return false;
     *s.slot = std::move(*pipe);
   }
@@ -614,7 +643,7 @@ bool VkBackend::CreatePipelines() {
     const GemmSpec gemm = GemmSpecFor(tuning_.gemm_tile);
     const std::array<uint32_t, 3> gemm_spec = {gemm.threads, gemm.tile,
                                                gemm.tx_bits};
-    const std::array<Spec, 21> f16_specs = {{
+    const std::array<Spec, 27> f16_specs = {{
         {"mul_mm_q4k_f16", &p_mul_mm_q4k_f16_, kSpvMulMmQ4kF16, 3,
          sizeof(MulMmPC), 0, 1, mm},
         {"mul_mm_q6k_f16", &p_mul_mm_q6k_f16_, kSpvMulMmQ6kF16, 3,
@@ -642,6 +671,12 @@ bool VkBackend::CreatePipelines() {
         {"attention_fa_turbo_d256", &p_attention_fa_turbo_d256_,
          kSpvAttentionFaTurboD256, 4, sizeof(AttentionFaPC), wave,
          kClusterSubgroup, fa, fa_d256},
+        {"attention_fa_turbo_d4", &p_attention_fa_turbo_d4_,
+         kSpvAttentionFaTurboD4, 4, sizeof(AttentionFaPC), wave,
+         kClusterSubgroup, fa, fa_d128},
+        {"attention_fa_turbo_d4_d256", &p_attention_fa_turbo_d4_d256_,
+         kSpvAttentionFaTurboD4D256, 4, sizeof(AttentionFaPC), wave,
+         kClusterSubgroup, fa, fa_d256},
         {"attention_dec_f16", &p_attention_dec_f16_, kSpvAttentionDecF16, 4,
          sizeof(AttentionDecPC), wave, kClusterSubgroup, dec, dec_bytes},
         {"attention_dec_f16_d256", &p_attention_dec_f16_d256_,
@@ -653,6 +688,12 @@ bool VkBackend::CreatePipelines() {
         {"attention_dec_turbo_d256", &p_attention_dec_turbo_d256_,
          kSpvAttentionDecTurboD256, 4, sizeof(AttentionDecPC), wave,
          kClusterSubgroup, dec, dec_bytes},
+        {"attention_dec_turbo_d4", &p_attention_dec_turbo_d4_,
+         kSpvAttentionDecTurboD4, 4, sizeof(AttentionDecPC), wave,
+         kClusterSubgroup, dec, dec_bytes},
+        {"attention_dec_turbo_d4_d256", &p_attention_dec_turbo_d4_d256_,
+         kSpvAttentionDecTurboD4D256, 4, sizeof(AttentionDecPC), wave,
+         kClusterSubgroup, dec, dec_bytes},
         {"rel_attention_fa_f16", &p_rel_attention_fa_f16_,
          kSpvRelAttentionFaF16, 7, sizeof(RelAttentionFaPC), wave, kClusterSubgroup,
          fa, fa_rel},
@@ -662,10 +703,16 @@ bool VkBackend::CreatePipelines() {
         {"rel_attention_fa_turbo", &p_rel_attention_fa_turbo_,
          kSpvRelAttentionFaTurbo, 7, sizeof(RelAttentionFaPC), wave,
          kClusterSubgroup, fa, fa_rel},
+        {"rel_attention_fa_turbo_d4", &p_rel_attention_fa_turbo_d4_,
+         kSpvRelAttentionFaTurboD4, 7, sizeof(RelAttentionFaPC), wave,
+         kClusterSubgroup, fa, fa_rel},
         {"rel_attention_dec", &p_rel_attention_dec_, kSpvRelAttentionDec, 7,
          sizeof(RelAttentionDecPC), wave, kClusterSubgroup, dec, dec_bytes},
         {"rel_attention_dec_turbo", &p_rel_attention_dec_turbo_,
          kSpvRelAttentionDecTurbo, 7, sizeof(RelAttentionDecPC), wave,
+         kClusterSubgroup, dec, dec_bytes},
+        {"rel_attention_dec_turbo_d4", &p_rel_attention_dec_turbo_d4_,
+         kSpvRelAttentionDecTurboD4, 7, sizeof(RelAttentionDecPC), wave,
          kClusterSubgroup, dec, dec_bytes},
     }};
     for (const Spec& s : f16_specs) {
@@ -770,6 +817,35 @@ bool VkBackend::CreateMoeDecPipelines() {
     p_moe_dec_down_[size_t(d.slot)] = std::move(*down);
   }
   return true;
+}
+
+VkPipelineObj* VkBackend::GetOrJitPipeline(const ShaderJitKey& key,
+                                           uint32_t binding_count,
+                                           uint32_t push_bytes,
+                                           uint32_t subgroup_size,
+                                           uint32_t min_subgroup,
+                                           std::span<const uint32_t> spec) {
+  std::string err;
+  uint64_t hash = 0;
+  auto words = shader_jit_.CompileFile(key, &err, &hash);
+  if (!words) {
+    std::fprintf(stderr, "[vulkan jit] failed to compile %s: %s\n",
+                 key.template_name.c_str(), err.c_str());
+    return nullptr;
+  }
+  if (auto it = jit_pipelines_.find(hash); it != jit_pipelines_.end()) {
+    return &it->second;
+  }
+  auto pipe =
+      CreateComputePipeline(key.template_name.c_str(), *words, binding_count,
+                            push_bytes, subgroup_size, min_subgroup, spec);
+  if (!pipe) {
+    std::fprintf(stderr, "[vulkan jit] failed to build VkPipeline for %s\n",
+                 key.template_name.c_str());
+    return nullptr;
+  }
+  auto [it, _] = jit_pipelines_.emplace(hash, std::move(*pipe));
+  return &it->second;
 }
 
 }  // namespace odana::vulkan

@@ -28,7 +28,7 @@
 #include "base/export.h"
 #include "base/heap.h"
 #include "gguf/gguf_c_api.h"
-#include "models/qwen3.h"
+#include "models/graph_model.h"
 #include "quants/dequant.h"
 
 #define ODANA_IMPORT(name) \
@@ -147,7 +147,7 @@ class JsBackend final : public odana::backend::Backend {
 };
 
 JsBackend g_backend;
-odana::models::Qwen3 g_model;
+odana::models::GraphModel g_model;
 
 }  // namespace
 

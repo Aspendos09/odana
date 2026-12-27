@@ -36,6 +36,8 @@ layout(push_constant) uniform PC {
   uint qkv_cols;
   float eps;
   float scale;  // 1 / sqrt(k_dim)
+  uint contiguous_heads;
+  uint decay_stride;
 } pc;
 
 const uint kColumns = 32u;                     // value columns per workgroup
@@ -62,7 +64,8 @@ void main() {
   uint h = gl_WorkGroupID.x;
   uint j = gl_WorkGroupID.y * kColumns + x;
   bool in_range = j < pc.v_dim;
-  uint kh = h % pc.k_heads;
+  uint kh = pc.contiguous_heads != 0u ? (h / (pc.v_heads / pc.k_heads))
+                                      : (h % pc.k_heads);
   uint key_width = pc.k_heads * pc.k_dim;
   uint first_row = y * kSliceRows;
   uint state_base = h * pc.k_dim * pc.v_dim + first_row * pc.v_dim + j;
@@ -105,7 +108,10 @@ void main() {
                               s_norm_q[3] + pc.eps);
     float inv_k = inversesqrt(s_norm_k[0] + s_norm_k[1] + s_norm_k[2] +
                               s_norm_k[3] + pc.eps);
-    float decay = exp(Softplus(Alpha[r * pc.v_heads + h] + dt_bias) * a);
+    bool apply_decay = pc.decay_stride <= 1u || (r % pc.decay_stride) == 0u;
+    float decay =
+        apply_decay ? exp(Softplus(Alpha[r * pc.v_heads + h] + dt_bias) * a)
+                    : 1.0;
     float beta = 1.0 / (1.0 + exp(-BetaRaw[r * pc.v_heads + h]));
     float v = in_range ? Qkv[row + 2u * key_width + h * pc.v_dim + j] : 0.0;
     float kv =

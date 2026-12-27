@@ -296,24 +296,25 @@ def test_vulkan_kv_q8_matches_serial_fp16(vk_build, tiny_model, monkeypatch):
     assert relative_error(got, want) <= 3e-2
 
 
-def test_vulkan_kv_turbo_matches_serial_fp16(vk_build, tiny_model, monkeypatch):
-    """ODANA_KV_TURBO=all routes through head_norm_rope_turbo,
-    attention_fa_turbo (prompt), attention_dec_turbo (decode), and
+@pytest.mark.parametrize("kv_turbo,suffix", [("all", "turbo"), ("d4", "turbo_d4")])
+def test_vulkan_kv_turbo_matches_serial_fp16(vk_build, tiny_model, monkeypatch, kv_turbo, suffix):
+    """ODANA_KV_TURBO={all,d4} routes through head_norm_rope_{suffix},
+    attention_fa_{suffix} (prompt), attention_dec_{suffix} (decode), and
     turbo_unrotate (68 B / 128 dims = 4.25 bits/elem), matching serial
-    attention_turbo tightly and preserving high logit cosine similarity against
-    serial FP16 KV on both d128 and d256."""
+    attention_{suffix} tightly and preserving high logit cosine similarity
+    against serial FP16 KV on both d128 and d256."""
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
     monkeypatch.setenv("ODANA_VK_FAST", "1")
     monkeypatch.setenv("ODANA_VK_FORCE_FP16", "1")
     monkeypatch.delenv("ODANA_VK_NO_INT_DOT", raising=False)
 
-    def run_all(attn_mode: str, kv_turbo: str) -> tuple[np.ndarray, set[str]]:
+    def run_all(attn_mode: str, mode_val: str) -> tuple[np.ndarray, set[str]]:
         if attn_mode:
             monkeypatch.setenv("ODANA_VK_ATTN", attn_mode)
         else:
             monkeypatch.delenv("ODANA_VK_ATTN", raising=False)
         monkeypatch.setenv("ODANA_KV_Q8", "0")
-        monkeypatch.setenv("ODANA_KV_TURBO", kv_turbo)
+        monkeypatch.setenv("ODANA_KV_TURBO", mode_val)
         lib, error = load(vk_build["lib"], tiny_model)
         assert not error, error
         lib.odana_profile_enable.argtypes = [ctypes.c_int32]
@@ -330,17 +331,20 @@ def test_vulkan_kv_turbo_matches_serial_fp16(vk_build, tiny_model, monkeypatch):
         return np.stack(rows), profiled_kernels(lib)
 
     want_fp16, _ = run_all("serial", "0")
-    want_serial_turbo, serial_kernels = run_all("serial", "all")
-    assert {"head_norm_rope_turbo", "attention_turbo"} <= serial_kernels, serial_kernels
-    got, kernels = run_all("", "all")
+    want_serial_turbo, serial_kernels = run_all("serial", kv_turbo)
+    assert {f"head_norm_rope_{suffix}", f"attention_{suffix}"} <= serial_kernels, serial_kernels
+    got, kernels = run_all("", kv_turbo)
     assert {
-        "head_norm_rope_turbo",
-        "attention_fa_turbo",
-        "attention_dec_turbo",
+        f"head_norm_rope_{suffix}",
+        f"attention_fa_{suffix}",
+        f"attention_dec_{suffix}",
         "turbo_unrotate",
     } <= kernels, kernels
     assert np.all(np.isfinite(got))
-    assert relative_error(got, want_serial_turbo) <= 5e-3
+    # Prompt FlashAttention rounds unpacked KV into FP16 LDS (~5e-3..7e-3 vs
+    # FP32 serial); decode stays FP32 end-to-end and matches serial tightly.
+    assert relative_error(got, want_serial_turbo) <= 1e-2
+    assert relative_error(got[1:], want_serial_turbo[1:]) <= 1e-4
     for i, (g, w) in enumerate(zip(got, want_fp16)):
         cos = float(np.dot(g, w) / (np.linalg.norm(g) * np.linalg.norm(w)))
         assert cos >= 0.99, f"step {i}: cosine={cos}"
@@ -414,21 +418,24 @@ KV_SMALL_CONTEXT, KV_LARGE_CONTEXT = 256, 1280
 FP32_BYTES, FP16_BYTES = 4, 2
 
 
-@pytest.mark.parametrize("kv_mode", ["exact", "fast", "kv_q8", "kv_turbo"])
+@pytest.mark.parametrize("kv_mode", ["exact", "fast", "kv_q8", "kv_turbo", "kv_turbo_d4"])
 def test_vulkan_kv_cache_is_sized_in_its_format(
     vk_build, tiny_model, head_dim, monkeypatch, kv_mode
 ):
     """The KV cache is allocated in the backend's cache format (Backend::AllocateKv,
     ARCHITECTURE 5.3.6): per position and attention layer, K and V take kv_cols
-    FP16 values in --fast, 144/128 B in --kv-q8, 68/128 B in --kv-turbo, and
+    FP16 values in --fast, 144/128 B in --kv-q8, 68/128 B in --kv-turbo / d4, and
     FP32 in exact; RoPE table stays FP32."""
     monkeypatch.setenv("ODANA_VK_DEVICE", "cpu")
-    if kv_mode in ("fast", "kv_q8", "kv_turbo"):
+    if kv_mode in ("fast", "kv_q8", "kv_turbo", "kv_turbo_d4"):
         monkeypatch.setenv("ODANA_VK_FAST", "1")
     else:
         monkeypatch.delenv("ODANA_VK_FAST", raising=False)
     monkeypatch.setenv("ODANA_KV_Q8", "1" if kv_mode == "kv_q8" else "0")
-    monkeypatch.setenv("ODANA_KV_TURBO", "all" if kv_mode == "kv_turbo" else "0")
+    monkeypatch.setenv(
+        "ODANA_KV_TURBO",
+        "d4" if kv_mode == "kv_turbo_d4" else ("all" if kv_mode == "kv_turbo" else "0"),
+    )
 
     def tensor_bytes(context: int) -> int:
         monkeypatch.setenv("ODANA_MAX_CONTEXT", str(context))
@@ -445,7 +452,7 @@ def test_vulkan_kv_cache_is_sized_in_its_format(
     kv_cols = tiny_qwen35.KV_HEADS * head_dim
     kv_value_bytes = (
         0.53125
-        if kv_mode == "kv_turbo"
+        if kv_mode in ("kv_turbo", "kv_turbo_d4")
         else (1.125 if kv_mode == "kv_q8" else (FP16_BYTES if kv_mode == "fast" else FP32_BYTES))
     )
     want = int(round(positions * (

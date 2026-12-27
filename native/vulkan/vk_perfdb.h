@@ -48,6 +48,7 @@ struct PerfDbRecord {
   uint32_t mmq_tn = 0;
   uint32_t mulmm_tile = 0;
   uint32_t fa_rows = 0;
+  uint32_t dec_slice = 0;
 };
 
 struct PerfDb {
@@ -104,6 +105,7 @@ struct PerfDb {
   if (rec.mmq_tn != 0) t.mmq_tn = rec.mmq_tn;
   if (rec.mulmm_tile != 0) t.mulmm_tile = rec.mulmm_tile;
   if (rec.fa_rows != 0) t.fa_rows = rec.fa_rows;
+  if (rec.dec_slice != 0) t.dec_slice = rec.dec_slice;
   return t;
 }
 

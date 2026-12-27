@@ -43,7 +43,7 @@ layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
 
 layout(push_constant) uniform PC {
   uint heads;
-  uint group;     // query heads per KV head; divides kRows
+  uint group;     // query heads per KV head; <= kRows
   uint kv_cols;   // KV row width in halves (kv_heads * head_dim)
   uint first_pos; // position of chunk token 0
   uint n;         // chunk tokens
@@ -121,13 +121,15 @@ void LoadQ(uint kvh, uint t0) {
   uint tid = gl_LocalInvocationID.x;
   float qscale = pc.scale * kLog2E;
   const uint vec4s_per_row = kD / 4u;
+  uint active_rows = (kRows / pc.group) * pc.group;
   for (uint idx = tid; idx < kRows * vec4s_per_row; idx += kThreads) {
     uint r = idx / vec4s_per_row;
     uint c4 = idx % vec4s_per_row;
     uint t = t0 + r / pc.group;
     uint h = kvh * pc.group + r % pc.group;
-    vec4 q = t < pc.n ? Q4[(t * pc.heads + h) * vec4s_per_row + c4] * qscale
-                      : vec4(0.0);
+    vec4 q = (r < active_rows && t < pc.n)
+                 ? Q4[(t * pc.heads + h) * vec4s_per_row + c4] * qscale
+                 : vec4(0.0);
     shQ[r * kQStride + 2u * c4] = packHalf2x16(q.xy);
     shQ[r * kQStride + 2u * c4 + 1u] = packHalf2x16(q.zw);
   }
@@ -291,6 +293,7 @@ void main() {
   uint tid = gl_LocalInvocationID.x;
   uint kvh = gl_WorkGroupID.x;
   uint bq = kRows / pc.group;               // query tokens per workgroup
+  uint active_rows = bq * pc.group;         // remainder rows stay inactive
   uint t0 = gl_WorkGroupID.y * bq;          // first chunk token of the tile
   uint rg = tid / kLanesPerRow;
   uint kg = tid % kLanesPerRow;
@@ -309,7 +312,7 @@ void main() {
   [[unroll]] for (uint i = 0u; i < kRowsPerThread; ++i) {
     uint r = i * kRowGroups + rg;
     uint t = t0 + r / pc.group;
-    valid[i] = t < pc.n;
+    valid[i] = (r < active_rows) && (t < pc.n);
     qpos[i] = pc.first_pos + t;
     m[i] = kNegInf;
     l[i] = 0.0;

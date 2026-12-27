@@ -91,14 +91,18 @@ struct Heads {
 };
 
 /// Gated DeltaNet sizes (ARCHITECTURE 2.1): k_heads key heads and v_heads
-/// value heads (value head h uses key head h % k_heads), k_dim / v_dim values
-/// per head, eps of the q/k L2 norm.
+/// value heads (value head h uses key head h % k_heads, or
+/// h / (v_heads / k_heads) when contiguous_heads is true), k_dim / v_dim values
+/// per head, eps of the q/k L2 norm. When decay_stride > 1, decay is applied
+/// only on rows where (r % decay_stride) == 0 (else decay = 1.0f).
 struct DeltaNetShape {
   int64_t k_heads;
   int64_t v_heads;
   int64_t k_dim;
   int64_t v_dim;
   float eps;
+  bool contiguous_heads = false;
+  int32_t decay_stride = 1;
 };
 
 /// Mixture-of-experts FFN sizes (ARCHITECTURE 5.3.8; llama.cpp
@@ -195,6 +199,17 @@ struct KvSlotSpec {
   int32_t layer = -1;
   KvKind kind = KvKind::kUnknown;
   KvRole role = KvRole::kUnknown;
+  bool allow_turbo = true;
+};
+
+/// Optional MoE debug hook: 256-bit expert mask (8 uint32 words; bit e set
+/// masks expert e out of routing) and optional output buffers for the last
+/// token's selected expert ids and weights.
+struct MoeDebugHook {
+  Span<const uint32_t> mask;  // empty or 8 uint32 words
+  Span<int32_t> out_ids;
+  Span<float> out_weights;
+  int32_t* out_count = nullptr;
 };
 
 class Backend {
@@ -398,6 +413,24 @@ class Backend {
   /// (same width); the default handles src.first == 0 only.
   virtual void CopyRowRange(Rows src, int64_t n, Rows dst) {
     if (src.first == 0) CopyRows(src.tensor, n, dst);
+  }
+  /// Strided 2D float copy:
+  /// dst[dst_offset + r * dst_stride + c] =
+  ///   src[src_offset + r * src_stride + c] for r < rows, c < cols.
+  virtual void Copy2D(Tensor src, int64_t src_stride, int64_t src_offset,
+                      Tensor dst, int64_t dst_stride, int64_t dst_offset,
+                      int64_t rows, int64_t cols) {
+    (void)src, (void)src_stride, (void)src_offset;
+    (void)dst, (void)dst_stride, (void)dst_offset;
+    (void)rows, (void)cols;
+  }
+  /// Writes n rows of NoPE keys and values (each kv_heads * head_dim) into the
+  /// backend's KV cache format at rows first_position .. first_position + n - 1.
+  virtual void WriteKv(Tensor k, Tensor v, int64_t n, int64_t head_dim,
+                       int32_t first_position, Tensor keys, Tensor values) {
+    (void)head_dim;
+    CopyRows(k, n, {keys, first_position});
+    CopyRows(v, n, {values, first_position});
   }
   /// For r < n, each head h of y (y.cols / head_dim heads), i < head_dim:
   /// y[r][h * head_dim + i] *= sigmoid(gate row r at gate.offset + h *
@@ -700,18 +733,33 @@ class Backend {
   ///   op == 2: a[a_offset + i] *= scale_a  (b may alias a)
   ///   op == 3: a[a_offset + i] *= sigmoid(b[b_offset + i]) (GLU gate)
   ///   op == 4: a[a_offset + i] = silu(a[a_offset + i])  (b may alias a)
+  ///   op == 5: a[a_offset + i] = max(a[a_offset + i], 0)^2
+  ///   op == 6: a[a_offset + i] = scale_a * a[a_offset + i] + scale_b
+  ///   op == 7: a[a_offset + i] = softplus(a[a_offset + i])
+  ///   op == 8: a[a_offset + i] = sigmoid(a[a_offset + i])
+  /// When b_wrap > 0, b is indexed at b_offset + (i % b_wrap).
   virtual void ElemBinary(Tensor a, int64_t a_offset, Tensor b,
                           int64_t b_offset, int64_t count, uint32_t op,
-                          float scale_a = 1.0f, float scale_b = 1.0f) {
+                          float scale_a = 1.0f, float scale_b = 1.0f,
+                          int64_t b_wrap = 0) {
     (void)a, (void)a_offset, (void)b, (void)b_offset, (void)count, (void)op;
-    (void)scale_a, (void)scale_b;
+    (void)scale_a, (void)scale_b, (void)b_wrap;
   }
   void Mul(Tensor a, Tensor b, int64_t count) {
     ElemBinary(a, 0, b, 0, count, 0u, 1.0f, 1.0f);
   }
+  void MulBroadcast(Tensor a, int64_t a_offset, Tensor b, int64_t b_offset,
+                    int64_t count, int64_t b_wrap) {
+    ElemBinary(a, a_offset, b, b_offset, count, 0u, 1.0f, 1.0f, b_wrap);
+  }
   void Axpby(Tensor a, int64_t a_offset, Tensor b, int64_t b_offset,
              int64_t count, float scale_a, float scale_b) {
     ElemBinary(a, a_offset, b, b_offset, count, 1u, scale_a, scale_b);
+  }
+  void AxpbyBroadcast(Tensor a, int64_t a_offset, Tensor b, int64_t b_offset,
+                      int64_t count, float scale_a, float scale_b,
+                      int64_t b_wrap) {
+    ElemBinary(a, a_offset, b, b_offset, count, 1u, scale_a, scale_b, b_wrap);
   }
   void Scale(Tensor a, int64_t a_offset, int64_t count, float scale) {
     ElemBinary(a, a_offset, a, a_offset, count, 2u, scale, 0.0f);
@@ -723,6 +771,20 @@ class Backend {
   void SiluInPlace(Tensor a, int64_t a_offset, int64_t count) {
     ElemBinary(a, a_offset, a, a_offset, count, 4u, 1.0f, 0.0f);
   }
+  void Relu2InPlace(Tensor a, int64_t a_offset, int64_t count) {
+    ElemBinary(a, a_offset, a, a_offset, count, 5u, 1.0f, 0.0f);
+  }
+  void AddScalar(Tensor a, int64_t a_offset, int64_t count, float bias) {
+    ElemBinary(a, a_offset, a, a_offset, count, 6u, 1.0f, bias);
+  }
+  void SoftplusInPlace(Tensor a, int64_t a_offset, int64_t count) {
+    ElemBinary(a, a_offset, a, a_offset, count, 7u, 1.0f, 0.0f);
+  }
+  void SigmoidInPlace(Tensor a, int64_t a_offset, int64_t count) {
+    ElemBinary(a, a_offset, a, a_offset, count, 8u, 1.0f, 0.0f);
+  }
+
+  virtual void SetMoeDebugHook(const MoeDebugHook* hook) { (void)hook; }
 
  protected:
   ~Backend() = default;
