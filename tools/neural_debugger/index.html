@@ -22,19 +22,29 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Modelin içi</title>
 <link rel="icon" href="data:,">
+<script>
+  // Before the first paint, so that the page does not flash in the other theme.
+  // The choice (light / dark) is kept in this browser; without one the system's.
+  const systemDark = matchMedia("(prefers-color-scheme: dark)");
+  function applyTheme() {
+    let theme = null;
+    try { theme = localStorage.getItem("theme"); } catch { /* storage is off */ }
+    document.documentElement.dataset.theme = theme || (systemDark.matches ? "dark" : "light");
+  }
+  applyTheme();
+</script>
 <style>
   :root {
-    color-scheme: light dark;
+    color-scheme: light;
     --bg: #f4f6f9; --card: #fff; --line: #d5dce6; --text: #18212e; --dim: #566377;
     --low: #dfe9f7; --high: #174ea6; --accent: #1a5fd0; --off: #c62f2f; --changed: #a85400;
     --off-bg: #fdeaea; --warn-bg: #fff3d6;
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #11151b; --card: #1a2029; --line: #323c4a; --text: #e6ebf2; --dim: #a0adbe;
-      --low: #263448; --high: #8dbaff; --accent: #82b1ff; --off: #ff8a80; --changed: #ffb866;
-      --off-bg: #3a1d1d; --warn-bg: #3a2f14;
-    }
+  :root[data-theme=dark] {
+    color-scheme: dark;
+    --bg: #11151b; --card: #1a2029; --line: #323c4a; --text: #e6ebf2; --dim: #a0adbe;
+    --low: #263448; --high: #8dbaff; --accent: #82b1ff; --off: #ff8a80; --changed: #ffb866;
+    --off-bg: #3a1d1d; --warn-bg: #3a2f14;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -125,6 +135,7 @@
   <h1>Modelin içi</h1>
   <span id="model" class="dim grow"></span>
   <span id="link" class="dim small">bağlanıyor</span>
+  <button id="theme"></button>
   <button id="takeover">Ajanı duraklat</button>
 </header>
 <main>
@@ -944,7 +955,20 @@ $("noteForm").onsubmit = (e) => {
   act(null, async () => { await post("note", {text: $("note").value}); $("note").value = ""; });
 };
 addEventListener("resize", () => { if (state) drawSoon(); });
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (state) drawSoon(); });
+/** Applies the theme and redraws the canvases, which hold its colours. */
+function showTheme(theme) {
+  applyTheme();
+  if (typeof theme === "string") document.documentElement.dataset.theme = theme;
+  $("theme").textContent = document.documentElement.dataset.theme === "dark" ? "Açık tema" : "Koyu tema";
+  if (state) drawSoon();
+}
+$("theme").onclick = () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  try { localStorage.setItem("theme", next); } catch { /* kept until reload only */ }
+  showTheme(next);
+};
+systemDark.addEventListener("change", showTheme);
+showTheme();
 connect();
 </script>
 </body>
