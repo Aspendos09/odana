@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<!--
+  The neural debugger's page (ARCHITECTURE 19.3). One file, no dependencies.
+
+  What it shows: the model as a circuit (one block per sub-block of every layer
+  application), the last step's measurements as scope traces, the logit lens,
+  the A/B comparison, the expert scores with the pruning panel, and the log.
+  Inputs: GET /api/state, /api/history and the event stream /events.
+  Outputs: POST /api/<command> as the user (X-Ndbg-Role: user).
+  Text from the model, the agent and the server is only ever set as textContent.
+
+  Extending: a new trace is an entry in METRICS; a new event type a branch in
+  onEvent.
+-->
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>odana-ndbg</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #0c1210; --panel: #121b18; --line: #25352f; --text: #d5e3dc; --dim: #86a096;
+    --trace: #5fe3a1; --warn: #f2b84b; --cut: #ff6257; --boost: #6cb8ff;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; }
+  header, .controls { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  h1 { font: 600 16px var(--mono); margin: 0; color: var(--trace); }
+  h2 { font-size: 13px; font-weight: 600; margin: 0; }
+  .dim { color: var(--dim); }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .grow { flex: 1; min-width: 0; }
+  .notice { padding: 8px 16px; background: #2c2410; color: var(--warn); }
+  .notice.error { background: #311512; color: #ffaaa3; }
+  main { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(320px, 1fr); gap: 12px; padding: 12px 16px; }
+  .column { display: grid; gap: 12px; align-content: start; min-width: 0; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px; min-width: 0; }
+  .bar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin-bottom: 10px; }
+  button, input, select { font: inherit; color: var(--text); background: #1a2622; border: 1px solid #35493f; border-radius: 4px; padding: 5px 10px; min-height: 32px; }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--trace); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.on { background: var(--warn); border-color: var(--warn); color: #1a1204; font-weight: 600; }
+  :focus-visible { outline: 2px solid var(--trace); outline-offset: 1px; }
+  input[type=number] { width: 84px; }
+  input[type=range], input[type=checkbox] { accent-color: var(--trace); padding: 0; min-height: 0; }
+  label { display: inline-flex; gap: 6px; align-items: center; }
+  .scroll { overflow-x: auto; }
+  #circuit { display: block; }
+  #circuit text { fill: var(--dim); font: 11px var(--mono); }
+  #circuit g.block { cursor: pointer; }
+  #circuit g.block text { fill: var(--text); pointer-events: none; }
+  #circuit rect { stroke: #3a5147; }
+  #circuit g.picked rect { stroke: var(--text); stroke-width: 2; }
+  #circuit g.ruled rect { stroke-width: 2; }
+  #circuit g:focus-visible { outline: 2px solid var(--trace); }
+  .key { display: inline-block; width: 12px; height: 12px; border: 2px solid; vertical-align: -2px; margin-right: 4px; }
+  canvas { display: block; width: 100%; }
+  #scope { height: 230px; background: #08100d; border: 1px solid var(--line); }
+  #experts { height: 84px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { padding: 3px 6px 3px 0; text-align: left; vertical-align: top; }
+  th { color: var(--dim); font-weight: 400; white-space: nowrap; }
+  .meter { height: 10px; background: var(--trace); min-width: 1px; }
+  pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.5 var(--mono); max-height: 130px; overflow: auto; }
+  #log { max-height: 280px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+  #log li { display: grid; grid-template-columns: 66px 60px 1fr; gap: 6px; padding: 2px 0; overflow-wrap: anywhere; }
+  #log .user b { color: var(--warn); } #log .agent b { color: var(--boost); } #log .server b { color: var(--trace); }
+  #log b { font-weight: 500; }
+  .pending { border: 1px solid var(--warn); border-radius: 4px; padding: 8px; margin-top: 8px; overflow-wrap: anywhere; }
+  @media (max-width: 960px) { main { grid-template-columns: minmax(0, 1fr); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>odana-ndbg</h1>
+  <span id="model" class="dim grow"></span>
+  <span class="mono">konum <span id="position">0</span></span>
+  <span id="link" class="dim">bağlanıyor</span>
+  <button id="takeover">Ajanı duraklat</button>
+</header>
+<div id="demo" class="notice" hidden>Demo: motor yok, bütün sayılar yapay. Gerçek bir model hakkında hiçbir şey söylemez.</div>
+<div id="nodebug" class="notice" hidden>Bu motor derlemesinde dbg_* komutları yok: ölçüm, kural, A/B ve uzman panelleri kapalı. Besleme ve üretim çalışır.</div>
+<div id="error" class="notice error" role="alert" hidden></div>
+
+<div class="controls">
+  <input id="prompt" class="grow" aria-label="Beslenecek metin" placeholder="Beslenecek metin">
+  <label><input id="restart" type="checkbox"> baştan</label>
+  <button id="feed">Besle</button>
+  <button id="step">Adım</button>
+  <label><input id="count" type="number" min="1" value="32" aria-label="Token sayısı"> token</label>
+  <button id="run">Üret</button>
+  <button id="mark">İşaretle</button>
+  <button id="rewind">Geri dön</button>
+</div>
+
+<main>
+  <div class="column">
+    <section>
+      <div class="bar">
+        <h2 class="grow">Devre</h2>
+        <span class="dim"><i class="key" style="border-color:var(--cut)"></i>atlandı</span>
+        <span class="dim"><i class="key" style="border-color:var(--warn)"></i>kısık</span>
+        <span class="dim"><i class="key" style="border-color:var(--boost)"></i>güçlü</span>
+        <button id="clear" class="needs-debug">Kuralları kaldır</button>
+      </div>
+      <div class="scroll"><svg id="circuit" role="group" aria-label="Model devresi"></svg></div>
+      <div class="dim">Bloğa tıkla: 1 → 0 (atla) → 0,5 → 1,5 → 1. Dolgu parlaklığı katmanın etkisidir (1 − cos).</div>
+    </section>
+    <section>
+      <div class="bar">
+        <h2 class="grow">Osiloskop</h2>
+        <select id="metric" aria-label="Ölçüm"></select>
+        <label><input id="watch" type="checkbox" class="needs-debug"> ölç</label>
+      </div>
+      <canvas id="scope"></canvas>
+      <div class="bar" style="margin:10px 0 0">
+        <label class="grow">adım <input id="replay" type="range" min="0" max="0" value="0" class="grow"></label>
+        <span id="replayText" class="mono dim"></span>
+        <button id="live">Canlı</button>
+      </div>
+      <pre id="stepText"></pre>
+    </section>
+    <section>
+      <div class="bar">
+        <h2 class="grow">A/B kıyası</h2>
+        <label><input id="abCount" type="number" min="1" value="16" aria-label="Kıyas uzunluğu"> token</label>
+        <button id="ab" class="needs-debug">Kuralsız / kurallı kıyasla</button>
+      </div>
+      <div id="abResult" class="dim">Aynı noktadan önce kuralsız (A), sonra kurallı (B) koşar; konum değişmez.</div>
+    </section>
+  </div>
+
+  <div class="column">
+    <section>
+      <div class="bar"><h2 id="lensTitle" class="grow">Logit lens</h2></div>
+      <table id="lens"></table>
+    </section>
+    <section>
+      <div class="bar">
+        <h2 class="grow">Uzmanlar</h2>
+        <button id="saliency" class="needs-debug">Puanları oku</button>
+      </div>
+      <canvas id="experts" aria-label="Uzman puanları"></canvas>
+      <div id="expertText" class="dim"></div>
+      <div id="prune" hidden>
+        <label style="display:flex;margin-top:8px">tut <input id="keep" type="range" class="grow"><span id="keepText" class="mono"></span></label>
+        <div id="size" class="dim"></div>
+        <div class="bar" style="margin:8px 0">
+          <button id="mask">Maskele ve dene</button>
+        </div>
+        <label style="display:flex">klasör ya da dosya <input id="out" class="grow"></label>
+        <div class="bar" style="margin:8px 0 0"><button id="export">GGUF kaydı hazırla</button></div>
+      </div>
+      <div id="pending"></div>
+    </section>
+    <section>
+      <div class="bar"><h2 class="grow">Günlük</h2></div>
+      <ul id="log"></ul>
+      <form id="noteForm" class="bar" style="margin:8px 0 0">
+        <input id="note" class="grow" aria-label="Not" placeholder="Not yaz"><button>Ekle</button>
+      </form>
+    </section>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const SVG = "http://www.w3.org/2000/svg";
+const ALL = -1;  // pass / layer: every one
+const CYCLE = [1, 0, 0.5, 1.5];  // a click on a block goes to the next one
+const MAX_STEPS = 256;  // as the server's history
+const GHOSTS = 6;  // earlier steps drawn faintly behind the current one
+const CELL_W = 40, CELL_H = 24, GAP = 5, LEFT = 74, HEAD = 18;
+const METRICS = {
+  norm_dx: ["‖Δx‖ (katmanın yazdığı)", (e) => e.norm_dx],
+  norm_x: ["‖x‖", (e) => e.norm_x],
+  block_influence: ["Blok etkisi (1 − cos)", (e) => e.block_influence],
+  cos_pass_delta: ["Geçişler arası cos", (e) => e.cos_pass_delta],
+  entropy: ["Lens entropisi", (e) => e.lens && e.lens.entropy],
+};
+
+let state = null;  // the last /api/state, updated by events
+let steps = [];  // measured steps, oldest first
+let shown = -1;  // index of the replayed step, -1: live
+let picked = null;  // {pass, layer} whose lens and experts are shown
+
+// --- talking to the server ---
+
+async function post(name, body = {}) {
+  const reply = await fetch("/api/" + name, {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-Ndbg-Role": "user"},
+    body: JSON.stringify(body),
+  });
+  const value = await reply.json();
+  if (!reply.ok) throw new Error(value.error);
+  return value;
+}
+
+/** Runs an action of a control; its error goes to the error line. */
+async function act(control, action) {
+  if (control) control.disabled = true;
+  try {
+    await action();
+    $("error").hidden = true;
+  } catch (error) {
+    $("error").textContent = error.message;
+    $("error").hidden = false;
+  } finally {
+    if (control) control.disabled = false;
+    if (state) drawControls();
+  }
+}
+
+function connect() {
+  const events = new EventSource("/events");
+  events.onopen = async () => {
+    // Subscribed first, so nothing is lost between the state and the stream.
+    state = await (await fetch("/api/state")).json();
+    steps = (await (await fetch("/api/history")).json()).steps;
+    $("link").textContent = "bağlı";
+    $("log").replaceChildren();
+    state.log.forEach(addLog);
+    drawAll();
+  };
+  events.onerror = () => { $("link").textContent = "bağlantı koptu, yeniden deneniyor"; };
+  events.onmessage = (message) => { if (state) onEvent(JSON.parse(message.data)); };
+}
+
+function onEvent(event) {
+  if (event.type === "log") addLog(event);
+  if (event.type === "ab") drawAb(event);
+  if (event.type === "state") {
+    const {type, time, ...changed} = event;
+    Object.assign(state, changed);
+    drawControls();
+    drawCircuit();
+    drawPending();
+  }
+  if (event.type === "step") {
+    steps.push(event);
+    if (steps.length > MAX_STEPS) {
+      steps.shift();
+      if (shown > 0) --shown;
+    }
+    state.position = event.position;
+    scheduleDraw();
+  }
+}
+
+let drawQueued = false;
+/** Redraws the measurements once per frame, however many steps arrive. */
+function scheduleDraw() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => { drawQueued = false; drawMeasurements(); });
+}
+
+// --- helpers ---
+
+const current = () => steps[shown < 0 ? steps.length - 1 : shown];
+const entriesOf = (step) => (step ? step.entries : []);
+const number = (x, digits = 3) => (x == null ? "–" : x.toLocaleString("tr", {maximumSignificantDigits: digits}));
+const gigabytes = (bytes) => (bytes / 1e9).toLocaleString("tr", {maximumFractionDigits: 2}) + " GB";
+const visible = (text) => text.replace(/\n/g, "⏎").replace(/ /g, "·");
+
+function element(tag, text, className) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (className) e.className = className;
+  return e;
+}
+
+/** The scale rule in force at a block (the last one that matches), or null. */
+function ruleAt(pass, layer, sub) {
+  const matches = state.rules.filter((r) => r.kind === "scale" &&
+    (r.pass === ALL || r.pass === pass) && (r.layer === ALL || r.layer === layer) &&
+    (r.sub === "all" || r.sub === sub));
+  return matches.length ? matches[matches.length - 1] : null;
+}
+
+/** A canvas sized to its box in device pixels; [context, width, height]. */
+function canvas(id) {
+  const c = $(id), box = c.getBoundingClientRect(), ratio = devicePixelRatio || 1;
+  c.width = Math.round(box.width * ratio);
+  c.height = Math.round(box.height * ratio);
+  const g = c.getContext("2d");
+  g.scale(ratio, ratio);
+  return [g, box.width, box.height];
+}
+
+// --- the circuit ---
+
+/** Rows of layer applications: prologue, each loop pass, epilogue. */
+function circuitRows() {
+  const {layers, n_loops: loops} = state.topology;
+  const part = (region) => layers.filter((l) => l.region === region);
+  const rows = [];
+  const add = (label, list, pass, looped) => { if (list.length) rows.push({label, list, pass, looped}); };
+  add("giriş", part("prologue"), 0, false);
+  for (let p = 0; p < loops; ++p) add("geçiş " + p, part("loop"), p, loops > 1);
+  add("çıkış", part("epilogue"), 0, false);
+  return rows;
+}
+
+function svg(tag, attributes, text) {
+  const e = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attributes)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function drawCircuit() {
+  const root = $("circuit");
+  const focused = document.activeElement && document.activeElement.dataset.key;
+  root.replaceChildren();
+  if (!state.topology) return;
+  const influence = new Map(entriesOf(current()).map((e) => [e.pass + ":" + e.layer, e.block_influence]));
+  let y = 0, width = 0;
+  for (const row of circuitRows()) {
+    const height = Math.max(...row.list.map((l) => l.subs.length)) * CELL_H;
+    root.append(svg("text", {x: 0, y: y + HEAD + height / 2 + 4}, row.label));
+    row.list.forEach((layer, column) => {
+      const x = LEFT + column * (CELL_W + GAP);
+      width = Math.max(width, x + CELL_W + 2);
+      root.append(svg("text", {x: x + CELL_W / 2, y: y + 13, "text-anchor": "middle"}, "L" + layer.layer));
+      layer.subs.forEach((sub, i) => root.append(
+        block(row, layer.layer, sub, x, y + HEAD + i * CELL_H, influence.get(row.pass + ":" + layer.layer))));
+    });
+    y += HEAD + height + 14;
+  }
+  root.setAttribute("width", width);
+  root.setAttribute("height", y);
+  if (focused) root.querySelector(`[data-key="${focused}"]`)?.focus();
+}
+
+/** One clickable sub-block. influence: 0 .. 1 or undefined. */
+function block(row, layer, sub, x, y, influence) {
+  const rule = ruleAt(row.pass, layer, sub), alpha = rule ? rule.alpha : 1;
+  const colour = alpha === 1 ? "" : alpha === 0 ? "var(--cut)" : alpha < 1 ? "var(--warn)" : "var(--boost)";
+  const light = 14 + 34 * Math.min(1, Math.max(0, (influence || 0) / 0.4));
+  const key = `${row.pass}:${layer}:${sub}`;
+  const label = `${row.label}, katman ${layer}, ${sub}, çarpan ${number(alpha)}`;
+  const g = svg("g", {class: "block" + (colour ? " ruled" : ""), tabindex: 0, role: "button", "aria-label": label, "data-key": key});
+  if (picked && picked.pass === row.pass && picked.layer === layer) g.classList.add("picked");
+  const rect = svg("rect", {x: x + 1, y: y + 1, width: CELL_W - 2, height: CELL_H - 2, fill: `hsl(155 40% ${light}%)`});
+  if (colour) rect.style.stroke = colour;
+  g.append(rect, svg("text", {x: x + CELL_W / 2, y: y + 16, "text-anchor": "middle"}, colour ? "×" + number(alpha) : sub));
+  g.append(svg("title", {}, label + (influence == null ? "" : `, etki ${number(influence)}`)));
+  const press = () => {
+    picked = {pass: row.pass, layer};
+    drawMeasurements();
+    const next = CYCLE[(CYCLE.indexOf(alpha) + 1) % CYCLE.length];
+    act(null, () => post("rule", {pass: row.looped ? row.pass : ALL, layer, sub, alpha: next}));
+  };
+  g.addEventListener("click", press);
+  g.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); press(); }
+  });
+  return g;
+}
+
+// --- the scope ---
+
+function drawScope() {
+  const [g, width, height] = canvas("scope");
+  const read = METRICS[$("metric").value][1];
+  const at = shown < 0 ? steps.length - 1 : shown;
+  const traces = [];
+  for (let i = Math.max(0, at - GHOSTS); i <= at; ++i) {
+    if (entriesOf(steps[i]).length) traces.push(entriesOf(steps[i]).map(read));
+  }
+  const values = traces.flat().filter((v) => v != null);
+  g.font = "11px ui-monospace, Consolas, monospace";
+  g.fillStyle = "#86a096";
+  if (!values.length) {
+    g.fillText(state.debug ? "Ölçüm yok: “ölç” kutusunu aç ve bir adım at." : "Bu motorda ölçüm yok.", 12, 22);
+    return;
+  }
+  const pad = {left: 50, right: 10, top: 10, bottom: 22};
+  let low = Math.min(...values), high = Math.max(...values);
+  if (high - low < 1e-9) { low -= 0.5; high += 0.5; }
+  const entries = entriesOf(steps[at]), n = Math.max(entries.length - 1, 1);
+  const X = (i) => pad.left + (width - pad.left - pad.right) * i / n;
+  const Y = (v) => pad.top + (height - pad.top - pad.bottom) * (1 - (v - low) / (high - low));
+  g.strokeStyle = "#1b2a24";
+  for (let k = 0; k <= 4; ++k) {
+    const v = low + (high - low) * k / 4;
+    g.beginPath(); g.moveTo(pad.left, Y(v)); g.lineTo(width - pad.right, Y(v)); g.stroke();
+    g.fillText(number(v), 4, Y(v) + 4);
+  }
+  entries.forEach((e, i) => {
+    if (i > 0 && e.pass === entries[i - 1].pass && i % 4) return;
+    g.fillText(e.pass ? `${e.layer}·${e.pass}` : e.layer, X(i) - 4, height - 6);
+  });
+  traces.forEach((trace, t) => {
+    const last = t === traces.length - 1;
+    g.strokeStyle = "#5fe3a1";
+    g.globalAlpha = last ? 1 : 0.08 + 0.2 * t / traces.length;
+    g.lineWidth = last ? 2 : 1;
+    g.beginPath();
+    let pen = false;
+    trace.forEach((v, i) => {
+      if (v == null) { pen = false; return; }
+      if (pen) g.lineTo(X(i), Y(v)); else g.moveTo(X(i), Y(v));
+      pen = true;
+    });
+    g.stroke();
+  });
+  g.globalAlpha = 1;
+  const mark = entries.indexOf(pickedEntry());
+  if (mark >= 0) {
+    g.strokeStyle = "#f2b84b";
+    g.lineWidth = 1;
+    g.beginPath(); g.moveTo(X(mark), pad.top); g.lineTo(X(mark), height - pad.bottom); g.stroke();
+  }
+}
+
+/** The shown step's entry at the picked place, else its last one. */
+function pickedEntry() {
+  const entries = entriesOf(current());
+  const found = picked && entries.find((e) => e.pass === picked.pass && e.layer === picked.layer);
+  return found || entries[entries.length - 1];
+}
+
+$("scope").addEventListener("click", (event) => {
+  const entries = entriesOf(current()), box = $("scope").getBoundingClientRect();
+  if (!entries.length) return;
+  const i = Math.round((event.clientX - box.left - 50) / (box.width - 60) * (entries.length - 1));
+  const {pass, layer} = entries[Math.min(entries.length - 1, Math.max(0, i))];
+  picked = {pass, layer};
+  drawMeasurements();
+});
+
+// --- lens, experts ---
+
+function drawLens() {
+  const step = current(), entry = pickedEntry(), table = $("lens");
+  table.replaceChildren();
+  let top = [];
+  if (entry && entry.lens) {
+    $("lensTitle").textContent = `Logit lens: L${entry.layer}, geçiş ${entry.pass} (entropi ${number(entry.lens.entropy)})`;
+    top = entry.lens.top;
+  } else {
+    $("lensTitle").textContent = "Sonraki token (model çıkışı)";
+    if (step) top = step.top.ids.map((id, i) => ({id, prob: step.top.probs[i], text: step.top_text[i]}));
+  }
+  if (!top.length) table.append(element("caption", "Henüz adım yok.", "dim"));
+  for (const {id, prob, text} of top) {
+    const row = element("tr"), bar = element("td"), meter = element("div", null, "meter");
+    meter.style.width = 100 * prob + "%";
+    meter.style.marginTop = "5px";
+    bar.style.width = "45%";
+    bar.append(meter);
+    row.append(element("td", visible(text), "mono"), element("td", String(id), "mono dim"), bar, element("td", "%" + number(100 * prob), "mono"));
+    table.append(row);
+  }
+}
+
+function drawExperts() {
+  const [g, width, height] = canvas("experts"), entry = pickedEntry();
+  const layer = picked ? picked.layer : entry ? entry.layer : 0;
+  const scores = state.saliency && state.saliency.scores[layer];
+  $("prune").hidden = !scores || !state.model;
+  if (!scores) {
+    $("expertText").textContent = state.saliency ? `L${layer} katmanında uzman yok.` : "Puanlar henüz okunmadı.";
+    return;
+  }
+  const columns = 32, rows = Math.ceil(scores.length / columns), high = Math.max(...scores, 1e-9);
+  const w = width / columns, h = Math.min(height / rows, 24), used = new Set(entry && entry.experts && entry.layer === layer ? entry.experts.ids : []);
+  const mask = state.rules.find((r) => r.kind === "mask_experts" && r.layer === layer), off = new Set(mask ? mask.off : []);
+  scores.forEach((score, e) => {
+    const x = (e % columns) * w, y = Math.floor(e / columns) * h;
+    g.fillStyle = off.has(e) ? "#3a1714" : `hsl(155 45% ${10 + 50 * Math.max(0, score) / high}%)`;
+    g.fillRect(x + 1, y + 1, w - 2, h - 2);
+    if (used.has(e)) { g.strokeStyle = "#f2b84b"; g.lineWidth = 2; g.strokeRect(x + 1.5, y + 1.5, w - 3, h - 3); }
+  });
+  $("expertText").textContent = `L${layer}: ${scores.length} uzman` + (off.size ? `, ${off.size} maskeli` : "") + (used.size ? `, son token ${used.size} uzman seçti` : "");
+}
+
+let previewTimer = 0;
+function previewSize() {
+  $("keepText").textContent = `${$("keep").value}/${$("keep").max}`;
+  clearTimeout(previewTimer);
+  if (!state.model || !state.saliency) return;
+  previewTimer = setTimeout(async () => {
+    const keep = Number($("keep").value);
+    try {
+      const r = await post("export_preview", {keep});
+      if (keep === Number($("keep").value)) $("size").textContent = `${gigabytes(r.in_bytes)} → ${gigabytes(r.out_bytes)}`;
+    } catch (error) {
+      $("size").textContent = error.message;
+    }
+  }, 200);
+}
+
+function setSaliency(saliency) {
+  state.saliency = saliency;
+  const slider = $("keep");
+  slider.max = saliency.expert_count;
+  slider.min = Math.max(1, state.topology.used);
+  slider.value = Math.round(saliency.expert_count * 0.75);
+  drawExperts();
+  previewSize();
+}
+
+function drawPending() {
+  $("pending").replaceChildren(...state.pending_exports.map((p) => {
+    const box = element("div", null, "pending");
+    box.append(element("div", `${p.keep} uzmanlı GGUF yazılsın mı? ${gigabytes(p.report.out_bytes)}`), element("div", p.out, "mono dim"));
+    const bar = element("div", null, "bar");
+    bar.style.margin = "8px 0 0";
+    for (const [text, yes] of [["Diske yaz", true], ["Vazgeç", false]]) {
+      const button = element("button", text);
+      button.onclick = () => act(button, () => post("confirm_export", {id: p.id, yes}));
+      bar.append(button);
+    }
+    box.append(bar);
+    return box;
+  }));
+}
+
+// --- A/B, log, controls ---
+
+function drawAb(r) {
+  const table = element("table");
+  const add = (name, value) => {
+    const row = element("tr");
+    row.append(element("th", name), element("td", value, "mono"));
+    table.append(row);
+  };
+  add("KL(A‖B), en az", `${number(r.kl_mean)} ort., ${number(r.kl_max)} en çok`);
+  add("ilk sıra aynı", "%" + number(100 * r.top1_agreement));
+  add("hız A / B", `${number(r.tok_s_a)} / ${number(r.tok_s_b)} token/s`);
+  const split = r.ids_a.findIndex((id, i) => id !== r.ids_b[i]);
+  add("ayrılma", split < 0 ? "yok" : `${split + 1}. token`);
+  $("abResult").className = "";
+  $("abResult").replaceChildren(table, element("div", "A (kuralsız)", "dim"), element("pre", r.text_a), element("div", "B (kurallı)", "dim"), element("pre", r.text_b));
+}
+
+const ROLES = {user: "sen", agent: "ajan", server: "sunucu"};
+function addLog(event) {
+  const list = $("log"), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 30;
+  const item = element("li", null, event.role);
+  item.append(element("span", new Date(event.time * 1000).toLocaleTimeString("tr"), "mono dim"), element("b", ROLES[event.role]), element("span", event.text));
+  list.append(item);
+  while (list.children.length > 1000) list.firstChild.remove();
+  if (atEnd) list.scrollTop = list.scrollHeight;
+}
+
+function drawControls() {
+  $("position").textContent = state.position;
+  $("takeover").textContent = state.takeover ? "Ajan duraklatıldı: devam ettir" : "Ajanı duraklat";
+  $("takeover").classList.toggle("on", state.takeover);
+  $("watch").checked = state.watches.length > 0;
+  for (const e of document.querySelectorAll(".needs-debug")) e.disabled = !state.debug;
+}
+
+function drawMeasurements() {
+  const last = Math.max(steps.length - 1, 0), at = shown < 0 ? last : shown, step = current();
+  $("position").textContent = state.position;
+  $("replay").max = last;
+  $("replay").value = at;
+  $("replayText").textContent = step ? `${at + 1}/${steps.length}, konum ${step.position}` : "";
+  $("live").disabled = shown < 0;
+  $("stepText").textContent = steps.slice(Math.max(0, at - 40), at + 1).map((s) => s.text).join("");
+  drawCircuit();
+  drawScope();
+  drawLens();
+  drawExperts();
+}
+
+function drawAll() {
+  const name = state.model ? state.model.split(/[\\/]/).pop() : state.topology ? state.topology.arch : "";
+  $("model").textContent = [name, state.info.backend].filter(Boolean).join(", ");
+  $("demo").hidden = state.info.backend !== "demo";
+  $("nodebug").hidden = state.debug;
+  if (!$("out").value) $("out").value = state.out_dir;
+  drawControls();
+  drawPending();
+  drawMeasurements();
+  if (state.saliency) setSaliency(state.saliency);
+}
+
+for (const [key, [name]] of Object.entries(METRICS)) $("metric").append(new Option(name, key));
+$("metric").onchange = drawScope;
+$("replay").oninput = () => {
+  const at = Number($("replay").value);
+  shown = at === steps.length - 1 ? -1 : at;
+  drawMeasurements();
+};
+$("live").onclick = () => { shown = -1; drawMeasurements(); };
+$("feed").onclick = () => act($("feed"), () => post("feed", {text: $("prompt").value, restart: $("restart").checked}));
+$("prompt").onkeydown = (e) => { if (e.key === "Enter") $("feed").click(); };
+$("step").onclick = () => act($("step"), () => post("step"));
+$("run").onclick = () => act($("run"), () => post("run", {tokens: Number($("count").value)}));
+$("mark").onclick = () => act($("mark"), () => post("mark"));
+$("rewind").onclick = () => act($("rewind"), () => post("rewind"));
+$("clear").onclick = () => act($("clear"), () => post("clear_rules"));
+$("watch").onchange = () => act($("watch"), () => post("watch", $("watch").checked ? {logit_lens: true, experts: true} : {off: true}));
+$("ab").onclick = () => act($("ab"), () => post("ab_compare", {tokens: Number($("abCount").value)}));
+$("takeover").onclick = () => act($("takeover"), () => post("takeover", {on: !state.takeover}));
+$("saliency").onclick = () => act($("saliency"), async () => setSaliency(await post("saliency", {refresh: true})));
+$("keep").oninput = previewSize;
+$("mask").onclick = () => act($("mask"), async () => { await post("mask_lowest", {keep: Number($("keep").value)}); drawExperts(); });
+$("export").onclick = () => act($("export"), () => post("export_pruned", {keep: Number($("keep").value), out: $("out").value}));
+$("noteForm").onsubmit = (e) => {
+  e.preventDefault();
+  act(null, async () => { await post("note", {text: $("note").value}); $("note").value = ""; });
+};
+addEventListener("resize", () => { if (state) drawMeasurements(); });
+connect();
+</script>
+</body>
+</html>

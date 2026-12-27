@@ -1,0 +1,219 @@
+"""A stand-in for `odana_eval --session` with made-up numbers: it lets the
+server, the page and their tests run without a model or a GPU
+(ARCHITECTURE 19.2 is the contract it follows).
+
+What it computes: token t+1 follows from the fed tokens and the active rules by
+a small deterministic formula, so a rule changes the output, `rewind` restores
+it, and two equal runs agree. Watch entries are smooth invented curves. None of
+it says anything about a real model; the page shows a banner in this mode.
+
+Inputs / outputs: the methods of tools/thinking_notes/session.py that the server
+uses, with the same reply fields. `debug=False` acts as an engine without the
+dbg_* commands.
+
+Extending: a new session command the server uses gets a branch in `_call`.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import time
+
+from tools.thinking_notes.session import SessionError
+
+VOCAB = 64
+EOS = VOCAB - 1
+LAYERS = 12
+LOOP = (4, 8)  # layers [4, 8) run N_LOOPS times
+N_LOOPS = 3
+EXPERTS = 128
+USED = 8
+MAX_CONTEXT = 4096
+
+
+def _visits() -> list[tuple[int, int]]:
+    """(pass, layer) in the order they run."""
+    core = [(p, i) for p in range(N_LOOPS) for i in range(*LOOP)]
+    return (
+        [(0, i) for i in range(LOOP[0])]
+        + core
+        + [(0, i) for i in range(LOOP[1], LAYERS)]
+    )
+
+
+class FakeSession:
+    def __init__(self, debug: bool = True, token_seconds: float = 0.0):
+        """token_seconds: how long one token takes (0 in tests)."""
+        self.info = {"backend": "demo", "eos": EOS, "max_context": MAX_CONTEXT}
+        self._debug, self._token_seconds = debug, token_seconds
+        self._fed: list[int] = []
+        self._marks: list[tuple[int, list[int]]] = []
+        self._rules: list[dict] = []
+        self._watches: list[dict] = []
+        self.calls: list[str] = []  # op names, for tests
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    # --- the session methods the server calls ---
+
+    def tokenize(self, text: str) -> list[int]:
+        return [ord(c) % (VOCAB - 1) for c in text]
+
+    def decode(self, ids: list[int]) -> str:
+        return "".join(chr(ord("A") + i % 26) for i in ids)
+
+    def feed(self, ids: list[int], restart: bool = False) -> dict:
+        if not ids or any(not 0 <= i < VOCAB for i in ids):
+            raise SessionError("bad ids")
+        if restart:
+            self._fed, self._marks = [], []
+        self._fed += ids
+        self._marks = [m for m in self._marks if len(self._fed) - len(m[1]) <= m[0]]
+        time.sleep(self._token_seconds)
+        self.calls.append("feed")
+        return self._at()
+
+    def generate(self, max_tokens: int, stop_ids=(), **_) -> dict:
+        ids, finish, stop_id = [], "max", -1
+        for _ in range(max_tokens):
+            token = self.topk_logits(1)["ids"][0]
+            if token in stop_ids:
+                finish, stop_id = "stop", token
+                break
+            self.feed([token])
+            ids.append(token)
+        out = {"ids": ids, "text": self.decode(ids), "finish": finish}
+        return {**out, "stop_id": stop_id, **self._at()}
+
+    def mark(self, within: int) -> int:
+        self._marks.append((within, list(self._fed)))
+        return len(self._fed)
+
+    def rewind(self) -> int:
+        if not self._marks:
+            raise SessionError("no mark")
+        self._fed = self._marks.pop()[1]
+        return len(self._fed)
+
+    def topk_logits(self, k: int = 16) -> dict:
+        probs = self._probs()
+        ids = sorted(range(VOCAB), key=lambda i: -probs[i])[:k]
+        return {"ids": ids, "probs": [probs[i] for i in ids], **self._at()}
+
+    def choice_probs(self, ids: list[int]) -> dict:
+        probs = self._probs()
+        return {"probs": [probs[i] for i in ids], **self._at()}
+
+    def _call(self, op: str, **fields) -> dict:
+        self.calls.append(op)
+        if not self._debug or not op.startswith("dbg_"):
+            raise SessionError("unknown op: " + op)
+        return getattr(self, "_" + op)(**fields)
+
+    # --- dbg_* ---
+
+    def _dbg_topology(self) -> dict:
+        def region(i: int) -> str:
+            if i < LOOP[0]:
+                return "prologue"
+            return "loop" if i < LOOP[1] else "epilogue"
+
+        layers = [
+            {"layer": i, "region": region(i), "subs": ["attn", "ffn"], "moe": True}
+            for i in range(LAYERS)
+        ]
+        shape = {"arch": "demo", "dim": 256, "n_loops": N_LOOPS}
+        return {**shape, "experts": EXPERTS, "used": USED, "layers": layers}
+
+    def _dbg_clear(self, what: str = "all") -> dict:
+        if what in ("rules", "all"):
+            self._rules = []
+        if what in ("watches", "all"):
+            self._watches = []
+        return {}
+
+    def _dbg_rule(self, **rule) -> dict:
+        self._rules.append(copy.deepcopy(rule))
+        return {}
+
+    def _dbg_watch(self, **watch) -> dict:
+        self._watches.append(watch)
+        return {}
+
+    def _dbg_dump(self, **_) -> dict:
+        return {}
+
+    def _dbg_report(self) -> dict:
+        entries = []
+        for order, (p, i) in enumerate(_visits()):
+            watch = self._watch_of(p, i)
+            if watch is not None:
+                entries.append(self._entry(order, p, i, watch))
+        return {"entries": entries, **self._at()}
+
+    def _dbg_saliency(self) -> dict:
+        scores = [
+            [round(1 + math.sin(e * 0.7 + i) + (e % 9 == 0), 4) for e in range(EXPERTS)]
+            for i in range(LAYERS)
+        ]
+        return {"expert_count": EXPERTS, "scores": scores}
+
+    # --- the invented model ---
+
+    def _at(self) -> dict:
+        return {"position": len(self._fed), "ms": int(self._token_seconds * 1000)}
+
+    def _strength(self) -> float:
+        """How far the active rules push the output away from the plain one."""
+        total = 0.0
+        for rule in self._rules:
+            if rule["kind"] == "mask_experts":
+                total += len(rule["off"]) / EXPERTS / LAYERS
+            else:
+                total += abs(1 - rule.get("alpha", 0.5)) * (1 + rule["layer"] % 5)
+        return total
+
+    def _probs(self) -> list[float]:
+        state = sum((n % 7 + 1) * t for n, t in enumerate(self._fed[-16:]))
+        push = self._strength()
+        logits = [
+            3 * math.sin(0.37 * i * (1 + state % 13) + len(self._fed))
+            + push * math.cos(1.9 * i)
+            for i in range(VOCAB)
+        ]
+        total = sum(math.exp(x) for x in logits)
+        return [math.exp(x) / total for x in logits]
+
+    def _watch_of(self, p: int, i: int) -> dict | None:
+        for w in self._watches:
+            if w["pass"] in (-1, p) and w["layer"] in (-1, i):
+                return w
+        return None
+
+    def _entry(self, order: int, p: int, i: int, watch: dict) -> dict:
+        phase = 0.5 * order + 0.3 * len(self._fed)
+        entry = {
+            "pass": p,
+            "layer": i,
+            "sub": watch["sub"],
+            "norm_x": 20 + 3 * order + 2 * math.sin(phase),
+            "norm_dx": 6 + 4 * math.sin(phase) + self._strength(),
+            "block_influence": 0.15 + 0.12 * math.sin(0.9 * i + 0.4 * p),
+            "cos_pass_delta": 0.5 + 0.4 * math.sin(i + p) if p > 0 else None,
+        }
+        if watch.get("logit_lens"):
+            top = self.topk_logits(5)
+            entry["lens"] = {
+                "entropy": 4 * math.exp(-order / 8) + 0.2 * math.sin(phase),
+                "top": [
+                    {"id": t, "prob": q, "text": self.decode([t])}
+                    for t, q in zip(top["ids"], top["probs"])
+                ],
+            }
+        if watch.get("experts"):
+            ids = [(7 * i + 13 * k + len(self._fed)) % EXPERTS for k in range(USED)]
+            entry["experts"] = {"ids": ids, "weights": [1 / USED] * USED}
+        return entry
