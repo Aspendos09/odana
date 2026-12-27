@@ -89,9 +89,14 @@ def ask(session, scratch: Path, task: tasks.Task, at: int) -> Probe:
     session.feed(session.tokenize(closing(session, task)))
     end, ids, sure, text = task.probe[1], [], [], ""
     while len(ids) < PROBE_TOKENS and end not in text:
-        row = ex.log_softmax(session.logits(scratch)[None])[0]
-        ids.append(int(row.argmax()))
-        sure.append(float(np.exp(row[ids[-1]])))
+        if hasattr(session, "topk_logits"):
+            top = session.topk_logits(1)
+            ids.append(int(top["ids"][0]))
+            sure.append(float(top["probs"][0]))
+        else:
+            row = ex.log_softmax(session.logits(scratch)[None])[0]
+            ids.append(int(row.argmax()))
+            sure.append(float(np.exp(row[ids[-1]])))
         text = session.decode(ids)
         if end not in text and len(ids) < PROBE_TOKENS:
             session.feed(ids[-1:])
@@ -129,9 +134,15 @@ def _yes_with_mass(session, scratch: Path, yes: tuple[str, ...] = YES, no: tuple
     no_ids -= shared
     if not yes_ids and not no_ids:
         return 0.0, 0.0
-    row = np.exp(ex.log_softmax(session.logits(scratch)[None])[0])
-    told = float(sum(row[i] for i in yes_ids))
-    denied = float(sum(row[i] for i in no_ids))
+    if hasattr(session, "choice_probs"):
+        asked = sorted(yes_ids | no_ids)
+        got = dict(zip(asked, (float(p) for p in session.choice_probs(asked)["probs"])))
+        told = float(sum(got.get(i, 0.0) for i in yes_ids))
+        denied = float(sum(got.get(i, 0.0) for i in no_ids))
+    else:
+        row = np.exp(ex.log_softmax(session.logits(scratch)[None])[0])
+        told = float(sum(row[i] for i in yes_ids))
+        denied = float(sum(row[i] for i in no_ids))
     mass = told + denied
     if not np.isfinite(mass) or mass <= 0.0:
         return 0.0, 0.0
@@ -144,8 +155,11 @@ def _yes(session, scratch: Path, yes: tuple[str, ...] = YES, no: tuple[str, ...]
 
 def chance_of_end(session, scratch: Path) -> float:
     """The probability that the model ends its thinking right here."""
+    end_id = session.tokenize(dialect.of(session).end_thought)[0]
+    if hasattr(session, "choice_probs"):
+        return float(session.choice_probs([end_id])["probs"][0])
     row = ex.log_softmax(session.logits(scratch)[None])[0]
-    return float(np.exp(row[session.tokenize(dialect.of(session).end_thought)[0]]))
+    return float(np.exp(row[end_id]))
 
 
 def challenge(session, scratch: Path, task: tasks.Task, probe: Probe, think_tokens: int = 0) -> Probe:

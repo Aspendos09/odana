@@ -3119,28 +3119,45 @@ olduğunu doğrular; değilse başarısız olur). `shader-f16`'lı ve WebGPU'suz
 
 ```
 odana/
-  README.md            ne, durum, nasıl derlenir
-  docs/
-    ARCHITECTURE.md    bu doküman
-    RESEARCH.md        araştırma bulguları ve kaynaklar
-    SERVER_TUNING.md   llama-server ölçüm planı (H1, H4)
-  kernels/             C++ çekirdekler (wasm32 + SIMD128 ve yerel), Zig ile derlenir
-    q4.cpp             ölçüm çekirdeği: Q4 matvec/matmul, Q8 etkinleştirme
-  probe/               ölçüm sayfasının kaynakları (bölüm 10.1), result.schema.json
+  CLAUDE.md            yapay zeka ajanları ve geliştiriciler için ana kurallar
+  AGENTS.md            Codex/Antigravity/diğer ajanlar için kısa giriş rehberi
+  README.md            ne, durum, nasıl derlenir, yeni model ekleme
+  build.zig            ana derleme sistemi (comptime shader tabloları dahil)
+  core/                wasm32-freestanding C++20 çekirdek (ham pointersız)
+    base/              Span, LoadLe/StoreLe, BitCast, heap
+    gguf/              GGUF başlık ve tensör okuyucu
+    quants/            nicemleme çözücüleri
+    models/
+      recipe.{h,cpp}       GGUF başlığından ModelRecipe çıkarımı
+      graph_model.{h,cpp}  birleşik tarif yürütücü (qwen3, qwen35, gemma4, bonsai, yeni modeller)
+      blocks/              yöntem odaklı yeniden kullanılabilir bloklar
+                           (deltanet.h, ple.h, loop_control.h, sparse_attn.h, rel_attn.h)
+      inkling2.*, dory2.*, qwen4exp.*  yalnız özel bütün-grafik kontrol akışı olanlar
+  native/              yerel motor, CLI (--recipe/--plan/--tune), sunucu
+    vulkan/            Vulkan arka ucu, vk_select, vk_plan, vk_shader_jit (RAM JIT)
+    vulkan/shaders/    GLSL compute gölgelendiricileri ve fused_pointwise.comp şablonu
+  web/, probe/         tarayıcı motoru ve donanım ölçüm sayfası
+  kernels/             WASM SIMD ölçüm çekirdeği
+  tests/               pytest takımı (GPU'suz Chromium / Lavapipe)
   tools/
-    build.py           derleme: `kernels` → dist/q4_*.wasm; `probe` → dist/probe.html (tek dosya)
-  tests/               pytest; tarayıcı testleri GPU'suz Chromium'da (bölüm 8.1)
-  pyproject.toml       yalnız pytest ve ruff ayarları
+    onboard.py         tek komutluk model onboarding (recipe → plan → tune → KL → bench)
+    gen_shaders.py     bildirimsel shader üretici ve --check tutarlılık denetimi
+    build.py           zig build sarmalayıcısı ve tek dosyalık HTML gömme
+    make_release.py    yerel sürüm paketi
+    run_tests.sh       standart test koşucusu
+  docs/                ARCHITECTURE.md, HANDOFF.md, DEV_WORKFLOW.md, RESEARCH.md, quality.md
 ```
-Sırayla eklenecek: `core/`
-(`gguf`, `tokenizer`, `chat`, `models/`, `session`, `sampler`, `api`), `backend/cpu`, `backend/webgl2`, `web/` (JS
-yapıştırıcı), `native/` (yerel sunucu), `dist/` (derleme çıktısı, git dışında).
 
 Genişletme:
-- **Yeni nicemleme türü:** `kernels/` altına matvec/matmul çifti (aynı imza), WebGL2 için yeniden paketleme ve
-  gölgelendirici; skaler referansla işlem testi.
-- **Yeni işlem:** `backend` arayüzüne bir metot, her arka uçta bir uygulama, işlem testi.
-- **Yeni model mimarisi:** `core/models/<ad>/` altına katman sırası; arka uçlar değişmez (yeni işlem gerekmedikçe).
+- **Yeni nicemleme türü:** `core/quants/` altına çözücü, `quant_decode.glsl`'e mikro-çekirdek, `native/vulkan/vk_select.h`
+  satırı ve `build.zig` `comptime` tablosuna kayıt; ardından `python3 tools/gen_shaders.py --check`.
+- **Yeni noktasal/epilogue gölgelendirici birleşimi:** elle yeni `.comp` kopyalamak yerine `ShaderJit`
+  (`native/vulkan/vk_shader_jit.{h,cpp}`, `/dev/shm` RAM-tabanlı) şablonlarını kullan.
+- **Yeni işlem (yöntem):** `backend` arayüzüne bir metot, her arka uçta bir uygulama, işlem testi ve gerekiyorsa
+  `core/models/blocks/` altında model adı içermeyen yeniden kullanılabilir bir başlık.
+- **Yeni model mimarisi (bölüm 16.8 ve 18):** önce `tools/onboard.py` / `--recipe --json` çalıştır. `GraphModel`
+  kapsıyorsa **0 satır C++**. Eksik yöntem varsa (`NEEDS_NEW_OP`) `core/models/<model>.{h,cpp}` yazmak yerine yalnız
+  eksik yöntemi `core/models/blocks/` altına ekleyip `recipe.{h,cpp}` ve `graph_model.{h,cpp}`'ye bağla.
 - **Yeni arka uç:** `backend` arayüzünü uygulayan yeni klasör; işlem testleri olduğu gibi koşar.
 
 ## 14. Derleme
@@ -3347,21 +3364,30 @@ flowchart LR
 
 ### 16.8 Yeni model iş akışı
 
+Yeni model eklemenin tek standart yolu **yöntem odaklı**dır; ayrıntılı tasarım bölüm 18'dedir.
+
 ```mermaid
 flowchart TD
-  A[Yeni model GGUF] --> B[--plan]
-  B -->|desteklenmeyen işlem| C["Yeni işlem: test + çekirdek<br/>(yalnız gerçekten yeni olanlar)"]
-  B -->|fallback| D["Sınırı genelleştir ya da<br/>gerekçeli varyant ekle"]
-  C --> B
+  A["Yeni model GGUF"] --> R["tools/onboard.py / --recipe --json<br/>(başlıktan ModelRecipe)"]
+  R -->|NEEDS_NEW_OP| C["Yalnız eksik yöntemi<br/>core/models/blocks/ altına ekle<br/>+ recipe/graph_model bağlantısı"]
+  C --> R
+  R -->|GraphModel READY /<br/>özel kontrol akışı| B["--plan<br/>(0 satır C++ ile başla)"]
+  B -->|fallback| D["Sınırı genelleştir veya<br/>build.zig comptime / ShaderJit<br/>ile varyant ekle"]
   D --> B
   B -->|sıfır fallback| E["--tune: yeni anahtarlar<br/>Perf DB'ye"]
-  E --> F["Kalite: KL exact vs fast<br/>docs/quality.md"]
+  E --> F["Kalite: süreç-içi KL exact vs fast<br/>(< 0,01, docs/quality.md)"]
   F --> G[Kayıp ms raporu]
   G -->|ilk anahtar hedefin altında| H["Elle çekirdek işi<br/>yalnız o anahtar"]
   H --> G
   G -->|hepsi hedefte ya da gerekçeli| I["Perf matrisi:<br/>regresyon yok"]
   I --> J[Destekleniyor]
 ```
+
+1. **Tarif ve keşif:** `.venv/bin/python -m tools.onboard MODEL.gguf --exe ./zig-out/odana_vk --device-profile rdna2 --ctx 4096 [--verify]` (isteğe bağlı `--llama-probe` / `--llama-trace` ipucu verir; `llama.cpp` zorunlu bağımlılık değildir).
+2. **`GraphModel` varsa 0 satır C++:** bilinen bloklardan oluşan modeller doğrudan `core/models/graph_model.{h,cpp}` üzerinde çalışır.
+3. **Eksik yöntem (`NEEDS_NEW_OP`):** yeni bir `core/models/<model>.{h,cpp}` sınıfı açmak yerine yalnız eksik yöntemi model adı içermeyen bir başlık olarak `core/models/blocks/` altına ekle ve `recipe.{h,cpp}` + `graph_model.{h,cpp}`'ye bağla. Özel sınıf yalnız benzersiz bütün-grafik kontrol akışı (elastik döngü, hiper-bağlantı vb.) varsa açılır.
+4. **Gölgelendirici ve nicemleme:** yeni quant türü/varyant için `build.zig` `comptime` tablolarını güncelle (`python3 tools/gen_shaders.py --check`) ya da noktasal/epilogue birleşimlerinde `ShaderJit` (`/dev/shm`) kullan.
+5. **Doğrulama ve hız:** `--plan` sıfır fallback → `--tune` → süreç-içi KL `< 0,01` (`docs/quality.md`) → kayıp ms raporu → `perf_matrix`.
 
 ### 16.9 Aşamalar (TDD sırası)
 
@@ -3445,8 +3471,8 @@ flowchart LR
 ### 17.2 `DecodeController` (`native/server/decode_controller.{h,cpp}`)
 - `chat_api.cpp` ve `eval_session.h` içindeki yinelenmiş decode döngülerini tek **saf C++20, GPU-bağımsız, ham pointersız** modülde birleştirir.
 - Girdi yalnız `std::span<const float>` (logit satırı) ve `std::span<const int32_t>` (üretilen geçmiş); Vulkan, HTTP veya dosya I/O bağımlılığı yoktur. Bu sayede ilerideki **hibrit ağ cluster** mimarisinde koordinatör ve kenar düğümler aynı kontrolcüyü doğrudan çalıştırabilir.
-- Özellikler: `SamplingParams`, opsiyonel `DRY` (n-gram tekrar sönümleme), `min_p`, stall-kapılı PID entropi termostatı (histerezisli), sıralı vektör tabanlı tekrar itmesi (`std::map` yok), 16 şeritli SIMD `EntropyOf`.
-- Kapalıyken (varsayılan) **sıfır ek maliyetli ve bit-özdeş** geçiş sağlar.
+- Özellikler: `SamplingParams`, opsiyonel `DRY` (n-gram tekrar sönümleme), `min_p`, stall-kapılı PID entropi termostatı (`gate_ent`, `gate_streak`, `cool_ent`, `cool_after`; telemetri: `gate_trips`, `gated_steps`, histerezisli), sıralı vektör tabanlı tekrar itmesi (`std::map` yok), 16 şeritli SIMD `EntropyOf`.
+- Kapalıyken veya stall-kapısı açılmamışken **sıfır ek maliyetli ve bit-özdeş** geçiş sağlar.
 
 ### 17.3 `KvSlotSpec` (`core/backend/backend.h`)
 - Kırılgan `kv_alloc_index_ / 2` sayacı yerine geriye uyumlu `AllocateKv(rows, cols, KvSlotSpec)` aşırı yüklemesi eklenir; katman türü (`full` / `sliding`), katman indeksi ve rol (`K`/`V`) arka uca açıkça bildirilir.
@@ -3454,7 +3480,7 @@ flowchart LR
 ### 17.4 Hibrit Ağ Cluster ve Dar IPC İlkeleri
 - Model durum/KV serileştirmesi daima açık Little-Endian (`StoreLe<T>` / `LoadLe<T>`, `core/base/bytes.h`) kullanır.
 - `core/` ve `native/engine/` gizli process-geneli durum tutmaz (`Engine::Load` yeniden yüklemede tüm durumu sıfırlar).
-- `eval_session.h` tam-vocab (~600 KB) logit satırlarını diske/ağa dökmek yerine tembel kopya, süreç-içi `topk_logits`, `choice_probs` ve `score_from` destekler.
+- `eval_session.h` tam-vocab (~600 KB) logit satırlarını diske/ağa dökmek yerine tembel kopya, süreç-içi `topk_logits` (`ids`, `values` yanında kesin `probs`), `choice_probs` ve `score_from` destekler; böylece probe’lar diske sıfır bayt yazar.
 - `http.cpp` soket timeout’ları, `O(N)` başlık tarama, ölümcül `accept` hata yönetimi ve `501 chunked` reddi ile tek asılı eş tarafından kilitlenemez.
 
 ### 17.5 Katı Ham Pointer Yasağı
@@ -3463,3 +3489,257 @@ flowchart LR
   1. Büyük performans farkı yaratan **izole sıcak çekirdekler**: `native/cpu/cpu_kernels_{arm64,x86}.cpp`, `native/cpu/cpu_gemm_arm64.cpp` ve `core/quants/dequant.cpp` iç blok döngüleri (`Span`/`std::span` sınırları arkasında, performans gerekçesi yorumuyla).
   2. **Kaçınılmaz C / OS / FFI / allocator dikiş noktaları**: `core/base/bytes.h`, `core/base/heap.cpp`, `extern "C"` köprüleri (`core/gguf/gguf_c_api.cpp`, `native/c_api.cpp`, `core/wasm/`), OS dosya/mmap/soket/dlopen sarmalayıcıları ve `native/vulkan/` Vulkan C API çağrıları.
 - `tests/test_build_hygiene.py` bu yasağı statik olarak denetler.
+
+### 17.6 Sıfır NVMe Aşınması ve 0 B Swap Kuralı (Yalnız VRAM + Host RAM)
+- Sıcak yolda diske KV taşması, adım başına geçici logit/checkpoint dosyaları ve saatler süren kesintisiz NVMe ağırlık streaming’i **tasarlanmaz** (yoğun yazım/swap NAND TBW ömrünü yakar; sürekli okuma kontrolcüyü/NAND’ı aşırı ısıtır).
+- Aktif çıkarım, KV önbellekleri (düz veya sayfalı) ve soğuk expert önbellekleri yalnızca **VRAM + Host RAM** içinde, **`0 B` OS swap** ile yaşar.
+- Ölçüm ve probe iletişiminde geçici dosya yerine süreç-içi JSON IPC (`topk_logits`, `choice_probs`, `token_stats`) kullanılır; kalıcı disk önbelleği yalnızca kullanıcı açıkça istediğinde ve seyrek yazımla çalışır.
+
+### 17.7 Çift Kabuklu $D_4$ Kafes + WHT-128 4-bit KV Önbelleği (`ODANA_KV_TURBO=d4`)
+- Mevcut `Turbo4` (`68 B / 128 eleman`, rastgele işaretli `WHT-128` + 16-düzeyli Lloyd-Max LUT, `4,25 bpw`) şemasıyla **birebir aynı `68 B` blok adımını** paylaşan LUT’suz alternatiftir (`kv_turbo.glsl` içinde `#ifdef KV_TURBO_D4`).
+- Blok düzeni (`17 uint`):
+  - `uint[0]`: `float scale = max(|rot_x|) / 7.0`
+  - `uint[1..16]`: `32 × 16-bit` çift kabuklu Conway–Sloane $D_4$ sözcüğü (`lo_half`: `0..3`, `hi_half`: `4..7`):
+    - bit `[3:0]` = `u0`, `[7:4]` = `u1`, `[11:8]` = `u2` (4-bit işaretli `[-8..7]`)
+    - bit `[14:12]` = `q3_hi` (3-bit işaretli `[-4..3]`, `u3 = (q3_hi << 1) | ((u0 ^ u1 ^ u2) & 1)`)
+    - bit `[15]` = kabuk seçici (`0`: ince `0,5 × scale`, `1`: kaba `1,0 × scale`)
+- Çift-toplam parite kısıtı (`(u0+u1+u2+u3) & 1 == 0`) 1 bit kazandırarak bit-15’i kabuk seçiciye açar; `P2-W1` çevrimdışı gerçek KV (`kv4b.bin`) testinde `Turbo4`’e karşı **`1,40–1,86×` daha düşük attention KL** vermiştir (`WHT-128` rotasyonu aykırı değerler için zorunludur).
+- `ODANA_KV_TURBO`: `0`=kapalı, `1`=karma (`kTurbo4` `rows>2048`), `all`=`kTurbo4` (tümü), `d4`=`kTurboD4` (tümü). `TurboUnpackVec4` imzası değişmediği için dikkat çekirdekleri kaynak değiştirmeden derlenir; `turbo_unrotate.comp` aynen yeniden kullanılır.
+
+### 17.8 `NVIDIA Nemotron Labs Dory 2.0` (`dory2`): Elastik Döngülü Hibrit Mimari
+
+```mermaid
+flowchart LR
+    X["Token Gömme"] --> IN["Giriş Bloğu (n_input=14)"]
+    IN --> S["h = state = input_h"]
+    S --> L["Döngü k = 0..n_loops-1<br/>(n_recurrent=24 paylaşımlı: M / * / -)<br/>+ önceden hesaplı cond_k"]
+    L --> U["Uyarlamalı Δ Güncelleme<br/>β = σ(state_update(loop_in))·softplus(α)<br/>exit_gate_k"]
+    U -->|"sonraki döngü"| L
+    U --> OUT["Çıkış Bloğu (n_output=14)<br/>cond_{n_loops-1}"]
+    OUT --> LM["RMSNorm + lm_head"]
+```
+
+- **Mimari:** `n_input` + `n_loops × n_recurrent` (paylaşımlı fiziksel ağırlıklar) + `n_output` sanal katman (`4B`: `14 + 4×24 + 14 = 124` sanal, `52` fiziksel katman, `256K` bağlam). Katman deseni `dory2.layer_pattern` (`"M*-"`):
+  - **`M` (Gated DeltaProduct, `m=3`):** `m` Householder alt adımlı Gated DeltaNet (`sk=64 != sv=32`, `hv=96, hk=8` bitişik başlık eşleme `kh = h / (hv/hk)`, bozunma yalnız alt adım `0`’da, `decay_stride=m`, grup RMSNorm `HcNorm` `vd/hk`).
+  - **`*` (NoPE GQA):** Konum kodlamasız tam dikkat (`6` fiziksel katman); `recurrent_kv_cache_mode="last_loop"` iken yalnız `*` KV önbelleği döngüler arasında paylaşılır, GDP `conv_state` ve `state` daima sanal katman başına ayrıdır.
+  - **`-` (ReLU² MLP):** `ffn_down(relu(ffn_up(x))²)`, kapı projeksiyonu yok.
+- **Önceden hesaplı döngü koşullandırması (`Init()`):** Sinüzoidal `(progress_k, budget)` → `cond_up/silu/cond_down` ve döngüye bağlı `gamma`, `beta`, `gate`, `adapter_gate`, `entry_*`, `exit_gate` vektörleri yükleme anında tek sefer hesaplanır; `Forward`/`Step` içinde **sıfır trigonometri ve sıfır koşullandırma matvec’i** çalışır.
+- **Minimal yeni backend primitifleri:** `ElemBinary` `op=5` (`Relu2`), `op=6` (`ScaleBias`), `DeltaNetShape::{contiguous_heads, decay_stride}` ve `Backend::WriteKv` (`NoPE` K/V yazımı). `core/models/dory2.{h,cpp}` %100 `wasm32-freestanding` güvenli ve ham pointersızdır.
+- **Doğrulama:** Gerçek ağırlık indirmeden sentetik küçük `dory2` GGUF + NumPy oracle (`tests/test_dory2.py`, CPU/FastCPU/Vulkan `exact` & `fast`, `per_loop` ve `last_loop`).
+- **Çözüldü (2026-12-27): genel grup boyutları (`group <= fa_rows` prompt, keyfi `group >= 1` decode).** `attention_fa_f16.comp` iş grubu `bq = floor(fa_rows / group)` sorgu token'ı alır; artan satırlar (`r >= bq * group`, ör. Dory 2.0 `group=3` için `32 - 30 = 2`, Bonsai 2.5 27B `group=6` için `32 - 30 = 2`) `LoadQ` ve `valid` ile geçersiz sayılır ve çıktıya yazmaz. `attention_dec_f16.comp` da `kv_split = ceil(group / kMaxGroup)` ile bölünüp son dilimde `min(kMaxGroup, pc.group - sub * kMaxGroup)` aktif baş işler; böylece `group = 3, 5, 6` gibi 4'e bölünmeyen GQA şekilleri de hızlı yola girer (`Dory 2.0` 15→0, `Bonsai 2.5 27B` 32→0 fallback). Bölünen gruplarda sonuç ve hız değişmez.
+
+### 17.9 Nemotron-H MoE (`nemotron_h_moe`; Nemotron-Labs-Cascade-3-30B-A3B) (tasarım, 2026-12-27)
+
+Kaynaklar ve ölçülen başlık bilgisi: `docs/research/models_nvidia_20261227.md`. Aynı grafik yoğun `nemotron_h`'yi de kapsar.
+
+```mermaid
+flowchart LR
+    X["Token gömme (2688)"] --> N["RMSNorm"]
+    N -->|"n_head_kv = 0, n_ff = 0"| M["M: Mamba-2 (23 katman)"]
+    N -->|"n_head_kv > 0"| A["*: NoPE GQA 32/2 (6 katman)"]
+    N -->|"n_ff > 0"| E["E: MoE 6/128 + ortak uzman (23 katman)"]
+    M --> R["artık toplama"]
+    A --> R
+    E --> R
+    R -->|"52 katman"| N
+    R --> H["RMSNorm + lm_head"]
+```
+
+Her blokta tek ön-norm ve tek karıştırıcı vardır. Katman türü model adından değil `attention.head_count_kv` ve `feed_forward_length` **dizilerinden** okunur.
+
+- **`M` (Mamba-2):** `ssm_in x = [z (4096) | x (4096) | B (8×128) | C (8×128) | dt (64)]`. `x|B|C` tek nedensel evrişimden geçer (`ssm_conv1d`, 4 tap, **bias var**, sonra SiLU). Baş `h` (64 baş × 64 boyut) grup `g = h / (heads / groups)` kullanır:
+  - `Δ = softplus(dt_h + dt_bias_h)`, `a = exp(Δ · ssm_a_h)` (`ssm_a` dosyada negatif)
+  - `S[h][j] = a · S[h][j] + Δ · x[h][j] · B_g`, `y[h][j] = S[h][j] · C_g + ssm_d_h · x[h][j]`
+  - Çıkış: `ssm_out(GrupRMSNorm_8(y · silu(z)))`. Sıra önemlidir: kapı normdan **önce** (Qwen3.5'in `GatedRmsNorm`'unda sonra).
+- **`*`:** konum kodlamasız GQA, `head_dim 128`, grup 16; mevcut `WriteKv` + `Attention`.
+- **`E`:** `p = sigmoid(router x)`, seçim `p + exp_probs_b` ile, ağırlık `p / max(Σp, 6,1e-5) · expert_weights_scale (2,5)`. Uzman **kapısızdır**: `down_e(relu(up_e x)²)`. Ortak uzman aynı girdiden `down(relu(up x)²)` olarak eklenir.
+
+**Yeni arka uç işlemleri** (`core/backend/backend.h`; anlamı `cpu_backend` tanımlar, `Feature::kMamba2` ikisini birlikte bildirir):
+
+| İşlem | İmza | Not |
+|---|---|---|
+| Bias'lı evrişim | `CausalConvSilu(x, n, kernel, state, out, bias = {})` | `bias.rows == 0`: bugünkü davranış |
+| `Mamba2Scan` | `(xbc, dt, n, dt_bias, a, d, Mamba2Shape{heads, head_dim, groups, state}, state, out)` | `state`: `heads` satır, `head_dim × state` sütun |
+| `MoeUngatedFfn` | `(x, n, router, probs_bias, up, down, MoeUngatedShape{experts, used, weights_scale}, mode, out)` | sigmoid yönlendirme, ReLU² |
+
+- **`Mamba2Scan` GPU düzeni:** durumun `j` sütunları birbirinden bağımsızdır; bağımlılık yalnız token boyuncadır. İş grubu = (baş, 16 `j`): durum dilimi paylaşımlı bellekte `16 × 128` float = 8 KB (tam baş 32 KB olurdu ve RDNA2 sınırını doldururdu). Parça başında bir kez okunur, `n` token işlenir, bir kez yazılır; prompt'ta durum trafiği token sayısına değil parça sayısına bağlıdır.
+- **Ağırlık türleri:** 2688 ve 1856, 256'ya bölünmez; bu yüzden yayımlanan GGUF'lar K-quant yerine 32'lik bloklar kullanır: `Q4_0, Q4_1, Q5_0, Q5_1, Q8_0` (`IQ4_NL`). `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1` CPU referansı (`core/quants/dequant.cpp`) ve Vulkan mikro-çekirdekleri (`quant_decode.glsl` + `build.zig` `comptime` tablosu + `vk_select.h`) **uygulandı (2026-12-27)**; bu aynı zamanda Gemma 4 12B (`Q4_0`) içindeki 656 `unsupported` linear çağrısını kapatır. Uzman yollarındaki `% 256` koşulları ileride "blok boyunun katı" yapılacaktır.
+- **Hız yolları (sıfır yedek hedefi):** decode'da DP4A matvec ve uzman matvec'i (`moe_dec` ailesi), prompt'ta karo GEMM (`moe_mm` ailesi, `MOE_MM_PROJ` + ReLU²).
+- **Yerleşim:** uzmanlar `Q4_0`'da katman başına ~0,72 GB, toplam ~16,5 GB; 12 GB VRAM'e sığmaz. Mevcut `ComputePolicy` sığan blokları VRAM'e, kalanını host belleğine koyar; model adına dal yoktur. Bağlam ve durum tahmini katman dizilerinden hesaplanır.
+- **Doğrulama:** küçük sentetik GGUF + NumPy oracle (`tests/test_nemotron_h.py`), `--plan` sıfır yedek, gerçek dosyada KL(exact‖fast).
+
+### 17.10 Halos-Safety-Reasoner (Qwen3.5-9B ince ayarı) (2026-12-27)
+
+Mimari `qwen35` + `qwen3vl_merger` görüntü kodlayıcısıdır; yeni işlem gerekmez. Yayımlanan GGUF'ların birleşik `attn_qkv_gate` / `ssm_beta_alpha` düzeni `NormalizeQwen35Layout` ile okunur. İş: çok görüntülü istek (19 kamera + 19 kuş bakışı kare), sohbet şablonu eşitliği, `--plan` sıfır yedek ve kendi örneğiyle uçtan uca denetim. MTP başı yayımlanan GGUF'larda yoktur (blok sayısı 32).
+
+### 17.11 Nemotron sohbet biçimi (Dory2 ve Cascade-3)
+
+`native/server/chat_template` bir üçüncü şablon kazanır: ChatML sınırları, `<think>` ile açık (varsayılan) ya da `<think></think>` ile kapalı düşünme, `qwen3_coder` XML araç çağrıları, `truncate_history_thinking`. Seçim GGUF'taki şablon metninin özelliklerinden yapılır, model adından değil. Doğruluk ölçütü: GGUF'taki Jinja şablonunun Python'da ürettiği metinle bayt eşitliği.
+
+---
+
+## 18. Kendini Kurabilen Model, Shader JIT ve Onboarding Otomasyonu (2026-12-27)
+
+Yeni bir model geldiğinde her defasında elle C++ grafiği ve yeni `.comp` varyantı yazmak yerine üç bağımsız otomasyon katmanı tek bir hatta birleştirilir:
+
+```mermaid
+flowchart LR
+    G["GGUF Başlığı<br/>(sıfır ağırlık okuması)"] --> R["ModelRecipe<br/>core/models/recipe.{h,cpp}"]
+    R -->|"özel kontrol akışı"| SP["Özel Sınıf<br/>(inkling2, qwen4exp, dory2)"]
+    R -->|"bilinen bloklar (0 satır C++)"| GM["GraphModel<br/>(qwen3, qwen35, gemma4,<br/>bonsai, yeni modeller)"]
+    R -->|"tanınmayan tensör/op"| DIAG["Açık Tanı<br/>(eksik anahtar / son ek)"]
+    SP --> PL["--plan (vk_plan.cpp)"]
+    GM --> PL
+    PL --> JIT["ShaderJit + gen_shaders.py<br/>(/dev/shm RAM derleme)"]
+    PL --> ONB["tools/onboard.py<br/>(recipe → plan → tune → KL → bench)"]
+    ONB --> V["READY / NEEDS_TUNING /<br/>QUALITY_FAIL / NEEDS_NEW_OP"]
+```
+
+### 18.1 `ModelRecipe` ve `GraphModel` (`core/models/recipe.{h,cpp}`, `core/models/graph_model.{h,cpp}`)
+- **Amaç:** Yeni bir Transformer/hibrit modelin ağırlıkları bilinen yapı taşlarından (`Attention`, `NoPE`, `K=V` paylaşımı, kayan pencere, `QK-Norm`, `RoPE` / kısmi `RoPE`, `Pre/Post/Sandwich RMSNorm`, `SwiGLU`, `GeGLU`, `ReLU²`, dikkat/son `softcap`) oluşuyorsa **0 satır C++** ile çalışır.
+- **Başlıktan çıkarım (`DeriveRecipeFromGguf`):**
+  - `general.architecture` adı üzerinden dal atılmaz; tüm kararlar metadata anahtarları ve `blk.<L>.<son_ek>` tensör tablosundan verilir.
+  - Zorunlu anahtarlar: `<arch>.block_count`, `<arch>.embedding_length`, `<arch>.attention.head_count`, `<arch>.attention.layer_norm_rms_epsilon`.
+  - Katman başına çıkarılan alanlar: `MixerKind` (`kNone`, `kAttention`), `FfnKind` (`kNone`, `kSwiGlu`, `kGeGlu`, `kRelu2`), norm yerleşimi (`has_attn_norm`, `has_post_attn_norm`, `has_ffn_norm`, `has_post_ffn_norm`), `has_qk_norm`, `has_v` (`false` ise `K=V` paylaşımı), `has_qkv_bias`, `use_rope` (`rope.freq_base > 0`), `sliding_window` (skaler veya katman dizisi + `sliding_window_pattern`), `attn_softcap`, `final_softcap`.
+  - **Güvenlik kapısı:** Bilinmeyen herhangi bir tensör adı (ör. `blk.0.hyper_warp.weight` veya desteklenmeyen MoE tensörleri) `RecipeDiagnostic::unrecognized` listesine kaydedilir ve `InitStatus::kUnsupportedBackend` döner; sessiz yanlış çıktı üretilmez.
+- **Yürütme (`GraphModel`):**
+  - `wasm32-freestanding` güvenli, sıfır ham sahip pointer ve sıfır STL/libc bağımlılığı (`core/base/*`).
+  - `Qwen3` ile tam uyumlu katmanlarda birleşik `QkvNormRope` hızlı yolu kullanılır (sıfır ek dispatch); diğer katmanlar genel `Linear` + `HeadNormRope`/`Rope` + `WriteKv` + `Attention` yolunu izler.
+  - `WriteKv` kullanan katmanlarda `KvSlotSpec::allow_turbo = false` geçirilir; böylece yalnızca `QkvNormRope` katmanları Turbo4 tamponu alabilir.
+  - RoPE tabloları `(rope_dims, rope_base)` çiftine göre tekilleştirilir (en fazla 4 ayrı tablo).
+  - `KvRowBytes`, `SaveKvRows`, `SliceKvRows`, `RestoreKvRows` doğrudan `core/models/kv_rows.h` ile desteklenir.
+- **Motor ve planlayıcı entegrasyonu:**
+  - `Engine::Load` ve `vk_plan.cpp::RunPlan`, bilinmeyen mimarilerde otomatik olarak `GraphModel`'e düşer; `ODANA_FORCE_GRAPH_MODEL=1` bilinen mimarilerde de `GraphModel` parite testine izin verir.
+
+### 18.2 Çalışma Zamanı Shader JIT ve Bildirimsel Üretici (`native/vulkan/vk_shader_jit.{h,cpp}`, `tools/gen_shaders.py`)
+- **Sorun:** `quant × precision × epilogue` çarpımı `build.zig` ve `native/vulkan/shaders/` altında el işi `.comp` patlaması yaratıyor.
+- **Çalışma zamanı JIT (`ShaderJit`):**
+  - `ShaderJitKey` = `(template_name, sorted defines)`. Anahtar, kaynak metin ve sıralı `#define` çiftleri üzerinden 64-bit FNV-1a özetiyle kanonikleştirilir (sıra bağımsız, deterministik).
+  - **Sıfır NVMe aşınması:** Linux'ta `glslangValidator` doğrudan `fork`/`execvp` (kabuk yok, enjeksiyon riski yok) ve stdin borusuyla çağrılır; geçici SPIR-V çıktısı RAM tabanlı `/dev/shm` altına yazılıp RAII ile anında silinir. Disk önbelleği yalnızca `ODANA_SHADER_CACHE_DIR` açıkça verilirse etkindir.
+  - `VkBackend`, derlenen boru hatlarını `jit_pipelines_` haritasında saklar (`device_` alanından sonra tanımlanır, böylece önce yıkılır) ve `GetOrJitPipeline(...)` ile sunar.
+  - Örnek şablon `native/vulkan/shaders/fused_pointwise.comp`: `WITH_BIAS`, `ACT_SILU`, `ACT_GELU_TANH`, `ACT_RELU2`, `WITH_SCALE`, `WITH_SOFTCAP`, `WITH_RESIDUAL_ADD` kombinasyonlarını çalışma zamanında birleştirir.
+- **Bildirimsel üretici ve tutarlılık denetimi (`tools/gen_shaders.py`):**
+  - `--emit-zig`: kompakt `(dosya, quant_türleri, aşamalar, hassasiyet)` matrisinden deterministik Zig `ShaderSpec` satırları üretir.
+  - `--check`: `native/vulkan/shaders/quant_decode.glsl` içindeki `QTYPE_*` tanımlarının `build.zig` ve `native/vulkan/vk_select.h` ile eksiksiz eşleştiğini doğrular; eksik kalan quant türünde çıkış kodu `1` verir.
+
+### 18.3 Tek Komutluk Model Onboarding Hattı (`tools/onboard.py`, `--recipe`)
+
+```mermaid
+flowchart TD
+    A["tools/onboard.py MODEL"] --> B["1. --recipe --json<br/>(başlık çıkarımı)"]
+    B -->|supported=false| N["NEEDS_NEW_OP<br/>(eksik anahtar / tensör)"]
+    B -->|supported=true| C["2. --plan<br/>(--device-profile, --ctx)"]
+    C --> D{"fallbacks == 0 ve<br/>unsupported == 0?"}
+    D -->|hayır| T["NEEDS_TUNING<br/>(fallback nedenleri)"]
+    D -->|evet| E["3. opsiyonel --tune"]
+    E --> F["4. opsiyonel --verify<br/>(süreç-içi exact vs fast KL)"]
+    F -->|"max KL >= 0,01"| Q["QUALITY_FAIL"]
+    F -->|"max KL < 0,01"| G["5. opsiyonel --bench<br/>(ölçülen / tavan)"]
+    G --> OK["READY"]
+```
+
+- `odana MODEL --recipe [--json]` ve `odana_recipe_report` C API'si başlık üzerinden mimari, dağıtım yolu (`specialized` / `graph_model` / `unsupported`), katman özeti ve tanınmayan tensörleri JSON veya metin olarak döndürür.
+- `tools/onboard.py`, süreç-içi `ctypes` ile `exact` ve `fast` logitlerini bellekte karşılaştırıp `KL(P_exact ‖ P_fast) < 0,01` kapısını (`docs/quality.md`) denetler; diske geçici logit dosyası yazmaz.
+- **İsteğe bağlı `--llama-probe` / `--llama-trace` kancası:** Motor `llama.cpp` kurulumuna veya güncellenmesine **hiçbir şekilde bağımlı değildir**. Elinde ilgili modeli çalıştırabilen bir `llama.cpp` ikilisi veya günlük/iz çıktısı varsa, `tools/onboard.py` başlıkta bulunmayan ipuçlarını (`rope_type = NORM` → `--override-kv <arch>.rope.normal_pairs=bool:true`, softcap, `GELU`/`RELU2`/`SSM_SCAN` gibi gözlenen `ggml_op` kümesi) çıkarıp raporlar.
+
+### 18.4 Yöntem Odaklı Blok Kütüphanesi ve Birleşik Model Küçültme (`core/models/blocks/`)
+
+`qwen3`, `gemma4` ve `qwen35` ayrı model sınıflarından çıkarılıp `GraphModel` + yöntem odaklı `core/models/blocks/` başlıklarına taşınır; `qwen3.{h,cpp}`, `gemma4.{h,cpp}` ve `qwen35.{h,cpp}` silinir.
+
+```mermaid
+flowchart LR
+    B1["blocks/deltanet.h<br/>Gated DeltaNet / Gated Attn /<br/>M-RoPE / MTP"] --> GM["GraphModel"]
+    B2["blocks/ple.h<br/>Dense PLE + N-gram Hash PLE"] --> GM
+    B2 --> Q4["qwen4exp.cpp"]
+    B3["blocks/loop_control.h<br/>LoopSchedule / Sinusoidal / Aitken"] --> D2["dory2.cpp"]
+    B3 --> IK["inkling2.cpp"]
+    B4["blocks/sparse_attn.h<br/>Sparse Context Estimator"] --> Q4
+    B5["blocks/rel_attn.h<br/>RelAttn Config / Ring Rows"] --> IK
+```
+
+- **`core/models/blocks/deltanet.h`:** Gated DeltaNet / DeltaProduct kanal hesabı, `RunGatedDeltaNet`, `RunGatedAttention`, `FillInterleavedMRope`, `MtpWeights` / `MtpScratch`. Model adı içermez.
+- **`core/models/blocks/ple.h`:** Yoğun projeksiyonlu PLE (`ComputeDensePle`, `ApplyDensePle`, `GraphModel` tarafından kullanılır) ve N-gram özetli PLE (`ComputeNgramPleRows`, `qwen4exp.cpp` tarafından paylaşılır).
+- **`core/models/blocks/loop_control.h`:** `LoopSchedule`, `AitkenStep`, `FillSinusoidalProgressBudget` (`dory2.cpp` ve `inkling2.cpp` için ortak).
+- **`core/models/blocks/sparse_attn.h`:** Blok-seyrek dikkat bağlam bayt tahmini (`EstimateSparseContextBytes`, `qwen4exp.cpp` tarafından paylaşılır).
+- **`core/models/blocks/rel_attn.h`:** Göreli önyargılı dikkat yapılandırması ve kayan pencere halka satır hesabı (`SlidingRingRows`, `inkling2.cpp` tarafından paylaşılır).
+- **`build.zig` `comptime` tablosu:** `linear_iq`, `moe_mm`, `moe_iq`, `moe_dec` ve KV varyantları elle yazılmış ~190 satır yerine Zig `comptime` döngüleriyle üretilir; üretilen tüm `spv_*.h` ve `kSpv*` adları birebir korunur.
+
+### 18.5 Modelsiz Primitif Ölçümü ve Gerçek GPU Autotuner (`--bench-ops` / `--tune-ops`, 2026-12-27)
+
+Model GGUF dosyası indirmeden ya da açmadan eldeki tüm temel işlemleri GPU donanım tavanına karşı ölçmek ve `PerfDb` ayarlarını otomatik eniyilemek için iki katman eklenir:
+
+```mermaid
+flowchart LR
+    SYN["Sentetik Bellek-içi Üretici<br/>(0 GGUF, 0 B NVMe)<br/>soğuk önbellek halkası >128 MiB"] --> BENCH["odana_vk --bench-ops<br/>(vk_bench_ops.{h,cpp})"]
+    ROOF["RoofTimeUs(bayt, flop)<br/>(vk_roofline.cpp)"] --> BENCH
+    BENCH --> SCORE["Tavan Karnesi<br/>(best_us, roof_us, lost_us, % tavan)"]
+    SYN --> TUNE["odana_vk --tune-ops /<br/>MODEL --tune --vulkan"]
+    GATE["GPU Doğruluk Kapısı<br/>(aday vs GPU exact FP32)"] --> TUNE
+    TUNE --> DB[("PerfDb<br/>kullanıcı DB / --emit-system-db")]
+```
+
+- **Aşama 1 (`--bench-ops`):** `Linear` (`n=1` decode & `n=512` prompt, tüm desteklenen quant türleri), `Attention` (FA prompt & split-KV decode, `(head_dim, group, kv_fmt)` ızgarası), `GatedDeltaNet` (`CausalConvSilu` + `GatedDeltaNet`), `RMSNorm` ve `ShaderJit` `fused_pointwise` işlemlerini VRAM'de üretilmiş geçerli sonlu sentetik bloklarla çalıştırır.
+  - **Soğuk önbellek halkası:** Gerçek GPU'da `144 MiB` hedef çalışma kümesi (RX 6700 XT'nin `96 MB` Infinity Cache'ini aşar; `min(256 MiB, free_vram / 4)` ve `≤ 16` yuva ile sınırlı). Lavapipe veya `--quick` modunda kompakt tek yuva kullanılır.
+  - **Çıktı:** `lost_us` değerine göre sıralı tablo, `--csv` ve `--json`.
+- **Aşama 2 (`--tune-ops` ve `MODEL --tune --vulkan`):** `CandidatesFor` ızgarasındaki (`matvec_rows`, `mmq_threads`, `mmq_tn`, `mulmm_tile`, `fa_rows`, `dec_slice`) her adayı GPU'da önce **GPU `exact` FP32** referansına karşı doğrular (bölüm 16.10: tam boyutta CPU referansı yok), geçerse ısınma + tekrarlarla zamanlar (anahtar başına `≤ 2 s` bütçe) ve kazananları `PerfDb`'ye yazar (`--emit-system-db` ile `native/vulkan/perfdb/<family>.txt` çıktısı üretir).
+- **Sıfır NVMe aşınması:** Tüm sentetik ağırlıklar ve aktivasyonlar yalnız VRAM + Host RAM'dedir; geçici dosya yazılmaz.
+
+---
+
+## 19. Sinir ağı hata ayıklayıcısı `odana-ndbg` ve GGUF kırpıcı (2026-12-27)
+
+Plan ve fazlar: `docs/research/neural_debugger_plan_20261227.md`. Bu bölüm sözleşmeleri tanımlar: motor (19.2), sunucu (19.3) ve kırpıcı (19.4) birbirinden yalnız bunlarla haberdardır.
+
+```mermaid
+flowchart LR
+    UI["index.html<br/>(kullanıcı)"] <-->|"HTTP + SSE"| S["server.py<br/>tek motor kilidi, devralma"]
+    AG["client.py<br/>(ajan, deney betikleri)"] -->|HTTP| S
+    S <-->|"satır başına JSON"| E["odana_eval --session<br/>dbg_* komutları"]
+    E --> P["core/models/debug_probe.h<br/>kapalıyken tek dal"]
+    S -->|"yalnız kullanıcı onayıyla"| X["tools/prune_gguf.py"]
+```
+
+### 19.1 Durum
+
+Faz A (`core/models/debug_probe.h`, `Model::SetDebugProbe` / `DescribeTopology`, `GraphModel` / `Inkling2` / `Dory2` / `Qwen4` kancaları, `Backend::SetMoeDebugHook`, `moe_route.comp` 256-bit maskesi ve `native/eval_session.h` `dbg_*` komutları), Faz B (`tools/neural_debugger/`) ve Faz C (`tools/prune_gguf.py`) uygulanmıştır. `probe_ == nullptr` iken sıcak yolda yalnız tek bir dal (`if (probe_ != nullptr)`) çalışır, ek bellek/geri okuma yoktur; `dbg_*` çağırmayan `odana_eval --session` oturumları motora probe bağlamaz.
+
+### 19.2 Oturum komutları (`odana_eval --session`)
+
+`pass` ve `layer` için `-1` "hepsi" demektir. `sub`: `all`, `attn`, `ffn`, `gdp`, `adapter`, `loop_ctrl`.
+
+| Komut | İstek | Yanıt |
+|---|---|---|
+| `dbg_topology` | | `arch, dim, n_loops, experts, used, layers: [{layer, region: prologue/loop/epilogue, subs, moe}]` |
+| `dbg_clear` | `what: rules / watches / saliency / dumps / all` | |
+| `dbg_rule` | `kind: scale` + `pass, layer, sub, alpha`; `kind: patch` + `pass, layer, sub, slot, mix`; `kind: mask_experts` + `pass, layer, off: [id]` | |
+| `dbg_watch` | `pass, layer, sub, logit_lens, experts` | |
+| `dbg_dump` | `pass, layer, sub, slot` (bir sonraki adımda RAM'e) | |
+| `dbg_report` | | `entries: [{pass, layer, sub, norm_x, norm_dx, block_influence, cos_pass_delta, lens?: {entropy, top: [{id, prob, text}]}, experts?: {ids, weights}}], position` |
+| `dbg_saliency` | | `expert_count, scores: [[uzman başına puan] ya da null]` (kırpıcının girdisi) |
+
+### 19.3 Sunucu ve Arayüz (`tools/neural_debugger/`)
+
+- **Tek motor kilidi:** her komut kilidi alır; bekleyen kullanıcı ajandan önce girer. **Devralma** açıkken ajanın komutları hata almaz, bırakılana kadar bekler. `run` kilidi token başına bırakır ve bağlam revizyonu (`_context_rev`) tutar; kullanıcı devralma sırasında `restart` / `rewind` / `restore` yaparsa ajanın koşusu yeni bağlamı bozmadan `finish: "interrupted"` ile kesilir.
+- **Roller iş birliğine dayanır, güvenlik sınırı değildir:** istemci `X-Ndbg-Role` başlığıyla kendini bildirir. Ajanın GGUF kaydetme isteği yazmaz, arayüzde onay bekleyen bir istek açar. Aynı dosya yoluna eşzamanlı dışa aktarım engellenir; sunucu kapanırken SSE akışları hemen kapatılır.
+- **Yalnız yerel:** `127.0.0.1`; başka `Host` / `Origin` ve JSON olmayan gövde reddedilir (açık bir web sayfası motoru kullanamasın diye).
+- **Çapa hizalı A/B kıyası:** aynı konumdan tek bir çapa token (`anchor_id` / `anchor_text`) okunur; zamanlama kirliliğini önlemek için aktif izlemeler geçici olarak kapatılıp `finally` içinde geri yüklenir. Üç koşu yapılır: kuralsız açgözlü (A), A'nın token'ları zorlanarak kurallı (B), kurallı serbest. EOS'ta durulur; `kl[i]` doğrudan `ids_a[i]` / `ids_b[i]` ile hizalıdır (ilk token dahil). KL, A'nın ilk 256 token'ı ve "kalan" kovası üzerinden süreç içi hesaplanır; bu gerçek KL'nin **alt sınırıdır** ve öyle etiketlenir (geçici logit dosyası yok, 17.6).
+- **Genişletilmiş komutlar:** çoklu izleme (`watch` ile `replace=false`), tekil katman uzman maskesi (`mask_experts`), `contrast` (LoopCD/Aitken), `token_stats`, `save` / `restore` / `forget`, `feed(..., per_token=true)` (her adım `source: prompt | generated` etiketlidir), `saliency(..., reset=true)`.
+- Durum, adım geçmişi, aktivasyon yama yuvaları ve günlük sınırlı uzunlukta ve yalnız RAM'dedir.
+
+#### 2B mühendislik hata ayıklama arayüzü
+
+3B kule yerine 12–64+ katmanlı ve çok turlu modellere rahat ölçeklenen 2B mühendislik düzeni kullanılır (koyu tema varsayılan, açık tema düğmesi `localStorage`'da hatırlanır, sıfır dış bağımlılık):
+
+1. **Üst çubuk ve sıra kontrolü:** mimari/boyut/döngü/uzman/backend rozetleri, konum, LoopCD (`off / hidden / logits / aitken`, `ω`, `sure`), `Baştan (Batch)` / `Token-Token (Grid)` / `Ekle`, `Adım` / `Üret` (`N`, `Temp`, `Seed`), `Mark` / `Rewind`, `Save` / `Restore`, token akışı (`prompt` vs `generated`) ve seçili adımın `Top-10` logit çubukları.
+2. **2B devre matrisi (`#circuit`):** `Prologue`, yan yana `Pass 1..K` sütunlu `Loop` ve `Epilogue`. Her alt blok (`attn`, `gdp`, `ffn/moe`, `adapter`, `loop_ctrl`) `block_influence` ısı rengi, ölçek rozeti (`0×`, `0.5×`, `1.5×`, `PATCH`) ve sağda `Logit Lens` top-1 tahminiyle gösterilir; tıklama `1 → 0 → 0.5 → 1.5 → 1` döngüsündedir. Üstte toplu kural uygulama çubuğu bulunur.
+3. **Katman denetçisi, aktivasyon yama (`dump`/`patch`) ve telemetri osiloskobu (`<canvas>`):** seçili `(pass, layer)` ham metrikleri (`norm_x`, `norm_dx`, `block_influence`, `cos_pass_delta`, `entropy`), `top-5` Logit Lens çubukları, RAM yuvasına kaydetme/karıştırma (`mix`) ve metrik eğrileri.
+4. **Logit Lens kelime × katman ızgarası:** hücre tıklamalı ısı haritası (erken katman güvenilirlik uyarısı korunur).
+5. **A/B nedensel kıyas paneli:** kural çipleri, çapa token, yan yana `A` vs `B` fark vurgusu, `KL ≥ mean / max`, `Top-1`, `tok/s` ve token başına KL çubuk grafiği.
+6. **MoE uzman mantık çözümleyici ve GGUF kırpıcı:** tekil uzman tıklamayla maskeleme, aktif/maskeli vurgusu, `Saliency Ölç` / `Sıfırla`, `Keep K` kaydırıcısı + canlı boyut önizlemesi, düzenlenebilir çıktı yolu ve kullanıcı onaylı kayıt.
+7. **Token stats & LoopCD yörünge paneli:** `dbg_*` olmadan da çalışan `token_stats` grafiği (entropi, margin, JSD/flip) ve canlı Co-Pilot günlüğü.
+
+### 19.4 Kırpıcı (`tools/prune_gguf.py`)
+
+Uzman, uzman başına tensörlerin son ggml boyutudur; bir uzman kesintisiz bir bayt aralığıdır ve olduğu gibi kopyalanır. Yönlendirici ağırlıkları yalnız **seçilen** uzmanlar üzerinden normalize ettiği için kırpılmış dosya, aynı uzmanları seçimden çıkarılmış orijinale eşittir (`tests/test_prune_gguf.py`: küçük Inkling'de logit'ler bit-özdeş). Bu, bayt kopyanın doğruluğudur; kırpılmış modelin **kalitesi** ayrıca ölçülür. Parçalı (split) GGUF reddedilir, var olan dosyanın üzerine yazılmaz.
+
+**Katman silme yok:** plan bunu Qwen3.5 için öneriyordu, ama orada katman türü sıra numarasından çıkar (`full_attention_interval`); aradan bir katman çıkarmak sonrakilerin türünü kaydırır.

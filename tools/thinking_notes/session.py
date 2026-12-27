@@ -102,20 +102,29 @@ class Session:
     def generate(self, max_tokens: int, temperature: float = 1.0, seed: int = 0,
                  stop_ids: list[int] = (), break_after: int = 0, break_on: str = "\n\n",
                  ban_ids: list[int] = (), penalty: float = 0, penalty_ids: list[int] = (),
+                 min_p: float = 0.0, dry_multiplier: float = 0.0, dry_base: float = 1.75,
+                 dry_allowed_length: int = 2,
                  target_ent: float = 0.0, ent_kp: float = 0.6, temp_min: float = 0.3,
                  temp_max: float = 1.35, repel_low: float = 0.0, repel_after: int = 32,
-                 repel_pen: float = 1.5) -> dict:
+                 repel_pen: float = 1.5, gate_ent: float = 0.0, gate_streak: int = 24,
+                 cool_ent: float = 0.75, cool_after: int = 16) -> dict:
         """Samples and feeds tokens. {"ids", "text", "finish", "stop_id",
         "position", "ms"}; finish is stop (a stop id, not fed), break (first
         token with break_on in its text once break_after tokens exist, 0 =
         off), loop, context or max. ban_ids are never chosen; penalty is taken
-        off the logits of penalty_ids. When target_ent > 0 or repel_low > 0,
-        runs the closed-loop entropy PID thermostat and anti-attractor repulsion."""
+        off the logits of penalty_ids. Supports min_p, DRY n-gram penalty,
+        closed-loop entropy PID thermostat, anti-attractor repulsion, and
+        optional stall-gating (gate_ent > 0 keeps baseline bit-identical until
+        the stall streak trips)."""
         return self._call("generate", max_tokens=max_tokens, temperature=temperature, seed=seed,
                           stop_ids=list(stop_ids), break_after=break_after, break_on=break_on,
                           ban_ids=list(ban_ids), penalty=penalty, penalty_ids=list(penalty_ids),
+                          min_p=min_p, dry_multiplier=dry_multiplier, dry_base=dry_base,
+                          dry_allowed_length=int(dry_allowed_length),
                           target_ent=target_ent, ent_kp=ent_kp, temp_min=temp_min, temp_max=temp_max,
-                          repel_low=repel_low, repel_after=repel_after, repel_pen=repel_pen)
+                          repel_low=repel_low, repel_after=repel_after, repel_pen=repel_pen,
+                          gate_ent=gate_ent, gate_streak=int(gate_streak),
+                          cool_ent=cool_ent, cool_after=int(cool_after))
 
     def save(self, slot: str) -> int:
         return self._call("save", slot=slot)["position"]
@@ -168,7 +177,7 @@ class Session:
         return np.fromfile(path, dtype="<f4")
 
     def topk_logits(self, k: int = 16) -> dict:
-        """In-process top-k logits: {"ids", "values", "position", "ms"}."""
+        """In-process top-k logits: {"ids", "values", "probs", "position", "ms"}."""
         return self._call("topk_logits", k=int(k))
 
     def choice_probs(self, ids: list[int]) -> dict:

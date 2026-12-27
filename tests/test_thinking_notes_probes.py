@@ -234,3 +234,48 @@ def test_fresh_look_ignores_end_reply_and_forgets_slot(tmp_path):
     s_end_thought.feed(s_end_thought.tokenize("HEAD"), restart=True)
     chance2, _ = probes.fresh_look(s_end_thought, tmp_path / "row.bin", "Is line 1 a bug?")
     assert chance2 == pytest.approx(0.9, abs=1e-4) and s_end_thought.forgotten == ["look"]
+
+
+def test_probes_use_in_process_ipc_without_disk_writes(tmp_path):
+    class InProcessSession(Model):
+        def __init__(self):
+            super().__init__("")
+            self.seq = iter("42}")
+            self.topk_calls = 0
+            self.choice_calls = 0
+
+        def _dist(self):
+            return {ord("4"): 0.8, ord("2"): 0.7, ord("}"): 0.9, ord("Y"): 0.85, ord("N"): 0.1, ord("|"): 0.25}
+
+        def logits(self, path):
+            raise AssertionError("probes must use in-process IPC, not disk logits()")
+
+        def topk_logits(self, k=1):
+            self.topk_calls += 1
+            ch = next(self.seq)
+            prob = self._dist()[ord(ch)]
+            return {"ids": [ord(ch)], "values": [float(np.log(prob))], "probs": [prob], "position": len(self.context), "ms": 0.0}
+
+        def choice_probs(self, ids):
+            self.choice_calls += 1
+            dist = self._dist()
+            probs = [dist.get(i, 0.0) for i in ids]
+            return {"probs": probs, "logprobs": [float(np.log(max(p, 1e-9))) for p in probs], "position": len(self.context), "ms": 0.0}
+
+    s = InProcessSession()
+    s.feed(s.tokenize("HEAD"), restart=True)
+    scratch = tmp_path / "never_created.bin"
+
+    probe = probes.ask(s, scratch, TASK, 5)
+    assert (probe.at, probe.text) == (5, "42")
+    assert probe.sure == pytest.approx([0.8, 0.7, 0.9], abs=1e-6)
+    assert s.topk_calls == 3
+
+    prob, mass = probes._yes_with_mass(s, scratch, ("Y",), ("N",))
+    assert prob == pytest.approx(0.85 / 0.95, abs=1e-6)
+    assert mass == pytest.approx(0.95, abs=1e-6)
+
+    end_p = probes.chance_of_end(s, scratch)
+    assert end_p == pytest.approx(0.25, abs=1e-6)
+    assert s.choice_calls == 2
+    assert not scratch.exists()

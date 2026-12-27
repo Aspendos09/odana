@@ -39,12 +39,14 @@ yakılabilen ocak.
 
 ## Desteklenen modeller
 
-| Mimari (GGUF `general.architecture`) | Örnek model | Durum |
+| Mimari (GGUF `general.architecture`) | Örnek model | Yürütücü / Durum |
 |---|---|---|
-| `qwen3` | Qwen3-1.7B | CPU, WebGL2, Vulkan |
-| `qwen35` | Qwen3.5-4B, Qwen3.5-9B | CPU, Vulkan; görüntü girdisi (`--mmproj`) |
-| `inkling2` (MoE) | Inkling 2 Mini | Vulkan; görüntü girdisi |
-| Gemma 4, Ternary Bonsai 2.5 | | Planlandı ([ARCHITECTURE bölüm 2](docs/ARCHITECTURE.md)) |
+| `qwen3` | Qwen3-1.7B | `GraphModel`: CPU, WebGL2, Vulkan |
+| `qwen35` (+ Bonsai / Halos) | Qwen3.5-4B, Qwen3.5-9B, Halos | `GraphModel`: CPU, Vulkan; görüntü girdisi (`--mmproj`) |
+| `gemma4` | Gemma 4 | `GraphModel`: CPU, Vulkan |
+| `inkling2` (MoE) | Inkling 2 Mini | Özel sınıf + `blocks/`: Vulkan; görüntü girdisi |
+| `dory2`, `qwen4exp` | Dory 2.0, Qwen4-35B-A3B | Özel sınıf + `blocks/`: CPU, Vulkan |
+| Yeni Transformer / hibrit GGUF | Bilinen bloklardan oluşanlar | `GraphModel`: **0 satır C++** (`tools/onboard.py`) |
 
 Ağırlık türleri: `F32`, `F16`, `BF16`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0` ve Inkling dosyalarının kullandığı i-quant'lar
 (`IQ2_XXS`, `IQ3_S`, `IQ4_XS`) ile `MXFP4`. Model dosyaları bu depoya girmez; yayıncılarına aittir.
@@ -104,6 +106,26 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
   -d '{"messages":[{"role":"user","content":"Merhaba!"}]}'
 ```
 
+### Yeni model ekleme (`tools/onboard.py`)
+
+Yeni bir GGUF geldiğinde elle C++ grafiği yazmadan önce otomatik onboarding çalıştırılır
+([docs/ARCHITECTURE.md bölüm 16.8 ve 18](docs/ARCHITECTURE.md)):
+
+```bash
+# Başlıktan ModelRecipe çıkarımı (ağırlık baytı okumaz)
+./zig-out/odana model.gguf --recipe --json
+
+# Tek komut: recipe → plan → (opsiyonel) tune → süreç-içi KL kapısı → bench
+.venv/bin/python -m tools.onboard model.gguf \
+  --exe ./zig-out/odana_vk --device-profile rdna2 --ctx 4096 --verify
+
+# Quant türleri / build.zig / vk_select.h tutarlılık denetimi
+python3 tools/gen_shaders.py --check
+```
+
+`GraphModel` blokları kapsıyorsa **0 satır C++** gerekir. Eksik yöntem (`NEEDS_NEW_OP`) varsa yeni model sınıfı açmak
+yerine yalnız o yöntem `core/models/blocks/` altına eklenir.
+
 Bütün bayraklar `odana_server` argümansız çalıştırılınca listelenir. Testler:
 
 ```bash
@@ -115,7 +137,7 @@ Bütün bayraklar `odana_server` argümansız çalıştırılınca listelenir. T
 
 ```mermaid
 flowchart LR
-    GGUF["GGUF dosyası"] --> CORE["core/: gguf okuyucu, model grafikleri<br/>(qwen3, qwen35, inkling2), nicemleme, görüntü/ses"]
+    GGUF["GGUF dosyası"] --> CORE["core/: gguf, ModelRecipe / GraphModel<br/>+ core/models/blocks/, nicemleme, görüntü/ses"]
     CORE --> CPU["CPU arka ucu"]
     CORE --> WGL["WebGL2 arka ucu<br/>(web/)"]
     CORE --> VK["Vulkan arka ucu<br/>(native/vulkan, GLSL compute)"]
@@ -134,7 +156,7 @@ Model kodu arka ucu bilmez, arka uçlar modeli bilmez. Ayrıntılar
 | `web/`, `probe/` | Tarayıcı motoru ve donanım ölçüm sayfası |
 | `kernels/` | WASM SIMD ölçüm çekirdeği |
 | `tests/` | pytest takımı: CPU referansları, oracle'lar, sunucu testleri |
-| `tools/` | Derleme (`build.py`), sürüm paketi (`make_release.py`), test koşucusu |
+| `tools/` | Onboarding (`onboard.py`), shader üretici/denetim (`gen_shaders.py`), derleme (`build.py`), sürüm paketi (`make_release.py`), test koşucusu |
 | `experiments/negative/` | Ölçülüp geri alınan optimizasyon yamaları ve sonuçları |
 
 ## Belgeler

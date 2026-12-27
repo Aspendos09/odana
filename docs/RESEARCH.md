@@ -63,3 +63,4 @@ Bu doküman motorun tasarım kararlarının dayandığı dış bilgiyi ve ölç�
 | 42 | Uygulanan optimizasyonlar (Faz 1–4): `pp532` ve uzun bağlamda `llama.cpp`'yi geçme (2026-12-19) [D] | [rpi5.md](research/rpi5.md) |
 | 44 | Pi 5: karo GEMM, bloklu ortak dikkat, spekülatif çözüm ve Bonsai 2 biçimi (2026-12-24) [D] | [rpi5.md](research/rpi5.md) |
 | 43 | Yüksek düşünme bağlamı doldurmasın: literatür ve odana planı (2026-12-22) | [reasoning_context.md](research/reasoning_context.md) |
+| 45 | NVIDIA modelleri: Dory2.0-4B, Cascade-3-30B-A3B, Halos-Safety-Reasoner (2026-12-27) | [models_nvidia_20261227.md](research/models_nvidia_20261227.md) |

@@ -4,7 +4,7 @@
 >
 > **İlgili Belgeler:** [overnight_bleeding_edge_20261226.md](file:///home/aspendos/claude_zone/odana/docs/research/overnight_bleeding_edge_20261226.md) (Faz-1 deney sonuçları, V&V protokolü ve *prior-art* tablosu).
 >
-> **Değişmez Kurallar:** C++ çekirdek değişikliklerinde TDD zorunlu (`tests/test_eval_session.py`), aynı anda yalnız tek ağır GPU işi (`docs/DEV_WORKFLOW.md` §5), hiçbir zaman onaysız `commit`/`push` yok, negatif sonuçlar ve konfundlar eksiksiz raporlanır.
+> **Değişmez Kurallar:** C++ çekirdek değişikliklerinde TDD zorunlu (`tests/test_eval_session.py`), aynı anda yalnız tek ağır GPU işi (`docs/DEV_WORKFLOW.md` §5), **sıfır NVMe aşınması ve `0 B` swap** (yalnız VRAM + Host RAM; sıcak yolda disk KV spill, geçici logit dosyası ve kesintisiz NVMe weight streaming yasak — bkz. `CLAUDE.md` ve `docs/ARCHITECTURE.md` §17.6), hiçbir zaman onaysız `commit`/`push` yok, negatif sonuçlar ve konfundlar eksiksiz raporlanır.
 >
 > **Öncelik İlkesi (Evrenseller Önce):** Tek bir modele (Inkling 2 Mini) bağlı çözümler ürün olarak dar kalır. Bu yüzden **1. öncelik** tüm modellerde ve mimarilerde çalışan evrensel hatlardır (`Hat B`: Kör Maskeli Doğrulama + Evrensel `probe-p3`; `Hat A`: Çok-Modelli 2→3→4-bit Entropi Faz Geçişi + Stall-Gated Termostat). Yalnız döngülü mimari ailesine özgü `Hat C` (`Pass-1 + JSD` / `tail_cos`) **ikincil bonus** konumundadır; `Hat D` (Dense Modellerde Eğitimsiz Sönümlü Döngü) ise **opsiyonel `<1 günlük` yüksek-risk/yüksek-getiri spike** olarak ayrılmıştır.
 
@@ -169,6 +169,18 @@
 
 ---
 
+## Bölüm 4.6 — Hat S: Sıfır-NVMe Silikon ve Bellek Çarpanları (S1–S3, Yalnız VRAM + Host RAM)
+
+> **Tasarım Kısıtı:** `softspace-local-ai` incelemesinden alınan fikirlerin yalnızca **sıfır disk I/O / sıfır NVMe aşınması** ile %100 VRAM + Host RAM içinde çalışan, gerçek ölçüme dayalı (pazarlama ve Lean totolojilerinden arındırılmış) olanları alınır.
+
+| Deney | Yöntem | Ne Kazandırır / Hangi Deneylerin Önünü Açar? | Doğrulama & Geçiş Eşiği |
+|---|---|---|---|
+| **Exp S1** | **Çift Kabuklu $D_4$ Kafes 4-bit KV + FWHT-4** vs `Turbo4` (Lloyd-Max) ve `Q8_0` KV | Tamamen VRAM/shader işi (`0 B` disk). LUT’suz `4.0 bpw` ($D_4$ çift parite sayesinde bit-15 ince `0.5×` / kaba `1.0×` kabuk seçer). Başarılıysa 128K Inkling ve 9B/12B modellerde **2× bağlam + daha düşük VGPR/bant genişliği**. | `KL < 0,01` (exact/FP16’ya karşı), gerçek decode hızı (`tok/s`) ve VGPR sayısı. |
+| **Exp S2** | **Tek-Launch Gruplu MoE + Fused Combine-and-Zero + VRAM↔Host-RAM Hot-Expert LRU** & **Kısa-Liste (`Shortlist`) VRAM Draft `lm_head`** | Önce `--profile` / lost-ms ölçümüyle darboğaz doğrulanır. `0 B` NVMe, `0 B` swap. Büyük MoE modellerde statik katman bölmeyi aşar; `Best-of-K` ve çok-tohumlu tüm deneyleri hızlandırır. | Alternating A/B perf matrix’te gürültü üstü hız kazancı, `0` fallback (`--plan`). |
+| **Exp S3** | **2 Katmanlı (Yalnız VRAM + Host RAM, `0 B` Disk) 16 B/Sayfa L2 Min-Max Centroid Sayfalı KV** | `Exp S1` üzerine kurulur; soğuk 4-bit KV sayfalarını **yalnız Host RAM**’de tutarak 256K–1M+ seyrek bağlamı `0 B` NVMe ve sabit VRAM bütçesiyle test eder (dürüstçe *sayfalı seyrek attention* olarak ölçülür). | Sabit VRAM büyümesi (`0 B` ek VRAM), iğne-samanlık recall + `KL` / doğruluk raporu, `0 B` swap. |
+
+---
+
 ## Bölüm 5 — Birleşik Motor Mimarisi ve `odana_server` Go/No-Go Kapısı
 
 ```mermaid
@@ -200,14 +212,17 @@ flowchart TD
 
 ---
 
-## Bölüm 6 — Uygulama Dalgaları (Evrenseller Önce), Tahmini Süre ve Erken İptal Kuralları
+## Bölüm 6 — Uygulama Dalgaları (Bileşik Kaldıraç Sırası), Tahmini Süre ve Erken İptal Kuralları
+
+Sıralama **bileşik kaldıraç (*compounding flywheel*)** ilkesine göre kurulmuştur: önce sonraki tüm deneyleri hızlandıran, sıfır-disk yapan ve ortak doğrulama/ölçüm kâhini sağlayan adımlar çalıştırılır.
 
 | Dalga | Öncelik / Kapsam | İş Paketleri | Tahmini GPU Süresi | Erken İptal (*Kill-Switch*) Kuralı |
 |---|---|---|---:|---|
-| **`P2-W0`** | Altyapı (TDD) | C++ `odana_eval10.exe` (`gate_*`, `cool_*`, `min_p`, `dry_*`) + `tests/test_eval_session.py` TDD | ~10 dk (derleme + test) | Dormant kapı baz hatla bit-birebir değilse deneylere geçilmez |
-| **`P2-W1`** | **Evrensel #1** *(en yüksek ürün değeri)* | **`P2-3`** Doğal Hata Havuzu + `Necessity` (`lp_prompt_only`) ablasyonu (`Inkling` + `Qwen3.5-4B/9B` + `Gemma-4-12B`) + **`P2-4`** Canlı `Best-of-K` & Watchdog Pareto | ~2–3 sa | `lp_trunc`, `lp_prompt_only` (`Necessity`) skorunu geçemezse `Best-of-K` durdurulur |
-| **`P2-W2`** | **Evrensel #2** *(en özgün bilimsel katkı)* | **`P2-1`** 2→3→4 bit Entropi Faz Geçişi (`IQ2_XXS`, `Q2_K_XL`, `IQ3_XXS`, `Ternary-Bonsai-27B Q2`, `Qwen3.5 Q4`, `Gemma-4 Q4`) + **`P2-2`** Stall-Gated PID Termostat vs `DRY+min_p` | ~2,5–3,5 sa | Yalnız Inkling’de çalışıyorsa veya `dry+min_p`’yi geçemiyorsa / AIME 2025’te `19/30` altına düşerse sunucu dışına alınır |
-| **`P2-W3`** | **Opsiyonel Spike** *(`<1 gün`, yüksek risk)* | **`Hat D`** — `Gemma-4-12B` üzerinde **D1 + D3 + D4** (<30 dk *kill-test*); hayatta kalırsa **D2** ve `Qwen3.5-4B` **D5** | ~1,5–2,5 sa | Kill eşiklerini geçen olmazsa spike anında kapatılır, ana hatta zaman harcanmaz |
-| **`P2-W4`** | **Döngülü Aile Bonusu + Final Ölçekleme** | **`P2-5`** V1 (`probe-p3+lcd` vs `pass1-jsd+lcd` + `±%20` plato), **`P2-7`** `tail_cos` vs `\|\|z3−z2\|\|_2`/4-gram, **`P2-6`** (`aime25` 3-seed + `math500 L5` + `mmlu_pro_stem`) + final Go/No-Go güvenlik testi | ~4–5 sa | `pass1-jsd+lcd`, `probe-p3+lcd`’yi geçemezse ayrı iddia çıkarılır; tüm kapılar yeşilse `odana_server` RFC’sine geçilir |
+| **`P2-W0`** | **Altyapı Çarpanı (TDD)** | `eval_session.h` `topk_logits.probs` + `probes.py` **sıfır-disk IPC** + `DecodeController` **stall-gate** (`gate_ent`, `gate_streak`, `cool_ent`, `cool_after`, `gate_trips`, `gated_steps`) + `session.py` (`min_p`, `dry_*`, `gate_*`) + `tests/test_eval_session.py` & `tests/test_thinking_notes_probes.py` TDD | ~10 dk (derleme + test) | Dormant kapı baz hatla bit-birebir değilse veya `probes.py` diske yazıyorsa sonraki dalgalara geçilmez |
+| **`P2-W1`** | **Hat S1 + S2** *(Saf VRAM/RAM Hız & Kapasite Çarpanı)* | **`Exp S1`** Çift kabuklu $D_4$ 4-bit KV + FWHT-4 vs `Turbo4`/`Q8_0` (`KL` + hız) ve `--profile` güdümlü **`Exp S2`** (gruplu MoE / shortlist VRAM draft `lm_head`). *0 B NVMe, 0 B swap.* | ~1,5–2,5 sa | $D_4$ `KL >= 0,01` ise veya `Turbo4`’ü hız/kalitede geçemezse varsayılan yapılmaz |
+| **`P2-W2`** | **Hat B — Evrensel #1** *(Kâhin & Ürün Değeri)* | **`P2-3`** Doğal Hata Havuzu + `Necessity` (`lp_prompt_only`) ablasyonu (`Inkling` + `Qwen3.5-4B/9B` + `Gemma-4-12B`) + **`P2-4`** Canlı `Best-of-K` & Watchdog Pareto (`P2-W0` sıfır-disk IPC + `P2-W1` hızıyla çalışır) | ~2–3 sa | `lp_trunc`, `lp_prompt_only` (`Necessity`) skorunu geçemezse `Best-of-K` durdurulur |
+| **`P2-W3`** | **Hat A — Evrensel #2** *(En Özgün Bilimsel Katkı)* | **`P2-1`** 2→3→4 bit Entropi Faz Geçişi (`IQ2_XXS`, `Q2_K_XL`, `IQ3_XXS`, `Ternary-Bonsai-27B Q2`, `Qwen3.5 Q4`, `Gemma-4 Q4`) + **`P2-2`** Stall-Gated PID Termostat vs `DRY+min_p` (`P2-W0` kapısı üzerinde) | ~2,5–3,5 sa | Yalnız Inkling’de çalışıyorsa veya `dry+min_p`’yi geçemiyorsa / AIME 2025’te `19/30` altına düşerse sunucu dışına alınır |
+| **`P2-W4`** | **Hat S3 + Hat D** *(Kapasite Genişleme & Yüksek-Risk Spike)* | **`Exp S3`** 2-katmanlı (VRAM + Host RAM, `0 B` disk) 16 B/sayfa L2 min-max sayfalı KV (256K–1M+); **`Hat D`** `Gemma-4-12B` **D1 + D3 + D4** (<30 dk *kill-test*), tutarsa **D2** ve `Qwen3.5-4B` **D5** | ~2–3,5 sa | `S3` VRAM artışsız recall sağlayamıyorsa veya `Hat D` kill eşiğini geçemiyorsa anında kapatılır |
+| **`P2-W5`** | **Hat C — Döngülü Aile Bonusu + Final Go/No-Go** | **`P2-5`** V1 (`probe-p3+lcd` vs `pass1-jsd+lcd` + `±%20` plato), **`P2-7`** `tail_cos` vs `\|\|z3−z2\|\|_2`/4-gram, **`P2-6`** (`aime25` 3-seed + `math500 L5` + `mmlu_pro_stem`) + final Go/No-Go güvenlik testi | ~4–5 sa | `pass1-jsd+lcd`, `probe-p3+lcd`’yi geçemezse ayrı iddia çıkarılır; tüm kapılar yeşilse `odana_server` RFC’sine geçilir |
 
-**Not:** Yürütme sırası bilinçli olarak **%100 evrensel ve modelden bağımsız** değerleri (`P2-W1`, `P2-W2`) öne alır. Token yenilendikten ve Faz-1 `Exp 10` güvenlik kapısı tamamlandıktan sonra **`P2-W0`** ile doğrudan başlanabilir.
+**Not:** Yürütme sırası `P2-W0` ile başlayarak her dalganın kendinden sonraki dalgaları hızlandırması ve güçlendirmesi üzerine kurgulanmıştır; hiçbir dalga sıcak yolda NVMe yazımı veya swap kullanmaz.
