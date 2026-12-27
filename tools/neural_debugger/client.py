@@ -57,16 +57,36 @@ class Client:
         self._post("note", text=text)
 
     def feed(
-        self, ids: list[int] | None = None, text: str | None = None, restart=False
+        self,
+        ids: list[int] | None = None,
+        text: str | None = None,
+        restart: bool = False,
+        per_token: bool = False,
     ) -> dict:
         """Appends tokens (or text); {"position", "ids"}."""
         what = {"text": text} if ids is None else {"ids": ids}
-        return self._post("feed", restart=restart, **what)
+        return self._post("feed", restart=restart, per_token=per_token, **what)
 
-    def run(self, tokens: int, temperature: float = 0, seed: int = 0) -> dict:
+    def run(
+        self,
+        tokens: int,
+        temperature: float = 0,
+        seed: int = 0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+    ) -> dict:
         """Generates; {"ids", "text", "finish", "position"}. The user may act
         between two tokens."""
-        return self._post("run", tokens=tokens, temperature=temperature, seed=seed)
+        return self._post(
+            "run",
+            tokens=tokens,
+            temperature=temperature,
+            seed=seed,
+            top_k=top_k,
+            top_p=top_p,
+            min_p=min_p,
+        )
 
     def mark(self, within: int = 256) -> dict:
         """A place to rewind() to after at most `within` more tokens."""
@@ -74,6 +94,35 @@ class Client:
 
     def rewind(self) -> dict:
         return self._post("rewind")
+
+    def save(self, slot: str) -> dict:
+        """Saves full KV + recurrent state snapshot into engine RAM."""
+        return self._post("save", slot=slot)
+
+    def restore(self, slot: str) -> dict:
+        """Restores a saved KV + recurrent state snapshot."""
+        return self._post("restore", slot=slot)
+
+    def forget(self, slot: str) -> dict:
+        """Frees a saved snapshot slot."""
+        return self._post("forget", slot=slot)
+
+    def contrast(self, mode: str, omega: float = 0.0, sure: float = 1.0) -> dict:
+        """Configures LoopCD (off, hidden, logits, aitken)."""
+        return self._post("contrast", mode=mode, omega=omega, sure=sure)
+
+    def token_stats(
+        self,
+        ids: list[int] | None = None,
+        text: str | None = None,
+        restart: bool = False,
+        score_from: int = 0,
+    ) -> dict:
+        """Runs in-process token_stats (lp, ent, top1, margin, optional early JSD/flip)."""
+        what = {"text": text} if ids is None else {"ids": ids}
+        return self._post(
+            "token_stats", restart=restart, score_from=score_from, **what
+        )
 
     def set_rule(
         self, layer: int, sub: str = "all", alpha: float = 0, pass_: int = ALL
@@ -91,10 +140,17 @@ class Client:
         pass_: int = ALL,
         logit_lens: bool = False,
         experts: bool = False,
+        replace: bool = True,
     ) -> None:
-        """Measures these places at every step (replaces the earlier watch)."""
+        """Measures these places at every step (replace=False appends)."""
         place = {"layer": layer, "sub": sub, "pass": pass_}
-        self._post("watch", logit_lens=logit_lens, experts=experts, **place)
+        self._post(
+            "watch",
+            logit_lens=logit_lens,
+            experts=experts,
+            replace=replace,
+            **place,
+        )
 
     def unwatch(self) -> None:
         self._post("watch", off=True)
@@ -120,9 +176,13 @@ class Client:
         position stays. kl values are lower bounds in nats."""
         return self._post("ab_compare", tokens=tokens)
 
-    def saliency(self, refresh: bool = False) -> dict:
+    def saliency(self, refresh: bool = False, reset: bool = False) -> dict:
         """{"expert_count", "scores"}: the input of tools/prune_gguf.py."""
-        return self._post("saliency", refresh=refresh)
+        return self._post("saliency", refresh=refresh, reset=reset)
+
+    def mask_experts(self, layer: int, off: list[int], pass_: int = ALL) -> None:
+        """Sets or clears (off=[]) the 256-bit expert mask of one layer."""
+        self._post("mask_experts", layer=layer, off=off, **{"pass": pass_})
 
     def mask_lowest(self, keep: int) -> None:
         """Runs as if pruned to `keep` experts per layer (all: no mask)."""

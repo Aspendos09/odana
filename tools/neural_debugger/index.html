@@ -1,974 +1,1113 @@
 <!DOCTYPE html>
 <!--
-  The neural debugger's page (ARCHITECTURE 19.3). One file, no dependencies.
+  odana-ndbg: 2D engineering neural debugger (ARCHITECTURE 19.3).
+  Zero external dependencies. One file.
 
-  It answers three questions, in this order, in plain words:
-    1. What did the model write, and what does it expect next? (the text)
-    2. Where in the model did that guess form? (a 3D model of the layers with
-       the guess after each, and the same for many words as a grid)
-    3. What changes when a part is switched off? (switches, side by side texts)
-  Expert pruning, raw measurements and the log follow below.
+  Layout:
+    - Header: model/arch/dim/layers/loops/experts/backend badges, pos, LoopCD,
+      SSE status, theme toggle, takeover lock.
+    - Sequence & control bar: prompt (batch / per-token / append), step/run
+      (N, Temp, Seed), mark/rewind, save/restore snapshots, LoopCD controls,
+      token stream chips, Top-10 next-token logit bars.
+    - 2D Circuit Matrix (left) + Layer Inspector / Activation Patch / Scope
+      (right): scales cleanly to 12-64+ layers and multi-pass loops.
+    - Logit Lens token x layer heatmap grid.
+    - Anchor-aligned A/B Causal Comparison with side-by-side diff & KL chart.
+    - Interactive MoE Expert Logic Analyzer & confirmed GGUF Pruner.
+    - Token stats & LoopCD trajectory panel (works even without dbg_*).
+    - Live Co-Pilot event log & note form.
 
-  Inputs: GET /api/state, /api/history and the event stream /events.
-  Outputs: POST /api/<command> as the user (X-Ndbg-Role: user).
-  Text from the model, the agent and the server is only ever set as textContent.
-
-  Extending: a new kind of sub-block gets its words in PARTS; a new measurement
-  an entry in METRICS; a new event type a branch in onEvent.
+  Text from the model, agent and server is only ever assigned via textContent.
 -->
 <html lang="tr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Modelin içi</title>
+<title>odana-ndbg</title>
 <link rel="icon" href="data:,">
 <script>
-  // Before the first paint, so that the page does not flash in the other theme.
-  // The choice (light / dark) is kept in this browser; without one the system's.
   const systemDark = matchMedia("(prefers-color-scheme: dark)");
   function applyTheme() {
     let theme = null;
-    try { theme = localStorage.getItem("theme"); } catch { /* storage is off */ }
-    document.documentElement.dataset.theme = theme || (systemDark.matches ? "dark" : "light");
+    try { theme = localStorage.getItem("ndbg_theme"); } catch {}
+    document.documentElement.dataset.theme = theme || "dark";
   }
   applyTheme();
 </script>
 <style>
   :root {
-    color-scheme: light;
-    --bg: #f4f6f9; --card: #fff; --line: #d5dce6; --text: #18212e; --dim: #566377;
-    --low: #dfe9f7; --high: #174ea6; --accent: #1a5fd0; --off: #c62f2f; --changed: #a85400;
-    --off-bg: #fdeaea; --warn-bg: #fff3d6;
-  }
-  :root[data-theme=dark] {
     color-scheme: dark;
-    --bg: #11151b; --card: #1a2029; --line: #323c4a; --text: #e6ebf2; --dim: #a0adbe;
-    --low: #263448; --high: #8dbaff; --accent: #82b1ff; --off: #ff8a80; --changed: #ffb866;
-    --off-bg: #3a1d1d; --warn-bg: #3a2f14;
+    --bg: #0b0f14; --panel: #111821; --panel2: #161f2b; --line: #243141;
+    --text: #e2e8f0; --dim: #8a9ab0; --accent: #38bdf8; --accent-dim: #123146;
+    --heat-lo: #182330; --heat-hi: #2563eb;
+    --ok: #34d399; --warn: #fbbf24; --cut: #f87171; --cut-bg: #3b181b;
+    --patch: #c084fc; --patch-bg: #2f1b45;
+    --mono: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  }
+  :root[data-theme=light] {
+    color-scheme: light;
+    --bg: #f1f5f9; --panel: #ffffff; --panel2: #f8fafc; --line: #cbd5e1;
+    --text: #0f172a; --dim: #475569; --accent: #0284c7; --accent-dim: #e0f2fe;
+    --heat-lo: #e2e8f0; --heat-hi: #1d4ed8;
+    --ok: #059669; --warn: #b45309; --cut: #dc2626; --cut-bg: #fee2e2;
+    --patch: #7e22ce; --patch-bg: #f3e8ff;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, "Segoe UI", sans-serif; }
-  header, main { max-width: 1320px; margin: 0 auto; padding: 14px 20px; }
-  header { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; padding-bottom: 0; }
-  main { display: grid; gap: 16px; }
-  h1 { font-size: 22px; margin: 0; }
-  h2 { font-size: 19px; margin: 0 0 4px; }
-  h3 { font-size: 16px; margin: 0; }
-  p { margin: 0 0 10px; max-width: 75ch; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 system-ui, "Segoe UI", sans-serif; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
   .dim { color: var(--dim); }
-  .small { font-size: 14px; }
   .grow { flex: 1; min-width: 0; }
-  .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
-  section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; min-width: 0; }
-  .notice { padding: 8px 12px; border-radius: 6px; background: var(--warn-bg); font-size: 15px; }
-  .error { background: var(--off-bg); color: var(--off); }
-  button, input, select { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; min-height: 38px; }
-  button { cursor: pointer; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+
+  header {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { margin: 0; font: 700 15px var(--mono); color: var(--accent); letter-spacing: .02em; }
+  .badge {
+    font: 600 11px var(--mono); padding: 2px 7px; border-radius: 4px;
+    background: var(--panel2); border: 1px solid var(--line); color: var(--dim);
+  }
+  .badge.accent { color: var(--accent); border-color: var(--accent); background: var(--accent-dim); }
+  .badge.warn { color: var(--warn); border-color: var(--warn); }
+  .badge.ok { color: var(--ok); border-color: var(--ok); }
+
+  main { display: grid; gap: 10px; padding: 10px 14px 28px; max-width: 1680px; margin: 0 auto; }
+  section {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 7px;
+    padding: 10px 12px; min-width: 0;
+  }
+  section h2 { margin: 0 0 8px; font: 700 12px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--accent); }
+  section h3 { margin: 8px 0 4px; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .04em; color: var(--dim); }
+
+  .notice { padding: 7px 10px; border-radius: 5px; border: 1px solid var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); font-size: 12px; }
+  .notice.error { border-color: var(--cut); color: var(--cut); background: var(--cut-bg); }
+
+  button, input, select {
+    font: inherit; color: var(--text); background: var(--panel2);
+    border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; min-height: 28px;
+  }
+  button { cursor: pointer; white-space: nowrap; }
   button:hover:not(:disabled) { border-color: var(--accent); }
-  button:disabled { opacity: .5; cursor: default; }
-  button.main { background: var(--accent); border-color: var(--accent); color: var(--card); font-weight: 600; }
-  button.held { background: var(--changed); border-color: var(--changed); color: var(--card); }
-  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-  input[type=number] { width: 84px; }
-  input[type=range], input[type=checkbox] { accent-color: var(--accent); padding: 0; min-height: 24px; }
-  label { display: inline-flex; gap: 6px; align-items: center; }
-  summary { cursor: pointer; font-weight: 600; }
-  details[open] > summary { margin-bottom: 10px; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #06131c; font-weight: 700; }
+  button.danger { border-color: var(--cut); color: var(--cut); }
+  button.held { background: var(--warn); border-color: var(--warn); color: #161002; font-weight: 700; }
+  input[type=number] { width: 64px; font-family: var(--mono); }
+  input[type=text], input.grow { font-family: var(--mono); }
+  input[type=range], input[type=checkbox] { accent-color: var(--accent); min-height: auto; padding: 0; }
+  label { display: inline-flex; gap: 4px; align-items: center; color: var(--dim); font-size: 12px; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-  #text { line-height: 2.1; font-size: 18px; margin: 12px 0; max-height: 220px; overflow: auto; padding: 3px; }
-  #text button { all: unset; cursor: pointer; padding: 3px 5px; margin: 0 1px; border-radius: 5px; white-space: pre-wrap; }
-  #text button.made { background: var(--low); }
-  #text button.typed { border-bottom: 2px solid var(--line); border-radius: 5px 5px 0 0; }
-  #text button:hover { box-shadow: 0 0 0 1px var(--accent); }
-  #text button[aria-pressed=true] { background: var(--accent); color: var(--card); }
-  #text button:focus-visible { outline: 3px solid var(--accent); }
-  #answer { font-size: 19px; margin: 0; max-width: none; }
+  .seq-grid { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(260px, 1fr); gap: 10px; margin-top: 8px; }
+  #tokens {
+    display: flex; flex-wrap: wrap; gap: 3px; align-content: flex-start;
+    max-height: 112px; overflow: auto; padding: 6px; border: 1px solid var(--line);
+    border-radius: 5px; background: var(--bg);
+  }
+  .tok {
+    all: unset; cursor: pointer; font: 12px var(--mono); padding: 2px 5px;
+    border-radius: 4px; border: 1px solid var(--line); white-space: pre;
+  }
+  .tok.prompt { background: var(--panel2); color: var(--dim); }
+  .tok.generated { background: var(--accent-dim); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--text); }
+  .tok[aria-pressed=true] { background: var(--accent); color: #06131c; font-weight: 700; border-color: var(--accent); }
 
-  .inside { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr); gap: 20px; }
-  #tower { display: block; width: 100%; height: 600px; cursor: grab; touch-action: pan-y; }
-  #tower:active { cursor: grabbing; }
-  .ramp { display: inline-block; width: 90px; height: 12px; border-radius: 3px; background: linear-gradient(90deg, var(--low), var(--high)); vertical-align: -1px; }
-  .swatch { display: inline-block; width: 14px; height: 12px; border: 2px dashed var(--off); vertical-align: -1px; }
-  .guess { display: grid; grid-template-columns: minmax(80px, 38%) 1fr 48px; gap: 10px; align-items: center; padding: 3px 0; }
-  .guess span { overflow-wrap: anywhere; }
-  .guess i { display: block; height: 14px; border-radius: 3px; background: var(--high); min-width: 2px; }
-  .guess b { text-align: right; font-weight: 500; font-variant-numeric: tabular-nums; }
-  .part { border-top: 1px solid var(--line); padding: 10px 0; }
-  .choice { display: inline-flex; margin-top: 6px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-  .choice button { border: 0; border-radius: 0; border-right: 1px solid var(--line); }
+  .bar-list { display: grid; gap: 2px; font: 11px var(--mono); }
+  .bar-row { display: grid; grid-template-columns: minmax(64px, 40%) 1fr 48px; gap: 6px; align-items: center; }
+  .bar-row .lbl { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+  .bar-track { height: 10px; background: var(--bg); border-radius: 2px; overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--accent); }
+  .bar-row b { text-align: right; font-weight: 500; }
+
+  .workspace { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(360px, 1fr); gap: 10px; align-items: start; }
+  #circuitWrap { overflow: auto; max-height: 540px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); padding: 6px; }
+  #circuit { display: grid; gap: 6px; min-width: 0; }
+  .region-title { font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--dim); padding: 2px 4px; border-bottom: 1px solid var(--line); }
+  .loop-grid { display: grid; gap: 6px; }
+  .pass-col { display: grid; gap: 3px; min-width: 0; align-content: start; }
+  .pass-hdr { font: 600 11px var(--mono); color: var(--warn); padding: 2px 4px; background: var(--panel2); border-radius: 3px; }
+  .layer-row {
+    display: flex; align-items: center; gap: 4px; padding: 3px 5px;
+    border: 1px solid var(--line); border-radius: 4px; background: var(--panel); cursor: pointer;
+  }
+  .layer-row.selected { border-color: var(--warn); box-shadow: inset 0 0 0 1px var(--warn); }
+  .layer-id { font: 700 11px var(--mono); width: 34px; flex: none; color: var(--dim); }
+  .sub-btn {
+    font: 600 10px var(--mono); padding: 2px 6px; min-height: 22px; border-radius: 3px;
+    border: 1px solid var(--line); color: var(--text); flex: none;
+  }
+  .sub-btn.zero { background: var(--cut-bg); border-color: var(--cut); color: var(--cut); }
+  .sub-btn.scaled { border-color: var(--warn); color: var(--warn); }
+  .sub-btn.boost { border-color: var(--accent); color: var(--accent); }
+  .sub-btn.patched { border-color: var(--patch); background: var(--patch-bg); color: var(--patch); }
+  .lens-pill {
+    margin-left: auto; font: 10px var(--mono); padding: 1px 5px; border-radius: 3px;
+    background: var(--panel2); color: var(--dim); overflow: hidden; text-overflow: ellipsis;
+    white-space: pre; max-width: 118px;
+  }
+
+  .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 4px; margin: 6px 0; }
+  .kv { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
+  .kv span { display: block; font: 10px var(--mono); color: var(--dim); }
+  .kv b { font: 700 12px var(--mono); }
+
+  .choice { display: inline-flex; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+  .choice button { border: 0; border-right: 1px solid var(--line); border-radius: 0; min-height: 24px; padding: 2px 7px; font: 11px var(--mono); }
   .choice button:last-child { border-right: 0; }
-  .choice button:focus-visible { outline-offset: -3px; }
-  .choice button[aria-pressed=true] { background: var(--accent); color: var(--card); font-weight: 600; }
-  .choice button.zero[aria-pressed=true] { background: var(--off); }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
-  .chips button { border-color: var(--off); font-size: 14px; min-height: 32px; padding: 3px 10px; }
+  .choice button[aria-pressed=true] { background: var(--accent); color: #06131c; font-weight: 700; }
+  .choice button.zero[aria-pressed=true] { background: var(--cut); color: #fff; }
 
-  #gridBox { overflow: auto; max-height: 560px; }
-  #grid { border-collapse: separate; border-spacing: 2px; font-size: 14px; }
-  #grid th { font-weight: 500; text-align: right; padding: 2px 8px; white-space: nowrap; color: var(--dim); position: sticky; left: 0; background: var(--card); z-index: 1; }
-  #grid thead th { text-align: center; top: 0; color: var(--text); font-weight: 600; z-index: 2; }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chip {
+    font: 11px var(--mono); padding: 2px 7px; min-height: 24px;
+    border: 1px solid var(--cut); color: var(--cut); background: var(--cut-bg); border-radius: 4px;
+  }
+
+  #scope, #klChart, #statsChart { display: block; width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; }
+  #scope { height: 180px; }
+  #klChart { height: 96px; margin-top: 8px; }
+  #statsChart { height: 130px; margin-top: 8px; }
+
+  #gridBox { overflow: auto; max-height: 360px; }
+  #grid { border-collapse: separate; border-spacing: 2px; font: 11px var(--mono); }
+  #grid th { padding: 2px 6px; color: var(--dim); text-align: right; position: sticky; left: 0; background: var(--panel); z-index: 1; white-space: nowrap; }
+  #grid thead th { text-align: center; top: 0; color: var(--text); z-index: 2; }
   #grid thead th:first-child { z-index: 3; }
-  #grid td { padding: 0; }
-  #grid td button { all: unset; box-sizing: border-box; display: block; width: 100%; min-width: 84px; max-width: 130px; padding: 3px 6px; border-radius: 4px; cursor: pointer; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #grid td button:hover, #grid td button:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
-  #grid td button[aria-pressed=true] { box-shadow: inset 0 0 0 3px var(--changed); }
+  #grid td button {
+    all: unset; display: block; min-width: 72px; max-width: 112px; padding: 2px 4px;
+    border-radius: 3px; cursor: pointer; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: pre;
+  }
+  #grid td button[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--warn); }
 
-  .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 12px 0; }
-  .side { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; line-height: 1.8; overflow-wrap: anywhere; }
-  .side mark { background: var(--warn-bg); color: inherit; border-bottom: 2px solid var(--changed); }
-  #experts, #bars { display: block; width: 100%; }
-  #experts { height: 120px; }
-  #bars { height: 260px; margin-top: 10px; }
-  .ask { border: 2px solid var(--changed); border-radius: 8px; padding: 12px; margin-top: 12px; overflow-wrap: anywhere; }
-  #log { list-style: none; margin: 0 0 10px; padding: 0; max-height: 300px; overflow: auto; font-size: 15px; }
-  #log li { display: grid; grid-template-columns: 74px 64px 1fr; gap: 8px; padding: 2px 0; overflow-wrap: anywhere; }
-  @media (max-width: 900px) {
-    .inside, .sides { grid-template-columns: minmax(0, 1fr); }
-    #tower { height: 460px; }
-    header, main { padding-left: 12px; padding-right: 12px; }
+  .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  .side { border: 1px solid var(--line); border-radius: 5px; padding: 8px; background: var(--bg); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
+  .side mark { background: color-mix(in srgb, var(--warn) 30%, transparent); color: var(--text); border-bottom: 2px solid var(--warn); }
+
+  #expertGrid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(22px, 1fr)); gap: 2px;
+    margin-top: 8px; padding: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px;
+    max-height: 190px; overflow: auto;
+  }
+  .exp-cell {
+    all: unset; cursor: pointer; height: 22px; border-radius: 3px; font: 9px var(--mono);
+    display: flex; align-items: center; justify-content: center; border: 1px solid transparent;
+  }
+  .exp-cell.active { border-color: var(--warn); box-shadow: inset 0 0 0 1px var(--warn); }
+  .exp-cell.masked { background: var(--cut-bg) !important; color: var(--cut) !important; border: 1px dashed var(--cut); }
+
+  .ask { border: 2px solid var(--warn); border-radius: 6px; padding: 10px; background: var(--panel2); }
+  #log { list-style: none; margin: 0 0 8px; padding: 0; max-height: 220px; overflow: auto; font: 11.5px var(--mono); }
+  #log li { display: grid; grid-template-columns: 64px 56px 1fr; gap: 8px; padding: 2px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 45%, transparent); }
+  #log .user b { color: var(--warn); }
+  #log .agent b { color: var(--accent); }
+  #log .server b { color: var(--ok); }
+
+  @media (max-width: 1020px) {
+    .workspace, .seq-grid, .sides { grid-template-columns: minmax(0, 1fr); }
   }
 </style>
 </head>
 <body>
 <header>
-  <h1>Modelin içi</h1>
-  <span id="model" class="dim grow"></span>
-  <span id="link" class="dim small">bağlanıyor</span>
-  <button id="theme"></button>
-  <button id="takeover">Ajanı duraklat</button>
+  <h1>odana-ndbg</h1>
+  <span id="modelBadge" class="badge">model: –</span>
+  <span id="topoBadge" class="badge">–</span>
+  <span id="posBadge" class="badge accent">pos 0</span>
+  <span id="cdBadge" class="badge" hidden>LoopCD</span>
+  <span class="grow"></span>
+  <span id="linkBadge" class="badge">bağlanıyor</span>
+  <button id="themeBtn">Tema</button>
+  <button id="takeoverBtn">Ajanı duraklat</button>
 </header>
+
 <main>
-  <div id="demo" class="notice" hidden>Bu bir demo: arkada gerçek bir model yok, sayılar ve kelimeler uydurma.</div>
-  <div id="nodebug" class="notice" hidden>Bu motor sürümü modelin içini ölçemiyor. Metin yazdırabilirsin; katmanlar, anahtarlar ve uzmanlar kapalı.</div>
-  <div id="error" class="notice error" role="alert" hidden></div>
+  <div id="demoBanner" class="notice" hidden>DEMO MODU: arkada gerçek model yok, değerler sentetiktir.</div>
+  <div id="nodebugBanner" class="notice" hidden>Bu motor derlemesinde dbg_* kancaları yok. Besleme, üretim, mark/rewind, save/restore, LoopCD ve token_stats çalışır.</div>
+  <div id="errorBanner" class="notice error" role="alert" hidden></div>
 
   <section>
-    <h2>1. Metin</h2>
+    <h2>Dizi ve Çalıştırma</h2>
     <div class="row">
-      <input id="prompt" class="grow" aria-label="Başlangıç metni" placeholder="Bir cümle başlat, model devam etsin">
-      <button id="feed" class="main">Yeni metinle başla</button>
+      <input id="prompt" class="grow" type="text" aria-label="Prompt" placeholder="Prompt metni...">
+      <button id="feed" class="primary">Baştan (Batch)</button>
+      <button id="feedPerTok">Token-Token (Grid)</button>
+      <button id="append">Ekle</button>
     </div>
-    <div id="text"></div>
-    <div class="row">
-      <button id="step">Bir kelime yazdır</button>
-      <button id="run">Devam ettir</button>
-      <label><input id="count" type="number" min="1" value="8" aria-label="Kaç kelime"> kelime</label>
-      <span class="dim small grow">Mavi zeminliler modelin yazdığı. Birine tıkla, o andaki tahminine bak. Uzun kelimeler birkaç parçada yazılabilir.</span>
+    <div class="row" style="margin-top:6px">
+      <button id="step">Adım (1)</button>
+      <button id="run">Üret</button>
+      <label>N <input id="runN" type="number" min="1" value="16"></label>
+      <label>Temp <input id="runTemp" type="number" min="0" max="10" step="0.1" value="0"></label>
+      <label>Seed <input id="runSeed" type="number" min="0" value="0"></label>
+      <span class="dim">|</span>
+      <button id="mark">Mark</button>
+      <button id="rewind">Rewind</button>
+      <input id="snapName" type="text" placeholder="snap" style="width:82px" aria-label="Snapshot adı">
+      <button id="saveSnap">Save</button>
+      <select id="snapList" aria-label="Kayıtlı snapshotlar"></select>
+      <button id="restoreSnap">Restore</button>
+      <button id="forgetSnap">Forget</button>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <label>LoopCD
+        <select id="cdMode">
+          <option value="off">off</option>
+          <option value="hidden">hidden</option>
+          <option value="logits">logits</option>
+          <option value="aitken">aitken</option>
+        </select>
+      </label>
+      <label>ω <input id="cdOmega" type="number" min="0" max="8" step="0.1" value="0.5"></label>
+      <label>sure <input id="cdSure" type="number" min="0" max="1" step="0.05" value="1.0"></label>
+      <button id="cdApply">Uygula</button>
+      <span class="grow"></span>
+      <label><input id="watchToggle" type="checkbox"> her adımda izle (watch)</label>
+    </div>
+    <div class="seq-grid">
+      <div>
+        <h3>Token Akışı (gri=prompt, mavi=generated)</h3>
+        <div id="tokens"></div>
+      </div>
+      <div>
+        <h3>Top-10 Sonraki Token Logitleri</h3>
+        <div id="topLogits" class="bar-list"></div>
+      </div>
     </div>
   </section>
 
-  <section id="insideCard">
-    <h2>2. Tahmin modelin neresinde oluştu?</h2>
-    <p id="answer">Yukarıya bir cümle yaz ve başlat.</p>
-    <div class="inside" id="inside" hidden>
-      <div>
-        <canvas id="tower" tabindex="0" role="img" aria-label="Katmanların üç boyutlu görünümü. Ok tuşlarıyla döner; katman seçmek için yandaki listeyi kullan."></canvas>
-        <div class="row small dim">
-          <span>az <i class="ramp"></i> çok: katman metnin anlamını ne kadar değiştirdi</span>
-          <span><i class="swatch"></i> kapalı</span>
-          <button id="face" class="small">Düz şema göster</button>
-        </div>
-        <p class="small dim" style="margin-top:8px">Aşağıdan girer, yukarıdan çıkar. Turuncu çizgi kelimenin yolu, sağdaki yazılar o noktadaki en güçlü tahmin. <span id="loopNote"></span> Döndürmek için sürükle, seçmek için katmana tıkla.</p>
+  <div id="debugWorkspace" class="workspace" hidden>
+    <section>
+      <div class="row" style="margin-bottom:6px">
+        <h2 class="grow" style="margin:0">2B Devre Matrisi</h2>
+        <select id="bulkPass" aria-label="Toplu pass"></select>
+        <input id="bulkL0" type="number" min="0" value="0" style="width:52px" aria-label="Başlangıç katman">
+        <span class="dim">..</span>
+        <input id="bulkL1" type="number" min="0" value="0" style="width:52px" aria-label="Bitiş katman">
+        <select id="bulkSub" aria-label="Toplu alt blok"></select>
+        <select id="bulkAlpha" aria-label="Toplu katsayı">
+          <option value="0">0× (bypass)</option>
+          <option value="0.5">0.5×</option>
+          <option value="1">1× (normal)</option>
+          <option value="1.5">1.5×</option>
+        </select>
+        <button id="bulkApply">Toplu Uygula</button>
+        <button id="clearRules" class="danger">Kuralları Temizle</button>
       </div>
-      <div>
-        <label>Katman <select id="pick"></select></label>
-        <p id="pickText" style="margin-top:10px"></p>
-        <div id="guesses"></div>
-        <div id="parts" style="margin-top:14px"></div>
+      <div id="circuitWrap"><div id="circuit"></div></div>
+      <div class="dim mono" style="margin-top:4px;font-size:11px">Alt bloğa tıkla: 1× → 0× (bypass) → 0.5× → 1.5× → 1×. Renk: Block Influence (1 − cos). Satıra tıkla: Denetçi.</div>
+    </section>
+
+    <section>
+      <h2 id="inspTitle">Katman Denetçisi</h2>
+      <div id="inspMetrics" class="kv-grid"></div>
+      <h3>Alt Blok Ölçekleri</h3>
+      <div id="inspSubs" style="display:grid;gap:6px"></div>
+      <h3>Logit Lens (Top-5)</h3>
+      <div id="inspLens" class="bar-list"></div>
+
+      <h3>Aktivasyon Dump & Causal Patch (RAM)</h3>
+      <div class="row">
+        <input id="dumpSlot" type="text" value="slot0" style="width:92px" aria-label="Dump yuva adı">
+        <button id="dumpBtn">Sonraki Adımda Dump</button>
       </div>
-    </div>
-  </section>
+      <div class="row" style="margin-top:4px">
+        <select id="patchSlot" aria-label="Yama yuvası" style="min-width:92px"></select>
+        <label class="grow">mix <input id="patchMix" type="range" min="0" max="1" step="0.05" value="1" class="grow"> <b id="patchMixVal" class="mono">1.00</b></label>
+        <button id="patchBtn">Yama Uygula</button>
+      </div>
+
+      <div class="row" style="margin-top:8px">
+        <h3 style="margin:0" class="grow">Telemetri Osiloskobu</h3>
+        <select id="metricSel" aria-label="Metrik"></select>
+      </div>
+      <canvas id="scope" style="margin-top:4px"></canvas>
+    </section>
+  </div>
 
   <section id="gridCard" hidden>
-    <h2>Aynı bakış, bütün kelimeler için</h2>
-    <p class="dim">Her sütun okunan bir kelime, her satır bir katman. Hücrede modelin o noktada <b>sıradaki kelime</b> için en güçlü tahmini var; renk: emin değil <i class="ramp"></i> çok emin. Alttan yukarı oku. İlk katmanlardaki kelimeler genelde anlamsızdır: bu okuma yöntemi (logit lens) orada güvenilir değildir.</p>
+    <h2>Logit Lens Isı Haritası (Token × Katman)</h2>
     <div id="gridBox"><table id="grid"></table></div>
+    <div class="dim mono" style="margin-top:4px;font-size:11px">Not: Logit lens erken katmanlarda güvenilir değildir; son katmanlara doğru tahmin netleşir. Hücreye tıkla: seç.</div>
   </section>
 
   <section id="abCard" hidden>
-    <h2>3. Bir bölümü kapatırsam ne olur?</h2>
-    <p class="dim">Yukarıda bir katmanın bir bölümünü kapat, kıs ya da güçlendir. Sonra kıyasla: model aynı yerden bir normal, bir de değişiklikle devam eder. Metnin bulunduğu yer bozulmaz.</p>
-    <div id="rules" class="chips"></div>
-    <div class="row" style="margin-top:10px">
-      <button id="ab" class="main">Farkı göster</button>
-      <label><input id="abCount" type="number" min="1" value="12" aria-label="Kıyas uzunluğu"> kelime</label>
-      <button id="clear">Hepsini normale döndür</button>
+    <h2>A/B Nedensel Kıyas (Çapa Hizalı)</h2>
+    <div id="rules" class="chips" style="margin-bottom:8px"></div>
+    <div class="row">
+      <button id="ab" class="primary">A/B Kıyasla</button>
+      <label>token <input id="abCount" type="number" min="1" max="512" value="12"></label>
+      <span id="abSummary" class="mono dim"></span>
     </div>
     <div id="abResult"></div>
+    <canvas id="klChart" hidden></canvas>
   </section>
 
   <section id="expertCard" hidden>
-    <details id="expertBox">
-      <summary>Uzmanlar ve modeli küçültme</summary>
-      <p>Bu modelde her katmanın bir uzman havuzu var; her kelimede yalnız birkaçı çalışır. Az işe yarayanları çıkarınca dosya küçülür. Önce kapatıp dene, sonuç iyiyse yeni dosyayı kaydet.</p>
-      <div class="row"><button id="saliency">Kullanımı ölç</button><span id="expertText" class="dim"></span></div>
-      <canvas id="experts" role="img" aria-label="Uzmanların kullanımı" style="margin-top:10px"></canvas>
-      <div class="row small dim"><span>az <i class="ramp"></i> çok kullanılan</span><span><i class="swatch"></i> kapalı</span><span>turuncu çerçeve: seçili kelimede çalışan</span></div>
-      <div id="prune" hidden>
-        <label style="display:flex;margin-top:12px">Katman başına kalsın <input id="keep" type="range" class="grow"><b id="keepText"></b></label>
-        <div class="row" style="margin-top:8px"><button id="mask">Diğerlerini kapat ve dene</button><span id="size"></span></div>
-        <div class="row" style="margin-top:12px"><label class="grow">Nereye <input id="out" class="grow"></label><button id="export">Küçük modeli kaydet</button></div>
-      </div>
-    </details>
-  </section>
-  <div id="pending"></div>
-
-  <section>
-    <details id="barBox">
-      <summary>Ham ölçümler ve araçlar</summary>
+    <h2>MoE Uzman Mantık Çözümleyici ve GGUF Kırpıcı</h2>
+    <div class="row">
+      <button id="salBtn">Saliency Ölç</button>
+      <button id="salResetBtn">Sıfırla</button>
+      <span id="expertStatus" class="mono dim"></span>
+    </div>
+    <div id="expertGrid"></div>
+    <div class="dim mono" style="font-size:11px;margin-top:4px">Uzmana tıkla: seçili katman için maskeyi aç/kapat. Sarı çerçeve: son adımda aktif uzman. Kesikli kırmızı: maskeli.</div>
+    <div id="prunePanel" hidden style="margin-top:8px">
       <div class="row">
-        <select id="metric" aria-label="Ölçüm"></select>
-        <label><input id="watch" type="checkbox"> her adımda ölç</label>
-        <button id="mark">Buraya işaret koy</button>
-        <button id="rewind">İşarete dön</button>
-        <button id="append">Metni sona ekle</button>
+        <label class="grow">Keep K <input id="keep" type="range" class="grow"> <b id="keepVal" class="mono"></b></label>
+        <button id="maskLowest">En Düşükleri Maskele & Dene</button>
+        <span id="sizePreview" class="mono dim"></span>
       </div>
-      <p id="metricText" class="dim small" style="margin:8px 0 0"></p>
-      <canvas id="bars" role="img" aria-label="Katman başına ölçüm"></canvas>
-    </details>
+      <div class="row" style="margin-top:6px">
+        <input id="outPath" type="text" class="grow" placeholder="Çıktı klasörü veya .gguf yolu">
+        <button id="exportBtn">GGUF Kaydet (Onaylı)</button>
+      </div>
+    </div>
+    <div id="pendingBox" style="margin-top:8px"></div>
   </section>
 
   <section>
-    <h2>Neler oldu?</h2>
+    <h2>Token Stats & LoopCD Yörüngesi</h2>
+    <div class="row">
+      <input id="statsText" type="text" class="grow" placeholder="Boşsa üstteki prompt kullanılır">
+      <label><input id="statsRestart" type="checkbox" checked> baştan</label>
+      <button id="statsBtn">token_stats Çalıştır</button>
+      <span id="statsSummary" class="mono dim"></span>
+    </div>
+    <canvas id="statsChart" hidden></canvas>
+  </section>
+
+  <section>
+    <h2>Co-Pilot Günlüğü</h2>
     <ul id="log"></ul>
-    <form id="noteForm" class="row"><input id="note" class="grow" aria-label="Not" placeholder="Ajana ya da kendine not"><button>Ekle</button></form>
+    <form id="noteForm" class="row">
+      <input id="noteInput" type="text" class="grow" placeholder="Not ekle...">
+      <button type="submit">Ekle</button>
+    </form>
   </section>
 </main>
 
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const ALL = -1;  // pass / layer: every one
-const MAX_STEPS = 256;  // as the server's history
-const GRID_WORDS = 16;  // columns of the grid
-const PARTS = {  // sub-block -> [name, what it does]
-  attn: ["Dikkat", "Önceki kelimelere bakar, şu an işe yarayanı buraya taşır."],
-  ffn: ["Bilgi işleme", "Taşınanı, eğitimde öğrendikleriyle birleştirip işler."],
-  gdp: ["Akan bellek", "Geçmişi sabit boyutlu bir özette taşır."],
-  adapter: ["Uyarlayıcı", "Katmanı bulunduğu tura göre ayarlar."],
-  loop_ctrl: ["Tur denetimi", "Önceki turdan ne kadar bilgi geleceğine karar verir."],
-};
-const MOE_TEXT = " Bu katmanda işi bir uzman havuzundan seçilen birkaç uzman yapar.";
-const LEVELS = [[0, "Kapalı"], [0.5, "Yarım"], [1, "Normal"], [1.5, "Güçlü"]];
+const ALL = -1;
+const MAX_STEPS = 256;
+const GRID_WORDS = 18;
+const SUB_LABELS = { attn: "attn", ffn: "ffn", gdp: "gdp", adapter: "adapter", loop_ctrl: "loop_ctrl" };
+const LEVELS = [[1, "1×"], [0, "0×"], [0.5, "0.5×"], [1.5, "1.5×"]];
 const METRICS = {
-  block_influence: ["Etki", "Katman, kelimenin temsilinin yönünü ne kadar çevirdi (1 − cos). 0: hiç.", (e) => e.block_influence],
-  entropy: ["Kararsızlık", "Tahminin ne kadar dağınık olduğu (entropi). Düşük: model emin.", (e) => e.lens && e.lens.entropy],
-  norm_dx: ["Eklenen miktar", "Katmanın temsile eklediği vektörün boyu.", (e) => e.norm_dx],
-  norm_x: ["Temsilin boyu", "Katmandan çıkan vektörün boyu.", (e) => e.norm_x],
-  cos_pass_delta: ["Turlar benzer mi?", "Katman bu turda, önceki turdakiyle aynı yönde mi değişiklik yaptı? 1: aynı.", (e) => e.cos_pass_delta],
+  block_influence: ["Block Influence (1−cos)", (e) => e.block_influence],
+  norm_dx: ["‖Δx‖", (e) => e.norm_dx],
+  norm_x: ["‖x‖", (e) => e.norm_x],
+  entropy: ["Lens Entropi", (e) => e.lens && e.lens.entropy],
+  cos_pass_delta: ["cos(Δx_prev, Δx)", (e) => e.cos_pass_delta],
 };
 
-let state = null;  // the last /api/state, updated by events
-let words = [];  // the steps that make up the current text, oldest first
-let chosen = -1;  // index in words, -1: the last one
-let place = null;  // {pass, layer} the user picked, null: the output end
-
-// --- talking to the server ---
+let state = null;
+let steps = [];
+let chosen = -1;
+let selected = null;  // {pass, layer}
+let drawQueued = false;
+let lastAb = null;
+let lastStats = null;
 
 async function post(name, body = {}) {
-  const reply = await fetch("/api/" + name, {
+  const res = await fetch("/api/" + name, {
     method: "POST",
-    headers: {"Content-Type": "application/json", "X-Ndbg-Role": "user"},
+    headers: { "Content-Type": "application/json", "X-Ndbg-Role": "user" },
     body: JSON.stringify(body),
   });
-  const value = await reply.json();
-  if (!reply.ok) throw new Error(value.error);
-  return value;
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
 }
 
-/** Runs a control's action; its error goes to the error line. */
-async function act(control, action) {
-  if (control) control.disabled = true;
+async function act(el, fn) {
+  if (el) el.disabled = true;
   try {
-    await action();
-    $("error").hidden = true;
-  } catch (error) {
-    $("error").textContent = "Olmadı: " + error.message;
-    $("error").hidden = false;
+    await fn();
+    $("errorBanner").hidden = true;
+  } catch (err) {
+    $("errorBanner").textContent = "Hata: " + err.message;
+    $("errorBanner").hidden = false;
   } finally {
-    if (control) control.disabled = false;
+    if (el) el.disabled = false;
   }
 }
 
 function connect() {
-  const events = new EventSource("/events");
-  events.onopen = async () => {
-    // Subscribed first, so nothing is lost between the state and the stream.
+  const es = new EventSource("/events");
+  es.onopen = async () => {
     state = await (await fetch("/api/state")).json();
-    words = [];
+    steps = [];
     (await (await fetch("/api/history")).json()).steps.forEach(addStep);
     cutAt(state.position);
-    $("link").textContent = "bağlı";
+    $("linkBadge").textContent = "SSE bağlı";
+    $("linkBadge").className = "badge ok";
     $("log").replaceChildren();
     state.log.forEach(addLog);
+    initSelectors();
     drawAll();
   };
-  events.onerror = () => { $("link").textContent = "bağlantı koptu, yeniden deneniyor"; };
-  events.onmessage = (message) => { if (state) onEvent(JSON.parse(message.data)); };
+  es.onerror = () => {
+    $("linkBadge").textContent = "SSE koptu";
+    $("linkBadge").className = "badge warn";
+  };
+  es.onmessage = (ev) => { if (state) onEvent(JSON.parse(ev.data)); };
 }
 
-function onEvent(event) {
-  if (event.type === "log") addLog(event);
-  if (event.type === "ab") drawAb(event);
-  if (event.type === "state") {
-    const {type, time, ...changed} = event;
-    Object.assign(state, changed);
+function onEvent(ev) {
+  if (ev.type === "log") addLog(ev);
+  if (ev.type === "ab") { lastAb = ev; drawAb(ev); }
+  if (ev.type === "state") {
+    const { type, time, ...rest } = ev;
+    Object.assign(state, rest);
     cutAt(state.position);
-    drawPending();
     drawSoon();
   }
-  if (event.type === "step") {
-    addStep(event);
-    state.position = event.position;
-    pulse = performance.now();
+  if (ev.type === "step") {
+    addStep(ev);
+    state.position = ev.position;
     drawSoon();
   }
 }
 
-/** Adds a step to the text; one that starts earlier replaces what followed. */
-function addStep(step) {
-  cutAt(step.position - step.ids.length);
-  words.push(step);
-  if (words.length > MAX_STEPS) {
-    words.shift();
-    if (chosen > 0) --chosen;
+function addStep(s) {
+  cutAt(s.position - s.ids.length);
+  steps.push(s);
+  if (steps.length > MAX_STEPS) {
+    steps.shift();
+    if (chosen > 0) chosen -= 1;
   }
 }
 
-/** Drops the steps past a position (after a rewind or a restart). */
-function cutAt(position) {
-  while (words.length && words[words.length - 1].position > position) words.pop();
-  if (chosen >= words.length) chosen = -1;
+function cutAt(pos) {
+  while (steps.length && steps[steps.length - 1].position > pos) steps.pop();
+  if (chosen >= steps.length) chosen = -1;
 }
 
-let drawQueued = false;
-/** Redraws once per frame, however many events arrive. */
 function drawSoon() {
   if (drawQueued) return;
   drawQueued = true;
   requestAnimationFrame(() => { drawQueued = false; draw(); });
 }
 
-// --- helpers ---
-
-const number = (x, digits = 3) => (x == null ? "–" : x.toLocaleString("tr", {maximumSignificantDigits: digits}));
-const percent = (p) => "%" + (p > 0 && p < 0.01 ? "<1" : Math.round(100 * p));
-const gigabytes = (bytes) => (bytes / 1e9).toLocaleString("tr", {maximumFractionDigits: 2}) + " GB";
-const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-/** A token as readable text: blanks made visible only when nothing else is there. */
-const word = (text) => text.trim() || text.replace(/\n/g, "↵").replace(/ /g, "␣") || "(boş)";
-const quote = (text) => "“" + word(text) + "”";
-
-function element(tag, text, className) {
-  const e = document.createElement(tag);
-  if (text != null) e.textContent = text;
-  if (className) e.className = className;
-  return e;
-}
-
-/** Colour between --low and --high (t in 0 .. 1), as [r, g, b]. */
-function ramp(t) {
-  const parse = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
-  const a = parse(css("--low")), b = parse(css("--high")), u = Math.min(1, Math.max(0, t || 0));
-  return a.map((x, i) => Math.round(x + (b[i] - x) * u));
-}
-const rgb = (c, shade = 1) => `rgb(${c.map((x) => Math.round(x * shade)).join(" ")})`;
-/** Black or white, whichever reads better on c. */
-const ink = (c) => (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2] > 140 ? "#10151d" : "#fff");
-
-/** A canvas sized to its box in device pixels; [context, width, height]. */
-function canvas(id) {
-  const c = $(id), box = c.getBoundingClientRect(), ratio = devicePixelRatio || 1;
-  c.width = Math.round(box.width * ratio);
-  c.height = Math.round(box.height * ratio);
-  const g = c.getContext("2d");
-  g.scale(ratio, ratio);
-  return [g, box.width, box.height];
-}
-
-const step = () => words[chosen < 0 ? words.length - 1 : chosen];
-const entriesOf = (s) => (s ? s.entries.filter((e) => e.sub === "all") : []);
-
-/** Every layer application in running order: {pass, layer, region, subs, moe}. */
-function visits() {
-  const {layers, n_loops: loops} = state.topology, out = [];
-  const part = (region, pass) => layers.filter((l) => l.region === region).forEach((l) => out.push({...l, pass}));
-  part("prologue", 0);
-  for (let p = 0; p < loops; ++p) part("loop", p);
-  part("epilogue", 0);
-  return out;
-}
-const loops = () => state.topology.n_loops > 1 && state.topology.layers.some((l) => l.region === "loop");
-const visitName = (v) => `Katman ${v.layer}` + (v.region === "loop" && loops() ? `, tur ${v.pass + 1}` : "");
-const same = (a, b) => a.pass === b.pass && a.layer === b.layer;
-const picked = () => { const all = visits(); return (place && all.find((v) => same(v, place))) || all[all.length - 1]; };
-const entryAt = (s, v) => entriesOf(s).find((e) => same(e, v));
-
-/** The scale in force at a sub-block (the last matching rule), 1 without one. */
-function scaleAt(v, sub) {
-  const found = state.rules.filter((r) => r.kind === "scale" && (r.pass === ALL || r.pass === v.pass) &&
-    (r.layer === ALL || r.layer === v.layer) && (r.sub === "all" || r.sub === sub));
-  return found.length ? found[found.length - 1].alpha : 1;
-}
-
-function choose(v) { place = {pass: v.pass, layer: v.layer}; draw(); }
-
-// --- 1. the text ---
-
-function drawText() {
-  const box = $("text"), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
-  const now = chosen < 0 ? words.length - 1 : chosen;
-  box.replaceChildren(...words.map((s, i) => {
-    const b = element("button", word(s.text), s.ids.length === 1 && i > 0 ? "made" : "typed");
-    b.setAttribute("aria-pressed", i === now);
-    b.onclick = () => { chosen = i === words.length - 1 ? -1 : i; draw(); };
-    return b;
-  }));
-  if (!words.length) box.append(element("span", "Henüz metin yok.", "dim"));
-  if (atEnd) box.scrollTop = box.scrollHeight;
-}
-
-// --- 2. where the guess formed ---
-
-/** One sentence: the guess, how sure, and the layer from which it held. */
-function drawAnswer() {
-  const s = step(), box = $("answer");
-  if (!s) { box.textContent = "Yukarıya bir cümle yaz ve başlat."; return; }
-  const guess = s.top_text[0], bold = (t) => element("b", t);
-  box.replaceChildren("Model ", bold(quote(s.text.trim().split(/\s+/).pop() || s.text)), " kelimesini okuyunca sırada ", bold(quote(guess)), " bekliyor: ", bold(percent(s.top.probs[0])), " emin.");
-  const seen = visits_(s);
-  if (!seen.length) return;
-  let from = seen.length;
-  while (from > 0 && seen[from - 1].entry.lens.top[0].id === s.top.ids[0]) --from;
-  if (from < seen.length) {
-    const v = seen[from].visit;
-    box.append(" Bu tahmin ", bold(visitName(v).toLowerCase()), from === 0 ? "'de, en baştan beri" : " itibarıyla", " öne geçti ve sonuna kadar kaldı.");
-  } else {
-    box.append(" Ara katmanların hiçbiri bunu önceden göstermiyor.");
-  }
-}
-
-/** The step's visits that have a lens reading. */
-function visits_(s) {
-  if (!state.topology) return [];
-  return visits().map((visit) => ({visit, entry: entryAt(s, visit)})).filter((x) => x.entry && x.entry.lens);
-}
-
-function drawPick() {
-  const v = picked(), list = $("pick"), s = step(), entry = entryAt(s, v);
-  list.replaceChildren(...visits().reverse().map((x) => new Option(visitName(x), x.pass + ":" + x.layer)));
-  list.value = v.pass + ":" + v.layer;
-  const lens = entry && entry.lens;
-  $("pickText").textContent = lens ? "Model burada dursaydı sıradaki kelime için şunları söylerdi:" : "Bu kelime için ölçüm yok. Yeni bir kelime yazdırınca görünür.";
-  $("guesses").replaceChildren(...(lens ? lens.top : []).map((t) => {
-    const row = element("div", null, "guess"), bar = element("i"), track = element("div");
-    bar.style.width = 100 * t.prob + "%";
-    track.append(bar);
-    row.append(element("span", word(t.text)), track, element("b", percent(t.prob)));
-    return row;
-  }));
-  $("parts").replaceChildren(...v.subs.map((sub) => partControl(v, sub)));
-}
-
-/** A sub-block: what it does, and the switch for it. */
-function partControl(v, sub) {
-  const [name, text] = PARTS[sub] || [sub, ""], box = element("div", null, "part"), now = scaleAt(v, sub);
-  box.append(element("h3", name), element("div", text + (sub === "ffn" && v.moe ? MOE_TEXT : ""), "dim small"));
-  const choice = element("div", null, "choice");
-  choice.setAttribute("role", "group");
-  choice.setAttribute("aria-label", `${visitName(v)}, ${name}`);
-  for (const [alpha, label] of LEVELS) {
-    const b = element("button", label, alpha === 0 ? "zero" : "");
-    b.setAttribute("aria-pressed", alpha === now);
-    const pass = v.region === "loop" && loops() ? v.pass : ALL;
-    b.onclick = () => act(b, () => post("rule", {pass, layer: v.layer, sub, alpha}));
-    choice.append(b);
-  }
-  box.append(choice);
-  return box;
-}
-
-// --- the 3D view ---
-// Units: a layer is 1 high. x: sub-blocks side by side, y: layer (up), z: loop
-// passes behind one another. Drawn on a 2D canvas, far boxes first.
-
-const FLAT = {yaw: 0, pitch: 0}, SIDE = {yaw: -0.62, pitch: 0.42};
-const BOX = {width: 1.7, height: 0.62, depth: 1.5}, REGION_GAP = 0.9, PASS_GAP = 3.8;
-const FLAT_GAP = 1.5;  // between loop passes, side by side in the flat view
-const PULSE_MS = 900;  // time the dot takes along the path after a new word
-const LABEL_PX = 17;  // least distance between two labels
-let flat = false, view = {...SIDE}, faces = [], pulse = -Infinity;
-
-/** Places every visit: [{visit, x, y, z}] with the whole centred on 0. The
-    passes stand behind one another in 3D and side by side in the flat view. */
-function towerLayout() {
-  const all = visits(), order = {prologue: 0, loop: 1, epilogue: 2}, deep = loops() ? state.topology.n_loops : 1;
-  const top = Math.max(...all.map((v) => v.layer));
-  const wide = BOX.width * Math.max(...all.map((v) => v.subs.length)) + FLAT_GAP;
-  const aside = (v) => (v.region === "loop" ? v.pass - (deep - 1) / 2 : 0);
-  return all.map((visit) => ({
-    visit,
-    y: visit.layer - top / 2 + (order[visit.region] - 1) * REGION_GAP,
-    x: flat ? aside(visit) * wide : 0,
-    z: flat ? 0 : aside(visit) * PASS_GAP,
-  }));
-}
-
-/** Turns a point by the view; [right, up, towards the viewer]. */
-function turn([x, y, z]) {
-  const cy = Math.cos(view.yaw), sy = Math.sin(view.yaw), cp = Math.cos(view.pitch), sp = Math.sin(view.pitch);
-  const x1 = x * cy - z * sy, z1 = -(x * sy + z * cy);
-  return [x1, y * cp - z1 * sp, y * sp + z1 * cp];
-}
-
-function drawTower(now = performance.now()) {
-  const [g, width, height] = canvas("tower"), s = step(), places = towerLayout();
-  const labelRoom = Math.min(190, width * 0.36);
-  const reach = {x: BOX.width * Math.max(...places.map((p) => p.visit.subs.length)) / 2 + 0.7, z: BOX.depth / 2};
-  const corners = places.flatMap((p) => [-1, 1].flatMap((i) => [-1, 1].flatMap((j) => [-1, 1].map((k) => turn([p.x + i * reach.x, p.y + j * 0.6, p.z + k * reach.z])))));
-  const span = (axis) => { const v = corners.map((c) => c[axis]); return [Math.min(...v), Math.max(...v)]; };
-  const [left, right] = span(0), [low, high] = span(1);
-  const scale = Math.min((width - labelRoom - 24) / (right - left), (height - 60) / (high - low));
-  const slack = (height - 60 - (high - low) * scale) / 2;  // centres it upright
-  const screen = (p) => { const [x, y] = turn(p); return [12 + (x - left) * scale, height - 30 - slack - (y - low) * scale]; };
-
-  // Boxes, far ones first.
-  const strongest = Math.max(1e-9, ...entriesOf(s).map((e) => e.block_influence || 0));
-  const boxes = places.flatMap((p) => p.visit.subs.map((sub, i) => ({...p, sub, x: p.x + (i - (p.visit.subs.length - 1) / 2) * BOX.width})));
-  boxes.sort((a, b) => turn([a.x, a.y, a.z])[2] - turn([b.x, b.y, b.z])[2]);
-  faces = [];
-  const selected = picked();
-  for (const b of boxes) {
-    const entry = entryAt(s, b.visit), alpha = scaleAt(b.visit, b.sub);
-    const colour = ramp(entry ? entry.block_influence / strongest : 0);
-    drawBox(g, screen, b, colour, alpha, same(b.visit, selected));
-  }
-
-  // The path: in front of each stack, up through the layers.
-  const line = pathPoints(places, reach.x - 0.25).map(screen);
-  g.strokeStyle = css("--changed");
-  g.lineWidth = 2.5;
-  g.lineJoin = "round";
-  g.beginPath();
-  line.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
-  g.stroke();
-  arrow(g, line[line.length - 2] || line[0], line[line.length - 1]);
-  const t = (now - pulse) / PULSE_MS;
-  if (t >= 0 && t < 1 && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    const at = t * (line.length - 1), i = Math.floor(at), f = at - i, a = line[i], b = line[Math.min(i + 1, line.length - 1)];
-    g.fillStyle = css("--changed");
-    g.beginPath();
-    g.arc(a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, 7, 0, 7);
-    g.fill();
-    requestAnimationFrame(drawTower);
-  }
-  drawTowerLabels(g, places, screen, reach.x, s, width - labelRoom, height);
-}
-
-/** The word's way: up the left side of every stack. In the flat view it goes
-    back down between two passes, not across their boxes. */
-function pathPoints(places, edge) {
-  const points = [], beyond = 0.75;  // how far past a stack's end it turns
-  places.forEach((p, i) => {
-    const before = places[i - 1], x = p.x - edge;
-    if (flat && before && p.y < before.y) {
-      const down = x - 0.6;
-      points.push([before.x - edge, before.y + beyond, 0], [down, before.y + beyond, 0], [down, p.y - beyond, 0], [x, p.y - beyond, 0]);
-    }
-    points.push([x, p.y, p.z]);
-  });
-  return points;
-}
-
-/** One box: three visible sides, remembered in `faces` for clicks. */
-function drawBox(g, screen, b, colour, alpha, selected) {
-  const w = BOX.width / 2 - 0.05, h = BOX.height / 2, d = BOX.depth / 2;
-  const at = (i, j, k) => screen([b.x + i * w, b.y + j * h, b.z + k * d]);
-  const side = view.yaw > 0 ? -1 : 1;
-  const sides = [
-    [[at(side, -1, -1), at(side, 1, -1), at(side, 1, 1), at(side, -1, 1)], 0.8],
-    [[at(-1, 1, -1), at(1, 1, -1), at(1, 1, 1), at(-1, 1, 1)], 1.06],
-    [[at(-1, -1, -1), at(1, -1, -1), at(1, 1, -1), at(-1, 1, -1)], 0.94],
-  ];
-  for (const [points, shade] of sides) {
-    g.beginPath();
-    points.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
-    g.closePath();
-    if (alpha !== 0) { g.fillStyle = rgb(colour, shade); g.fill(); }
-    g.setLineDash(alpha === 0 ? [4, 3] : []);
-    g.strokeStyle = alpha === 0 ? css("--off") : selected ? css("--changed") : alpha !== 1 ? css("--off") : css("--line");
-    g.lineWidth = selected ? 2.5 : alpha === 1 ? 1 : 1.8;
-    g.stroke();
-    faces.push({points, visit: b.visit});
-  }
-  g.setLineDash([]);
-}
-
-function arrow(g, a, b) {
-  const angle = Math.atan2(b[1] - a[1], b[0] - a[0]);
-  g.fillStyle = css("--changed");
-  g.beginPath();
-  g.moveTo(b[0] + 9 * Math.cos(angle), b[1] + 9 * Math.sin(angle));
-  g.lineTo(b[0] + 7 * Math.cos(angle + 2.3), b[1] + 7 * Math.sin(angle + 2.3));
-  g.lineTo(b[0] + 7 * Math.cos(angle - 2.3), b[1] + 7 * Math.sin(angle - 2.3));
-  g.fill();
-}
-
-/** The guess wherever it changes, right of the tower, and the stack names. */
-function drawTowerLabels(g, places, screen, edge, s, left, height) {
-  const labels = [], font = "system-ui, 'Segoe UI', sans-serif";
-  let before = null;
-  places.forEach(({visit, x, y, z}, i) => {
-    const entry = entryAt(s, visit), top = entry && entry.lens && entry.lens.top[0];
-    if (!top || (top.id === before && i < places.length - 1 && !same(visit, picked()))) return;
-    before = top.id;
-    labels.push({from: screen([x + edge - 0.7, y, z]), text: word(top.text), prob: top.prob, bold: same(visit, picked()), last: i === places.length - 1});
-  });
-  // Too many for the height: keep the ends, the selected one and the surest.
-  const room = Math.floor((height - 40) / LABEL_PX);
-  const rank = (l) => (l.last || l.bold ? 2 : l.prob);
-  const keep = new Set([...labels].sort((a, b) => rank(b) - rank(a)).slice(0, room));
-  const shown = labels.filter((l) => keep.has(l)).sort((a, b) => a.from[1] - b.from[1]);
-  shown.forEach((l, i) => { l.y = Math.max(l.from[1], i ? shown[i - 1].y + LABEL_PX : 14); });
-  for (let i = shown.length - 1, floor = height - 26; i >= 0; --i, floor -= LABEL_PX) shown[i].y = Math.min(shown[i].y, floor);
-  for (const l of shown) {
-    g.strokeStyle = l.bold ? css("--changed") : css("--line");
-    g.lineWidth = 1;
-    g.beginPath(); g.moveTo(...l.from); g.lineTo(left - 6, l.y); g.stroke();
-    g.fillStyle = l.bold || l.last ? css("--text") : css("--dim");
-    g.font = `${l.bold || l.last ? 600 : 400} 14px ${font}`;
-    const text = l.text.length > 14 ? l.text.slice(0, 13) + "…" : l.text;
-    g.fillText(`${text} ${percent(l.prob)}`, left, l.y + 5);
-  }
-  g.font = `600 13px ${font}`;
-  g.fillStyle = css("--text");
-  g.textAlign = "center";
-  const [x, y] = screen([places[0].x, places[0].y - 0.5, places[0].z]);
-  g.fillText("giriş", x, Math.min(height - 8, y + 20));
-  if (loops()) {
-    for (const p of places.filter((q) => q.visit.region === "loop" && q.visit.layer === Math.max(...places.filter((r) => r.visit.region === "loop").map((r) => r.visit.layer)))) {
-      const [a, b] = screen([p.x, p.y + 0.5, p.z]);
-      g.lineWidth = 4;
-      g.strokeStyle = css("--card");
-      g.strokeText(`tur ${p.visit.pass + 1}`, a, b - (flat ? 14 : 5));
-      g.fillText(`tur ${p.visit.pass + 1}`, a, b - (flat ? 14 : 5));
-    }
-  }
-  g.textAlign = "left";
-}
-
-function inside([x, y], points) {
-  let hit = false;
-  points.forEach(([ax, ay], i) => {
-    const [bx, by] = points[(i + 1) % points.length];
-    if ((ay > y) !== (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax) hit = !hit;
-  });
-  return hit;
-}
-
-let drag = null;
-$("tower").addEventListener("pointerdown", (e) => {
-  drag = {x: e.clientX, y: e.clientY, yaw: view.yaw, pitch: view.pitch, moved: false};
-  $("tower").setPointerCapture(e.pointerId);
-});
-$("tower").addEventListener("pointermove", (e) => {
-  if (!drag || flat) return;
-  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-  drag.moved = drag.moved || Math.hypot(dx, dy) > 5;
-  if (drag.moved) turnTo(drag.yaw + dx * 0.008, drag.pitch + dy * 0.006);
-});
-$("tower").addEventListener("pointerup", (e) => {
-  if (drag && !drag.moved) {
-    const box = $("tower").getBoundingClientRect(), at = [e.clientX - box.left, e.clientY - box.top];
-    const face = faces.findLast((f) => inside(at, f.points));
-    if (face) choose(face.visit);
-  }
-  drag = null;
-});
-$("tower").addEventListener("pointercancel", () => { drag = null; });
-$("tower").addEventListener("keydown", (e) => {
-  const by = {ArrowLeft: [-0.12, 0], ArrowRight: [0.12, 0], ArrowUp: [0, 0.08], ArrowDown: [0, -0.08]}[e.key];
-  if (!by || flat) return;
-  e.preventDefault();
-  turnTo(view.yaw + by[0], view.pitch + by[1]);
-});
-/** Limits: never from behind or below, where the order would read wrongly. */
-function turnTo(yaw, pitch) {
-  view = {yaw: Math.max(-1.2, Math.min(1.2, yaw)), pitch: Math.max(0, Math.min(1, pitch))};
-  requestAnimationFrame(() => drawTower());
-}
-$("face").onclick = () => {
-  flat = !flat;
-  view = {...(flat ? FLAT : SIDE)};
-  $("face").textContent = flat ? "3 boyutlu göster" : "Düz şema göster";
-  drawTower();
+const css = (k) => getComputedStyle(document.documentElement).getPropertyValue(k).trim();
+const num = (x, d = 3) => (x == null || !Number.isFinite(x) ? "–" : x.toFixed(d));
+const pct = (p) => (p * 100).toFixed(p < 0.01 && p > 0 ? 1 : 0) + "%";
+const gb = (b) => (b / 1e9).toFixed(2) + " GB";
+const tokLabel = (t) => (t || "").replace(/\n/g, "↵").replace(/\t/g, "⇥") || "∅";
+const el = (tag, text, cls) => {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
 };
 
-// --- the grid ---
+function mixHex(aHex, bHex, t) {
+  const parse = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const a = parse(aHex), b = parse(bHex), u = Math.max(0, Math.min(1, t || 0));
+  const rgb = a.map((x, i) => Math.round(x + (b[i] - x) * u));
+  return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+}
+
+function canvasCtx(id) {
+  const c = $(id), r = c.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  c.width = Math.max(1, Math.round(r.width * dpr));
+  c.height = Math.max(1, Math.round(r.height * dpr));
+  const g = c.getContext("2d");
+  g.scale(dpr, dpr);
+  return [g, r.width, r.height];
+}
+
+const currentStep = () => steps[chosen < 0 ? steps.length - 1 : chosen] || null;
+const entriesOf = (s) => (s && s.entries ? s.entries.filter((e) => e.sub === "all") : []);
+const samePlace = (a, b) => a && b && a.pass === b.pass && a.layer === b.layer;
+
+function allVisits() {
+  if (!state || !state.topology) return [];
+  const { layers, n_loops: loops } = state.topology;
+  const out = [];
+  layers.filter((l) => l.region === "prologue").forEach((l) => out.push({ ...l, pass: 0 }));
+  for (let p = 0; p < loops; ++p) {
+    layers.filter((l) => l.region === "loop").forEach((l) => out.push({ ...l, pass: p }));
+  }
+  layers.filter((l) => l.region === "epilogue").forEach((l) => out.push({ ...l, pass: 0 }));
+  return out;
+}
+
+function picked() {
+  const vs = allVisits();
+  if (!vs.length) return null;
+  return (selected && vs.find((v) => samePlace(v, selected))) || vs[vs.length - 1];
+}
+
+function entryAt(s, v) {
+  return entriesOf(s).find((e) => samePlace(e, v)) || null;
+}
+
+function scaleAt(v, sub) {
+  const matching = state.rules.filter(
+    (r) => r.kind === "scale" &&
+      (r.pass === ALL || r.pass === v.pass) &&
+      (r.layer === ALL || r.layer === v.layer) &&
+      (r.sub === "all" || r.sub === sub)
+  );
+  return matching.length ? matching[matching.length - 1].alpha : 1;
+}
+
+function patchedAt(v, sub) {
+  return state.rules.some(
+    (r) => r.kind === "patch" &&
+      (r.pass === ALL || r.pass === v.pass) &&
+      (r.layer === ALL || r.layer === v.layer) &&
+      (r.sub === "all" || r.sub === sub)
+  );
+}
+
+function nextCycleAlpha(cur) {
+  const order = [1, 0, 0.5, 1.5];
+  const idx = order.indexOf(cur);
+  return order[(idx + 1) % order.length];
+}
+
+async function ensureWatch() {
+  if (state.debug && !state.watches.length) {
+    await post("watch", { logit_lens: true, experts: state.topology.experts > 0 });
+  }
+}
+
+function initSelectors() {
+  const ms = $("metricSel");
+  ms.replaceChildren();
+  for (const [k, [lbl]] of Object.entries(METRICS)) ms.append(new Option(lbl, k));
+  if (state.topology) {
+    const bp = $("bulkPass");
+    bp.replaceChildren(new Option("all pass", ALL));
+    for (let p = 0; p < state.topology.n_loops; ++p) bp.append(new Option(`P${p + 1}`, p));
+    const bs = $("bulkSub");
+    const subs = new Set(["all"]);
+    state.topology.layers.forEach((l) => l.subs.forEach((s) => subs.add(s)));
+    bs.replaceChildren(...[...subs].map((s) => new Option(s, s)));
+    $("bulkL0").max = state.topology.layers.length - 1;
+    $("bulkL1").max = state.topology.layers.length - 1;
+    $("bulkL1").value = state.topology.layers.length - 1;
+  }
+  if (!$("outPath").value && state.out_dir) $("outPath").value = state.out_dir;
+}
+
+function drawHeader() {
+  const name = state.model ? state.model.split(/[\\/]/).pop() : "no-model";
+  $("modelBadge").textContent = `${name} (${state.info.backend})`;
+  if (state.topology) {
+    const t = state.topology;
+    $("topoBadge").textContent = `${t.arch} d=${t.dim} L=${t.layers.length} loops=${t.n_loops}` + (t.experts ? ` moe=${t.used}/${t.experts}` : "");
+  } else {
+    $("topoBadge").textContent = "no dbg_*";
+  }
+  $("posBadge").textContent = `pos ${state.position}`;
+  const cd = state.contrast || { mode: "off" };
+  $("cdBadge").hidden = cd.mode === "off";
+  $("cdBadge").textContent = `LoopCD:${cd.mode} ω=${cd.omega}`;
+  $("cdMode").value = cd.mode;
+  $("demoBanner").hidden = state.info.backend !== "demo";
+  $("nodebugBanner").hidden = state.debug;
+  $("takeoverBtn").textContent = state.takeover ? "Ajan bekliyor (Devam)" : "Ajanı duraklat";
+  $("takeoverBtn").classList.toggle("held", state.takeover);
+  $("watchToggle").checked = state.watches.length > 0;
+  $("watchToggle").disabled = !state.debug;
+}
+
+function drawTokens() {
+  const box = $("tokens");
+  const now = chosen < 0 ? steps.length - 1 : chosen;
+  box.replaceChildren(...steps.map((s, i) => {
+    const b = el("button", tokLabel(s.text), "tok " + (s.source === "generated" ? "generated" : "prompt"));
+    b.title = `pos=${s.position} ids=[${s.ids.join(",")}]`;
+    b.setAttribute("aria-pressed", String(i === now));
+    b.onclick = () => { chosen = i === steps.length - 1 ? -1 : i; draw(); };
+    return b;
+  }));
+  const s = currentStep();
+  const topBox = $("topLogits");
+  if (!s || !s.top || !s.top.ids.length) {
+    topBox.replaceChildren(el("div", "Veri yok", "dim mono"));
+    return;
+  }
+  topBox.replaceChildren(...s.top.ids.map((id, i) => {
+    const p = s.top.probs[i];
+    const row = el("div", null, "bar-row");
+    const lbl = el("span", `${tokLabel(s.top_text[i])} (#${id})`, "lbl");
+    const track = el("div", null, "bar-track");
+    const fill = el("div", null, "bar-fill");
+    fill.style.width = `${Math.max(1, p * 100)}%`;
+    track.append(fill);
+    row.append(lbl, track, el("b", pct(p)));
+    return row;
+  }));
+}
+
+function drawSnapshotsAndSlots() {
+  const sl = $("snapList");
+  const prevSnap = sl.value;
+  sl.replaceChildren(...(state.snapshots || []).map((n) => new Option(n, n)));
+  if (prevSnap && [...sl.options].some((o) => o.value === prevSnap)) sl.value = prevSnap;
+  const pl = $("patchSlot");
+  const prevSlot = pl.value;
+  pl.replaceChildren(...(state.slots || []).map((n) => new Option(n, n)));
+  if (prevSlot && [...pl.options].some((o) => o.value === prevSlot)) pl.value = prevSlot;
+  $("patchBtn").disabled = !state.slots || !state.slots.length;
+}
+
+function renderLayerRow(v, s, maxBi, sel) {
+  const entry = entryAt(s, v);
+  const row = el("div", null, "layer-row" + (samePlace(v, sel) ? " selected" : ""));
+  row.onclick = () => { selected = { pass: v.pass, layer: v.layer }; draw(); };
+  row.append(el("span", `L${v.layer}`, "layer-id"));
+  const heat = entry ? Math.min(1, Math.max(0, (entry.block_influence || 0) / maxBi)) : 0;
+  v.subs.forEach((sub) => {
+    const alpha = scaleAt(v, sub);
+    const patched = patchedAt(v, sub);
+    const label = SUB_LABELS[sub] || sub;
+    const tag = alpha === 1 ? label : `${label} ${alpha}×`;
+    const b = el("button", patched ? `${tag} P` : tag, "sub-btn");
+    if (alpha === 0) b.classList.add("zero");
+    else if (alpha > 1) b.classList.add("boost");
+    else if (alpha !== 1) b.classList.add("scaled");
+    if (patched) b.classList.add("patched");
+    if (alpha !== 0 && !patched) {
+      b.style.background = mixHex(css("--heat-lo"), css("--heat-hi"), heat * 0.85);
+    }
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      const passArg = v.region === "loop" && state.topology.n_loops > 1 ? v.pass : ALL;
+      act(b, () => post("rule", { pass: passArg, layer: v.layer, sub, alpha: nextCycleAlpha(alpha) }));
+    };
+    row.append(b);
+  });
+  const top = entry && entry.lens && entry.lens.top && entry.lens.top[0];
+  if (top) {
+    row.append(el("span", `${tokLabel(top.text)} ${pct(top.prob)}`, "lens-pill"));
+  }
+  return row;
+}
+
+function drawCircuit() {
+  const host = $("circuit");
+  const s = currentStep();
+  const sel = picked();
+  const vs = allVisits();
+  const maxBi = Math.max(1e-6, ...entriesOf(s).map((e) => e.block_influence || 0));
+  const byRegion = { prologue: [], loop: {}, epilogue: [] };
+  vs.forEach((v) => {
+    if (v.region === "loop") {
+      (byRegion.loop[v.pass] ||= []).push(v);
+    } else {
+      byRegion[v.region].push(v);
+    }
+  });
+  host.replaceChildren();
+  if (byRegion.prologue.length) {
+    host.append(el("div", "Prologue", "region-title"));
+    byRegion.prologue.forEach((v) => host.append(renderLayerRow(v, s, maxBi, sel)));
+  }
+  const passes = Object.keys(byRegion.loop).map(Number).sort((a, b) => a - b);
+  if (passes.length) {
+    host.append(el("div", `Loop (${passes.length} pass)`, "region-title"));
+    const grid = el("div", null, "loop-grid");
+    grid.style.gridTemplateColumns = `repeat(${passes.length}, minmax(210px, 1fr))`;
+    passes.forEach((p) => {
+      const col = el("div", null, "pass-col");
+      col.append(el("div", `Pass ${p + 1}`, "pass-hdr"));
+      byRegion.loop[p].forEach((v) => col.append(renderLayerRow(v, s, maxBi, sel)));
+      grid.append(col);
+    });
+    host.append(grid);
+  }
+  if (byRegion.epilogue.length) {
+    host.append(el("div", "Epilogue", "region-title"));
+    byRegion.epilogue.forEach((v) => host.append(renderLayerRow(v, s, maxBi, sel)));
+  }
+}
+
+function drawInspector() {
+  const v = picked();
+  if (!v) return;
+  const s = currentStep();
+  const e = entryAt(s, v);
+  const passArg = v.region === "loop" && state.topology.n_loops > 1 ? v.pass : ALL;
+  $("inspTitle").textContent = `Denetçi — L${v.layer}` + (v.region === "loop" ? ` P${v.pass + 1}` : "") + (v.moe ? " (MoE)" : "");
+  const m = [
+    ["norm_x", e ? num(e.norm_x, 2) : "–"],
+    ["norm_dx", e ? num(e.norm_dx, 2) : "–"],
+    ["BI (1−cos)", e ? num(e.block_influence, 4) : "–"],
+    ["cos(Δx)", e && e.cos_pass_delta != null ? num(e.cos_pass_delta, 4) : "–"],
+    ["entropy", e && e.lens ? num(e.lens.entropy, 3) : "–"],
+  ];
+  $("inspMetrics").replaceChildren(...m.map(([k, val]) => {
+    const d = el("div", null, "kv");
+    d.append(el("span", k), el("b", val));
+    return d;
+  }));
+  $("inspSubs").replaceChildren(...v.subs.map((sub) => {
+    const row = el("div", null, "row");
+    row.append(el("span", sub, "mono grow"));
+    const cur = scaleAt(v, sub);
+    const grp = el("div", null, "choice");
+    LEVELS.forEach(([alpha, lbl]) => {
+      const b = el("button", lbl, alpha === 0 ? "zero" : "");
+      b.setAttribute("aria-pressed", String(alpha === cur));
+      b.onclick = () => act(b, () => post("rule", { pass: passArg, layer: v.layer, sub, alpha }));
+      grp.append(b);
+    });
+    row.append(grp);
+    return row;
+  }));
+  const lens = $("inspLens");
+  if (e && e.lens && e.lens.top) {
+    lens.replaceChildren(...e.lens.top.map((it) => {
+      const r = el("div", null, "bar-row");
+      const track = el("div", null, "bar-track");
+      const fill = el("div", null, "bar-fill");
+      fill.style.width = `${Math.max(1, it.prob * 100)}%`;
+      track.append(fill);
+      r.append(el("span", `${tokLabel(it.text)} (#${it.id})`, "lbl"), track, el("b", pct(it.prob)));
+      return r;
+    }));
+  } else {
+    lens.replaceChildren(el("div", "Ölçüm yok (watch açıkken yeni adım gerekir)", "dim mono"));
+  }
+}
+
+function drawScope() {
+  const [g, w, h] = canvasCtx("scope");
+  const key = $("metricSel").value || "block_influence";
+  const [, read] = METRICS[key];
+  const s = currentStep();
+  const sel = picked();
+  const pts = allVisits().map((v) => ({ v, val: read(entryAt(s, v) || {}) })).filter((d) => d.val != null && Number.isFinite(d.val));
+  g.clearRect(0, 0, w, h);
+  g.font = "11px ui-monospace, monospace";
+  if (!pts.length) {
+    g.fillStyle = css("--dim");
+    g.fillText("Seçili adım için metrik verisi yok.", 8, 20);
+    return;
+  }
+  const hi = Math.max(1e-6, ...pts.map((d) => d.val));
+  const lo = Math.min(0, ...pts.map((d) => d.val));
+  const span = hi - lo || 1;
+  const padT = 18, padB = 20, padL = 6, padR = 6;
+  const plotH = h - padT - padB;
+  const bw = (w - padL - padR) / pts.length;
+  const yOf = (x) => padT + plotH * (1 - (x - lo) / span);
+  const y0 = yOf(0);
+  g.strokeStyle = css("--line");
+  g.beginPath(); g.moveTo(padL, y0); g.lineTo(w - padR, y0); g.stroke();
+  pts.forEach((d, i) => {
+    const x = padL + i * bw + 1;
+    const y = yOf(d.val);
+    g.fillStyle = samePlace(d.v, sel) ? css("--warn") : css("--accent");
+    g.fillRect(x, Math.min(y0, y), Math.max(1, bw - 2), Math.max(1, Math.abs(y0 - y)));
+    if (bw >= 18 || i % Math.ceil(18 / bw) === 0) {
+      g.fillStyle = css("--dim");
+      g.fillText(String(d.v.layer), x, h - 5);
+    }
+  });
+  g.fillStyle = css("--dim");
+  g.fillText(`min=${num(lo, 3)} max=${num(hi, 3)}`, 6, 12);
+}
 
 function drawGrid() {
-  const measured = words.filter((s) => visits_(s).length), shown = measured.slice(-GRID_WORDS);
+  const measured = steps.filter((s) => entriesOf(s).some((e) => e.lens && e.lens.top));
+  const shown = measured.slice(-GRID_WORDS);
   $("gridCard").hidden = !shown.length;
   if (!shown.length) return;
-  const table = $("grid"), head = element("tr"), body = element("tbody"), now = step(), v = picked();
-  head.append(element("th", "okunan →"));
-  for (const s of shown) head.append(element("th", word(s.text).split(/\s+/).pop()));
-  for (const visit of visits().reverse()) {
-    const row = element("tr");
-    row.append(element("th", visitName(visit)));
-    for (const s of shown) {
-      const cell = element("td"), entry = entryAt(s, visit), top = entry && entry.lens && entry.lens.top[0];
+  const table = $("grid");
+  const head = el("tr");
+  head.append(el("th", "Katman \\ Token"));
+  shown.forEach((s) => head.append(el("th", tokLabel(s.text).slice(0, 12))));
+  const body = el("tbody");
+  const now = currentStep(), sel = picked();
+  allVisits().reverse().forEach((v) => {
+    const tr = el("tr");
+    tr.append(el("th", `L${v.layer}` + (v.region === "loop" ? `·P${v.pass + 1}` : "")));
+    shown.forEach((s) => {
+      const td = el("td");
+      const e = entryAt(s, v);
+      const top = e && e.lens && e.lens.top && e.lens.top[0];
       if (top) {
-        const b = element("button", word(top.text)), c = ramp(top.prob);
-        b.style.background = rgb(c);
-        b.style.color = ink(c);
-        b.title = `${word(top.text)} ${percent(top.prob)}`;
-        b.setAttribute("aria-pressed", s === now && same(visit, v));
-        b.onclick = () => { chosen = s === words[words.length - 1] ? -1 : words.indexOf(s); choose(visit); };
-        cell.append(b);
+        const b = el("button", tokLabel(top.text));
+        b.style.background = mixHex(css("--heat-lo"), css("--heat-hi"), top.prob);
+        b.style.color = top.prob > 0.45 ? "#fff" : css("--text");
+        b.title = `${tokLabel(top.text)} (#${top.id}) ${pct(top.prob)}`;
+        b.setAttribute("aria-pressed", String(s === now && samePlace(v, sel)));
+        b.onclick = () => { chosen = steps.indexOf(s); selected = { pass: v.pass, layer: v.layer }; draw(); };
+        td.append(b);
       }
-      row.append(cell);
-    }
-    body.append(row);
-  }
-  const thead = element("thead");
+      tr.append(td);
+    });
+    body.append(tr);
+  });
+  const thead = el("thead");
   thead.append(head);
   table.replaceChildren(thead, body);
 }
 
-// --- 3. rules and the comparison ---
-
-function ruleText(r) {
-  if (r.kind === "mask_experts") return `Katman ${r.layer}: ${r.off.length} uzman kapalı`;
-  const where = r.layer === ALL ? "Tüm katmanlar" : `Katman ${r.layer}`, tour = r.pass === ALL ? "" : `, tur ${r.pass + 1}`;
-  const part = r.sub === "all" ? "tamamı" : (PARTS[r.sub] || [r.sub])[0];
-  if (r.kind === "patch") return `${where}${tour}, ${part}: “${r.slot}” kaydıyla değiştirildi`;
-  const level = LEVELS.find(([a]) => a === r.alpha);
-  return `${where}${tour}, ${part}: ${level ? level[1].toLowerCase() : "×" + number(r.alpha)}`;
+function ruleChipText(r) {
+  if (r.kind === "mask_experts") return `L${r.layer} mask(${r.off.length})`;
+  const where = (r.layer === ALL ? "L*" : `L${r.layer}`) + (r.pass === ALL ? "" : ` P${r.pass + 1}`) + ` ${r.sub}`;
+  if (r.kind === "patch") return `${where} ← ${r.slot}(${r.mix})`;
+  return `${where} ×${r.alpha}`;
 }
 
 function drawRules() {
-  const masks = state.rules.filter((r) => r.kind === "mask_experts"), others = state.rules.filter((r) => r.kind !== "mask_experts");
-  const chips = others.map((r) => {
-    const b = element("button", ruleText(r) + "  ✕");
-    b.title = "Normale döndür";
-    const {pass, layer, sub} = r;
-    b.onclick = () => act(b, () => (r.kind === "patch" ? post("patch", {pass, layer, sub, slot: r.slot, mix: 0}) : post("rule", {pass, layer, sub, alpha: 1})));
+  const chips = state.rules.map((r) => {
+    const b = el("button", ruleChipText(r) + " ×", "chip");
+    b.onclick = () => act(b, () => {
+      if (r.kind === "mask_experts") return post("mask_experts", { pass: r.pass, layer: r.layer, off: [] });
+      if (r.kind === "patch") return post("patch", { pass: r.pass, layer: r.layer, sub: r.sub, slot: r.slot, mix: 0 });
+      return post("rule", { pass: r.pass, layer: r.layer, sub: r.sub, alpha: 1 });
+    });
     return b;
   });
-  if (masks.length) {
-    const b = element("button", `${masks.length} katmanda uzmanlar kısıldı  ✕`);
-    b.onclick = () => act(b, () => post("mask_lowest", {keep: state.saliency ? state.saliency.expert_count : state.topology.experts}));
-    chips.push(b);
-  }
-  $("rules").replaceChildren(...(chips.length ? chips : [element("span", "Şu an her şey normal.", "dim")]));
-  $("ab").disabled = !chips.length || !words.length;
-  $("clear").disabled = !chips.length;
-}
-
-/** The size of a change in words. 0.01 is this project's limit for "the same"
-    (docs/quality.md); the other steps are only a reading aid. */
-function verdict(kl) {
-  if (kl < 0.01) return "Neredeyse hiçbir şey değişmedi: bu bölüm burada pek işe yaramıyor.";
-  if (kl < 0.1) return "Küçük bir fark var.";
-  if (kl < 1) return "Belirgin fark var: bu bölüm burada işe yarıyor.";
-  return "Model çok değişti: bu bölüm burada önemli.";
+  $("rules").replaceChildren(...(chips.length ? chips : [el("span", "Aktif kural yok", "dim mono")]));
+  $("ab").disabled = !steps.length;
+  $("clearRules").disabled = !chips.length;
 }
 
 function drawAb(r) {
+  if (!r) return;
+  $("abSummary").textContent = `anchor="${tokLabel(r.anchor_text)}" (#${r.anchor_id}) | KL≥${num(r.kl_mean, 4)} (max ${num(r.kl_max, 4)}) | top-1=${pct(r.top1_agreement)} | ${num(r.tok_s_a, 1)}→${num(r.tok_s_b, 1)} tok/s`;
   const split = r.ids_a.findIndex((id, i) => id !== r.ids_b[i]);
-  const side = (title, texts) => {
-    const box = element("div", null, "side");
-    box.append(element("div", title, "dim small"));
-    texts.forEach((t, i) => box.append(element(split >= 0 && i >= split ? "mark" : "span", t)));
+  const pane = (title, words) => {
+    const box = el("div", null, "side");
+    box.append(el("div", title, "dim"));
+    words.forEach((w, i) => box.append(el(split >= 0 && i >= split ? "mark" : "span", w)));
     return box;
   };
-  const sides = element("div", null, "sides");
-  sides.append(side("Normal", r.words_a), side("Değişiklikle", r.words_b));
-  const verdictLine = element("p", verdict(r.kl_mean));
-  verdictLine.style.cssText = "font-size:19px;font-weight:600;margin-top:14px";
-  const agree = `Normal metin üzerinde ilk tahmin ${r.ids_a.length} yerden ${Math.round(r.top1_agreement * r.ids_a.length)} tanesinde aynı kaldı.`;
-  const detail = `KL en az ${number(r.kl_mean)} (en çok ${number(r.kl_max)}), hız ${number(r.tok_s_a)} → ${number(r.tok_s_b)} kelime/sn. Bu sonuç yalnız bu metin için geçerli.`;
-  $("abResult").replaceChildren(verdictLine, sides, element("p", agree), element("p", detail, "dim small"));
+  const sides = el("div", null, "sides");
+  sides.append(pane("Baseline (A)", r.words_a), pane("Intervention (B)", r.words_b));
+  $("abResult").replaceChildren(sides);
+  const kc = $("klChart");
+  kc.hidden = !r.kl || !r.kl.length;
+  if (!kc.hidden) {
+    const [g, w, h] = canvasCtx("klChart");
+    const hi = Math.max(0.01, ...r.kl);
+    const bw = (w - 12) / r.kl.length;
+    g.font = "10px ui-monospace, monospace";
+    r.kl.forEach((v, i) => {
+      const bh = ((h - 24) * v) / hi;
+      g.fillStyle = v >= 0.01 ? css("--warn") : css("--ok");
+      g.fillRect(6 + i * bw + 1, h - 14 - bh, Math.max(2, bw - 2), Math.max(1, bh));
+      if (bw >= 18 || i % Math.ceil(18 / bw) === 0) {
+        g.fillStyle = css("--dim");
+        g.fillText(String(i), 6 + i * bw + 1, h - 3);
+      }
+    });
+    g.fillStyle = css("--dim");
+    g.fillText(`per-token KL lower bound (max=${num(hi, 4)})`, 6, 10);
+  }
 }
 
-// --- experts and pruning ---
-
 function drawExperts() {
-  $("expertCard").hidden = !(state.topology && state.topology.experts);
-  if ($("expertCard").hidden || !$("expertBox").open) return;
-  const [g, width, height] = canvas("experts"), v = picked(), entry = entryAt(step(), v);
-  const scores = state.saliency && state.saliency.scores[v.layer];
-  $("prune").hidden = !state.saliency;
-  $("export").disabled = !state.model;
+  const show = Boolean(state.topology && state.topology.experts > 0);
+  $("expertCard").hidden = !show;
+  if (!show) return;
+  const v = picked();
+  const s = currentStep();
+  const e = entryAt(s, v);
+  const scores = state.saliency && v ? state.saliency.scores[v.layer] : null;
+  const grid = $("expertGrid");
+  $("prunePanel").hidden = !state.saliency;
+  $("exportBtn").disabled = !state.model;
   if (!scores) {
-    $("expertText").textContent = state.saliency ? `Katman ${v.layer} uzman kullanmıyor.` : "Önce biraz metin yazdır, sonra ölç.";
+    $("expertStatus").textContent = state.saliency ? `L${v.layer} MoE değil` : "Saliency henüz ölçülmedi";
+    grid.replaceChildren();
     return;
   }
-  const columns = 32, rows = Math.ceil(scores.length / columns), high = Math.max(...scores, 1e-9), w = width / columns, h = Math.min(height / rows, 28);
-  const used = new Set(entry && entry.experts ? entry.experts.ids : []), mask = state.rules.find((r) => r.kind === "mask_experts" && r.layer === v.layer), off = new Set(mask ? mask.off : []);
-  scores.forEach((score, e) => {
-    const x = (e % columns) * w + 1, y = Math.floor(e / columns) * h + 1;
-    if (!off.has(e)) { g.fillStyle = rgb(ramp(score / high)); g.fillRect(x, y, w - 2, h - 2); }
-    if (off.has(e) || used.has(e)) {
-      g.setLineDash(off.has(e) ? [3, 2] : []);
-      g.strokeStyle = css(off.has(e) ? "--off" : "--changed");
-      g.lineWidth = off.has(e) ? 1 : 3;
-      g.strokeRect(x + 1.5, y + 1.5, w - 5, h - 5);
-    }
-  });
-  g.setLineDash([]);
-  $("expertText").textContent = `Katman ${v.layer}: ${scores.length} uzman` + (off.size ? `, ${off.size} kapalı` : "");
+  const active = new Set(e && e.experts ? e.experts.ids : []);
+  const maskRule = state.rules.find((r) => r.kind === "mask_experts" && r.layer === v.layer);
+  const masked = new Set(maskRule ? maskRule.off : []);
+  const hi = Math.max(1e-9, ...scores);
+  $("expertStatus").textContent = `L${v.layer}: ${scores.length} uzman | maskeli: ${masked.size}`;
+  grid.replaceChildren(...scores.map((sc, eid) => {
+    const b = el("button", String(eid), "exp-cell");
+    b.title = `E${eid}: score=${num(sc, 4)}` + (masked.has(eid) ? " [MASKED]" : "");
+    b.style.background = mixHex(css("--heat-lo"), css("--heat-hi"), sc / hi);
+    b.style.color = sc / hi > 0.5 ? "#fff" : css("--dim");
+    if (active.has(eid)) b.classList.add("active");
+    if (masked.has(eid)) b.classList.add("masked");
+    b.onclick = () => {
+      const next = new Set(masked);
+      if (next.has(eid)) next.delete(eid);
+      else next.add(eid);
+      act(b, () => post("mask_experts", { layer: v.layer, off: [...next] }));
+    };
+    return b;
+  }));
 }
 
 let previewTimer = 0;
 function previewSize() {
-  $("keepText").textContent = `${$("keep").value} / ${$("keep").max}`;
+  $("keepVal").textContent = `${$("keep").value} / ${$("keep").max}`;
   clearTimeout(previewTimer);
-  if (!state.model) { $("size").textContent = "Sunucu model dosyası verilmeden başlatılmış: kayıt kapalı."; return; }
+  if (!state.model) { $("sizePreview").textContent = "model verilmedi"; return; }
   previewTimer = setTimeout(async () => {
     const keep = Number($("keep").value);
-    if (keep >= Number($("keep").max)) { $("size").textContent = "Hiçbir uzman çıkmaz."; return; }
+    if (keep >= Number($("keep").max)) { $("sizePreview").textContent = "değişiklik yok"; return; }
     try {
-      const r = await post("export_preview", {keep});
-      if (keep === Number($("keep").value)) $("size").textContent = `Dosya ${gigabytes(r.in_bytes)} → ${gigabytes(r.out_bytes)}`;
-    } catch (error) {
-      $("size").textContent = error.message;
+      const r = await post("export_preview", { keep });
+      if (keep === Number($("keep").value)) $("sizePreview").textContent = `${gb(r.in_bytes)} → ${gb(r.out_bytes)}`;
+    } catch (err) {
+      $("sizePreview").textContent = err.message;
     }
-  }, 200);
+  }, 180);
 }
 
-function setSaliency(saliency) {
-  state.saliency = saliency;
-  const slider = $("keep");
-  slider.max = saliency.expert_count;
-  slider.min = Math.max(1, state.topology.used);
-  slider.value = Math.round(saliency.expert_count * 0.75);
+function setSaliency(sal) {
+  state.saliency = sal;
+  if (!sal) { drawExperts(); return; }
+  const sl = $("keep");
+  sl.max = sal.expert_count;
+  sl.min = Math.max(1, state.topology.used || 1);
+  sl.value = Math.max(Number(sl.min), Math.round(sal.expert_count * 0.75));
   drawExperts();
   previewSize();
 }
 
 function drawPending() {
-  $("pending").replaceChildren(...state.pending_exports.map((p) => {
-    const box = element("div", null, "ask"), bar = element("div", null, "row");
-    box.append(element("b", `Küçültülmüş model diske yazılsın mı? (${gigabytes(p.report.out_bytes)}, katman başına ${p.keep} uzman)`), element("div", p.out, "dim small"));
-    for (const [text, yes] of [["Diske yaz", true], ["Vazgeç", false]]) {
-      const b = element("button", text, yes ? "main" : "");
-      b.onclick = () => act(b, () => post("confirm_export", {id: p.id, yes}));
+  $("pendingBox").replaceChildren(...(state.pending_exports || []).map((p) => {
+    const box = el("div", null, "ask");
+    box.append(el("div", `Onay bekleniyor: ${p.out} (${gb(p.report.out_bytes)}, K=${p.keep})`, "mono"));
+    const bar = el("div", null, "row");
+    bar.style.marginTop = "6px";
+    [["Diske Yaz", true], ["Reddet", false]].forEach(([lbl, yes]) => {
+      const b = el("button", lbl, yes ? "primary" : "danger");
+      b.onclick = () => act(b, () => post("confirm_export", { id: p.id, yes }));
       bar.append(b);
-    }
-    bar.style.marginTop = "8px";
+    });
     box.append(bar);
     return box;
   }));
 }
 
-// --- raw measurements, log, controls ---
-
-function drawBars() {
-  if (!$("barBox").open) return;
-  const [g, width, height] = canvas("bars"), [, text, read] = METRICS[$("metric").value];
-  $("metricText").textContent = text;
-  g.font = "13px system-ui, sans-serif";
-  g.fillStyle = css("--dim");
-  const data = state.topology ? visits().map((v) => ({v, value: read(entryAt(step(), v) || {})})).filter((d) => d.value != null) : [];
-  if (!data.length) { g.fillText("Bu kelime için ölçüm yok.", 4, 20); return; }
-  const high = Math.max(0, ...data.map((d) => d.value)), low = Math.min(0, ...data.map((d) => d.value));
-  const top = 20, floor = height - 24, Y = (x) => floor - (floor - top) * (x - low) / (high - low || 1), w = width / data.length, now = picked();
-  g.fillText(`en yüksek ${number(high)}`, 0, 12);
-  data.forEach((d, i) => {
-    g.fillStyle = css(same(d.v, now) ? "--changed" : "--accent");
-    g.fillRect(i * w + 1, Math.min(Y(0), Y(d.value)), Math.max(1, w - 2), Math.max(1, Math.abs(Y(d.value) - Y(0))));
-    g.fillStyle = css("--dim");
-    if (w >= 22 || i % Math.ceil(22 / w) === 0) g.fillText(d.v.layer, i * w + 2, height - 8);
+function drawStats(r) {
+  if (!r) return;
+  const n = r.ent.length;
+  const meanEnt = n ? r.ent.reduce((a, b) => a + b, 0) / n : 0;
+  const flips = r.flip ? r.flip.reduce((a, b) => a + b, 0) : 0;
+  $("statsSummary").textContent = `n=${n} | mean_ent=${num(meanEnt, 3)}` + (r.jsd && r.jsd.length ? ` | flips=${flips}` : "");
+  const c = $("statsChart");
+  c.hidden = !n;
+  if (!n) return;
+  const [g, w, h] = canvasCtx("statsChart");
+  const maxE = Math.max(0.1, ...r.ent);
+  const bw = (w - 16) / n;
+  g.font = "10px ui-monospace, monospace";
+  r.ent.forEach((v, i) => {
+    const bh = ((h - 26) * v) / maxE;
+    g.fillStyle = r.flip && r.flip[i] ? css("--warn") : css("--accent");
+    g.fillRect(8 + i * bw + 1, h - 14 - bh, Math.max(2, bw - 2), Math.max(1, bh));
   });
+  g.fillStyle = css("--dim");
+  g.fillText(`entropy (max=${num(maxE, 3)}, amber=LoopCD flip)`, 8, 11);
 }
 
-const ROLES = {user: "sen", agent: "ajan", server: "sunucu"};
-function addLog(event) {
-  const list = $("log"), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 30, item = element("li");
-  item.append(element("span", new Date(event.time * 1000).toLocaleTimeString("tr"), "dim"), element("b", ROLES[event.role]), element("span", event.text));
-  list.append(item);
-  while (list.children.length > 1000) list.firstChild.remove();
-  if (atEnd) list.scrollTop = list.scrollHeight;
+function addLog(ev) {
+  const ul = $("log");
+  const li = el("li", null, ev.role);
+  li.append(el("span", new Date(ev.time * 1000).toLocaleTimeString("tr"), "dim"), el("b", ev.role), el("span", ev.text));
+  ul.append(li);
+  while (ul.children.length > 1000) ul.firstChild.remove();
+  ul.scrollTop = ul.scrollHeight;
 }
 
 function draw() {
-  $("takeover").textContent = state.takeover ? "Ajan bekliyor: devam ettir" : "Ajanı duraklat";
-  $("takeover").classList.toggle("held", state.takeover);
-  $("watch").checked = state.watches.length > 0;
-  $("watch").disabled = !state.debug;
-  $("step").disabled = $("run").disabled = !words.length;
-  drawText();
-  drawAnswer();
-  $("inside").hidden = $("abCard").hidden = !state.topology;
-  if (state.topology) {
-    drawPick();
-    drawTower();
+  drawHeader();
+  drawTokens();
+  drawSnapshotsAndSlots();
+  $("debugWorkspace").hidden = !state.debug;
+  $("abCard").hidden = !state.debug;
+  if (state.debug && state.topology) {
+    drawCircuit();
+    drawInspector();
+    drawScope();
     drawGrid();
     drawRules();
+    drawExperts();
   }
-  drawExperts();
-  drawBars();
+  drawPending();
+  if (lastAb) drawAb(lastAb);
+  if (lastStats) drawStats(lastStats);
 }
 
 function drawAll() {
-  const name = state.model ? state.model.split(/[\\/]/).pop() : "";
-  $("model").textContent = [name, state.info.backend === "demo" ? "" : state.info.backend].filter(Boolean).join(", ");
-  $("demo").hidden = state.info.backend !== "demo";
-  $("nodebug").hidden = state.debug;
-  if (!$("out").value) $("out").value = state.out_dir;
-  $("loopNote").textContent = state.topology && loops() ? `Ortadaki katmanlardan ${state.topology.n_loops} kez geçilir; her tur ayrı çizilir.` : "";
-  drawPending();
   draw();
   if (state.saliency) setSaliency(state.saliency);
 }
 
-/** Measuring is what this page is for: on before the first word. */
-async function measure() {
-  if (state.debug && !state.watches.length) await post("watch", {logit_lens: true, experts: state.topology.experts > 0});
-}
-
-for (const [key, [name]] of Object.entries(METRICS)) $("metric").append(new Option(name, key));
-$("metric").onchange = drawBars;
-$("feed").onclick = () => act($("feed"), async () => { await measure(); chosen = -1; await post("feed", {text: $("prompt").value, restart: true}); });
+$("feed").onclick = () => act($("feed"), async () => { await ensureWatch(); chosen = -1; await post("feed", { text: $("prompt").value, restart: true }); });
+$("feedPerTok").onclick = () => act($("feedPerTok"), async () => { await ensureWatch(); chosen = -1; await post("feed", { text: $("prompt").value, restart: true, per_token: true }); });
+$("append").onclick = () => act($("append"), async () => { await ensureWatch(); await post("feed", { text: $("prompt").value }); });
 $("prompt").onkeydown = (e) => { if (e.key === "Enter") $("feed").click(); };
-$("append").onclick = () => act($("append"), async () => { await measure(); await post("feed", {text: $("prompt").value}); });
 $("step").onclick = () => act($("step"), async () => { chosen = -1; await post("step"); });
-$("run").onclick = () => act($("run"), async () => { chosen = -1; await post("run", {tokens: Number($("count").value)}); });
+$("run").onclick = () => act($("run"), async () => {
+  chosen = -1;
+  await post("run", { tokens: Number($("runN").value), temperature: Number($("runTemp").value), seed: Number($("runSeed").value) });
+});
 $("mark").onclick = () => act($("mark"), () => post("mark"));
 $("rewind").onclick = () => act($("rewind"), () => post("rewind"));
-$("watch").onchange = () => act($("watch"), () => ($("watch").checked ? measure() : post("watch", {off: true})));
-$("pick").onchange = () => { const [pass, layer] = $("pick").value.split(":").map(Number); choose({pass, layer}); };
-$("clear").onclick = () => act($("clear"), () => post("clear_rules"));
-$("ab").onclick = () => act($("ab"), () => post("ab_compare", {tokens: Number($("abCount").value)}));
-$("takeover").onclick = () => act($("takeover"), () => post("takeover", {on: !state.takeover}));
-$("saliency").onclick = () => act($("saliency"), async () => setSaliency(await post("saliency", {refresh: true})));
+$("saveSnap").onclick = () => act($("saveSnap"), () => post("save", { slot: $("snapName").value.trim() || "snap" }));
+$("restoreSnap").onclick = () => act($("restoreSnap"), () => post("restore", { slot: $("snapList").value }));
+$("forgetSnap").onclick = () => act($("forgetSnap"), () => post("forget", { slot: $("snapList").value }));
+$("cdApply").onclick = () => act($("cdApply"), () => post("contrast", { mode: $("cdMode").value, omega: Number($("cdOmega").value), sure: Number($("cdSure").value) }));
+$("watchToggle").onchange = () => act($("watchToggle"), () => ($("watchToggle").checked ? ensureWatch() : post("watch", { off: true })));
+$("metricSel").onchange = drawScope;
+$("bulkApply").onclick = () => act($("bulkApply"), async () => {
+  const pass = Number($("bulkPass").value);
+  const sub = $("bulkSub").value;
+  const alpha = Number($("bulkAlpha").value);
+  const l0 = Number($("bulkL0").value);
+  const l1 = Number($("bulkL1").value);
+  for (let l = Math.min(l0, l1); l <= Math.max(l0, l1); ++l) {
+    await post("rule", { pass, layer: l, sub, alpha });
+  }
+});
+$("clearRules").onclick = () => act($("clearRules"), () => post("clear_rules"));
+$("dumpBtn").onclick = () => act($("dumpBtn"), () => {
+  const v = picked();
+  return post("dump", { slot: $("dumpSlot").value.trim(), pass: v.pass, layer: v.layer, sub: "all" });
+});
+$("patchMix").oninput = () => { $("patchMixVal").textContent = Number($("patchMix").value).toFixed(2); };
+$("patchBtn").onclick = () => act($("patchBtn"), () => {
+  const v = picked();
+  return post("patch", { slot: $("patchSlot").value, pass: v.pass, layer: v.layer, sub: "all", mix: Number($("patchMix").value) });
+});
+$("ab").onclick = () => act($("ab"), () => post("ab_compare", { tokens: Number($("abCount").value) }));
+$("salBtn").onclick = () => act($("salBtn"), async () => setSaliency(await post("saliency", { refresh: true })));
+$("salResetBtn").onclick = () => act($("salResetBtn"), async () => { await post("saliency", { reset: true }); setSaliency(null); });
 $("keep").oninput = previewSize;
-$("mask").onclick = () => act($("mask"), () => post("mask_lowest", {keep: Number($("keep").value)}));
-$("export").onclick = () => act($("export"), () => post("export_pruned", {keep: Number($("keep").value), out: $("out").value}));
-$("expertBox").ontoggle = drawExperts;
-$("barBox").ontoggle = drawBars;
+$("maskLowest").onclick = () => act($("maskLowest"), () => post("mask_lowest", { keep: Number($("keep").value) }));
+$("exportBtn").onclick = () => act($("exportBtn"), () => post("export_pruned", { keep: Number($("keep").value), out: $("outPath").value }));
+$("statsBtn").onclick = () => act($("statsBtn"), async () => {
+  const text = $("statsText").value || $("prompt").value;
+  lastStats = await post("token_stats", { text, restart: $("statsRestart").checked });
+  drawStats(lastStats);
+});
+$("takeoverBtn").onclick = () => act($("takeoverBtn"), () => post("takeover", { on: !state.takeover }));
 $("noteForm").onsubmit = (e) => {
   e.preventDefault();
-  act(null, async () => { await post("note", {text: $("note").value}); $("note").value = ""; });
+  act(null, async () => { await post("note", { text: $("noteInput").value }); $("noteInput").value = ""; });
+};
+$("themeBtn").onclick = () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  try { localStorage.setItem("ndbg_theme", next); } catch {}
+  document.documentElement.dataset.theme = next;
+  if (state) drawSoon();
 };
 addEventListener("resize", () => { if (state) drawSoon(); });
-/** Applies the theme and redraws the canvases, which hold its colours. */
-function showTheme(theme) {
-  applyTheme();
-  if (typeof theme === "string") document.documentElement.dataset.theme = theme;
-  $("theme").textContent = document.documentElement.dataset.theme === "dark" ? "Açık tema" : "Koyu tema";
-  if (state) drawSoon();
-}
-$("theme").onclick = () => {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  try { localStorage.setItem("theme", next); } catch { /* kept until reload only */ }
-  showTheme(next);
-};
-systemDark.addEventListener("change", showTheme);
-showTheme();
 connect();
 </script>
 </body>

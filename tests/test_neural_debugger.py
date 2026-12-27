@@ -20,6 +20,7 @@ import time
 import pytest
 
 from tests import tiny_inkling
+from tests.test_vk_inkling import evaluator  # noqa: F401
 from tools import prune_gguf as pg
 from tools.neural_debugger import fake_session as fake
 from tools.neural_debugger.client import Client, ServerError
@@ -356,3 +357,164 @@ def test_bad_requests_get_an_answer(setup):
 )
 def test_windows_paths_work_from_wsl(text, wsl, expected):
     assert local_path(text, wsl) == expected
+
+
+def test_ab_compare_anchor_aligned_and_disables_watches(setup):
+    session, agent, _, _ = setup
+    # Cannot run A/B before any text is fed.
+    with pytest.raises(ServerError):
+        agent.ab_compare(tokens=4)
+
+    agent.watch(logit_lens=True, experts=True)
+    agent.feed(text="Küçük kedi sabah")
+    same = agent.ab_compare(tokens=6)
+    assert same["kl_mean"] == pytest.approx(0, abs=1e-9)
+    assert same["top1_agreement"] == 1
+    assert "anchor_id" in same and "anchor_text" in same
+
+    # Strong rule must be able to change the very first generated token (no stale logits).
+    agent.set_rule(layer=0, sub="ffn", alpha=-2.0)
+    session.calls.clear()
+    changed = agent.ab_compare(tokens=6)
+    assert changed["ids_a"] == same["ids_a"]
+    assert changed["ids_b"][0] != changed["ids_a"][0] or changed["kl"][0] > 1e-3
+    # Watches are disabled during A/B timing so dbg_report is not called while branching.
+    assert "dbg_report" not in session.calls
+    assert len(agent.state()["watches"]) == 1
+
+    # EOS stops A/B cleanly instead of feeding past EOS.
+    agent.clear_rules()
+    session.topk_logits = lambda k=16: {"ids": [fake.EOS], "probs": [1.0]}
+    stopped = agent.ab_compare(tokens=6)
+    assert len(stopped["ids_a"]) == 1 and stopped["ids_a"][0] == fake.EOS
+
+
+def test_run_interrupted_when_user_restarts_during_takeover():
+    session = fake.FakeSession(token_seconds=0.02)
+    _, server, url = _start(session)
+    agent, user = Client(url), Client(url, role="user")
+    agent.feed(text="a b c")
+    thread, result = _background(lambda: agent.run(20))
+    _until(lambda: agent.state()["position"] > 4)
+    user.takeover(True)
+    user.feed(text="yeni metin", restart=True)
+    user.takeover(False)
+    thread.join(WAIT_S)
+    assert result[0]["finish"] == "interrupted"
+    assert user.state()["position"] == 2
+    server.shutdown()
+    server.server_close()
+
+
+def test_empty_feed_multiple_watches_and_new_ops(setup):
+    _, agent, _, _ = setup
+    with pytest.raises(ServerError):
+        agent.feed(text="")
+    with pytest.raises(ServerError):
+        agent.feed(ids=[])
+
+    # Multiple watches accumulate with replace=False; unwatch clears all.
+    agent.watch(layer=0, logit_lens=True, replace=True)
+    agent.watch(layer=2, experts=True, replace=False)
+    assert len(agent.state()["watches"]) == 2
+    agent.unwatch()
+    assert agent.state()["watches"] == []
+
+    # Individual layer expert mask.
+    agent.mask_experts(layer=0, off=[0, 1, 2])
+    assert any(
+        r["kind"] == "mask_experts" and r["layer"] == 0 and r["off"] == [0, 1, 2]
+        for r in agent.state()["rules"]
+    )
+    agent.mask_experts(layer=0, off=[])
+    assert not any(r["kind"] == "mask_experts" for r in agent.state()["rules"])
+
+    # per_token feed produces one step per token tagged as prompt; step tags generated.
+    agent.feed(text="Küçük kedi sabah", restart=True, per_token=True)
+    hist = agent.history()
+    assert len(hist) == 3 and all(s["source"] == "prompt" for s in hist)
+    agent.run(1)
+    assert agent.history()[-1]["source"] == "generated"
+
+    # LoopCD contrast, token_stats, and save/restore/forget snapshots.
+    c = agent.contrast("aitken", omega=0.5, sure=0.8)
+    assert c["mode"] == "aitken"
+    assert agent.state()["contrast"]["mode"] == "aitken"
+    stats = agent.token_stats(text="Küçük kedi sabah", restart=True)
+    assert len(stats["lp"]) == 2 and len(stats["ent"]) == 2
+    agent.save("snap1")
+    assert "snap1" in agent.state()["snapshots"]
+    agent.run(2)
+    assert agent.restore("snap1")["position"] == 3
+    agent.forget("snap1")
+    assert "snap1" not in agent.state()["snapshots"]
+
+
+def test_real_engine_debugger_roundtrip(request, tmp_path):
+    import os
+    from tools.thinking_notes.session import Session
+
+    prebuilt = os.environ.get("ODANA_TEST_EVAL")
+    if prebuilt:
+        command, convert, env = [prebuilt], str, {"ODANA_VK_DEVICE": "cpu"}
+    else:
+        command, convert, env = request.getfixturevalue("evaluator")
+    model = tiny_inkling.write(tmp_path / "tiny.gguf").path
+    with Session(
+        [*command, convert(model), "--session", "--vulkan"],
+        env=dict(env),
+        convert=convert,
+    ) as session:
+        _, server, url = _start(session, model=model)
+        try:
+            agent = Client(url)
+            state = agent.state()
+            assert state["debug"] is True
+            assert state["topology"]["experts"] == tiny_inkling.EXPERTS
+            agent.watch(logit_lens=True, experts=True)
+            agent.feed(ids=[3, 17, 40, 9], restart=True)
+            out = agent.run(1)
+            assert len(out["ids"]) == 1
+            last = agent.history()[-1]
+            assert last["entries"] and last["entries"][-1]["lens"]["top"]
+            agent.set_rule(layer=0, sub="ffn", alpha=0.0)
+            ab = agent.ab_compare(tokens=3)
+            assert ab["kl_mean"] > 0.0 and len(ab["ids_a"]) == 3
+            sal = agent.saliency()
+            assert sal["expert_count"] == tiny_inkling.EXPERTS
+            agent.mask_lowest(keep=10)
+            assert any(r["kind"] == "mask_experts" for r in agent.state()["rules"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_ui_playwright_smoke(setup):
+    pw = pytest.importorskip("playwright.sync_api")
+    _, _, _, url = setup
+    errors = []
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.on(
+                "console",
+                lambda m: errors.append(m.text) if m.type == "error" else None,
+            )
+            page.goto(url, wait_until="networkidle")
+            assert page.locator("#tower").count() == 0
+            assert page.locator("#circuit").count() == 1
+            page.fill("#prompt", "Küçük kedi sabah")
+            page.click("#feed")
+            page.wait_for_selector("#circuit .sub-btn")
+            page.locator("#circuit .sub-btn").first.click()
+            page.wait_for_selector("#rules button")
+            assert page.locator("#dumpSlot").count() == 1
+            assert page.locator("#ab").is_enabled()
+            browser.close()
+    except Exception as exc:
+        if "Executable doesn't exist" in str(exc):
+            pytest.skip("Playwright Chromium not installed")
+        raise
+    assert not errors, f"Browser errors: {errors}"
