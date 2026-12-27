@@ -300,7 +300,7 @@ class Debugger:
             if ids is None:
                 ids = self.session.tokenize(text)
             restart = request.get("restart") is True
-            self._say(role, f"{len(ids)} token beslendi" + " (baştan)" * restart)
+            self._say(role, f"{len(ids)} kelime okundu" + " (yeni metin)" * restart)
             reply = self.session.feed(ids, restart=restart)
             self._measured(reply, ids, self.session.decode(ids))
         self._changed()
@@ -315,7 +315,7 @@ class Debugger:
         temperature = _number(request, "temperature", 0, 0, 10)
         seed = _integer(request, "seed", 0, 0, 1 << 31)
         stop_ids = request.get("stop_ids", [self.session.info["eos"]])
-        self._say(role, f"{tokens} token üretiliyor (sıcaklık {temperature:g})")
+        self._say(role, f"{tokens} kelime yazdırılıyor (sıcaklık {temperature:g})")
         ids, text, finish, reply = [], "", "max", {}
         for n in range(tokens):
             with self.gate.hold(role):
@@ -405,15 +405,16 @@ class Debugger:
 
     @staticmethod
     def _where_text(where: dict) -> str:
-        layer = "tüm katmanlar" if where["layer"] == ALL else f"L{where['layer']}"
-        loop = "" if where["pass"] == ALL else f" geçiş {where['pass']}"
-        return f"{layer} {where['sub']}{loop}"
+        text = "tüm katmanlar" if where["layer"] == ALL else f"katman {where['layer']}"
+        if where["pass"] != ALL:
+            text += f", tur {where['pass'] + 1}"  # counted from 1, as on the page
+        return text if where["sub"] == "all" else f"{text}, {where['sub']}"
 
     def do_rule(self, role: str, request: dict) -> dict:
         where = self._place(request)
         alpha = _number(request, "alpha", 0, -MAX_ALPHA, MAX_ALPHA)
         rule = {"kind": "scale", **where, "alpha": alpha}
-        text = f"kural: {self._where_text(where)} × {alpha:g}"
+        text = f"{self._where_text(where)}: çıkışı × {alpha:g}"
         return self._put_rule(role, rule, alpha == 1, text)
 
     def do_patch(self, role: str, request: dict) -> dict:
@@ -442,7 +443,7 @@ class Debugger:
         self._need_debug()
         with self.gate.hold(role):
             self._apply_rules([])
-        self._say(role, "tüm kurallar kaldırıldı")
+        self._say(role, "her şey normale döndü")
         self._changed()
         return {}
 
@@ -461,7 +462,7 @@ class Debugger:
             with self._lock:
                 self._watches = watches
         where = self._where_text(watches[0]) if watches else "kapalı"
-        self._say(role, f"izleme: {where}")
+        self._say(role, f"ölçüm: {where}")
         self._changed()
         return {}
 
@@ -474,7 +475,7 @@ class Debugger:
         rules are as before afterwards."""
         self._need_debug()
         tokens = _integer(request, "tokens", 16, 1, 4096)
-        self._say(role, f"A/B kıyası: {tokens} token")
+        self._say(role, f"normal ve değişmiş model kıyaslanıyor: {tokens} kelime")
         with self.gate.hold(role):
             with self._lock:
                 rules = list(self._rules)
@@ -486,6 +487,10 @@ class Debugger:
                 free = self._branch(tokens, None)
             finally:
                 self._send_rules(rules)
+            words = {
+                k: [self.session.decode([i]) for i in r["ids"]]
+                for k, r in (("a", a), ("b", free))
+            }
             text = {
                 k: self.session.decode(r["ids"]) for k, r in (("a", a), ("b", free))
             }
@@ -499,6 +504,8 @@ class Debugger:
             "top1_agreement": agree / tokens,
             "ids_a": a["ids"],
             "ids_b": free["ids"],
+            "words_a": words["a"],
+            "words_b": words["b"],
             "text_a": text["a"],
             "text_b": text["b"],
             "tok_s_a": tokens / a["seconds"],
@@ -509,7 +516,7 @@ class Debugger:
         summary = (
             f"KL ≥ {result['kl_mean']:.4g}, ilk sıra aynı %{100 * agree / tokens:.0f}"
         )
-        self._say(role, f"A/B sonucu: {summary}")
+        self._say(role, f"kıyas sonucu: {summary}")
         return result
 
     def _branch(self, tokens: int, follow: dict | None) -> dict:

@@ -86,16 +86,28 @@ def _events(url, count):
 def test_page_and_state(setup):
     _, agent, _, url = setup
     status, page = _raw(url, "GET", "/")
-    assert status == 200 and b"<svg" in page
+    assert status == 200 and b"<canvas" in page
     state = agent.state()
     assert state["debug"] is True
     assert state["topology"]["n_loops"] == fake.N_LOOPS
     assert (state["position"], state["rules"], state["takeover"]) == (0, [], False)
 
 
+def test_the_demo_shows_a_guess_that_forms_layer_by_layer(setup):
+    """The page is explained with the demo: words, and a lens that ends at the
+    word the model then says."""
+    session, agent, _, _ = setup
+    agent.watch(logit_lens=True)
+    agent.feed(text="Küçük kedi")
+    entries = agent.history()[-1]["entries"]
+    guesses = [e["lens"]["top"][0]["text"] for e in entries]
+    assert guesses[-1] == " sabah" == agent.run(1)["text"]
+    assert len(set(guesses)) > 2
+
+
 def test_feed_and_steps_move_the_position(setup):
     _, agent, _, _ = setup
-    assert agent.feed(text="hello")["position"] == 5
+    assert agent.feed(text="a b c d e")["position"] == 5
     out = agent.run(4)
     assert len(out["ids"]) == 4 and out["finish"] == "max"
     assert agent.state()["position"] == 9
@@ -106,7 +118,7 @@ def test_feed_and_steps_move_the_position(setup):
 
 def test_a_run_stops_at_the_end_token(setup):
     session, agent, _, _ = setup
-    agent.feed(text="hello")
+    agent.feed(text="a b c d e")
     session.topk_logits = lambda k=16: {"ids": [fake.EOS], "probs": [1.0]}
     out = agent.run(5)
     assert (out["ids"], out["finish"]) == ([], "stop")
@@ -118,7 +130,7 @@ def test_commands_are_published(setup):
     _until(lambda: agent.state()["watchers"] == 1)
     agent.note("pass-2 L8 FFN bypass")
     agent.watch(logit_lens=True)
-    agent.feed(text="abc")
+    agent.feed(text="a b c")
     thread.join(WAIT_S)
     kinds = [e["type"] for e in events[0]]
     assert kinds[:2] == ["log", "log"] and "step" in kinds
@@ -133,12 +145,12 @@ def test_commands_are_published(setup):
 
 def test_takeover_holds_the_agent_and_not_the_user(setup):
     _, agent, user, _ = setup
-    agent.feed(text="abc")
+    agent.feed(text="a b c")
     user.takeover(True)
     thread, result = _background(lambda: agent.feed(text="d"))
     time.sleep(HELD_S)
     assert not result
-    assert user.feed(text="xy")["position"] == 5
+    assert user.feed(text="x y")["position"] == 5
     user.takeover(False)
     thread.join(WAIT_S)
     assert result[0]["position"] == 6
@@ -148,7 +160,7 @@ def test_takeover_interrupts_a_run_between_tokens():
     session = fake.FakeSession(token_seconds=0.02)
     _, server, url = _start(session)
     agent, user = Client(url), Client(url, role="user")
-    agent.feed(text="abc")
+    agent.feed(text="a b c")
     thread, result = _background(lambda: agent.run(20))
     _until(lambda: agent.state()["position"] > 5)
     user.takeover(True)
@@ -212,7 +224,7 @@ def test_a_rule_the_engine_refuses_is_not_kept(setup):
 
 def test_ab_compare_measures_the_rules_and_restores_everything(setup):
     session, agent, _, _ = setup
-    agent.feed(text="hello")
+    agent.feed(text="a b c d e")
     same = agent.ab_compare(tokens=6)
     assert same["kl_mean"] == pytest.approx(0, abs=1e-9)
     assert same["top1_agreement"] == 1 and same["ids_a"] == same["ids_b"]
@@ -220,13 +232,15 @@ def test_ab_compare_measures_the_rules_and_restores_everything(setup):
     changed = agent.ab_compare(tokens=6)
     assert changed["kl_mean"] > 1e-3 and len(changed["kl"]) == 6
     assert changed["ids_a"] == same["ids_a"]  # A runs without the rules
+    assert "".join(changed["words_b"]) == changed["text_b"]
+    assert len(changed["words_b"]) == 6  # one text per token, to mark the split
     assert agent.state()["position"] == 5
     assert [r["layer"] for r in session._rules] == [3]
 
 
 def test_ab_compare_restores_the_rules_after_a_failure(setup):
     session, agent, _, _ = setup
-    agent.feed(text="hello")
+    agent.feed(text="a b c d e")
     agent.set_rule(layer=3, sub="ffn", alpha=0)
 
     def fail(_):
@@ -243,7 +257,7 @@ def test_engine_without_debug_commands_says_so():
     _, server, url = _start(fake.FakeSession(debug=False))
     agent = Client(url)
     assert agent.state()["debug"] is False
-    assert agent.feed(text="abc")["position"] == 3
+    assert agent.feed(text="a b c")["position"] == 3
     assert len(agent.run(2)["ids"]) == 2
     with pytest.raises(ServerError, match="dbg_"):
         agent.set_rule(layer=1, sub="ffn", alpha=0)
@@ -326,7 +340,7 @@ def test_bad_requests_get_an_answer(setup):
     assert _raw(url, "POST", "/api/nope", b"{}", kind)[0] == 404
     assert _raw(url, "GET", "/../server.py")[0] == 404
     with pytest.raises(ServerError, match="bad ids"):
-        agent.feed(ids=[999])
+        agent.feed(ids=[99999])
     with pytest.raises(ServerError, match="tokens"):
         agent.run(0)
 

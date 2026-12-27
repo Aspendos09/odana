@@ -2,9 +2,10 @@
 server, the page and their tests run without a model or a GPU
 (ARCHITECTURE 19.2 is the contract it follows).
 
-What it computes: token t+1 follows from the fed tokens and the active rules by
-a small deterministic formula, so a rule changes the output, `rewind` restores
-it, and two equal runs agree. Watch entries are smooth invented curves. None of
+What it computes: the "model" recites a short Turkish story; a rule pushes it
+towards other words, `rewind` restores it, and two equal runs agree. The logit
+lens starts with unrelated words and settles on the final guess in the later
+layers. The other watch entries are smooth invented curves. None of
 it says anything about a real model; the page shows a banner in this mode.
 
 Inputs / outputs: the methods of tools/thinking_notes/session.py that the server
@@ -22,8 +23,18 @@ import time
 
 from tools.thinking_notes.session import SessionError
 
-VOCAB = 64
-EOS = VOCAB - 1
+# Every word once, so that a word has one successor.
+STORY = (
+    "Küçük kedi sabah erkenden uyandı ve pencereden dışarı baktı. Bahçede kar "
+    "yağıyordu, her yer bembeyaz olmuştu. Sonra mutfağa koştu; sıcak süt onu "
+    "bekliyordu. Annesi gülümseyerek kapıyı açtı, birlikte oyun oynadılar. Akşam "
+    "olunca yorgun ama mutlu bir şekilde ateşin yanında uyudu."
+).split()
+OTHERS = "köpek kuş deniz yağmur hızlı yavaş büyük eski gece ağaç kitap masa".split()
+WORDS = [*STORY, *OTHERS]  # what the model can say
+EOS = len(WORDS)
+TYPED = EOS + 1  # ids from here on stand for words the user typed
+VOCAB = TYPED + 256
 LAYERS = 12
 LOOP = (4, 8)  # layers [4, 8) run N_LOOPS times
 N_LOOPS = 3
@@ -49,6 +60,7 @@ class FakeSession:
         self._debug, self._token_seconds = debug, token_seconds
         self._fed: list[int] = []
         self._marks: list[tuple[int, list[int]]] = []
+        self._typed: list[str] = []
         self._rules: list[dict] = []
         self._watches: list[dict] = []
         self.calls: list[str] = []  # op names, for tests
@@ -60,10 +72,19 @@ class FakeSession:
     # --- the session methods the server calls ---
 
     def tokenize(self, text: str) -> list[int]:
-        return [ord(c) % (VOCAB - 1) for c in text]
+        """One token per word; unknown words get an id of their own."""
+        return [self._id_of(word) for word in text.split()]
+
+    def _id_of(self, word: str) -> int:
+        if word in WORDS:
+            return WORDS.index(word)
+        if word not in self._typed:
+            self._typed.append(word)
+        return TYPED + self._typed.index(word) % (VOCAB - TYPED)
 
     def decode(self, ids: list[int]) -> str:
-        return "".join(chr(ord("A") + i % 26) for i in ids)
+        names = [*WORDS, "<son>", *self._typed]
+        return "".join(" " + (names[i] if i < len(names) else "?") for i in ids)
 
     def feed(self, ids: list[int], restart: bool = False) -> dict:
         if not ids or any(not 0 <= i < VOCAB for i in ids):
@@ -100,12 +121,13 @@ class FakeSession:
 
     def topk_logits(self, k: int = 16) -> dict:
         probs = self._probs()
-        ids = sorted(range(VOCAB), key=lambda i: -probs[i])[:k]
+        ids = sorted(range(len(probs)), key=lambda i: -probs[i])[:k]
         return {"ids": ids, "probs": [probs[i] for i in ids], **self._at()}
 
     def choice_probs(self, ids: list[int]) -> dict:
         probs = self._probs()
-        return {"probs": [probs[i] for i in ids], **self._at()}
+        known = [probs[i] if i < len(probs) else 0.0 for i in ids]
+        return {"probs": known, **self._at()}
 
     def _call(self, op: str, **fields) -> dict:
         self.calls.append(op)
@@ -166,23 +188,39 @@ class FakeSession:
     def _at(self) -> dict:
         return {"position": len(self._fed), "ms": int(self._token_seconds * 1000)}
 
-    def _strength(self) -> float:
-        """How far the active rules push the output away from the plain one."""
+    def _strength(self, p: int = N_LOOPS, i: int = LAYERS) -> float:
+        """How far the rules in force up to layer i of pass p push the output
+        away from the plain one (default: up to the end)."""
         total = 0.0
         for rule in self._rules:
+            if rule["layer"] > i or rule["pass"] > p:
+                continue
             if rule["kind"] == "mask_experts":
                 total += len(rule["off"]) / EXPERTS / LAYERS
             else:
-                total += abs(1 - rule.get("alpha", 0.5)) * (1 + rule["layer"] % 5)
+                total += abs(1 - rule.get("alpha", 0.5)) * (1 + rule["layer"] % 3) / 2
         return total
 
-    def _probs(self) -> list[float]:
-        state = sum((n % 7 + 1) * t for n, t in enumerate(self._fed[-16:]))
-        push = self._strength()
+    def _logits(self, push: float) -> list[float]:
+        """Scores of WORDS: the story's next word, a rival that `push` helps,
+        and small noise for the rest."""
+        last = self._fed[-1] if self._fed else 0
+        n = len(self._fed)
+        follow = (last + 1 if last < len(STORY) else 7 * n) % len(STORY)
+        rival = (5 * follow + 3) % len(WORDS)
+        logits = [1.2 * math.sin(0.37 * i * (1 + n % 13)) for i in range(len(WORDS))]
+        logits[follow] += 5 + math.sin(n)
+        logits[rival] += 1 + 3 * push * (1 + math.sin(2.3 * n))
+        return logits
+
+    def _probs(self, depth: float = 1.0, order: int = 0, push=None) -> list[float]:
+        """The distribution after a share `depth` of the layers."""
+        final = self._logits(self._strength() if push is None else push)
+        noise = 4 * (1 - depth)
         logits = [
-            3 * math.sin(0.37 * i * (1 + state % 13) + len(self._fed))
-            + push * math.cos(1.9 * i)
-            for i in range(VOCAB)
+            depth * depth * x
+            + noise * math.sin(i * (order // 3 + 2.3) + len(self._fed))
+            for i, x in enumerate(final)
         ]
         total = sum(math.exp(x) for x in logits)
         return [math.exp(x) / total for x in logits]
@@ -205,12 +243,13 @@ class FakeSession:
             "cos_pass_delta": 0.5 + 0.4 * math.sin(i + p) if p > 0 else None,
         }
         if watch.get("logit_lens"):
-            top = self.topk_logits(5)
+            depth = (order + 1) / len(_visits())
+            probs = self._probs(depth, order, self._strength(p, i))
+            ids = sorted(range(len(probs)), key=lambda t: -probs[t])[:5]
             entry["lens"] = {
-                "entropy": 4 * math.exp(-order / 8) + 0.2 * math.sin(phase),
+                "entropy": -sum(q * math.log(q) for q in probs if q > 0),
                 "top": [
-                    {"id": t, "prob": q, "text": self.decode([t])}
-                    for t, q in zip(top["ids"], top["probs"])
+                    {"id": t, "prob": probs[t], "text": self.decode([t])} for t in ids
                 ],
             }
         if watch.get("experts"):
