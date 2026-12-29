@@ -255,6 +255,19 @@ static_assert(MmqTuned("mmq_threads=64,mmq_tm=2,mmq_tn=16").mmq_tm == 2);
 static_assert(!TuningValid(MmqTuned("mmq_threads=256,mmq_tm=8,mmq_tn=8"),
                            Small(128)));  // 256 threads above the limit
 
+// RDNA 2 wave32 VGPR occupancy steps (16-VGPR granularity, 1024/SIMD32):
+// dropping mul_mmq from 108 to 98 stays in the 112 bucket (9 waves); real jump
+// happens at <=96 (10 waves).
+static_assert(Rdna2Wave32Occupancy(64) == 16);
+static_assert(Rdna2Wave32Occupancy(80) == 12);
+static_assert(Rdna2Wave32Occupancy(96) == 10);
+static_assert(Rdna2Wave32Occupancy(98) == 9);
+static_assert(Rdna2Wave32Occupancy(108) == 9);
+static_assert(Rdna2Wave32Occupancy(112) == 9);
+static_assert(Rdna2Wave32Occupancy(128) == 8);
+static_assert(Rdna2Wave32Occupancy(256) == 4);
+static_assert(Rdna2Wave32Occupancy(257) == 0);
+
 }  // namespace
 
 const char* FamilyName(GpuFamily family) {
@@ -286,16 +299,19 @@ const char* FamilyName(GpuFamily family) {
 }
 
 std::string DescribeProfile(const DeviceFacts& facts, const Tuning& tuning) {
-  char line[256];
+  char line[320];
   std::snprintf(line, sizeof(line),
                 "family=%s vendor=0x%04x device=0x%04x subgroup=%u "
                 "range=%u-%u size_control=%d fp16=%d int_dot=%d "
+                "sdma=%u ace=%u tmu_rgba8=%d tmu_bc4=%d "
                 "element_threads=%u gemm_tile=%u wave=%u",
                 FamilyName(ClassifyFamily(facts)), facts.vendor_id,
                 facts.device_id, facts.subgroup_size, facts.min_subgroup,
                 facts.max_subgroup, facts.size_control ? 1 : 0,
-                facts.fp16 ? 1 : 0, facts.int_dot ? 1 : 0,
-                tuning.element_threads, tuning.gemm_tile, tuning.wave);
+                facts.fp16 ? 1 : 0, facts.int_dot ? 1 : 0, facts.sdma_queues,
+                facts.async_compute_queues, facts.tmu_rgba8_snorm ? 1 : 0,
+                facts.tmu_bc4_snorm ? 1 : 0, tuning.element_threads,
+                tuning.gemm_tile, tuning.wave);
   return line;
 }
 

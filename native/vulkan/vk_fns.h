@@ -31,6 +31,7 @@ namespace odana::vulkan {
   X(vkGetPhysicalDeviceMemoryProperties)      \
   X(vkGetPhysicalDeviceMemoryProperties2)     \
   X(vkGetPhysicalDeviceQueueFamilyProperties) \
+  X(vkGetPhysicalDeviceFormatProperties)      \
   X(vkCreateDevice)                           \
   X(vkGetDeviceProcAddr)
 

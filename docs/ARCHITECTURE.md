@@ -2701,7 +2701,11 @@ flowchart LR
 
 - **`native/vulkan/vk_device_profile.h` (saf, Vulkan başlığı yok):**
   - `DeviceFacts`: vendor/device kimliği, CPU mu, alt grup boyu ve `[min, max]` (subgroup size control varsa),
-    paylaşımlı bellek, FP16 ve tam sayı nokta çarpımı desteği. `CreateDevice` bir kez doldurur.
+    paylaşımlı bellek, FP16, tam sayı nokta çarpımı, bağımsız SDMA aktarım / eşzamanlı hesaplama (ACE) kuyruk
+    sayıları (`sdma_queues`, `async_compute_queues`) ve TMU donanımsal dequant format desteği (`tmu_rgba8_snorm`,
+    `tmu_bc4_snorm`; bkz. `docs/research/vulkan_rdna2.md` §29). `CreateDevice` bir kez doldurur.
+  - `Rdna2Wave32Occupancy(vgprs)`: RDNA 2 ISA (§3.6.4) 16-VGPR tahsis adımına göre SIMD32 başına teorik wave32
+    sayısını (1024 VGPR / SIMD32, max 16 wave) derleme zamanında doğrular (`≤64→16`, `≤80→12`, `≤96→10`, `≤112→9`).
   - `ClassifyFamily(facts)`: ailenin kaba sınıfı. **Kimlik tablosu yerine yeteneklerden** çıkarılır (AMD +
     `[32, 64]` alt grup → RDNA, AMD yalnız 64 → GCN; NVIDIA, Intel, ARM, Qualcomm, Broadcom, Apple, Imagination;
     CPU aygıtı → yazılım). Yeni bir kart kimliği tabloya eklenmeden doğru aileye düşer.

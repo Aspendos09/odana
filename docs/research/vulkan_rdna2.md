@@ -885,3 +885,76 @@ aynı), `new.exe` = `portable-tuning` `b0018fa`. İkisi de `scratch/build_ab_exe
 - **Ölçülmeyen:** varsayılan dışı değerlerin hızı (`mmq_threads=256,...`, `matvec_rows=2|8`, `gemm_tile=128`,
   `fa_rows=64`), Raspberry Pi 5. Tam test takımı 2026-12-09 gecesi dalda koşuldu: **506 geçti**, sonra `main`e merge edildi.
 
+## 29. RDNA 2 ISA Donanım Eşikleri ve Sabit-İşlevli Birim Deneyleri (2026-12-29) [D]
+
+Kaynak: AMD *RDNA 2 Instruction Set Architecture Reference Guide* (30-Nov-2020) + `tools/rdna2_hw_bench/` üzerinde
+gerçek **AMD Radeon RX 6700 XT** (Vulkan 1.4.315, `tsPeriod=10 ns`, 40 CU, 160 TMU, 40 Ray Accelerator) ölçümleri.
+
+### 29.1 RDNA 2 (`gfx1031`) Ayarlama Yaparken Bilinmesi Gereken Donanım Eşikleri
+
+`ODANA_VK_PIPELINE_STATS=1` ve shader optimizasyonları için kesin referans değerleri:
+
+| Kural / Eşik | Değer (RDNA 2, Wave32) | Odana İçin Pratik Anlamı |
+|---|---|---|
+| **VGPR tahsis adımı** (ISA s. 11, 26 / §3.6.4) | **16 VGPR** (1024 VGPR / SIMD32) | Occupancy basamakları tam 16'nın katlarında kırılır: `≤64` → 16 wave, `≤80` → 12, `≤96` → 10, `≤112` → 9, `≤128` → 8. `mul_mmq` (~108 VGPR) 108→98'e inse bile 112'ye yuvarlandığı için sıfır kazanç verir; gerçek sıçrama **`≤96` eşiğinde** olur. |
+| **LDS tahsis birimi & WGP sınırı** (ISA s. 17–18, 26, 98–100) | 128 KB / WGP (max 64 KB / WG); tahsis 1024 B (sürücü 512 B raporlar) | `attention_fa_f16` (30 208 B) ve `rel_attention_fa` (31 744 B) `≤32 KB` kaldığı için WGP başına 4 WG (CU başına 2) sığar. `32 769 B` sınırı aşılırsa occupancy anında yarıya düşer. |
+| **VOP2 32-bit paketli akümülatör** (ISA s. 139–144, 173) | `V_DOT2C_F32_F16`, `V_DOT4C_I32_I8`, `V_PK_FMAC_F16`, `V_FMA_MIX_F32` | 64-bit VOP3P yerine 32-bit VOP2 formları I$ ayak izini yarılar; `dotPacked4x8AccSatEXT` ve `Dot2Acc` kalıpları ACO'ya bunları zaten ürettiriyor. |
+| **`EXEC == 0` bellek kuralı** (ISA s. 22 / §3.3) | Wave32'de `EXEC == 0` VMEM load/store atlamaz | Maskeli blokları veya boş döngüleri atlamak için uniform `if (...) return/continue` (`S_CBRANCH_EXECZ`) şarttır. |
+| **Vulkan'dan kilitli donanım özellikleri** | `V_DOT8_I32_I4` (INT4 DP8A, s. 173), `SLC=1` L2 streaming (s. 75), `LDS=1` direct-to-LDS (s. 73) | `V_DOT8` decode'a %0 katar, W4A4 kalite kapısını (`KL < 0.01`) zorlar → ROCm'a geçmeye değmez. `SLC=1` (`NonTemporal`) uzun bağlam decode'da L2 thrashing azaltmak için ileride Vulkan'dan denenebilir. `LDS=1` sadece prefill'de ~%5–15 potansiyel taşır. |
+| **Boşta duran Vulkan kuyrukları** (probe [D]) | `queueFamily[1]`: 4× Async Compute (ACE); `queueFamily[2]`: 2× Dedicated SDMA (`flags=0xc`) | `vk_backend.cpp` şu an tek queue açıyor. VRAM'i aşan MoE / RAM-offload modellerde 2× SDMA ile async PCIe overlap en büyük kullanılmayan donanım fırsatıdır. |
+
+### 29.2 Deney 1: 160× TMU ile Donanımsal KV-Cache Dequant (`RGBA8_SNORM` & `BC4_SNORM`) [D]
+
+Araç: `tools/rdna2_hw_bench/bench_tmu_kv.c` (`n_heads=8, head_dim=128`, 32 token/WG, gerçekçi Gaussian + %1 outlier×6
+Key dağılımı, 5 ısınma + 30 ölçüm, GPU timestamp).
+
+| Bağlam | Çekirdek | Medyan (µs) | Efektif GB/s | RMSE | CosSim | Attn KL | Kıyas |
+|---|---|---:|---:|---:|---:|---:|---|
+| **4K** (32K tok) | `ssbo_f16` (16 bpw) | 72,12 | 118,1 | 0,0433 | 0,999973 | 0,000007 | referans |
+| | `ssbo_q8` (9 bpw) | 86,48 | 56,1 | 0,0616 | 0,999946 | 0,000015 | `--kv-q8` benzeri |
+| | **`tmu_rgba8` (9 bpw)** | **53,32** | **91,0** | 0,0616 | 0,999946 | 0,000015 | **`ssbo_q8`'den +%62, `f16`'dan +%35 hızlı** |
+| | `ssbo_q4` (5 bpw) | 69,88 | 39,4 | 0,5864 | 0,995105 | 0,001365 | VALU nibble unpack |
+| | **`tmu_bc4` (5 bpw)** | **55,76** | **49,4** | 0,8980 | 0,988817 | 0,003167 | **`ssbo_q4`'ten +%25, `f16`'dan +%29 hızlı** |
+| | `tmu_bc4_g` (`textureGather`) | 69,40 | 39,7 | 0,8980 | 0,988817 | 0,003167 | `texelFetch`'ten yavaş |
+| **16K** (131K tok) | `ssbo_f16` (16 bpw) | 191,60 | 177,9 | 0,0447 | 0,999970 | 0,000009 | referans |
+| | `ssbo_q8` (9 bpw) | 242,96 | 79,8 | 0,0670 | 0,999934 | 0,000018 | |
+| | **`tmu_rgba8` (9 bpw)** | **189,20** | **102,5** | 0,0670 | 0,999934 | 0,000018 | **`ssbo_q8`'den +%28 hızlı** |
+| | `ssbo_q4` (5 bpw) | 202,92 | 54,3 | 0,5749 | 0,995141 | 0,001320 | |
+| | **`tmu_bc4` (5 bpw)** | **172,92** | **63,7** | 0,8732 | 0,989093 | 0,003015 | **tüm tablonun en hızlısı (+%17 vs `ssbo_q4`)** |
+| **32K** (262K tok) | `ssbo_f16` (16 bpw) | 321,88 | 211,7 | 0,0478 | 0,999969 | 0,000009 | referans |
+| | `ssbo_q8` (9 bpw) | 451,64 | 85,9 | 0,0634 | 0,999946 | 0,000017 | |
+| | **`tmu_rgba8` (9 bpw)** | **336,56** | **115,3** | 0,0634 | 0,999946 | 0,000017 | **`ssbo_q8`'den +%34 hızlı** |
+| | `ssbo_q4` (5 bpw) | 379,20 | 58,1 | 0,5798 | 0,995518 | 0,001373 | |
+| | **`tmu_bc4` (5 bpw)** | **320,76** | **68,6** | 0,8852 | 0,989843 | 0,003147 | **`ssbo_q4`'ten +%18 hızlı, 3,2× az VRAM** |
+| | `tmu_bc4_g` (`textureGather`) | 429,24 | 51,3 | 0,8852 | 0,989843 | 0,003147 | sampler/UV yükü `texelFetch`'ten pahalı |
+
+**Sonuç:**
+- **`tmu_rgba8` (9 bpw)** doğrudan uygulanabilir bir kazanç: `ssbo_q8` ile **birebir aynı kalite** (`Attn KL = 0,000017`)
+  ama VALU unpack'i 160 TMU'ya yıktığı için **%28–62 daha hızlı**. (Not: KV yazımı için `VkImage` `storageImage` veya
+  periyodik buffer→image kopyası maliyeti entegrasyonda ayrıca ölçülmelidir.)
+- **`tmu_bc4` (5 bpw)** VALU unpack'siz donanımsal 4-bit KV açıyor, `ssbo_q4`'ü **%17–25** geçiyor ve outlier'lı Key'lerde
+  bile `Attn KL = 0,0031 < 0,01` kalıyor. `texelFetch` (`image_load`), `textureGather`'dan belirgin şekilde hızlı.
+
+### 29.3 Deney 2: Compute İçi `VK_KHR_ray_query` (40× Ray Accelerator) ile Sparse KV Eleme [D]
+
+Araç: `tools/rdna2_hw_bench/bench_ray_kv.c` (`page_size = 16` token, 3D projeksiyonlu AABB'ler üzerinde gerçek GPU
+BLAS + TLAS build ve `rayQueryProceedEXT` vs SSBO brute-force AABB tarama; doğruluk 100% eşleşti).
+
+| Senaryo | Bağlam (Sayfa) | BVH Build (µs) | SSBO BF (µs) | RA Query (µs) | Hızlanma | Eşleşme |
+|---|---|---:|---:|---:|---:|---|
+| **Decode** (32 sorgu, 1 wave) | 16K (1024) | 1372,8 | **4,92** | 123,96 | 0,04× | 21/21 |
+| | 128K (8192) | 2139,4 | **5,20** | 234,76 | 0,02× | 152/152 |
+| | 512K (32768) | 1137,1 | **15,92** | 361,24 | 0,04× | 555/555 |
+| **Prefill / Batch RAG** (4096 sorgu, 128 wave) | 16K (1024) | 1288,0 | **138,52** | 143,32 | 0,97× | 2437/2437 |
+| | 64K (4096) | 1777,0 | 155,92 | **112,80** | **1,38×** | 8967/8967 |
+| | 256K (16384) | 587,0 | 595,40 | **245,88** | **2,42×** | 37326/37326 |
+| | 512K (32768) | 784,7 | 1741,52 | **358,12** | **4,86×** | 75368/75368 |
+
+**Sonuç:**
+- **Decode'da (`n_queries=32`) RA kesinlikle kullanılmaz:** 32 sorgu yalnızca 1 wave32 (40 CU'nun 1'i) doldururken,
+  SSBO brute-force 40 CU'nun tamamını doldurup 512K bağlamın 1 MB'lık AABB tablosunu L2'den **15,9 µs'de** tarıyor
+  (RA'dan **22,7× hızlı**).
+- **Yüksek sorgu paralelliğinde (≥ 4096 sorgu, ≥ 64K bağlam / toplu prefill veya yerel vektör RAG):** 40 CU'nun tamamı
+  ışınlarla dolduğunda RA **1,38× → 4,86×** hızlanma veriyor; kırılım eşiği ~16K–64K bağlam arası.
+
+

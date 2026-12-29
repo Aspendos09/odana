@@ -244,6 +244,23 @@ constexpr bool GemmTileValid(uint32_t tile) {
 inline constexpr uint32_t kAmdWave32 = 32;
 inline constexpr uint32_t kAmdWave64 = 64;
 
+// RDNA 2 ISA (Section 3.6.4): wave32 VGPR allocation granularity is 16 VGPRs
+// out of 1024 VGPRs per SIMD32 (capped at 16 active waves/SIMD32).
+inline constexpr uint32_t kRdna2VgprGranularity = 16;
+inline constexpr uint32_t kRdna2VgprsPerSimd = 1024;
+inline constexpr uint32_t kRdna2MaxWavesPerSimd = 16;
+
+/// Theoretical active wave32 occupancy per SIMD32 on RDNA 2 for `vgprs`.
+constexpr uint32_t Rdna2Wave32Occupancy(uint32_t vgprs) {
+  if (vgprs == 0) return kRdna2MaxWavesPerSimd;
+  const uint32_t alloc =
+      ((vgprs + kRdna2VgprGranularity - 1) / kRdna2VgprGranularity) *
+      kRdna2VgprGranularity;
+  if (alloc > 256) return 0;  // spills / exceeds per-wave hardware cap
+  const uint32_t waves = kRdna2VgprsPerSimd / alloc;
+  return waves > kRdna2MaxWavesPerSimd ? kRdna2MaxWavesPerSimd : waves;
+}
+
 /// What the backend knows about the device, read once in CreateDevice.
 struct DeviceFacts {
   uint32_t vendor_id = 0;
@@ -257,6 +274,10 @@ struct DeviceFacts {
   bool int_dot = false;         // DP4A (integer dot product) kernels enabled
   uint32_t max_workgroup_threads = 0;  // maxComputeWorkGroupInvocations, 0 = ?
   uint32_t max_shared_bytes = 0;       // maxComputeSharedMemorySize, 0 = ?
+  uint32_t sdma_queues = 0;            // dedicated transfer-only queues (SDMA)
+  uint32_t async_compute_queues = 0;   // dedicated compute-only queues (ACE)
+  bool tmu_rgba8_snorm = false;        // VK_FORMAT_R8G8B8A8_SNORM sampled image
+  bool tmu_bc4_snorm = false;          // VK_FORMAT_BC4_SNORM_BLOCK sampled image
 };
 
 /// Coarse GPU family: enough to pick tuning values, not a model list.

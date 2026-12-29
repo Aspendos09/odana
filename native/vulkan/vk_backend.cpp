@@ -266,14 +266,36 @@ bool VkBackend::CreateDevice() {
   std::array<VkQueueFamilyProperties, kMaxQueueFamilies> qprops{};
   fns_.vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qcount, qprops.data());
   bool found_q = false;
+  facts_.sdma_queues = 0;
+  facts_.async_compute_queues = 0;
   for (uint32_t i = 0; i < qcount; ++i) {
-    if (qprops[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+    const VkQueueFlags flags = qprops[i].queueFlags;
+    if (!found_q && (flags & VK_QUEUE_COMPUTE_BIT)) {
       queue_family_ = i;
       found_q = true;
-      break;
+    }
+    if ((flags & VK_QUEUE_TRANSFER_BIT) &&
+        !(flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
+      facts_.sdma_queues += qprops[i].queueCount;
+    }
+    if ((flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT)) {
+      facts_.async_compute_queues += qprops[i].queueCount;
     }
   }
   if (!found_q) return false;
+
+  if (fns_.vkGetPhysicalDeviceFormatProperties != nullptr) {
+    VkFormatProperties fp{};
+    fns_.vkGetPhysicalDeviceFormatProperties(phys_, VK_FORMAT_R8G8B8A8_SNORM,
+                                             &fp);
+    facts_.tmu_rgba8_snorm =
+        (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    fp = {};
+    fns_.vkGetPhysicalDeviceFormatProperties(phys_, VK_FORMAT_BC4_SNORM_BLOCK,
+                                             &fp);
+    facts_.tmu_bc4_snorm =
+        (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+  }
 
   is_cpu_device_ = is_cpu_dev;
 

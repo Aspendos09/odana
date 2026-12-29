@@ -77,3 +77,18 @@ def test_element_threads_default_override_and_limits(checker, tmp_path):
     # Not a power of two: refused at Init, not built into a pipeline.
     code, log = _run(checker, tmp_path, {"ODANA_VK_TUNE": "element_threads=96"})
     assert code != 0 and "element_threads" in log, log
+
+
+def test_device_profile_reports_hw_queues_and_tmu_formats(checker, tmp_path):
+    code, log = _run(checker, tmp_path, {})
+    assert code == 0, log
+    m = re.search(
+        r"sdma=(\d+) ace=(\d+) tmu_rgba8=([01]) tmu_bc4=([01])", log
+    )
+    assert m, log
+    sdma, ace, tmu_rgba8, tmu_bc4 = (int(m.group(i)) for i in range(1, 5))
+    if _device() == "gpu":
+        assert sdma >= 1 and ace >= 1, log
+        assert tmu_rgba8 == 1 and tmu_bc4 == 1, log
+    else:
+        assert tmu_rgba8 in (0, 1) and tmu_bc4 in (0, 1), log
