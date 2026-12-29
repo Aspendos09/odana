@@ -1,0 +1,38 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Baseline 3: 8-bit symmetric per-16-element quantized KV cache via SSBO (9.0 bpw), 32 tokens/WG.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QueryBuf  { vec4 q[]; };
+layout(set = 0, binding = 1) readonly buffer KeyQ8Buf  { uint k_q8[]; };
+layout(set = 0, binding = 2) readonly buffer ScaleBuf  { float16_t sc[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf   { float scores[]; };
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint n_heads;
+} pc;
+
+void main() {
+    uint t0 = gl_WorkGroupID.x * 32u;
+    uint h = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (h >= pc.n_heads) return;
+
+    vec4 qv = q[h * 32u + lane];
+    uint base = h * pc.seq_len;
+    uint b_off = lane >> 2u;
+
+    for (uint i = 0u; i < 32u; ++i) {
+        uint t = t0 + i;
+        if (t >= pc.seq_len) break;
+        uint tok_idx = base + t;
+        vec4 kv = unpackSnorm4x8(k_q8[tok_idx * 32u + lane]);
+        float s = float(sc[tok_idx * 8u + b_off]);
+        float acc = subgroupAdd(dot(qv, kv) * s);
+        if (lane == 0u) scores[tok_idx] = acc;
+    }
+}

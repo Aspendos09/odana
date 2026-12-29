@@ -1,0 +1,49 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// Experiment 2 Hardware RA: Compute-shader VK_KHR_ray_query using RDNA2's 40 Ray Accelerators.
+// Each KV page is a procedural AABB primitive inside a BLAS/TLAS.
+// One thread per query casts a ray along the projected query direction through the BVH,
+// letting the fixed-function Ray Accelerators traverse O(log N) AABBs without VALU brute-force.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1) readonly buffer RayBuf   { vec4 rays[]; };
+layout(set = 0, binding = 2) buffer OutCountBuf       { uint hit_count[]; };
+layout(set = 0, binding = 3) writeonly buffer HitBuf  { uint hit_pages[]; };
+
+layout(push_constant) uniform PC {
+    uint n_pages;
+    uint n_queries;
+    uint max_hits;
+    float t_max;
+} pc;
+
+void main() {
+    uint qid = gl_GlobalInvocationID.x;
+    if (qid >= pc.n_queries) return;
+
+    vec3 orig = rays[qid * 2u + 0u].xyz;
+    vec3 dir  = rays[qid * 2u + 1u].xyz;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, tlas,
+        gl_RayFlagsNoneEXT,
+        0xFFu,
+        orig, 0.0,
+        dir, pc.t_max
+    );
+
+    uint count = 0u;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionAABBEXT) {
+            uint page_id = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+            if (count < pc.max_hits) {
+                hit_pages[qid * pc.max_hits + count] = page_id;
+            }
+            count++;
+        }
+    }
+    hit_count[qid] = count;
+}

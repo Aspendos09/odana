@@ -1,0 +1,47 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Experiment 1C: TMU hardware 4-bit BC4_SNORM via textureGather (1 TMU op = 4 elements), 32 tokens/WG.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QueryBuf  { vec4 q[]; };
+layout(set = 0, binding = 1) uniform sampler2D k_bc4_samp;
+layout(set = 0, binding = 2) readonly buffer ScaleBuf  { float16_t sc[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf   { float scores[]; };
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint n_heads;
+    float inv_w;
+    float inv_h;
+} pc;
+
+void main() {
+    uint t0 = gl_WorkGroupID.x * 32u;
+    uint h = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (h >= pc.n_heads) return;
+
+    vec4 qv = q[h * 32u + lane];
+    uint base = h * pc.seq_len;
+    uint b = lane >> 2u;
+    uint quad = lane & 3u;
+    uint qx = (quad & 1u) * 2u;
+    uint qy = (quad >> 1u) * 2u;
+
+    for (uint i = 0u; i < 32u; ++i) {
+        uint t = t0 + i;
+        if (t >= pc.seq_len) break;
+        uint tok_idx = base + t;
+        uint col_tile = tok_idx & 63u;
+        uint row_tile = tok_idx >> 6u;
+        float fx = float(col_tile * 32u + b * 4u + qx) + 1.0;
+        float fy = float(row_tile * 4u + qy) + 1.0;
+        vec4 kv = textureGather(k_bc4_samp, vec2(fx * pc.inv_w, fy * pc.inv_h), 0);
+        float s = float(sc[tok_idx * 8u + b]);
+        float acc = subgroupAdd(dot(qv, kv) * s);
+        if (lane == 0u) scores[tok_idx] = acc;
+    }
+}

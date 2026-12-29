@@ -1,0 +1,49 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Experiment 2 Baseline: Quest-style brute-force AABB upper-bound scan via SSBO.
+// Each KV page (16 tokens) has a 3D projected AABB (lo.xyz, hi.xyz).
+// We test each page against the query ray/box and count/collect hits above threshold.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct PageAabb {
+    vec4 lo; // xyz = min, w = unused
+    vec4 hi; // xyz = max, w = unused
+};
+
+layout(set = 0, binding = 0) readonly buffer AabbBuf { PageAabb pages[]; };
+layout(set = 0, binding = 1) readonly buffer RayBuf  { vec4 rays[]; }; // [2*h] = origin, [2*h+1] = dir
+layout(set = 0, binding = 2) buffer OutCountBuf      { uint hit_count[]; };
+layout(set = 0, binding = 3) writeonly buffer HitBuf { uint hit_pages[]; };
+
+layout(push_constant) uniform PC {
+    uint n_pages;
+    uint n_queries;
+    uint max_hits;
+    float t_max;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint qid = gl_WorkGroupID.y;
+    if (idx >= pc.n_pages || qid >= pc.n_queries) return;
+
+    vec3 orig = rays[qid * 2u + 0u].xyz;
+    vec3 dir  = rays[qid * 2u + 1u].xyz;
+    vec3 inv_d = 1.0 / dir;
+
+    PageAabb box = pages[idx];
+    vec3 t0 = (box.lo.xyz - orig) * inv_d;
+    vec3 t1 = (box.hi.xyz - orig) * inv_d;
+    vec3 tmin = min(t0, t1);
+    vec3 tmax = max(t0, t1);
+    float tenter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+    float texit  = min(min(tmax.x, tmax.y), min(tmax.z, pc.t_max));
+
+    if (texit >= tenter) {
+        uint slot = atomicAdd(hit_count[qid], 1u);
+        if (slot < pc.max_hits) {
+            hit_pages[qid * pc.max_hits + slot] = idx;
+        }
+    }
+}
