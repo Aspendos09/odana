@@ -405,6 +405,18 @@ DeviceFacts SyntheticProfile(std::string_view name, bool* ok) {
     f.max_shared_bytes = 65536;
     return f;
   }
+  if (name == "gcn3" || name == "polaris" || name == "amd-gcn") {
+    f.vendor_id = kVendorAmd;
+    f.subgroup_size = 64;
+    f.min_subgroup = 64;
+    f.max_subgroup = 64;
+    f.size_control = false;
+    f.fp16 = true;
+    f.int_dot = false;
+    f.max_workgroup_threads = 1024;
+    f.max_shared_bytes = 32768;
+    return f;
+  }
   if (name == "nvidia") {
     f.vendor_id = kVendorNvidia;
     f.subgroup_size = 32;
@@ -459,6 +471,8 @@ double SyntheticBandwidthGbs(const DeviceFacts& facts) {
   switch (ClassifyFamily(facts)) {
     case GpuFamily::kAmdRdna:
       return 380.0;  // RX 6700 XT measured roof_read (RESEARCH 11.9)
+    case GpuFamily::kAmdGcn:
+      return 256.0;  // RX 580 8 GB GDDR5 (256-bit @ 8 Gbps)
     case GpuFamily::kBroadcomV3d:
       return 12.5;
     default:

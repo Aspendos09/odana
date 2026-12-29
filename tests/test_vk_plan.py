@@ -142,6 +142,58 @@ def test_plan_reports_fallbacks_on_constrained_device(native_build, tmp_path):
     assert "reason=" in report or "no " in report, report
 
 
+def _selected_variants(report: str) -> set[str]:
+    """Extract the selected variant column from --plan report rows."""
+    variants: set[str] = set()
+    for line in report.splitlines():
+        if line.startswith(("plan:", "op ", "memory:", "  ", "---", "decode", "prompt")):
+            continue
+        parts = line.split()
+        # Data rows look like: <op> <calls> <rows> <cols> <n> <d> <variant> <tier> ...
+        if len(parts) >= 8 and parts[1].isdigit() and parts[2].isdigit():
+            variants.add(parts[6])
+    return variants
+
+
+def test_plan_gcn3_profile(native_build, tmp_path):
+    q3 = tiny_qwen3.write(tmp_path / "q3_gcn3.gguf")
+    q35 = tiny_qwen35.write(tmp_path / "q35_gcn3.gguf")
+    ink = tiny_inkling.write(tmp_path / "ink_gcn3.gguf").path
+
+    dp4a_variants = {
+        "mul_mmq",
+        "linear_dp4a",
+        "gate_up_dp4a",
+        "qkv_dp4a",
+        "moe_dec_dp4a",
+    }
+
+    for alias in ("gcn3", "polaris", "amd-gcn"):
+        report = _call_plan(native_build["lib"], q3, 1, 4096, alias)
+        s = _parse_summary(report)
+        assert s["arch"] == "qwen3", report
+        assert s["profile"] == "amd-gcn", report
+        assert s["unsupported"] == 0, report
+        variants = _selected_variants(report)
+        assert variants, f"failed to parse variants from:\n{report}"
+        assert not (variants & dp4a_variants), (
+            f"software-emulated DP4A selected on {alias}: {variants & dp4a_variants}\n{report}"
+        )
+        for expected in ("mul_mm_f16", "attention_fa", "attention_dec"):
+            assert expected in variants, f"missing {expected} in {variants}\n{report}"
+
+    for model, expected_arch in ((q35, "qwen35"), (ink, "inkling2_loop")):
+        report = _call_plan(native_build["lib"], model, 1, 4096, "gcn3")
+        s = _parse_summary(report)
+        assert s["arch"] == expected_arch, report
+        assert s["profile"] == "amd-gcn", report
+        assert s["unsupported"] == 0, report
+        variants = _selected_variants(report)
+        assert not (variants & dp4a_variants), (
+            f"software-emulated DP4A selected on {expected_arch}/gcn3: {variants & dp4a_variants}\n{report}"
+        )
+
+
 def test_cli_plan_flag(native_build, tmp_path):
     q3 = tiny_qwen3.write(tmp_path / "q3_cli.gguf")
     proc = subprocess.run(

@@ -165,6 +165,38 @@ static_assert(SameAsOld(kGcn));
 static_assert(SameAsOld(kMali));
 static_assert(TuningFor(kRdna).wave == 32);  // the old kMmqSubgroupSize
 
+// AllowIntDot truth table: real GPUs require hardware-accelerated packed
+// signed dot4 unless forced; CPU devices (Lavapipe) allow software DP4A for
+// test coverage.
+static_assert(AllowIntDot(false, true, true, false, false));    // RDNA2
+static_assert(!AllowIntDot(false, true, false, false, false));  // GCN3/RADV
+static_assert(AllowIntDot(false, true, false, true, false));    // forced A/B
+static_assert(!AllowIntDot(false, true, true, false, true));    // NO_INT_DOT
+static_assert(!AllowIntDot(false, false, false, true, false));  // missing ext
+static_assert(AllowIntDot(true, true, false, false, false));    // Lavapipe
+static_assert(!AllowIntDot(true, true, false, false, true));    // Lavapipe off
+
+// GCN3 (RX 580 / Polaris / gfx803): fixed wave64, 32 KB max LDS/WG, native
+// non-packed FP16 VALU, no hardware DP4A.
+constexpr DeviceFacts MakeGcn32k() {
+  DeviceFacts f = kGcn;
+  f.max_workgroup_threads = 1024;
+  f.max_shared_bytes = 32768;
+  f.fp16 = true;
+  f.int_dot = false;
+  return f;
+}
+constexpr DeviceFacts kGcn32k = MakeGcn32k();
+static_assert(ClassifyFamily(kGcn32k) == GpuFamily::kAmdGcn);
+static_assert(TuningValid(TuningFor(kGcn32k), kGcn32k));
+static_assert(TuningFor(kGcn32k).wave == 64);
+static_assert(FaSharedBytesD128(TuningFor(kGcn32k).fa_rows) <= 32768);
+static_assert(FaSharedBytesD256(TuningFor(kGcn32k).fa_rows) <= 32768);
+static_assert(RelFaSharedBytes(TuningFor(kGcn32k).fa_rows) <= 32768);
+static_assert(DecSharedBytes(TuningFor(kGcn32k).dec_slice) <= 32768);
+static_assert(MulMmSharedBytes(TuningFor(kGcn32k).mulmm_tile) <= 32768);
+static_assert(GemmSharedBytes(TuningFor(kGcn32k).gemm_tile) <= 32768);
+
 // FP16 GEMM tile (mul_mm_bf16_f16 rows = tokens per workgroup): 64 everywhere
 // (today's kernel), 32 or 128 only when asked; 128 needs 256 threads.
 static_assert(TuningFor(kRdna).gemm_tile == 64);

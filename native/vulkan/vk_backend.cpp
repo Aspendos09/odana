@@ -344,13 +344,33 @@ bool VkBackend::CreateDevice() {
       tail = &f16_feat.pNext;
     }
     fns_.vkGetPhysicalDeviceFeatures2(phys_, &feats2);
+    // Query whether packed signed 4x8 dot is hardware-accelerated (GCN3/Polaris
+    // on Mesa RADV may expose the feature via software lowering).
+    bool hw_int_dot = false;
+    if (ext_int_dot) {
+      VkPhysicalDeviceShaderIntegerDotProductProperties dot_props{};
+      dot_props.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES;
+      VkPhysicalDeviceProperties2 dot_p2{};
+      dot_p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+      dot_p2.pNext = &dot_props;
+      fns_.vkGetPhysicalDeviceProperties2(phys_, &dot_p2);
+      hw_int_dot =
+          dot_props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
+    }
     // ODANA_VK_NO_INT_DOT=1 turns DP4A off (tests of the FP16 kernels, which
     // run only without DP4A since the int8 MMQ GEMM takes priority).
+    // ODANA_VK_FORCE_INT_DOT=1 enables software-emulated DP4A for A/B tests.
     const char* no_int_dot = std::getenv("ODANA_VK_NO_INT_DOT");
-    const bool allow_int_dot =
-        !(no_int_dot && std::strcmp(no_int_dot, "1") == 0);
-    has_int_dot_ = allow_int_dot && ext_int_dot &&
-                   (dot_feat.shaderIntegerDotProduct == VK_TRUE);
+    const bool disable_int_dot =
+        no_int_dot && std::strcmp(no_int_dot, "1") == 0;
+    const char* force_int_dot = std::getenv("ODANA_VK_FORCE_INT_DOT");
+    const bool force_dot =
+        force_int_dot && std::strcmp(force_int_dot, "1") == 0;
+    has_int_dot_ = AllowIntDot(
+        is_cpu_dev,
+        ext_int_dot && (dot_feat.shaderIntegerDotProduct == VK_TRUE),
+        hw_int_dot, force_dot, disable_int_dot);
     // FP16 kernels are off on CPU devices (no speed gain there); tests turn
     // them on with ODANA_VK_FORCE_FP16=1 so Lavapipe checks their results.
     const char* force_fp16 = std::getenv("ODANA_VK_FORCE_FP16");

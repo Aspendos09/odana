@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_integer_dot_product : require
 // DP4A Q5_K matvec (Q8_1 activations), --fast decode (ARCHITECTURE 5.3.6):
 // linear_q4k_dp4a's layout (4 rows per workgroup, one wave32 per row, token
@@ -90,6 +91,8 @@ void main() {
   float total;
   if (gl_SubgroupSize == 32u) {
     total = subgroupAdd(acc);
+  } else if (gl_SubgroupSize >= 32u) {
+    total = subgroupClusteredAdd(acc, 32u);
   } else {
     s_acc[ry][tid] = acc;
     barrier();

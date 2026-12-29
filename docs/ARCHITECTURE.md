@@ -2821,6 +2821,21 @@ flowchart LR
   `moe_mm`, `moe_dec` (`WAVES` makrosu), `gated_delta_net`, normlar ve eleman bazlılar
   (`rms_norm`, `layer_norm`, `silu_mul`, `softcap`, ... 256 iş parçacığı). Envanter: `local_size_x = <sayı>` geçen
   her shader.
+- **GCN3 / Polaris (`gfx803`, RX 580) ön hazırlığı:**
+  - **Donanım hızlandırmalı DP4A denetimi (`AllowIntDot`):** Vulkan 1.3 sürücüleri (ör. GCN3/Polaris üzerinde Mesa
+    RADV) `VK_KHR_shader_integer_dot_product` özelliğini yazılımsal öykünmeyle `VK_TRUE` bildirebilir. Gerçek
+    GPU'larda (`!is_cpu`) `VkPhysicalDeviceShaderIntegerDotProductProperties::integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE`
+    şartı aranır; böylece GCN3 (RX 580) yavaş öykünmüş DP4A/MMQ yerine yerel FP16/FP32 yolunu kullanır.
+    `ODANA_VK_FORCE_INT_DOT=1` ile A/B ölçümü için zorlanabilir; `ODANA_VK_NO_INT_DOT=1` kapatır; CPU aygıtları
+    (Lavapipe) test kapsamı için öykünmüş DP4A'ya izin vermeye devam eder.
+  - **Wave64 matvec indirgemesi (`subgroupClusteredAdd(..., 32u)`):** 14 matvec çekirdeği (`linear_*`,
+    `gate_up_q4k*`, `qkv_q4k*`, `moe_iq`) `gl_SubgroupSize == 32u` iken `subgroupAdd`, `gl_SubgroupSize >= 32u`
+    (GCN3 wave64) iken bariyersiz ve LDS'siz `subgroupClusteredAdd(..., 32u)` (GCN3 DPP / `ds_swizzle`), `< 32`
+    alt gruplarda (Lavapipe / V3D / Intel) ise mevcut paylaşımlı bellek yedeğini kullanır. RDNA2 (wave32) kod
+    üretimi değişmez.
+  - **Yapay `gcn3` / `polaris` / `amd-gcn` profili (`vk_plan.cpp`):** `--plan` ve `tools/onboard.py` için sabit
+    wave64, 32 KB LDS, `fp16=true` (GCN3 yerel 1× paketsiz FP16 VALU), `int_dot=false`, 256 GB/s (RX 580 GDDR5)
+    nominal bant genişliği profili.
 - **Sonraki adımlar (bu bölümün uzantısı):** kalan büyük çekirdeklerin döşeme boyları (`mul_mm_bf16_f16`, `mul_mmq_*`,
   `full_attention_f16` satır sayısı) aynı yolla `Tuning`'e; ölçüm düzeneklerinden (`fa_vision_bench.py`, `--bench`)
   otomatik ayar (autotune) ile aile tablosunun doldurulması.

@@ -259,6 +259,18 @@ struct DeviceFacts {
   uint32_t max_shared_bytes = 0;       // maxComputeSharedMemorySize, 0 = ?
 };
 
+/// Whether to enable DP4A (VK_KHR_shader_integer_dot_product) kernels.
+/// On real GPUs, requires hardware-accelerated 4x8 packed signed dot
+/// (integerDotProduct4x8BitPackedSignedAccelerated) unless forced via
+/// ODANA_VK_FORCE_INT_DOT=1, so Vulkan 1.3 drivers on GCN3/Polaris do not
+/// silently run software-emulated DP4A. CPU devices (Lavapipe) allow
+/// software DP4A so GPU-free tests continue exercising DP4A shaders.
+constexpr bool AllowIntDot(bool is_cpu, bool feature_ok, bool hw_accelerated,
+                           bool force, bool disable) {
+  if (disable || !feature_ok) return false;
+  return is_cpu || hw_accelerated || force;
+}
+
 /// Coarse GPU family: enough to pick tuning values, not a model list.
 enum class GpuFamily : uint8_t {
   kUnknown,

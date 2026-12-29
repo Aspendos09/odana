@@ -77,3 +77,14 @@ def test_element_threads_default_override_and_limits(checker, tmp_path):
     # Not a power of two: refused at Init, not built into a pipeline.
     code, log = _run(checker, tmp_path, {"ODANA_VK_TUNE": "element_threads=96"})
     assert code != 0 and "element_threads" in log, log
+
+
+def test_int_dot_override_flags(checker, tmp_path):
+    code, log = _run(
+        checker, tmp_path, {"ODANA_VK_FAST": "1", "ODANA_VK_NO_INT_DOT": "1"}
+    )
+    assert code == 0 and "int_dot=0" in log, log
+    code, log = _run(
+        checker, tmp_path, {"ODANA_VK_FAST": "1", "ODANA_VK_FORCE_INT_DOT": "1"}
+    )
+    assert code == 0 and "int_dot=1" in log, log

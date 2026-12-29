@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_integer_dot_product : require
 // High-occupancy 4-rows-per-WG Wave32 DP4A fused Q+K+V projection (Q4_K, Q8_1 X).
 // Rows per workgroup: specialization constant 0 (Tuning::matvec_rows,
@@ -128,6 +129,8 @@ void main() {
   float total;
   if (gl_SubgroupSize == 32u) {
     total = subgroupAdd(acc);
+  } else if (gl_SubgroupSize >= 32u) {
+    total = subgroupClusteredAdd(acc, 32u);
   } else {
     s_acc[ry][tid] = acc;
     barrier();

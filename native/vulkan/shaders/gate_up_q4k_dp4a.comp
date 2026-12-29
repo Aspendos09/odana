@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_integer_dot_product : require
 // Decode GateUp (Q4_K gate and up, Q8_1 input X): Out[t][row] =
 // silu(gate_row . x_t) * (up_row . x_t), one wave32 per row, kGroupRows rows
@@ -109,6 +110,8 @@ void main() {
   vec2 total;
   if (gl_SubgroupSize == 32u) {
     total = subgroupAdd(acc);
+  } else if (gl_SubgroupSize >= 32u) {
+    total = subgroupClusteredAdd(acc, 32u);
   } else {
     s_acc[ry][tid] = acc;
     barrier();

@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_integer_dot_product : require
 // DP4A IQ4_XS matvec with Q8_1 activations, --fast (ARCHITECTURE 5.3.8,
 // Inkling's lm_head): Y[t][row] (+)= W[row] . X[t].
@@ -117,6 +118,8 @@ void main() {
   float total;
   if (gl_SubgroupSize == 32u) {
     total = subgroupAdd(acc);
+  } else if (gl_SubgroupSize >= 32u) {
+    total = subgroupClusteredAdd(acc, 32u);
   } else {
     s_acc[ry][tid] = acc;
     barrier();

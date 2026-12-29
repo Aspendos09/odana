@@ -26,7 +26,8 @@
 namespace odana::vulkan {
 
 /// Returns synthetic DeviceFacts for well-known profile names:
-/// "rdna2", "nvidia", "intel", "v3d", "lavapipe".
+/// "rdna2", "gcn3" ("polaris", "amd-gcn"), "nvidia", "intel", "v3d",
+/// "lavapipe".
 DeviceFacts SyntheticProfile(std::string_view name, bool* ok);
 
 /// Nominal streaming read bandwidth (GB/s) for a synthetic profile, or 0.

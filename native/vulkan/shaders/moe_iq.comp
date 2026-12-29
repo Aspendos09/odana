@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_GOOGLE_include_directive : require
 // MoE expert matvecs, exact FP32 (ARCHITECTURE 5.3.8 steps 3-4). One source,
 // built per weight type (QTYPE_*, quant_decode.glsl) and per stage:
@@ -77,6 +78,7 @@ float WaveSum(float value) {
   uint tid = gl_LocalInvocationID.x;
   uint ry = gl_LocalInvocationID.y;
   if (gl_SubgroupSize == 32u) return subgroupAdd(value);
+  if (gl_SubgroupSize >= 32u) return subgroupClusteredAdd(value, 32u);
   s_acc[ry][tid] = value;
   barrier();
   float total = 0.0;

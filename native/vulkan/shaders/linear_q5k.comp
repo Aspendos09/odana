@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 // Q5_K matvec, exact FP32 (ARCHITECTURE 5.3.6): Y[t][row] (+)= W[row] . X[t].
 // Same layout as linear_q4k: 4 rows per workgroup, one wave32 per row, token t
 // = workgroup z. A Q5_K super-block (176 bytes = 44 words) is d, dmin (word 0),
@@ -93,6 +94,8 @@ void main() {
   float total;
   if (gl_SubgroupSize == 32u) {
     total = subgroupAdd(acc);
+  } else if (gl_SubgroupSize >= 32u) {
+    total = subgroupClusteredAdd(acc, 32u);
   } else {
     s_acc[ry][tid] = acc;
     barrier();
