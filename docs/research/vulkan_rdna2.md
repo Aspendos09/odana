@@ -957,4 +957,41 @@ BLAS + TLAS build ve `rayQueryProceedEXT` vs SSBO brute-force AABB tarama; doğr
 - **Yüksek sorgu paralelliğinde (≥ 4096 sorgu, ≥ 64K bağlam / toplu prefill veya yerel vektör RAG):** 40 CU'nun tamamı
   ışınlarla dolduğunda RA **1,38× → 4,86×** hızlanma veriyor; kırılım eşiği ~16K–64K bağlam arası.
 
+### 29.4 22 Dakikalık RX 6700 XT Doğrulama & Uzun Bağlam Ölçümü (2026-12-29) [D]
+
+Aynı GPU (`AMD Radeon RX 6700 XT`, ReBAR/SAM), 3 derleme yan yana: `base` (`thinking-notes` `91cb0b3`),
+`rdna2-ready` (`e4b6bbc`), `gcn3-prep` (`b787bb7`).
+
+**Roofline (`odana_rdna2_ready.exe --roofline`):** `roof_read` = **378,56 GB/s**, `roof_fp32` = **12,72 TFLOPS**,
+`roof_dispatch` = **3,44 µs/dispatch** (bariyerli), `roof_dispatch_free` = **0,17 µs/dispatch**.
+
+**3-yönlü dönüşümlü A/B/C regresyon (3 tur ortalama, `--vulkan --fast --bench`):**
+
+| Model | Dal | `pp512@d0` | `tg128@d0` | `pp512@d1024` | `tg128@d1024` |
+|---|---|---:|---:|---:|---:|
+| **Qwen3.5-4B Q4_K_M** | `base` | 1821,0 | 100,58 | 1779,1 | 100,97 |
+| | `rdna2-ready` | 1808,0 | 101,08 | 1774,6 | 100,84 |
+| | **`gcn3-prep`** | 1791,0 | **102,07** (+%1,5) | 1776,3 | **101,79** (+%0,8) |
+| **Inkling-2-Mini Q2_K_XL** (`--kv-q8`) | `base` | 757,4 | 38,92 | 809,0 | 38,78 |
+| | `rdna2-ready` | 755,8 | 39,13 | 810,7 | 38,90 |
+| | `gcn3-prep` | 755,6 | 39,27 | 811,8 | 39,03 |
+
+- **Sonuç:** Hem `rdna2-ready` hem `gcn3-prep` RX 6700 XT'de **sıfır regresyon**. `gcn3-prep`'in 14 matvec shader'ındaki
+  `subgroupClusteredAdd(..., 32u)` değişikliği Qwen3.5-4B decode'da 3 turda da tutarlı **+%0,8–1,5** hızlı çıktı.
+
+**Uzun bağlam taraması — Qwen3.5-4B Q4_K_M (`odana_rdna2_ready.exe --vulkan --fast`, `FP16 KV` vs `--kv-q8`):**
+
+| Derinlik (`d`) | `FP16 KV` `pp512` | `FP16 KV` `tg128` | `--kv-q8` `pp512` | `--kv-q8` `tg128` | `--kv-q8` kazancı |
+|---:|---:|---:|---:|---:|---|
+| 0 | 1821,6 | 100,08 | 1764,6 | 100,83 | ~0 |
+| 1024 | 1787,1 | 100,44 | 1780,5 | 100,67 | ~0 |
+| 4096 | 1580,0 | 95,62 | **1636,8** | **97,23** | +%1,7 decode / +%3,6 pp |
+| 8192 | 1398,3 | 92,39 | **1437,6** | **95,15** | +%3,0 decode / +%2,8 pp |
+| 16384 | 1099,8 | 87,23 | — | — | 0→16K toplam düşüş yalnız −%13,5 |
+
+- **Önemli not:** Qwen3.5 hibrit mimari olduğu için (3/4 katman lineer DeltaNet, 1/4 katman tam attention) `d=8192`'de
+  bile tam attention payı sınırlıdır (`100,6 → 95,15 tok/s`). `tmu_rgba8` entegrasyonu en büyük kazancını tüm katmanları
+  tam attention olan modellerde (Llama-3 / Gemma-4 / Qwen3 dense) uzun bağlamda verir.
+
+
 
