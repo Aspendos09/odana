@@ -175,6 +175,7 @@ class Engine {
   [[nodiscard]] int32_t MtpDraft(int32_t next_token, int32_t position) {
     return model_->MtpDraft(next_token, position);
   }
+  [[nodiscard]] int32_t MtpCachePos() const { return model_->MtpCachePos(); }
   void ResetMtpCache(int32_t position) { model_->ResetMtpCache(position); }
   /// Vulkan host waits since ResetHostWaits: {waits, overlapped} (zeros on
   /// the CPU backend).

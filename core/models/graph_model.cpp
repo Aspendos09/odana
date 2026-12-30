@@ -750,15 +750,14 @@ int32_t GraphModel::MtpDraft(int32_t next_token, int32_t position) {
     return kInvalidInput;
   }
   backend::Backend& b = *backend_;
-  const uint64_t dim = uint64_t(recipe_.dim);
+  const int64_t dim = recipe_.dim;
   b.Embed(recipe_.embed, {&next_token, 1}, mtp_scratch_.e);
   b.RmsNormRows(mtp_scratch_.e, 1, NormOf(recipe_.mtp.enorm),
                 {mtp_scratch_.normed, 0});
-  b.Read(mtp_scratch_.normed, 0, mtp_scratch_.host.Sub(0, dim));
+  b.Copy2D(mtp_scratch_.normed, dim, 0, mtp_scratch_.eh, 2 * dim, 0, 1, dim);
   b.RmsNormRows(mtp_scratch_.h, 1, NormOf(recipe_.mtp.hnorm),
                 {mtp_scratch_.normed, 0});
-  b.Read(mtp_scratch_.normed, 0, mtp_scratch_.host.Sub(dim, dim));
-  b.Upload(mtp_scratch_.eh, mtp_scratch_.host);
+  b.Copy2D(mtp_scratch_.normed, dim, 0, mtp_scratch_.eh, 2 * dim, dim, 1, dim);
   b.Linear(recipe_.mtp.eh_proj, {mtp_scratch_.eh}, 1, Norm::None(),
            Output::kOverwrite, {x_, 0});
   const int32_t kv_pos = mtp_pos_;

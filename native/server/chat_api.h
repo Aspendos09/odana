@@ -238,7 +238,8 @@ class ChatApi {
   /// Returns false if speculative decoding fell back to normal Engine::Step.
   bool RunSpeculativeStep(int32_t token, int64_t budget, int64_t generated,
                           std::vector<int32_t>* spec_queue,
-                          std::vector<uint8_t>* spec_saved_state);
+                          std::vector<uint8_t>* spec_saved_state,
+                          int32_t* spec_base_pos, int32_t* spec_engine_pos);
   /// Feeds prompt[start, end) at position start: token runs through
   /// Forward, pseudo-id runs (whole images) through ForwardEmbeddings.
   /// The greedy token after the last one, or -1.

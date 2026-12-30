@@ -210,6 +210,8 @@ class Model {
     (void)position;
     return kInvalidInput;
   }
+  /// Current number of cached KV positions in the MTP block.
+  [[nodiscard]] virtual int32_t MtpCachePos() const { return 0; }
   /// Resets/rewinds MTP cache state to `position`.
   virtual void ResetMtpCache(int32_t position) { (void)position; }
 

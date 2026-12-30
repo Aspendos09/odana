@@ -40,9 +40,13 @@ class GraphModel final : public Model {
                                           int32_t first_position) override;
   [[nodiscard]] bool HasMtp() const override { return recipe_.has_mtp; }
   [[nodiscard]] int32_t MtpDraft(int32_t next_token, int32_t position) override;
+  [[nodiscard]] int32_t MtpCachePos() const override { return mtp_pos_; }
   void ResetMtpCache(int32_t position) override {
-    (void)position;
-    mtp_pos_ = 0;
+    if (position <= 0) {
+      mtp_pos_ = 0;
+    } else if (position < mtp_pos_) {
+      mtp_pos_ = position;
+    }
   }
   [[nodiscard]] Span<const float> Logits() override;
   [[nodiscard]] int64_t vocab() const override { return recipe_.vocab; }

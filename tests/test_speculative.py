@@ -63,6 +63,10 @@ def _load_lib():
     lib.odana_model_has_mtp.restype = ctypes.c_int32
     lib.odana_model_mtp_draft.argtypes = [ctypes.c_int32, ctypes.c_int32]
     lib.odana_model_mtp_draft.restype = ctypes.c_int32
+    lib.odana_model_mtp_cache_pos.argtypes = []
+    lib.odana_model_mtp_cache_pos.restype = ctypes.c_int32
+    lib.odana_model_mtp_reset.argtypes = [ctypes.c_int32]
+    lib.odana_model_mtp_reset.restype = None
     lib.odana_spec_propose_suffix.argtypes = [
         ctypes.POINTER(ctypes.c_int32),
         ctypes.c_int32,
@@ -296,25 +300,97 @@ def test_mtp_matches_numpy_oracle_and_greedy_equivalence(tmp_path: Path) -> None
     assert stats[1] > 0  # drafted > 0
 
 
+def test_mtp_preserves_and_rewinds_kv_cache(tmp_path: Path) -> None:
+    lib = _load_lib()
+    model = tiny_qwen35.write(
+        tmp_path / "tiny-qwen35-mtp-cache.gguf", layout="fused", mtp=True
+    )
+    assert lib.odana_model_load_ex(str(model).encode(), 0, 0, 1) == 0
+    assert lib.odana_model_has_mtp() == 1
+
+    prompt = [3, 7, 11, 5]
+    p_arr = (ctypes.c_int32 * len(prompt))(*prompt)
+    next_tok = int(lib.odana_model_forward(p_arr, len(prompt), 0))
+    assert int(lib.odana_model_mtp_cache_pos()) == 0
+
+    # Draft 2 tokens: cache advances 0 -> 1 -> 2.
+    d0 = int(lib.odana_model_mtp_draft(next_tok, len(prompt)))
+    assert int(lib.odana_model_mtp_cache_pos()) == 1
+    _ = int(lib.odana_model_mtp_draft(d0, len(prompt) + 1))
+    assert int(lib.odana_model_mtp_cache_pos()) == 2
+
+    # Partial rewind to 1 must keep row 0 (not wipe to 0) and clamping must not
+    # advance past the written prefix.
+    lib.odana_model_mtp_reset(1)
+    assert int(lib.odana_model_mtp_cache_pos()) == 1
+    lib.odana_model_mtp_reset(99)
+    assert int(lib.odana_model_mtp_cache_pos()) == 1
+
+    # Re-drafting at row 1 after rewind must match a clean 2-step draft without
+    # the discarded row.
+    alt_tok = (d0 + 1) % tiny_qwen35.VOCAB
+    _ = int(lib.odana_model_step(next_tok, len(prompt)))
+    _ = int(lib.odana_model_mtp_draft(alt_tok, len(prompt) + 1))
+    rewound_logits = np.zeros(tiny_qwen35.VOCAB, dtype=np.float32)
+    assert int(
+        lib.odana_model_logits(
+            rewound_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            float(tiny_qwen35.VOCAB),
+        )
+    ) == tiny_qwen35.VOCAB
+
+    # Fresh run: forward(prompt) -> mtp_draft(next_tok) -> step(next_tok) -> mtp_draft(alt_tok).
+    _ = int(lib.odana_model_forward(p_arr, len(prompt), 0))
+    _ = int(lib.odana_model_mtp_draft(next_tok, len(prompt)))
+    _ = int(lib.odana_model_step(next_tok, len(prompt)))
+    _ = int(lib.odana_model_mtp_draft(alt_tok, len(prompt) + 1))
+    clean_logits = np.zeros(tiny_qwen35.VOCAB, dtype=np.float32)
+    assert int(
+        lib.odana_model_logits(
+            clean_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            float(tiny_qwen35.VOCAB),
+        )
+    ) == tiny_qwen35.VOCAB
+    np.testing.assert_allclose(rewound_logits, clean_logits, rtol=0.0, atol=1e-6)
+
+    # Full multi-step odana_spec_decode_mtp must retain MTP KV history across
+    # steps (cache pos > max_draft) while staying token-for-token greedy exact.
+    max_new = 10
+    base = _greedy_baseline(lib, prompt, max_new)
+    out = (ctypes.c_int32 * max_new)()
+    stats = (ctypes.c_int64 * 4)()
+    n = int(lib.odana_spec_decode_mtp(p_arr, len(prompt), max_new, 2, out, stats))
+    assert [out[i] for i in range(n)] == base
+    assert int(lib.odana_model_mtp_cache_pos()) >= 3
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 
-def _query_server(model: Path, extra_args: list[str]) -> str:
+def _query_server_msg(
+    model: Path,
+    extra_args: list[str],
+    prompt: str = "t1t2t3t1t2t3",
+    max_tokens: int = 12,
+    no_thinking: bool = True,
+) -> dict:
     port = _free_port()
+    cmd = [
+        str(SERVER_PATH),
+        str(model),
+        "--port",
+        str(port),
+        "--alias",
+        "tiny",
+        *extra_args,
+    ]
+    if no_thinking:
+        cmd.append("--no-thinking")
     proc = subprocess.Popen(
-        [
-            str(SERVER_PATH),
-            str(model),
-            "--port",
-            str(port),
-            "--alias",
-            "tiny",
-            "--no-thinking",
-            *extra_args,
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -332,8 +408,8 @@ def _query_server(model: Path, extra_args: list[str]) -> str:
         body = json.dumps(
             {
                 "model": "tiny",
-                "messages": [{"role": "user", "content": "t1t2t3t1t2t3"}],
-                "max_tokens": 12,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
                 "temperature": 0.0,
             }
         ).encode("utf-8")
@@ -344,13 +420,17 @@ def _query_server(model: Path, extra_args: list[str]) -> str:
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
+        return data["choices"][0]["message"]
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+def _query_server(model: Path, extra_args: list[str]) -> str:
+    return _query_server_msg(model, extra_args)["content"]
 
 
 def test_server_spec_ngram_greedy_matches_baseline(tmp_path: Path) -> None:
@@ -360,3 +440,43 @@ def test_server_spec_ngram_greedy_matches_baseline(tmp_path: Path) -> None:
     base = _query_server(model, [])
     spec = _query_server(model, ["--spec-ngram", "--spec-draft", "4"])
     assert spec == base
+
+
+def test_server_reasoning_budget_with_spec_matches_baseline(tmp_path: Path) -> None:
+    if not SERVER_PATH.exists():
+        pytest.skip(f"{SERVER_PATH} not built")
+    model = tiny_qwen35.write(
+        tmp_path / "tiny-qwen35-spec-budget.gguf",
+        byte_vocab=True,
+        layout="fused",
+        mtp=True,
+    )
+    prompt = "t1t2t3t1t2t3"
+    # budget=11 lands while MTP has unconsumed lookahead in spec_queue on this
+    # tiny model; dropping lookahead must rewind state cleanly without wiping
+    # consumed_ (the prompt).
+    base = _query_server_msg(
+        model,
+        ["--reasoning-budget", "11"],
+        prompt=prompt,
+        max_tokens=25,
+        no_thinking=False,
+    )
+    assert base.get("reasoning_content"), base
+    assert base.get("content"), base
+    spec_mtp = _query_server_msg(
+        model,
+        ["--reasoning-budget", "11", "--spec-mtp", "--spec-draft", "4"],
+        prompt=prompt,
+        max_tokens=25,
+        no_thinking=False,
+    )
+    assert spec_mtp == base, f"mtp mismatch: {spec_mtp!r} != {base!r}"
+    spec_ngram = _query_server_msg(
+        model,
+        ["--reasoning-budget", "11", "--spec-ngram", "--spec-draft", "4"],
+        prompt=prompt,
+        max_tokens=25,
+        no_thinking=False,
+    )
+    assert spec_ngram == base, f"ngram mismatch: {spec_ngram!r} != {base!r}"

@@ -64,6 +64,10 @@ int32_t DecodeSpeculative(Engine& engine, std::vector<int32_t>& history,
   std::vector<int32_t> verify;
   std::vector<int32_t> verified;
 
+  if (cfg.mode == SpecMode::kMtp && engine.HasMtp()) {
+    engine.ResetMtpCache(0);
+  }
+
   while (emitted < max_new_tokens) {
     history.push_back(cur);
     ++emitted;
@@ -78,12 +82,13 @@ int32_t DecodeSpeculative(Engine& engine, std::vector<int32_t>& history,
     const int32_t k_cap =
         std::max(0, std::min({cfg.max_draft, rem_tokens, rem_ctx}));
 
+    const bool use_mtp = cfg.mode == SpecMode::kMtp && engine.HasMtp();
+    const int32_t mtp_mark = use_mtp ? engine.MtpCachePos() : 0;
     std::vector<int32_t> draft;
     if (k_cap > 0 && cfg.mode == SpecMode::kNgram) {
       draft = SuffixProposer::Propose(history, size_t(k_cap), cfg.min_ngram,
                                       cfg.max_ngram);
-    } else if (k_cap > 0 && cfg.mode == SpecMode::kMtp && engine.HasMtp()) {
-      engine.ResetMtpCache(0);
+    } else if (k_cap > 0 && use_mtp) {
       draft.reserve(size_t(k_cap));
       for (int32_t i = 0; i < k_cap; ++i) {
         const int32_t tin = i == 0 ? cur : draft[size_t(i - 1)];
@@ -95,6 +100,7 @@ int32_t DecodeSpeculative(Engine& engine, std::vector<int32_t>& history,
     }
 
     if (draft.empty()) {
+      if (use_mtp) engine.ResetMtpCache(mtp_mark);
       const int32_t nxt = engine.Step(cur, pos);
       if (stats != nullptr) {
         ++stats->steps;
@@ -109,6 +115,7 @@ int32_t DecodeSpeculative(Engine& engine, std::vector<int32_t>& history,
     if (state_bytes > 0) {
       saved_state.resize(size_t(state_bytes));
       if (!engine.SaveState(saved_state)) {
+        if (use_mtp) engine.ResetMtpCache(mtp_mark);
         const int32_t nxt = engine.Step(cur, pos);
         if (stats != nullptr) {
           ++stats->steps;
@@ -129,6 +136,7 @@ int32_t DecodeSpeculative(Engine& engine, std::vector<int32_t>& history,
     verified.assign(d + 1, -1);
 
     if (!engine.ForwardGreedyAll(verify, pos, verified)) {
+      if (use_mtp) engine.ResetMtpCache(mtp_mark);
       if (state_bytes > 0) (void)engine.RestoreState(saved_state, pos);
       const int32_t nxt = engine.Step(cur, pos);
       if (stats != nullptr) {
@@ -161,10 +169,15 @@ int32_t DecodeSpeculative(Engine& engine, std::vector<int32_t>& history,
       ++stats->verify_calls;
     }
 
+    if (use_mtp) {
+      // Row 0 used committed `cur`; rows 1..accepted used accepted drafts.
+      engine.ResetMtpCache(mtp_mark + int32_t(std::min(d, accepted + 1)));
+    }
+
     if (accepted < d && state_bytes > 0) {
       if (!engine.RestoreState(saved_state, pos) ||
           !engine.ForwardNoHead(
-              std::span<const int32_t>(verify.data(), accepted + 1), pos)) {
+              std::span<const int32_t>(verify).first(accepted + 1), pos)) {
         break;
       }
     }

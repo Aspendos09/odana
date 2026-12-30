@@ -718,6 +718,16 @@ int32_t odana_model_mtp_draft(int32_t next_token, int32_t position) {
   return g_model ? g_model->MtpDraft(next_token, position) : -1;
 }
 
+ODANA_EXPORT(odana_model_mtp_cache_pos)
+int32_t odana_model_mtp_cache_pos() {
+  return g_model ? g_model->MtpCachePos() : -1;
+}
+
+ODANA_EXPORT(odana_model_mtp_reset)
+void odana_model_mtp_reset(int32_t position) {
+  if (g_model) g_model->ResetMtpCache(position);
+}
+
 ODANA_EXPORT(odana_spec_propose_suffix)
 int32_t odana_spec_propose_suffix(const int32_t* history, int32_t n_history,
                                   int32_t max_draft, int32_t min_ngram,

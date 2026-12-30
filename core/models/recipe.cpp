@@ -843,6 +843,7 @@ InitStatus DeriveRecipeFromGguf(const gguf::File& file, Allocator& allocator,
                                                      : m.head_dim;
     m.use_rope = m.rope_base > 0;
     m.attn_norm = BlockWeight(file, mi, "attn_norm.weight"_str, &ok);
+    m.has_attn_norm = true;
     m.q = BlockWeight(file, mi, "attn_q.weight"_str, &ok);
     m.k = BlockWeight(file, mi, "attn_k.weight"_str, &ok);
     m.v = BlockWeight(file, mi, "attn_v.weight"_str, &ok);
@@ -850,6 +851,7 @@ InitStatus DeriveRecipeFromGguf(const gguf::File& file, Allocator& allocator,
     m.k_norm = BlockWeight(file, mi, "attn_k_norm.weight"_str, &ok);
     m.out = BlockWeight(file, mi, "attn_output.weight"_str, &ok);
     m.ffn_norm = BlockWeight(file, mi, "post_attention_norm.weight"_str, &ok);
+    m.has_ffn_norm = true;
     m.gate = BlockWeight(file, mi, "ffn_gate.weight"_str, &ok);
     m.up = BlockWeight(file, mi, "ffn_up.weight"_str, &ok);
     m.down = BlockWeight(file, mi, "ffn_down.weight"_str, &ok);
@@ -862,7 +864,8 @@ InitStatus DeriveRecipeFromGguf(const gguf::File& file, Allocator& allocator,
     const int64_t kvw = m.kv_heads * m.head_dim;
     m.ffn = FfnKind::kSwiGlu;
     m.ffn_dim = m.up.rows;
-    if (ok && IsShape(m.q, 2 * qw, out->dim) && IsShape(m.k, kvw, out->dim) &&
+    if (ok && m.attn_norm.cols == out->dim && m.ffn_norm.cols == out->dim &&
+        IsShape(m.q, 2 * qw, out->dim) && IsShape(m.k, kvw, out->dim) &&
         IsShape(m.v, kvw, out->dim) && IsShape(m.out, out->dim, qw) &&
         m.q_norm.cols == m.head_dim && m.k_norm.cols == m.head_dim &&
         IsShape(m.gate, m.ffn_dim, out->dim) &&
