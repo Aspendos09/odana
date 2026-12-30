@@ -21,7 +21,9 @@ satırlar sayılmaz), ayrıntı RESEARCH'te.
 | Qwen3-1.7B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV, karo GEMM | 21 token | 0,002011 *(en yüksek 0,0041)* | 5/5 top-1 | 2026-12-24 | RESEARCH 44 |
 | Qwen3.5-0.8B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV, karo GEMM | 21 token | 0,001954 *(en yüksek 0,0033)* | 5/5 top-1 | 2026-12-24 | RESEARCH 44 |
 | Qwen3.5-2B-Q4_K_M | `cpu-fast` (Pi 5), FP16 DeltaNet durumu *(FP32 duruma karşı)* | 1400 + 60 token | 0,000416 *(en yüksek 0,015924 — kapı dışı)* | 61/61 top-1 | 2026-12-24 | RESEARCH 44 |
+| Qwen3.5-4B-Q4_K_M | `--fast`, FP16 KV | ~1,1K token | 0,00081 *(ort 0,00010)* | 16/16 top-1 | 2026-12-26 | phase2_results_20261226 |
+| Qwen3.5-4B-Q4_K_M | `--fast`, Q8 KV | ~1,1K token | 0,00210 *(ort 0,00029)* | 16/16 top-1 | 2026-12-26 | phase2_results_20261226 |
 | Qwen3.5-9B-Q4_K_M | `--fast`, Q8 KV *(FP16 KV'ye karşı)* | 1914 token | 0,001497 *(ort 0,000209)* | 17/17 greedy | 2026-12-06 | RESEARCH 18 |
 | Inkling-2-Mini-UD-IQ2_XXS | `--fast`, Q8 KV *(FP16 KV'ye karşı)* | 2235 token | 0,024442 *(ort 0,002537 — kapı dışı)* | 16/17 greedy | 2026-12-06 | RESEARCH 18 |
 
-Politika (`native/engine/policy.cpp`) bu tabloyu okur; yalnız KL < 0,01 satırı olan biçimler varsayılan olur.
+Politika (`native/engine/policy.cpp`) çalışma anında `docs/quality.md` dosyasını (yoksa gömülü aynasını) okur; yalnız aynı arka uçta KL < 0,01 satırı olan biçimler varsayılan olur.

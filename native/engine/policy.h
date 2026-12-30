@@ -32,6 +32,7 @@ inline constexpr double kPolicyQ8KvBytesPerValue = 144.0 / 128.0;
 /// Generic, architecture-name-free properties read from GGUF metadata headers.
 struct ModelProperties {
   std::string model_name;  // general.name or filename stem
+  std::string file_stem;   // filename stem (often carries quant suffix)
   int64_t trunk_blocks = 0;
   int64_t nextn_layers = 0;
   int64_t trained_context = 0;
@@ -46,7 +47,8 @@ struct ModelProperties {
 
 struct QualityEntry {
   std::string model_pattern;
-  std::string format;  // e.g. "kv_q8", "kv_f16"
+  std::string format;   // e.g. "kv_q8", "kv_f16"
+  std::string backend;  // "vulkan", "cpu", or "" (generic)
   double max_kl = 1.0;
 };
 
@@ -59,12 +61,21 @@ struct QualityTable {
   /// Loads compiled-in mirror of verified docs/quality.md rows.
   void LoadDefaults();
 
-  /// Loads from `ODANA_QUALITY_FILE` if set, otherwise `LoadDefaults()`.
+  /// Loads from `ODANA_QUALITY_FILE` if set (fail closed), else reads
+  /// `docs/quality.md` if present, else falls back to `LoadDefaults()`.
   void LoadFromEnvOrDefaults();
 
-  /// True when `model_name` has a verified `format` entry with KL < 0.01.
+  /// True when `model_name` has a verified `format` entry for `backend` with
+  /// KL < 0.01 (and no matching entry >= 0.01).
   [[nodiscard]] bool AllowsDefault(std::string_view model_name,
-                                   std::string_view format) const;
+                                   std::string_view format,
+                                   std::string_view backend = "vulkan") const;
+
+  /// True when `model_name` and/or `file_stem` match a verified `format` entry
+  /// for `backend` with worst KL < 0.01 across all matches.
+  [[nodiscard]] bool AllowsDefaultForModel(
+      std::string_view model_name, std::string_view file_stem,
+      std::string_view format, std::string_view backend = "vulkan") const;
 };
 
 struct EnginePolicy {

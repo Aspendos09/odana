@@ -66,8 +66,46 @@ std::string NormalizeFormat(std::string_view cell) {
   return low;
 }
 
+std::string NormalizeBackend(std::string_view cell) {
+  const std::string low = Lower(cell);
+  if (low.find("cpu-fast") != std::string::npos ||
+      low.find("pi 5") != std::string::npos ||
+      low.find("cpu") != std::string::npos) {
+    return "cpu";
+  }
+  if (low.find("--fast") != std::string::npos ||
+      low.find("vulkan") != std::string::npos) {
+    return "vulkan";
+  }
+  return "";
+}
+
+std::string NormalizeModelKey(std::string_view s) {
+  std::string out = Lower(s);
+  for (char& ch : out) {
+    if (ch == ' ' || ch == '_') ch = '-';
+  }
+  return out;
+}
+
 bool ParseDoubleDecimal(std::string_view s, double* out) {
-  return ParseDecimalC(s, out);
+  const std::string_view trimmed = Trim(s);
+  std::string_view num = trimmed;
+  std::string_view note;
+  const size_t sp = trimmed.find_first_of(" \t");
+  if (sp != std::string_view::npos) {
+    const std::string_view rest = Trim(trimmed.substr(sp + 1));
+    if (rest.starts_with("(") || rest.starts_with("*(")) {
+      num = trimmed.substr(0, sp);
+      note = rest;
+    }
+  }
+  if (!ParseDecimalC(num, out)) return false;
+  if (!note.empty() && Lower(note).find("kapı dışı") != std::string::npos &&
+      *out < kQualityKlThreshold) {
+    *out = kQualityKlThreshold;
+  }
+  return true;
 }
 
 // Compiled-in mirror of verified KL < 0.01 rows in docs/quality.md.
@@ -75,14 +113,16 @@ constexpr std::string_view kDefaultQualityMd =
     "| Qwen4-35B-A3B UD-IQ2_XXS | `--fast`, FP16 KV | ~2,2K token | 0,008 |\n"
     "| Qwen4-35B-A3B UD-IQ2_XXS | `--fast`, Q8 KV | ~2,2K token | 0,0033 |\n"
     "| Qwen4-35B-A3B UD-IQ2_XXS | `--fast`, Q8 KV | ~4,5K token | 0,0035 |\n"
-    "| Qwen3-1.7B-Q4_K_M | `cpu-fast`, FP16 KV | 21 token | 0,003377 |\n"
-    "| Qwen3-1.7B-Q4_K_M | `cpu-fast`, Q8_0 KV | 21 token | 0,001963 |\n"
-    "| Qwen3.5-4B-Q4_K_M | `cpu-fast`, FP16 KV | 20 token | 0,000261 |\n"
-    "| Qwen3.5-4B-Q4_K_M | `cpu-fast`, Q8_0 KV | 20 token | 0,000214 |\n"
-    "| Qwen3.5-2B-Q4_K_M | `cpu-fast`, FP16 KV | 20 token | 0,000523 |\n"
-    "| Qwen3.5-2B-Q4_K_M | `cpu-fast`, Q8_0 KV | 20 token | 0,001911 |\n"
-    "| Qwen3.5-0.8B-Q4_K_M | `cpu-fast`, FP16 KV | 20 token | 0,000352 |\n"
-    "| Qwen3.5-0.8B-Q4_K_M | `cpu-fast`, Q8_0 KV | 20 token | 0,000283 |\n"
+    "| Qwen3-1.7B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 21 token | 0,003377 |\n"
+    "| Qwen3-1.7B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 21 token | 0,001963 |\n"
+    "| Qwen3.5-4B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 20 token | 0,000261 |\n"
+    "| Qwen3.5-4B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 20 token | 0,000214 |\n"
+    "| Qwen3.5-2B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 20 token | 0,000523 |\n"
+    "| Qwen3.5-2B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 20 token | 0,001911 |\n"
+    "| Qwen3.5-0.8B-Q4_K_M | `cpu-fast` (Pi 5), FP16 KV | 20 token | 0,000352 |\n"
+    "| Qwen3.5-0.8B-Q4_K_M | `cpu-fast` (Pi 5), Q8_0 KV | 20 token | 0,000283 |\n"
+    "| Qwen3.5-4B-Q4_K_M | `--fast`, FP16 KV | 1122 token | 0,00081 |\n"
+    "| Qwen3.5-4B-Q4_K_M | `--fast`, Q8 KV | 1122 token | 0,00210 |\n"
     "| Qwen3.5-9B-Q4_K_M | `--fast`, Q8 KV | 1914 token | 0,001497 |\n"
     "| Inkling-2-Mini-UD-IQ2_XXS | `--fast`, Q8 KV | 2235 token | 0,024442 |\n";
 
@@ -111,7 +151,8 @@ bool QualityTable::LoadFromMarkdown(std::string_view text) {
     if (!ParseDoubleDecimal(cells[3], &kl) || !std::isfinite(kl) || kl < 0.0) {
       continue;  // header / separator / invalid KL
     }
-    entries.push_back({std::string(cells[0]), NormalizeFormat(cells[1]), kl});
+    entries.push_back({std::string(cells[0]), NormalizeFormat(cells[1]),
+                       NormalizeBackend(cells[1]), kl});
   }
   return !entries.empty();
 }
@@ -131,32 +172,51 @@ void QualityTable::LoadFromEnvOrDefaults() {
     }
     return;  // Fail closed when an explicit quality file is specified.
   }
+  if (std::ifstream in("docs/quality.md"); in) {
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    if (LoadFromMarkdown(ss.str())) return;
+  }
   LoadDefaults();
 }
 
 bool QualityTable::AllowsDefault(std::string_view model_name,
-                                 std::string_view format) const {
-  if (model_name.empty()) return false;
+                                 std::string_view format,
+                                 std::string_view backend) const {
+  return AllowsDefaultForModel(model_name, {}, format, backend);
+}
+
+bool QualityTable::AllowsDefaultForModel(std::string_view model_name,
+                                         std::string_view file_stem,
+                                         std::string_view format,
+                                         std::string_view backend) const {
+  if (model_name.empty() && file_stem.empty()) return false;
   const std::string low_name = Lower(model_name);
-  std::string norm_n = low_name;
-  for (char& ch : norm_n) {
-    if (ch == ' ' || ch == '_') ch = '-';
-  }
+  const std::string norm_name = NormalizeModelKey(model_name);
+  const std::string low_stem = Lower(file_stem);
+  const std::string norm_stem = NormalizeModelKey(file_stem);
   const std::string norm_fmt = NormalizeFormat(format);
+  const std::string norm_backend = Lower(backend);
   bool matched = false;
   double worst_kl = 0.0;
   for (const QualityEntry& e : entries) {
     if (e.format != norm_fmt) continue;
+    if (!norm_backend.empty() && !e.backend.empty() &&
+        e.backend != norm_backend) {
+      continue;
+    }
     const std::string pat = Lower(e.model_pattern);
     if (pat.empty()) continue;
-    std::string norm_pat = pat;
-    for (char& ch : norm_pat) {
-      if (ch == ' ' || ch == '_') ch = '-';
-    }
-    // Pattern must match inside the model name (never reverse: "Qwen3.5" must
+    const std::string norm_pat = NormalizeModelKey(e.model_pattern);
+    // Pattern must match inside a candidate name (never reverse: "Qwen3.5" must
     // not match "Qwen3.5-4B-Q4_K_M").
-    if (low_name.find(pat) != std::string::npos ||
-        norm_n.find(norm_pat) != std::string::npos) {
+    const bool hit_name = !low_name.empty() &&
+                          (low_name.find(pat) != std::string::npos ||
+                           norm_name.find(norm_pat) != std::string::npos);
+    const bool hit_stem = !low_stem.empty() &&
+                          (low_stem.find(pat) != std::string::npos ||
+                           norm_stem.find(norm_pat) != std::string::npos);
+    if (hit_name || hit_stem) {
       matched = true;
       if (e.max_kl > worst_kl) worst_kl = e.max_kl;
     }
@@ -169,10 +229,13 @@ ModelProperties ExtractModelProperties(const gguf::File& file,
   ModelProperties p{};
   const Str prefix = StringKv(file, "general.architecture"_str);
   const Str gname = StringKv(file, "general.name"_str);
+  if (!file_path.empty()) {
+    p.file_stem = FileStem(file_path);
+  }
   if (gname.size > 0) {
     p.model_name.assign(gname.data, gname.size);
-  } else if (!file_path.empty()) {
-    p.model_name = FileStem(file_path);
+  } else {
+    p.model_name = p.file_stem;
   }
 
   const auto key = [&](const char* suffix) {
@@ -301,8 +364,11 @@ EnginePolicy ComputePolicy(const ModelProperties& props,
   if (props.trained_context > 0 && pol.max_context > props.trained_context) {
     pol.max_context = int32_t(props.trained_context);
   }
-  // Quality-gated default: Q8 KV only when docs/quality.md records KL < 0.01.
-  pol.kv_q8_default = fast_math && quality.AllowsDefault(props.model_name, "kv_q8");
+  // Quality-gated default: Q8 KV only when docs/quality.md records KL < 0.01
+  // on the matching backend.
+  pol.kv_q8_default =
+      fast_math && quality.AllowsDefaultForModel(
+                       props.model_name, props.file_stem, "kv_q8", "vulkan");
   const double kv_bpv = !fast_math
                             ? 4.0
                             : (pol.kv_q8_default ? kPolicyQ8KvBytesPerValue
