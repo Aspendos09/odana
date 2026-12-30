@@ -5,4 +5,5 @@ jsonschema>=4.20        # probe result JSON is checked against probe/result.sche
 gguf==0.19.0            # reference GGUF writer/reader (llama.cpp's gguf-py) for core/gguf tests
 ruff==0.14.14           # Python formatter
 jinja2==3.1.6           # renders GGUF chat templates as the reference for the server's C++ templates
+regex>=2024             # Unicode regex pre-tokenizer reference in tests/test_tokenizer.py
 clang-format==18.1.8    # C++ and JavaScript formatter (Google style; .clang-format)
